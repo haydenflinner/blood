@@ -1,27 +1,15 @@
 namespace lina.elab
 
-priv fn find_cli_struct_def(m: lina.syntax.Module, name: str) -> Option<lina.syntax.StructDef> {
-    for item in m.items {
-        if item is .Struct(def) && def.name == name {
-            return .Some(def.clone())
-        }
-    }
-    .None
-}
-
-priv fn field_attr_flag(attrs: [lina.syntax.Attr], attr_name: str) -> bool {
-    for a in attrs {
-        if a.name == attr_name { return true }
-    }
-    false
-}
-
-priv fn field_attr_str(attrs: [lina.syntax.Attr], attr_name: str) -> str {
-    for a in attrs {
-        if a.name == attr_name && a.args.len() > 0 { return a.args[0].clone() }
-    }
-    ""
-}
+// Typed `cli::parse<T>`, `cli::parse_or_exit<T>` and `cli::to_args(value)`.
+//
+// The checker plans every target (`Checked.cli_plans`, `Checked.cli_variant_plans`); this file
+// turns each plan into three Blood functions over the `std::cli` schema kit:
+// - `lina_cli_schema_<tag>` builds the `cli::Schema` (flags, positionals, subcommand words),
+// - `lina_cli_build_<tag>` turns a `cli::SchemaParsed` into the typed value, converting each
+//   word (`Path`, enum choice, quantity with its unit, `@env` fallback, defaults) and parsing the
+//   words after a subcommand against that variant's own schema,
+// - `lina_cli_args_<tag>` renders a value back into words that parse to an equal value.
+// `<tag>` is `s<struct>` for a struct and `v<enum>_<variant>` for a subcommand variant.
 
 priv fn cli_kit_prefix(c: lina.check.Checked) -> str {
     for s in c.structs {
@@ -31,43 +19,19 @@ priv fn cli_kit_prefix(c: lina.check.Checked) -> str {
     "cli::"
 }
 
-priv fn cli_base_ty(c: lina.check.Checked, ty: lina.check.Ty) -> (lina.check.Ty, bool, bool) {
-    let u = c.unwrap_refined(ty)
-    if u is .Nullable(inner) {
-        return (c.unwrap_refined(inner), true, false)
-    }
-    if u is .List(elem) {
-        return (c.unwrap_refined(elem), false, true)
-    }
-    (u, false, false)
+/// A `std::cli` name as the emitted Blood spells it (`cli::parse_schema` -> its symbol).
+priv fn cli_kit(c: lina.check.Checked, what: str) -> str {
+    ident("${cli_kit_prefix(c)}$what")
 }
 
-priv fn find_cli_enum_def(m: lina.syntax.Module, name: str) -> Option<lina.syntax.EnumDef> {
-    for item in m.items {
-        if item is .Enum(def) && def.name == name {
-            return .Some(def.clone())
-        }
-    }
-    .None
+priv fn cli_struct_plan(c: lina.check.Checked, si: u32) -> lina.check.CliPlan {
+    if c.cli_plans.lookup(si) is .Some(p) { return p.clone() }
+    lina.check.CliPlan { fields: [] }
 }
 
-priv fn find_cli_const_expr(m: lina.syntax.Module, name: str) -> Option<lina.syntax.ExprId> {
-    for item in m.items {
-        if item is .Const(def) && def.name == name {
-            return .Some(def.value)
-        }
-    }
-    .None
-}
-
-priv fn cli_subcmd_enum_of(c: lina.check.Checked, si: u32) -> Option<(str, u32)> {
-    for f in c.structs[si].fields {
-        let u = c.unwrap_refined(f.ty)
-        if u is .Enum(ei) && !lina.check.enum_is_data_free(c.enums[ei]) {
-            return .Some((f.name.clone(), ei))
-        }
-    }
-    .None
+priv fn cli_variant_plan(c: lina.check.Checked, ei: u32, vi: u32) -> lina.check.CliPlan {
+    if c.cli_variant_plans.lookup(lina.check.cli_variant_key(ei, vi)) is .Some(p) { return p.clone() }
+    lina.check.CliPlan { fields: [] }
 }
 
 priv fn cli_default_str_lit(m: lina.syntax.Module, eid: lina.syntax.ExprId) -> Option<str> {
@@ -78,14 +42,6 @@ priv fn cli_default_str_lit(m: lina.syntax.Module, eid: lina.syntax.ExprId) -> O
         .Float(v) => .Some("$v")
         .Str(s) => .Some(s.clone())
         .Null => .None
-        .Path { name, .. } => .Some(lina.check.cli_kebab_name(name))
-        .Name(cn) => {
-            if find_cli_const_expr(m, cn) is .Some(ce) {
-                cli_default_str_lit(m, ce)
-            } else {
-                .None
-            }
-        }
         .Unary { op: .Neg, operand } => {
             let oe = m.expr(operand)
             match oe.kind {
@@ -98,20 +54,47 @@ priv fn cli_default_str_lit(m: lina.syntax.Module, eid: lina.syntax.ExprId) -> O
     }
 }
 
-priv fn cli_default_list_lit(m: lina.syntax.Module, eid: lina.syntax.ExprId) -> Vec<str> {
-    let out: Vec<str> = []
-    if m.expr(eid).kind is .ListLit(elems) {
-        for el in elems {
-            if cli_default_str_lit(m, el) is .Some(s) {
-                out.push("\"${escaped(s)}\"")
-            }
+/// What the help shows as a field's default: a literal, a quantity (`5s`) or a variant word.
+priv fn cli_default_shown(m: lina.syntax.Module, eid: lina.syntax.ExprId) -> str {
+    if cli_default_str_lit(m, eid) is .Some(s) { return s }
+    let e = m.expr(eid)
+    match e.kind {
+        .Quantity { number, unit } => {
+            if cli_default_str_lit(m, number) is .Some(n) { "$n$unit" } else { "" }
         }
+        .Path { name, .. } => lina.check.cli_kebab_name(name)
+        _ => ""
+    }
+}
+
+/// The units a command line may write for a quantity of dimension `d`, with their scales.
+priv fn cli_units_for(c: lina.check.Checked, d: lina.check.Dim) -> Vec<(str, f64)> {
+    let out: Vec<(str, f64)> = []
+    let want = d.bare()
+    for name in lina.check.BUILTIN_UNIT_NAMES {
+        let .Some(u) = lina.check.unit_named(name) else { continue }
+        if u.kind is .Float && u.dim.bare() == want { out.push((name.clone(), u.scale)) }
+    }
+    for entry in c.user_units {
+        if entry.1.kind is .Float && entry.1.dim.bare() == want { out.push((entry.0.clone(), entry.1.scale)) }
+    }
+    if out.len() == 0 {
+        let shown = c.display_unit(d)
+        out.push((shown.0.clone(), shown.1))
     }
     out
 }
 
-priv fn cli_value_kind_variant(base: lina.check.Ty) -> str {
-    match base {
+/// How `to_args` writes a quantity of dimension `d`: in its display unit.
+priv fn cli_quantity_unit(c: lina.check.Checked, d: lina.check.Dim) -> (str, f64) {
+    let shown = c.display_unit(d)
+    if shown.0 != "" && !shown.0.contains("/") && !shown.0.contains("*") { return shown }
+    let units = cli_units_for(c, d)
+    (units[0].0.clone(), units[0].1)
+}
+
+priv fn cli_value_kind(v: lina.check.CliValue) -> str {
+    match v {
         .Bool => "Bool"
         .Int => "Int"
         .Float => "Float"
@@ -119,272 +102,450 @@ priv fn cli_value_kind_variant(base: lina.check.Ty) -> str {
     }
 }
 
-priv fn cli_getter_call(sp_type: str, parsed_var: str, field_name: str, base: lina.check.Ty, is_opt: bool, is_list: bool) -> str {
-    let fn_nm = if is_list {
-        match base {
-            .Int => "list_int"
-            .Float => "list_float"
-            .Bool => "list_bool"
-            _ => "list_str"
+priv fn cli_value_hint(c: lina.check.Checked, v: lina.check.CliValue) -> str {
+    match v {
+        .Bool => "bool"
+        .Int => "int"
+        .Float => "float"
+        .Str => "str"
+        .Path(_) => "path"
+        .Choice(ei) => {
+            let words: Vec<str> = []
+            for var in c.enums[ei].variants { words.push(lina.check.cli_kebab_name(var.name)) }
+            std.text.join(words, "|")
         }
-    } else if is_opt {
-        match base {
-            .Int => "opt_int"
-            .Float => "opt_float"
-            .Bool => "opt_bool"
-            _ => "opt_str"
+        .Quantity(d) => cli_quantity_unit(c, d).0
+    }
+}
+
+priv fn cli_value_ty(c: lina.check.Checked, v: lina.check.CliValue) -> str {
+    match v {
+        .Bool => "bool"
+        .Int => "i64"
+        .Float | .Quantity(_) => "f64"
+        .Str => "str"
+        .Path(si) => ty_text(c, .Struct(si))
+        .Choice(ei) => ty_text(c, .Enum(ei))
+    }
+}
+
+/// A Blood expression of the field's value type made from the word `raw` (an owned `str`
+/// expression); a word that does not spell such a value returns `Result.Err` naming `label`.
+priv fn cli_conv(c: lina.check.Checked, v: lina.check.CliValue, raw: str, label: str) -> str {
+    let l = escaped(label)
+    match v {
+        .Str => raw.clone()
+        .Int | .Float | .Bool => {
+            let (fn_name, word) = match v {
+                .Int => ("int_value", "int")
+                .Float => ("float_value", "float")
+                _ => ("bool_value", "bool")
+            }
+            "{\n        let lina_raw: str = $raw\n        match ${cli_kit(c, fn_name)}(lina_raw) {\n            .Some(lina_x) => lina_x\n            .None => return Result.Err(\"invalid $word for `$l`: `$${lina_raw}`\")\n        }\n    }"
         }
-    } else {
-        match base {
-            .Int => "int"
-            .Float => "float"
-            .Bool => "bool"
-            _ => "str"
+        .Path(si) => if is_newtype(c, si) { raw.clone() } else { "${ident(c.structs[si].name)} { raw: $raw }" }
+        .Choice(ei) => {
+            let s = "{\n        let lina_raw: str = $raw\n        "
+            let words: Vec<str> = []
+            for var in c.enums[ei].variants {
+                s.push("if ${cli_kit(c, "spelled")}(lina_raw, \"${escaped(var.name)}\") { ${ident(c.enums[ei].name)}.${ident(var.name)} } else ")
+                words.push(lina.check.cli_kebab_name(var.name))
+            }
+            s.push("{\n            return Result.Err(\"$l: expected ${escaped(std.text.join(words, "|"))}, got \\\"$${lina_raw}\\\"\")\n        }\n    }")
+            s
+        }
+        .Quantity(d) => {
+            let units = cli_units_for(c, d)
+            let names: Vec<str> = []
+            for u in units { names.push(u.0.clone()) }
+            let accepted = escaped(std.text.join(names, ", "))
+            let what = escaped(c.describe_dim(d))
+            let s = "{\n        let lina_raw: str = $raw\n"
+            s.push("        let .Some(lina_n) = ${cli_kit(c, "quantity_number")}(lina_raw) else {\n            return Result.Err(\"invalid $what for `$l`: `$${lina_raw}` (write a number and a unit, such as `3${escaped(units[0].0)}`)\")\n        }\n")
+            s.push("        let lina_u: str = ${cli_kit(c, "quantity_unit")}(lina_raw)\n        ")
+            for u in units {
+                s.push("if lina_u == \"${escaped(u.0)}\" { lina_n * ${float_lit(u.1)} } else ")
+            }
+            s.push("{\n            return Result.Err(\"`$l` needs a unit of $what ($accepted), found `$${lina_raw}`\")\n        }\n    }")
+            s
         }
     }
-    "$sp_type.${ident(fn_nm)}($parsed_var, \"${escaped(field_name)}\")"
 }
 
-priv fn cli_unit_enum_values_text(c: lina.check.Checked, base: lina.check.Ty) -> str {
-    if base is .Enum(ei) && lina.check.enum_is_data_free(c.enums[ei]) {
-        let items: Vec<str> = []
-        for v in c.enums[ei].variants {
-            items.push("\"${escaped(lina.check.cli_kebab_name(v.name))}\"")
-        }
-        return "[${std.text.join(items, ", ")}].to_vec()"
-    }
-    "[]"
-}
-
-/// The emitted names of the three spec types of one typed `cli::parse` call.
-priv struct CliSpecTys {
-    fspec: str
-    fmode: str
-    vkind: str
-}
-
-priv fn cli_field_spec_text(
+/// One `FieldSpec` item per value field of `plan` (flattened structs inline, with dotted keys);
+/// the words of a subcommand field go to `commands`.
+priv fn cli_schema_items(
     m: lina.syntax.Module,
     c: lina.check.Checked,
-    tys: CliSpecTys,
-    key_name: str,
-    fi_name: str,
-    fi_ty: lina.check.Ty,
-    fdef_attrs: [lina.syntax.Attr],
-    fdef_expr: Option<lina.syntax.ExprId>,
-    indent_str: str,
-) -> str {
-    let flag = lina.check.cli_flag_name(fi_name)
-    let short = field_attr_str(fdef_attrs, "short")
-    let help = field_attr_str(fdef_attrs, "help")
-    let is_pos = field_attr_flag(fdef_attrs, "positional")
-    let (base, is_opt, is_list) = cli_base_ty(c, fi_ty)
-    let is_bool = !is_opt && !is_list && base is .Bool
-    let mode_v = if is_pos {
-        "Positional"
-    } else if is_bool {
-        "Switch"
-    } else if is_opt {
-        "Optional"
-    } else if is_list {
-        "Many"
-    } else {
-        "One"
-    }
-    let kind_v = cli_value_kind_variant(base)
-    let dval_text = if fdef_expr is .Some(de) {
-        if cli_default_str_lit(m, de) is .Some(s) {
-            "Option.Some(\"${escaped(s)}\")"
+    plan: lina.check.CliPlan,
+    prefix: str,
+    mut items: Vec<str>,
+    mut commands: Vec<str>,
+) {
+    for f in plan.fields {
+        let key = "$prefix${f.field}"
+        let (v, mode) = match f.shape {
+            .Flatten(sj) => {
+                cli_schema_items(m, c, cli_struct_plan(c, sj), "$key.", mut items, mut commands)
+                continue
+            }
+            .Command { enum_idx, .. } => {
+                for var in c.enums[enum_idx].variants { commands.push(lina.check.cli_kebab_name(var.name)) }
+                continue
+            }
+            .One(v) => (v, if f.positional { "Positional" } else if v is .Bool { "Switch" } else { "One" })
+            .Opt(v) => (v, if f.positional { "Positional" } else { "Optional" })
+            .Many(v) => (v, if f.positional { "Positional" } else { "Many" })
+        }
+        let is_list = f.shape is .Many(_)
+        let dval = if mode == "Switch" {
+            let shown = if f.default is .Some(d) { cli_default_str_lit(m, d) ?? "false" } else { "false" }
+            "Option.Some(\"${escaped(shown)}\")"
+        } else if mode == "One" || (mode == "Positional" && !is_list && !(f.shape is .Opt(_))) {
+            if f.default is .Some(d) { "Option.Some(\"${escaped(cli_default_shown(m, d))}\")" } else { "Option.None" }
         } else {
             "Option.None"
         }
-    } else {
-        "Option.None"
+        let list_flag = if is_list { "true" } else { "false" }
+        items.push("        ${cli_kit(c, "FieldSpec")} { field: \"${escaped(key)}\", flag: \"${escaped(f.flag)}\", short: \"${escaped(f.short)}\", help: \"${escaped(f.help)}\", mode: ${cli_kit(c, "FieldMode")}.$mode, kind: ${cli_kit(c, "ValueKind")}.${cli_value_kind(v)}, default_val: $dval, is_list: $list_flag, default_list: [], env: \"${escaped(f.env)}\", hint: \"${escaped(cli_value_hint(c, v))}\" }")
     }
-    let dlist_elems = if is_list && fdef_expr is .Some(de) {
-        cli_default_list_lit(m, de)
-    } else {
-        []
-    }
-    let dlist_text = if dlist_elems.len() == 0 {
-        "[]"
-    } else {
-        "[${std.text.join(dlist_elems, ", ")}].to_vec()"
-    }
-    let list_flag = if is_list { "true" } else { "false" }
-    let ev_text = cli_unit_enum_values_text(c, base)
-    "${indent_str}${tys.fspec} { field: \"${escaped(key_name)}\", flag: \"${escaped(flag)}\", short: \"${escaped(short)}\", help: \"${escaped(help)}\", mode: ${tys.fmode}.$mode_v, kind: ${tys.vkind}.$kind_v, default_val: $dval_text, is_list: $list_flag, default_list: $dlist_text, enum_values: $ev_text }"
 }
 
-priv fn cli_enum_match_expr(c: lina.check.Checked, ei: u32, raw_expr: str) -> str {
-    let en = ident(c.enums[ei].name)
-    let arms: Vec<str> = []
-    for v in c.enums[ei].variants {
-        let lbl = escaped(lina.check.cli_kebab_name(v.name))
-        arms.push("\"$lbl\" => $en.${ident(v.name)}")
-    }
-    "(match $raw_expr { ${std.text.join(arms, ", ")}, _ => lina.rt.lina_panic(\"invalid enum cli value\") })"
+priv fn cli_schema_fn(m: lina.syntax.Module, c: lina.check.Checked, tag: str, plan: lina.check.CliPlan) -> str {
+    let items: Vec<str> = []
+    let commands: Vec<str> = []
+    cli_schema_items(m, c, plan, "", mut items, mut commands)
+    let fields = if items.len() == 0 { "[]" } else { "[\n${std.text.join(items, ",\n")}\n    ].to_vec()" }
+    let cmds: Vec<str> = []
+    for w in commands { cmds.push("\"${escaped(w)}\"") }
+    let cmd_text = if cmds.len() == 0 { "[]" } else { "[${std.text.join(cmds, ", ")}].to_vec()" }
+    let schema_ty = cli_kit(c, "Schema")
+    "priv fn lina_cli_schema_$tag(prog: str, about: str) -> $schema_ty {\n    $schema_ty { prog: prog.clone(), about: about.clone(), fields: $fields, commands: $cmd_text }\n}\n\n"
 }
 
-priv fn cli_field_ctor_expr(
-    c: lina.check.Checked,
-    sp_type: str,
-    parsed_var: str,
-    key_name: str,
-    ty: lina.check.Ty,
-) -> str {
-    let (base, is_opt, is_list) = cli_base_ty(c, ty)
-    if base is .Enum(ei) && lina.check.enum_is_data_free(c.enums[ei]) {
-        if is_list {
-            let en = ident(c.enums[ei].name)
-            let raw = cli_getter_call(sp_type, parsed_var, key_name, .Str, false, true)
-            let arms: Vec<str> = []
-            for v in c.enums[ei].variants {
-                let lbl = escaped(lina.check.cli_kebab_name(v.name))
-                arms.push("\"$lbl\" => $en.${ident(v.name)}")
+/// True when `plan`, or a struct it flattens or a subcommand it branches into, reads `@env`.
+priv fn cli_plan_env(c: lina.check.Checked, plan: lina.check.CliPlan, depth: u64) -> bool {
+    if depth > 64 { return false }
+    for f in plan.fields {
+        if f.env != "" { return true }
+        match f.shape {
+            .Flatten(sj) => if cli_plan_env(c, cli_struct_plan(c, sj), depth + 1) { return true }
+            .Command { enum_idx, .. } => {
+                for vi in 0..c.enums[enum_idx].variants.len() {
+                    if cli_plan_env(c, cli_variant_plan(c, enum_idx, vi.to_u32()), depth + 1) { return true }
+                }
             }
-            return "{ let lina_ev: Vec<$en> = []; for lina_s in $raw { lina_ev.push(match lina_s { ${std.text.join(arms, ", ")}, _ => lina.rt.lina_panic(\"invalid enum cli value\") }) }; lina_ev }"
+            _ => {}
         }
-        if is_opt {
-            let raw = cli_getter_call(sp_type, parsed_var, key_name, .Str, true, false)
-            return "match $raw { Option.Some(lina_s) => Option.Some(${cli_enum_match_expr(c, ei, "lina_s")}), Option.None => Option.None }"
-        }
-        let raw = cli_getter_call(sp_type, parsed_var, key_name, .Str, false, false)
-        return cli_enum_match_expr(c, ei, raw)
     }
-    cli_getter_call(sp_type, parsed_var, key_name, base, is_opt, is_list)
+    false
 }
 
-/// Lowers typed `cli::parse<T>` and `cli::parse_or_exit<T>` into three plain steps
-/// backed by `lina/std/cli.lina`:
-/// 1. build `cli::Schema` with one `cli::FieldSpec` per struct field (and `SubCmdSpec` entries),
-/// 2. call `cli::parse_schema(schema, argv)` or `cli::parse_schema_or_exit(schema, argv)`,
-/// 3. construct the struct (and any subcommand enum variant) from `SchemaParsed` getters.
+/// Statements binding one local per field of `plan` (read from parse result `p`); returns the
+/// struct-literal field list (`name: local, ...`).
+priv fn cli_build_fields(
+    mut o: Out,
+    m: lina.syntax.Module,
+    c: lina.check.Checked,
+    plan: lina.check.CliPlan,
+    prefix: str,
+    mut counter: u64,
+    mut s: str,
+) -> str {
+    let sp = cli_kit(c, "SchemaParsed")
+    let parts: Vec<str> = []
+    for f in plan.fields {
+        let key = escaped("$prefix${f.field}")
+        let var = "lina_f$counter"
+        counter += 1
+        let fty = ty_text(c, c.unwrap_refined(f.ty))
+        let label = if f.positional { "<${f.field}>" } else { "--${f.flag}" }
+        let fallback = if f.default is .Some(d) { "{ ${expr(mut o, m, c, d, true, 1)} }" } else { "" }
+        let env_text = escaped(f.env)
+        match f.shape {
+            .Flatten(sj) => {
+                let inner = cli_build_fields(mut o, m, c, cli_struct_plan(c, sj), "$prefix${f.field}.", mut counter, mut s)
+                s.push("    let $var: $fty = ${ident(c.structs[sj].name)} { $inner }\n")
+            }
+            .Command { enum_idx, optional } => {
+                let words: Vec<str> = []
+                for var_i in c.enums[enum_idx].variants { words.push(lina.check.cli_kebab_name(var_i.name)) }
+                let none = if fallback != "" {
+                    fallback.clone()
+                } else if optional {
+                    "{ Option.None }"
+                } else {
+                    "{ return Result.Err(\"missing command (${escaped(std.text.join(words, "|"))})\") }"
+                }
+                s.push("    let $var: $fty = if p.command == \"\" $none")
+                for vi in 0..words.len() {
+                    let w = escaped(words[vi])
+                    let vtag = "v${enum_idx}_$vi"
+                    let got = if optional { "Option.Some(lina_v)" } else { "lina_v" }
+                    s.push(" else if p.command == \"$w\" {\n")
+                    s.push("        let lina_prog: str = if prog.len() == 0 { \"$w\" } else { \"$${prog} $w\" }\n")
+                    s.push("        let lina_sub = ${cli_kit(c, "parse_schema")}(lina_cli_schema_$vtag(lina_prog, \"\"), p.rest)\n")
+                    s.push("        if !lina_sub.ok { return Result.Err(lina_sub.error) }\n")
+                    s.push("        if lina_sub.help {\n            help = true\n            return Result.Err(lina_sub.help_text)\n        }\n")
+                    s.push("        match lina_cli_build_$vtag(lina_sub, lina_prog, mut help) {\n            .Ok(lina_v) => $got\n            .Err(lina_e) => return Result.Err(lina_e)\n        }\n    }")
+                }
+                s.push(" else {\n        return Result.Err(\"unknown command `$${p.command}`\")\n    }\n")
+            }
+            .One(v) | .Opt(v) | .Many(v) => {
+                let is_opt = f.shape is .Opt(_)
+                let is_many = f.shape is .Many(_)
+                let vty = cli_value_ty(c, v)
+                let given = if is_many {
+                    "{\n        let lina_items: Vec<$vty> = []\n        for lina_word in $sp.list_str(p, \"$key\") {\n            lina_items.push(${cli_conv(c, v, "lina_word.clone()", label)})\n        }\n        lina_items\n    }"
+                } else if !is_opt && !f.positional && v is .Bool {
+                    "$sp.bool(p, \"$key\")"
+                } else {
+                    let one = cli_conv(c, v, "$sp.str(p, \"$key\")", label)
+                    if is_opt { "Option.Some($one)" } else { one }
+                }
+                s.push("    let $var: $fty = if $sp.given(p, \"$key\") { $given }")
+                if f.env != "" {
+                    let from_env = if is_many {
+                        "{\n        let lina_items: Vec<$vty> = []\n        for lina_word in ${cli_kit(c, "env_list")}(lina_env) {\n            lina_items.push(${cli_conv(c, v, "lina_word.clone()", "$$${f.env}")})\n        }\n        lina_items\n    }"
+                    } else {
+                        let one = cli_conv(c, v, "lina_env.clone()", "$$${f.env}")
+                        if is_opt { "Option.Some($one)" } else { one }
+                    }
+                    s.push(" else if std.sys.Env.var(\"$env_text\") is .Some(lina_env) { $from_env }")
+                }
+                let rest = if fallback != "" {
+                    fallback.clone()
+                } else if is_opt {
+                    "{ Option.None }"
+                } else if is_many {
+                    "{ Vec<$vty>.new() }"
+                } else if v is .Bool && !f.positional {
+                    "{ false }"
+                } else {
+                    let or_env = if f.env != "" { " (or set ${escaped("$$${f.env}")})" } else { "" }
+                    let what = if f.positional { "argument" } else { "flag" }
+                    "{ return Result.Err(\"missing required $what `${escaped(label)}`$or_env\") }"
+                }
+                s.push(" else $rest\n")
+            }
+        }
+        parts.push("${ident(f.field)}: $var")
+    }
+    std.text.join(parts, ", ")
+}
+
+priv fn cli_build_fn(mut o: Out, m: lina.syntax.Module, c: lina.check.Checked, tag: str, plan: lina.check.CliPlan, ret_ty: str, ctor: str, unit_variant: bool) -> str {
+    let needs = if cli_plan_env(c, plan, 0) { " needs { std.sys.Env }" } else { "" }
+    let s = "priv fn lina_cli_build_$tag(p: ${cli_kit(c, "SchemaParsed")}, prog: str, mut help: bool) -> Result<$ret_ty, str>$needs {\n"
+    let counter: u64 = 0
+    let body = ""
+    let fields = cli_build_fields(mut o, m, c, plan, "", mut counter, mut body)
+    s.push(body)
+    if unit_variant {
+        s.push("    Result.Ok($ctor)\n}\n\n")
+    } else {
+        s.push("    Result.Ok($ctor { $fields })\n}\n\n")
+    }
+    s
+}
+
+/// The words one field value writes: flags go to `flags`, positional words to `pos`, and a
+/// subcommand with everything after it to `tail`. `access` reads the value.
+priv fn cli_text(c: lina.check.Checked, v: lina.check.CliValue, access: str) -> str {
+    match v {
+        .Str => "$access.clone()"
+        .Int | .Float | .Bool => "\"$${$access}\""
+        .Path(si) => if is_newtype(c, si) { "$access.clone()" } else { "$access.raw.clone()" }
+        .Choice(ei) => {
+            let s = "match $access {\n"
+            for var in c.enums[ei].variants {
+                s.push("            ${ident(c.enums[ei].name)}.${ident(var.name)} => \"${escaped(lina.check.cli_kebab_name(var.name))}\"\n")
+            }
+            s.push("        }")
+            s
+        }
+        .Quantity(d) => {
+            let (unit, scale) = cli_quantity_unit(c, d)
+            "\"$${$access / ${float_lit(scale)}}${escaped(unit)}\""
+        }
+    }
+}
+
+priv fn cli_args_fields(c: lina.check.Checked, plan: lina.check.CliPlan, base: str, bound: [str], mut s: str) {
+    for fi in 0..plan.fields.len() {
+        let f = plan.fields[fi]
+        let access = if bound.len() > 0 { bound[fi].clone() } else { "$base${ident(f.field)}" }
+        let flag = escaped(f.flag)
+        let sink = if f.positional { "pos" } else { "flags" }
+        match f.shape {
+            .Flatten(sj) => s.push("    lina_cli_args_s$sj($access, mut flags, mut pos, mut tail)\n")
+            .Command { enum_idx, optional } => {
+                if optional {
+                    s.push("    if $access is .Some(lina_c) { lina_cli_args_e$enum_idx(lina_c, mut tail) }\n")
+                } else {
+                    s.push("    lina_cli_args_e$enum_idx($access, mut tail)\n")
+                }
+            }
+            .One(v) => {
+                if v is .Bool && !f.positional {
+                    s.push("    if $access { flags.push(\"--$flag\") } else { flags.push(\"--no-$flag\") }\n")
+                } else {
+                    if !f.positional { s.push("    flags.push(\"--$flag\")\n") }
+                    s.push("    $sink.push(${cli_text(c, v, access)})\n")
+                }
+            }
+            .Opt(v) => {
+                s.push("    if $access is .Some(lina_x) {\n")
+                if !f.positional { s.push("        flags.push(\"--$flag\")\n") }
+                s.push("        $sink.push(${cli_text(c, v, "lina_x")})\n    }\n")
+            }
+            .Many(v) => {
+                s.push("    for lina_x in $access {\n")
+                if !f.positional { s.push("        flags.push(\"--$flag\")\n") }
+                s.push("        $sink.push(${cli_text(c, v, "lina_x")})\n    }\n")
+            }
+        }
+    }
+}
+
+priv const CLI_JOIN: str = "    for lina_w in flags { out.push(lina_w.clone()) }\n    if pos.len() > 0 {\n        out.push(\"--\")\n        for lina_w in pos { out.push(lina_w.clone()) }\n    }\n    for lina_w in tail { out.push(lina_w.clone()) }\n"
+
+priv fn cli_args_struct_fn(c: lina.check.Checked, si: u32) -> str {
+    let sty = ty_text(c, .Struct(si))
+    let s = "priv fn lina_cli_args_s$si(v: $sty, mut flags: Vec<str>, mut pos: Vec<str>, mut tail: Vec<str>) {\n"
+    cli_args_fields(c, cli_struct_plan(c, si), "v.", [], mut s)
+    s.push("}\n\n")
+    s
+}
+
+priv fn cli_args_enum_fn(c: lina.check.Checked, ei: u32) -> str {
+    let ename = ident(c.enums[ei].name)
+    let s = "priv fn lina_cli_args_e$ei(v: $ename, mut out: Vec<str>) {\n    match v {\n"
+    for vi in 0..c.enums[ei].variants.len() {
+        let var = c.enums[ei].variants[vi]
+        let word = escaped(lina.check.cli_kebab_name(var.name))
+        let plan = cli_variant_plan(c, ei, vi.to_u32())
+        let bound: Vec<str> = []
+        let pat_fields: Vec<str> = []
+        for k in 0..plan.fields.len() {
+            bound.push("lina_b$k")
+            pat_fields.push("${ident(plan.fields[k].field)}: lina_b$k")
+        }
+        let pat = if var.fields.len() == 0 { "$ename.${ident(var.name)}" } else { "$ename.${ident(var.name)} { ${std.text.join(pat_fields, ", ")} }" }
+        s.push("        $pat => {\n            out.push(\"$word\")\n            let flags: Vec<str> = []\n            let pos: Vec<str> = []\n            let tail: Vec<str> = []\n")
+        let body = ""
+        cli_args_fields(c, plan, "", bound, mut body)
+        s.push(body)
+        s.push(CLI_JOIN)
+        s.push("        }\n")
+    }
+    s.push("    }\n}\n\n")
+    s
+}
+
+/// Every struct (flattened ones included) and subcommand enum reachable from struct `si`.
+priv fn cli_reach(c: lina.check.Checked, si: u32, mut structs: Vec<u32>, mut enums: Vec<u32>) {
+    if structs.contains(si) { return }
+    structs.push(si)
+    cli_reach_plan(c, cli_struct_plan(c, si), mut structs, mut enums)
+}
+
+priv fn cli_reach_plan(c: lina.check.Checked, plan: lina.check.CliPlan, mut structs: Vec<u32>, mut enums: Vec<u32>) {
+    for f in plan.fields {
+        match f.shape {
+            .Flatten(sj) => cli_reach(c, sj, mut structs, mut enums)
+            .Command { enum_idx, .. } => {
+                if !enums.contains(enum_idx) {
+                    enums.push(enum_idx)
+                    for vi in 0..c.enums[enum_idx].variants.len() {
+                        cli_reach_plan(c, cli_variant_plan(c, enum_idx, vi.to_u32()), mut structs, mut enums)
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 priv fn emit_cli_helpers(m: lina.syntax.Module, c: lina.check.Checked) -> str {
     if c.cli_parse_tys.len() == 0 { return "" }
-    let pfx = cli_kit_prefix(c)
-    let schema_ty = ident("${pfx}Schema")
-    let subcmd_ty = ident("${pfx}SubCmdSpec")
-    let spec_tys = CliSpecTys { fspec: ident("${pfx}FieldSpec"), fmode: ident("${pfx}FieldMode"), vkind: ident("${pfx}ValueKind") }
-    let sp_ty = ident("${pfx}SchemaParsed")
-    let parse_fn = ident("${pfx}parse_schema")
-    let parse_exit_fn = ident("${pfx}parse_schema_or_exit")
-
-    let emitted_raw: Set<u32> = Set.new()
-    let emitted_parse: Set<u32> = Set.new()
-    let emitted_exit: Set<u32> = Set.new()
-    let out = ""
+    let parse_fns: Vec<u32> = []
+    let exit_fns: Vec<u32> = []
+    let to_args_fns: Vec<u32> = []
     for k in c.cli_parse_tys.keys_view() {
         let .Some(site) = c.cli_parse_tys.lookup(k) else { continue }
         let si = site.struct_idx
-        let sn = ident(c.structs[si].name)
-        let subcmd_opt = cli_subcmd_enum_of(c, si)
-        let schema_fn = "lina_cli_schema_$si"
-        if emitted_raw.insert(si) {
-            let def_opt = find_cli_struct_def(m, c.structs[si].name)
-            let field_items: Vec<str> = []
-            for fi in c.structs[si].fields {
-                if subcmd_opt is .Some((sc_name, _)) && fi.name == sc_name { continue }
-                let fdef_attrs: Vec<lina.syntax.Attr> = []
-                let fdef_expr: Option<lina.syntax.ExprId> = .None
-                if def_opt is .Some(def) {
-                    for fd in def.fields {
-                        if fd.name == fi.name {
-                            fdef_attrs = fd.attrs.clone()
-                            fdef_expr = fd.default
-                        }
-                    }
-                }
-                field_items.push(cli_field_spec_text(m, c, spec_tys, fi.name, fi.name, fi.ty, fdef_attrs, fdef_expr, "        "))
-            }
-            let fields_arr = if field_items.len() == 0 {
-                "[]"
-            } else {
-                "[\n${std.text.join(field_items, ",\n")}\n    ].to_vec()"
-            }
-            let cmds_arr = "[]"
-            if subcmd_opt is .Some((sc_name, ei)) {
-                let einfo = c.enums[ei]
-                let edef_opt = find_cli_enum_def(m, einfo.name)
-                let cmd_items: Vec<str> = []
-                for v in einfo.variants {
-                    let vname_k = lina.check.cli_kebab_name(v.name)
-                    let vf_items: Vec<str> = []
-                    for vf in v.fields {
-                        let vf_attrs: Vec<lina.syntax.Attr> = []
-                        let vf_expr: Option<lina.syntax.ExprId> = .None
-                        if edef_opt is .Some(edef) {
-                            for vd in edef.variants {
-                                if vd.name == v.name {
-                                    for fd in vd.named_fields {
-                                        if fd.name == vf.name {
-                                            vf_attrs = fd.attrs.clone()
-                                            vf_expr = fd.default
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        let key = "$sc_name.$vname_k.${vf.name}"
-                        vf_items.push(cli_field_spec_text(m, c, spec_tys, key, vf.name, vf.ty, vf_attrs, vf_expr, "            "))
-                    }
-                    let vf_arr = if vf_items.len() == 0 {
-                        "[]"
-                    } else {
-                        "[\n${std.text.join(vf_items, ",\n")}\n        ].to_vec()"
-                    }
-                    cmd_items.push("        $subcmd_ty { name: \"${escaped(vname_k)}\", fields: $vf_arr }")
-                }
-                if cmd_items.len() > 0 {
-                    cmds_arr = "[\n${std.text.join(cmd_items, ",\n")}\n    ].to_vec()"
-                }
-            }
-            out.push("priv fn $schema_fn(prog: str, about: str) -> $schema_ty {\n")
-            out.push("    $schema_ty { prog: prog.clone(), about: about.clone(), fields: $fields_arr, commands: $cmds_arr }\n")
-            out.push("}\n\n")
+        if site.to_args {
+            if !to_args_fns.contains(si) { to_args_fns.push(si) }
+        } else if site.is_exit {
+            if !exit_fns.contains(si) { exit_fns.push(si) }
+        } else {
+            if !parse_fns.contains(si) { parse_fns.push(si) }
         }
-        let ctor_fields: Vec<str> = []
-        for fi in c.structs[si].fields {
-            if subcmd_opt is .Some((sc_name, ei)) && fi.name == sc_name {
-                let einfo = c.enums[ei]
-                let en = ident(einfo.name)
-                let arms: Vec<str> = []
-                for v in einfo.variants {
-                    let vname_k = lina.check.cli_kebab_name(v.name)
-                    if v.fields.len() == 0 {
-                        arms.push("\"${escaped(vname_k)}\" => $en.${ident(v.name)}")
-                    } else {
-                        let vfields: Vec<str> = []
-                        for vf in v.fields {
-                            let key = "$sc_name.$vname_k.${vf.name}"
-                            vfields.push("${ident(vf.name)}: ${cli_field_ctor_expr(c, sp_ty, "p", key, vf.ty)}")
-                        }
-                        arms.push("\"${escaped(vname_k)}\" => $en.${ident(v.name)} { ${std.text.join(vfields, ", ")} }")
-                    }
-                }
-                let match_cmd = "match p.command { ${std.text.join(arms, ", ")}, _ => lina.rt.lina_panic(\"unreachable cli command\") }"
-                ctor_fields.push("${ident(fi.name)}: $match_cmd")
-            } else {
-                ctor_fields.push("${ident(fi.name)}: ${cli_field_ctor_expr(c, sp_ty, "p", fi.name, fi.ty)}")
-            }
+    }
+    // A parse target reads flattened structs through its own schema, so only the targets
+    // themselves and the subcommand variants they reach get schema and build functions.
+    let roots: Vec<u32> = []
+    let p_structs: Vec<u32> = []
+    let p_enums: Vec<u32> = []
+    for si in parse_fns { if !roots.contains(si) { roots.push(si) } }
+    for si in exit_fns { if !roots.contains(si) { roots.push(si) } }
+    for si in roots { cli_reach(c, si, mut p_structs, mut p_enums) }
+    let a_structs: Vec<u32> = []
+    let a_enums: Vec<u32> = []
+    for si in to_args_fns { cli_reach(c, si, mut a_structs, mut a_enums) }
+
+    let o = Out {}
+    let out = ""
+    for si in roots {
+        let plan = cli_struct_plan(c, si)
+        out.push(cli_schema_fn(m, c, "s$si", plan))
+        out.push(cli_build_fn(mut o, m, c, "s$si", plan, ty_text(c, .Struct(si)), ident(c.structs[si].name), false))
+    }
+    for ei in p_enums {
+        let ename = ident(c.enums[ei].name)
+        for vi in 0..c.enums[ei].variants.len() {
+            let var = c.enums[ei].variants[vi]
+            let plan = cli_variant_plan(c, ei, vi.to_u32())
+            let tag = "v${ei}_$vi"
+            out.push(cli_schema_fn(m, c, tag, plan))
+            out.push(cli_build_fn(mut o, m, c, tag, plan, ename, "$ename.${ident(var.name)}", var.fields.len() == 0))
         }
-        let ctor_text = "$sn { ${std.text.join(ctor_fields, ", ")} }"
-        if !site.is_exit && emitted_parse.insert(si) {
-            out.push("priv fn lina_cli_parse_$si(argv: Vec<str>) -> Result<$sn, LinaError> {\n")
-            out.push("    let s = $schema_fn(\"\", \"\")\n")
-            out.push("    let p = $parse_fn(s, argv)\n")
-            out.push("    if !p.ok { return Result.Err(LinaError.Text(p.error)) }\n")
-            out.push("    if p.help { return Result.Err(LinaError.Text(p.help_text)) }\n")
-            out.push("    Result.Ok($ctor_text)\n")
-            out.push("}\n\n")
-        }
-        if site.is_exit && emitted_exit.insert(si) {
-            out.push("priv fn lina_cli_parse_exit_$si(prog: str, about: str, argv: Vec<str>) -> $sn needs { std.sys.Stdio, std.sys.Process } {\n")
-            out.push("    let s = $schema_fn(prog, about)\n")
-            out.push("    let p = $parse_exit_fn(s, argv)\n")
-            out.push("    $ctor_text\n")
-            out.push("}\n\n")
-        }
+    }
+    for si in parse_fns {
+        let sn = ty_text(c, .Struct(si))
+        let needs = if cli_plan_env(c, cli_struct_plan(c, si), 0) { " needs { std.sys.Env }" } else { "" }
+        out.push("priv fn lina_cli_parse_$si(argv: Vec<str>) -> Result<$sn, LinaError>$needs {\n")
+        out.push("    let p = ${cli_kit(c, "parse_schema")}(lina_cli_schema_s$si(\"\", \"\"), argv)\n")
+        out.push("    if !p.ok { return Result.Err(LinaError.Text(p.error)) }\n")
+        out.push("    if p.help { return Result.Err(LinaError.Text(p.help_text)) }\n")
+        out.push("    let help = false\n")
+        out.push("    match lina_cli_build_s$si(p, \"\", mut help) {\n        .Ok(lina_v) => Result.Ok(lina_v)\n        .Err(lina_e) => Result.Err(LinaError.Text(lina_e))\n    }\n")
+        out.push("}\n\n")
+    }
+    for si in exit_fns {
+        let sn = ty_text(c, .Struct(si))
+        let env = if cli_plan_env(c, cli_struct_plan(c, si), 0) { ", std.sys.Env" } else { "" }
+        out.push("priv fn lina_cli_parse_exit_$si(prog: str, about: str, argv: Vec<str>) -> $sn needs { std.sys.Stdio, std.sys.Process$env } {\n")
+        out.push("    let p = ${cli_kit(c, "parse_schema_or_exit")}(lina_cli_schema_s$si(prog, about), argv)\n")
+        out.push("    let help = false\n")
+        out.push("    match lina_cli_build_s$si(p, prog, mut help) {\n")
+        out.push("        .Ok(lina_v) => lina_v\n")
+        out.push("        .Err(lina_e) => {\n")
+        out.push("            if help {\n                std.sys.Stdio.println(lina_e)\n                std.sys.Process.exit(0u8)\n            } else {\n                std.sys.Stdio.eprintln(\"$${prog}: $${lina_e}\")\n                std.sys.Process.exit(2u8)\n            }\n")
+        out.push("            assert false\n            lina_cli_parse_exit_$si(prog, about, argv)\n")
+        out.push("        }\n    }\n}\n\n")
+    }
+    for si in a_structs { out.push(cli_args_struct_fn(c, si)) }
+    for ei in a_enums { out.push(cli_args_enum_fn(c, ei)) }
+    for si in to_args_fns {
+        let sn = ty_text(c, .Struct(si))
+        out.push("priv fn lina_cli_to_args_$si(v: $sn) -> Vec<str> {\n")
+        out.push("    let flags: Vec<str> = []\n    let pos: Vec<str> = []\n    let tail: Vec<str> = []\n")
+        out.push("    lina_cli_args_s$si(v, mut flags, mut pos, mut tail)\n")
+        out.push("    let out: Vec<str> = []\n")
+        out.push(CLI_JOIN)
+        out.push("    out\n}\n\n")
     }
     out
 }
@@ -399,6 +560,10 @@ priv fn cli_call_text(
     depth: u64,
 ) -> Option<str> {
     let .Some(site) = c.cli_parse_tys.lookup(id.raw) else { return .None }
+    if site.to_args && args.len() == 1 {
+        let v = expr(mut o, m, c, args[0].value, false, depth)
+        return .Some("lina_cli_to_args_${site.struct_idx}($v)")
+    }
     if site.is_exit && args.len() == 3 {
         let p = expr(mut o, m, c, args[0].value, false, depth)
         let a = expr(mut o, m, c, args[1].value, false, depth)
