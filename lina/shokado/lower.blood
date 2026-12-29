@@ -1,0 +1,1564 @@
+namespace lina.shokado
+
+@derive(Copy, Eq, Show)
+priv enum ParamKind {
+    Scalar(ScalarTy)
+    Storage { elem_ty: ScalarTy, bits: u32 }
+}
+
+priv struct FnSig {
+    priv fn_id: i32
+    priv param_tys: Vec<ScalarTy>
+    priv ret_ty: ScalarTy
+}
+
+@derive(Copy, Eq, Show)
+priv struct LocalSlot {
+    priv ptr: u32
+    priv ty: ScalarTy
+}
+
+@derive(Copy, Eq, Show)
+priv struct StorageBinding {
+    priv global_id: i32
+    priv elem_ty: ScalarTy
+    priv bits: u32
+}
+
+@derive(Copy, Eq, Show)
+priv struct UniformField {
+    priv global_id: i32
+    priv field_idx: u32
+    priv ty: ScalarTy
+}
+
+@derive(Copy, Eq, Show)
+priv struct KernelMeta {
+    priv wg_x: u32
+    priv wg_y: u32
+    priv wg_z: u32
+}
+
+/// Shared AST -> `IrbBuilder` lowering state used by `lina_lower`, `ecs_fuse`, and `slice_map`.
+priv struct Lowerer {
+    priv irb: IrbBuilder
+    priv src: str = ""
+    priv module: lina.syntax.Module = lina.syntax.Module {}
+    priv fns: Map<str, FnSig> = Map.new()
+    priv scopes: Vec<Map<str, LocalSlot>> = []
+    priv struct_scopes: Vec<Map<str, str>> = []
+    priv structs: Map<str, Vec<(str, ScalarTy)>> = Map.new()
+    priv forbid_return: bool = false
+    priv storage_params: Map<str, StorageBinding> = Map.new()
+    priv column_formats: Map<str, Vec<str>> = Map.new()
+    priv lifted_lane: Option<u32> = .None
+    priv uniform_params: Map<str, UniformField> = Map.new()
+    priv current_ret_ty: ScalarTy = .Void
+    priv terminated: bool = false
+    priv loop_depth: u32 = 0
+    priv proved_ops: Map<u32, CheckedOp> = Map.new()
+    priv proved_trap_count: u64 = 0
+}
+
+priv fn lowerer_new() -> Lowerer {
+    Lowerer { irb: irb_new() }
+}
+
+priv fn span_text(src: str, span: lina.syntax.Span) -> str {
+    let lo = span.start.to_u64()
+    let hi = span.end.to_u64()
+    if lo <= hi && hi <= src.len() && src.is_char_boundary(lo) && src.is_char_boundary(hi) {
+        src[lo..hi].clone()
+    } else {
+        ""
+    }
+}
+
+priv fn expr_is_hex_lit(src: str, span: lina.syntax.Span) -> bool {
+    let raw = span_text(src, span)
+    let i: u64 = 0
+    while i < raw.len() {
+        let ch = raw.byte(i)
+        if ch == '(' || ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' {
+            i += 1
+        } else {
+            break
+        }
+    }
+    if i + 2 <= raw.len() {
+        let b0 = raw.byte(i)
+        let b1 = raw.byte(i + 1)
+        return b0 == '0' && (b1 == 'x' || b1 == 'X')
+    }
+    false
+}
+
+priv fn log2_lanes_per_word(bits: u32) -> u32 {
+    if bits == 1 { return 5 }
+    if bits == 8 { return 2 }
+    if bits == 16 { return 1 }
+    0
+}
+
+priv fn storage_read(mut irb: IrbBuilder, sb: StorageBinding, index: u32) -> u32 {
+    let word = if sb.bits == 32 {
+        index
+    } else {
+        let shr_amt = irb_const_u32(mut irb, log2_lanes_per_word(sb.bits))
+        irb_binary(mut irb, SKD_IRB_OP_SHR, SKD_IRB_U32, SKD_IRB_U32, index, shr_amt)
+    }
+    let ptr = irb_storage_elem_ptr(mut irb, sb.global_id, word, sb.elem_ty.tag())
+    let value = irb_load(mut irb, ptr, sb.elem_ty.tag())
+    if sb.bits == 32 {
+        return value
+    }
+    let pos_mask = irb_const_u32(mut irb, (32 / sb.bits) - 1)
+    let pos = irb_binary(mut irb, SKD_IRB_OP_BAND, SKD_IRB_U32, SKD_IRB_U32, index, pos_mask)
+    let bits_c = irb_const_u32(mut irb, sb.bits)
+    let shift = irb_binary(mut irb, SKD_IRB_OP_MUL, SKD_IRB_U32, SKD_IRB_U32, pos, bits_c)
+    let lane = irb_binary(mut irb, SKD_IRB_OP_SHR, SKD_IRB_U32, SKD_IRB_U32, value, shift)
+    let val_mask = irb_const_u32(mut irb, (1u32 << sb.bits) - 1)
+    irb_binary(mut irb, SKD_IRB_OP_BAND, SKD_IRB_U32, SKD_IRB_U32, lane, val_mask)
+}
+
+priv fn parse_scalar_ann(
+    m: lina.syntax.Module,
+    src: str,
+    tid: lina.syntax.TypeId,
+) -> Result<ScalarTy, str> {
+    let te = m.type_expr(tid)
+    match te.kind {
+        .Tuple(elems) => {
+            if elems.is_empty() {
+                return .Ok(.Void)
+            }
+            let raw = span_text(src, te.span)
+            .Err("unsupported Shokado type annotation `$raw`")
+        }
+        .Refined { base, .. } => parse_scalar_ann(m, src, base)
+        .Name(name) => {
+            if name == "u32" { return .Ok(.U32) }
+            if name == "i32" || name == "int" { return .Ok(.I32) }
+            if name == "f32" || name == "float" { return .Ok(.F32) }
+            if name == "bool" || name == "b32" { return .Ok(.B32) }
+            if name == "str" || name == "any" || name == "bytes" || name == "char" {
+                return .Err("unsupported Shokado type annotation `$name`")
+            }
+            for item in m.items {
+                if item is .TypeAlias(ta) && ta.name == name {
+                    return parse_scalar_ann(m, src, ta.ty)
+                }
+            }
+            .Err("unsupported Shokado scalar type `$name`")
+        }
+        _ => {
+            let raw = span_text(src, te.span)
+            .Err("unsupported Shokado type annotation `$raw`")
+        }
+    }
+}
+
+priv fn parse_param_ann(
+    m: lina.syntax.Module,
+    src: str,
+    tid: lina.syntax.TypeId,
+) -> Result<ParamKind, str> {
+    let te = m.type_expr(tid)
+    match te.kind {
+        .List(inner) => {
+            if m.type_expr(inner).kind is .Name(n) {
+                if n == "u1" { return .Ok(.Storage { elem_ty: .U32, bits: 1 }) }
+                if n == "u8" { return .Ok(.Storage { elem_ty: .U32, bits: 8 }) }
+                if n == "u16" { return .Ok(.Storage { elem_ty: .U32, bits: 16 }) }
+            }
+            match parse_scalar_ann(m, src, inner) {
+                .Ok(sty) => .Ok(.Storage { elem_ty: sty, bits: 32 })
+                .Err(e) => .Err(e)
+            }
+        }
+        _ => match parse_scalar_ann(m, src, tid) {
+            .Ok(sty) => .Ok(.Scalar(sty))
+            .Err(e) => .Err(e)
+        }
+    }
+}
+
+priv fn parse_attr_u32(args: [str], idx: u64, fallback: u32) -> u32 {
+    if idx >= args.len() { return fallback }
+    let parsed: Option<u64> = try std.num.parse_u64(args[idx].trim())
+    match parsed {
+        .Some(v) => v.to_u32()
+        .None => fallback
+    }
+}
+
+priv fn extract_kernel_attr(attrs: [lina.syntax.Attr]) -> Option<KernelMeta> {
+    for attr in attrs {
+        if attr.name == "kernel" || attr.name == "compute" {
+            let wg_x = parse_attr_u32(attr.args, 0, 64)
+            let wg_y = parse_attr_u32(attr.args, 1, 1)
+            let wg_z = parse_attr_u32(attr.args, 2, 1)
+            return .Some(KernelMeta { wg_x, wg_y, wg_z })
+        }
+    }
+    .None
+}
+
+/// `p`, `p.x`, or `c.value.dt` as one dotted identifier path (`None` for any other expression).
+priv fn dotted_path(m: lina.syntax.Module, id: lina.syntax.ExprId) -> Option<str> {
+    match m.expr(id).kind {
+        .Name(n) => .Some(n.clone())
+        .Field { base, name } => {
+            let .Some(head) = dotted_path(m, base) else { return .None }
+            .Some("$head.$name")
+        }
+        _ => .None
+    }
+}
+
+priv fn checked_op_for(l: Lowerer, id: lina.syntax.ExprId) -> CheckedOp {
+    l.proved_ops.lookup(id.raw) ?? .Checked
+}
+
+priv fn push_scope(mut l: Lowerer) {
+    l.scopes.push(Map.new())
+    l.struct_scopes.push(Map.new())
+}
+
+priv fn pop_scope(mut l: Lowerer) {
+    let _ = l.scopes.pop() catch { NotFound => Map.new<str, LocalSlot>() }
+    let _ = l.struct_scopes.pop() catch { NotFound => Map.new<str, str>() }
+}
+
+priv fn begin_body(mut l: Lowerer, ret: ScalarTy) {
+    l.scopes.clear()
+    l.struct_scopes.clear()
+    push_scope(mut l)
+    l.current_ret_ty = ret
+    l.terminated = false
+    l.loop_depth = 0
+}
+
+priv fn bind_slot(mut l: Lowerer, name: str, slot: LocalSlot) {
+    if !l.scopes.is_empty() {
+        let last = l.scopes.len() - 1
+        l.scopes[last].insert(name.clone(), slot)
+    }
+}
+
+priv fn bind_struct_type(mut l: Lowerer, name: str, sname: str) {
+    if !l.struct_scopes.is_empty() {
+        let last = l.struct_scopes.len() - 1
+        l.struct_scopes[last].insert(name.clone(), sname.clone())
+    }
+}
+
+priv fn fresh_slot(mut l: Lowerer, ty: ScalarTy, value: u32) -> LocalSlot {
+    let ptr = irb_alloca(mut l.irb, ty.tag())
+    irb_store(mut l.irb, ptr, value)
+    LocalSlot { ptr, ty }
+}
+
+priv fn load_slot(mut l: Lowerer, slot: LocalSlot) -> u32 {
+    irb_load(mut l.irb, slot.ptr, slot.ty.tag())
+}
+
+priv fn declare_local(mut l: Lowerer, name: str, ty: ScalarTy, init: u32) -> Result<(), str> {
+    if l.scopes.is_empty() {
+        return .Err("no active scope for local declaration")
+    }
+    let ptr = irb_alloca(mut l.irb, ty.tag())
+    irb_store(mut l.irb, ptr, init)
+    let last = l.scopes.len() - 1
+    l.scopes[last].insert(name.clone(), LocalSlot { ptr, ty })
+    .Ok(())
+}
+
+priv fn lookup_local(l: Lowerer, name: str) -> Option<LocalSlot> {
+    let i = l.scopes.len()
+    while i > 0 {
+        i -= 1
+        if l.scopes[i].lookup(name) is .Some(slot) {
+            return .Some(slot)
+        }
+    }
+    .None
+}
+
+priv fn struct_type(l: Lowerer, path: str) -> Option<str> {
+    let i = l.struct_scopes.len()
+    while i > 0 {
+        i -= 1
+        if l.struct_scopes[i].lookup(path) is .Some(sname) {
+            return .Some(sname)
+        }
+    }
+    .None
+}
+
+priv fn convert_val(mut l: Lowerer, val: u32, from: ScalarTy, to: ScalarTy) -> Result<u32, str> {
+    if from == to {
+        return .Ok(val)
+    }
+    if from == .Void || to == .Void {
+        return .Err("cannot convert between ${from.ir_name()} and ${to.ir_name()}")
+    }
+    .Ok(irb_convert(mut l.irb, val, from.tag(), to.tag()))
+}
+
+priv fn declare_struct(
+    mut l: Lowerer,
+    name: str,
+    sname: str,
+    fields: [(str, u32, ScalarTy)],
+) -> Result<(), str> {
+    for (field, value, ty) in fields {
+        match declare_local(mut l, "$name.$field", ty, value) {
+            .Ok(_) => {}
+            .Err(e) => return .Err(e)
+        }
+    }
+    bind_struct_type(mut l, name, sname)
+    .Ok(())
+}
+
+priv fn struct_value(
+    mut l: Lowerer,
+    id: lina.syntax.ExprId,
+) -> Result<Option<(str, Vec<(str, u32, ScalarTy)>)>, str> {
+    let e = l.module.expr(id).kind.clone()
+    match e {
+        .StructLit { name: sname, fields: lit_fields, base } => {
+            let .Some(decl) = l.structs.lookup(sname) else {
+                return .Err("struct `$sname` has no flat GPU layout")
+            }
+            let base_path: Option<str> = match base {
+                .Some(bid) => {
+                    let .Some(bp) = dotted_path(l.module, bid) else {
+                        let raw = span_text(l.src, l.module.expr(bid).span)
+                        return .Err("`..$raw` must name a struct local on the GPU")
+                    }
+                    .Some(bp)
+                }
+                .None => .None
+            }
+            let out: Vec<(str, u32, ScalarTy)> = []
+            for (field, ty) in decl {
+                let found_expr: Option<lina.syntax.ExprId> = .None
+                for fi in lit_fields {
+                    if fi.name == field {
+                        found_expr = .Some(fi.value)
+                        break
+                    }
+                }
+                let (value, vty) = if found_expr is .Some(fe) {
+                    match lower_expr(mut l, fe, .Some(ty)) {
+                        .Ok(pair) => pair
+                        .Err(err) => return .Err(err)
+                    }
+                } else if base_path is .Some(bp) {
+                    let .Some(slot) = lookup_local(l, "$bp.$field") else {
+                        return .Err("unknown field `$bp.$field`")
+                    }
+                    (load_slot(mut l, slot), slot.ty)
+                } else {
+                    return .Err("`$sname` literal is missing field `$field`")
+                }
+                let cval = match convert_val(mut l, value, vty, ty) {
+                    .Ok(v) => v
+                    .Err(err) => return .Err(err)
+                }
+                out.push((field.clone(), cval, ty))
+            }
+            .Ok(.Some((sname, out)))
+        }
+        .Name(_) | .Field { .. } => {
+            let .Some(path) = dotted_path(l.module, id) else { return .Ok(.None) }
+            let .Some(sname) = struct_type(l, path) else { return .Ok(.None) }
+            let decl = l.structs.lookup(sname) ?? []
+            let out: Vec<(str, u32, ScalarTy)> = []
+            for (field, _) in decl {
+                let .Some(slot) = lookup_local(l, "$path.$field") else {
+                    return .Err("unknown field `$path.$field`")
+                }
+                let loaded = load_slot(mut l, slot)
+                out.push((field.clone(), loaded, slot.ty))
+            }
+            .Ok(.Some((sname, out)))
+        }
+        _ => .Ok(.None)
+    }
+}
+
+priv fn assign_struct(
+    mut l: Lowerer,
+    path: str,
+    op: Option<lina.syntax.BinOp>,
+    rhs_id: lina.syntax.ExprId,
+) -> Result<(), str> {
+    if !(op is .None) {
+        return .Err("`$path` is a struct; assign it with `=`")
+    }
+    let expected = struct_type(l, path) ?? ""
+    let sv_opt = match struct_value(mut l, rhs_id) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let .Some((sname, fields)) = sv_opt else {
+        return .Err("`$path` needs a `$expected` value")
+    }
+    if sname != expected {
+        return .Err("`$path` is a `$expected`, not a `$sname`")
+    }
+    for (field, value, ty) in fields {
+        let .Some(slot) = lookup_local(l, "$path.$field") else {
+            return .Err("unknown field `$path.$field`")
+        }
+        let cval = match convert_val(mut l, value, ty, slot.ty) {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
+        }
+        irb_store(mut l.irb, slot.ptr, cval)
+    }
+    .Ok(())
+}
+
+priv fn is_untyped_int_literal(m: lina.syntax.Module, id: lina.syntax.ExprId) -> Option<i64> {
+    match m.expr(id).kind {
+        .Int(n) => .Some(n)
+        .Unary { op: .Neg, operand } => {
+            let .Some(n) = is_untyped_int_literal(m, operand) else { return .None }
+            .Some(n.wrapping_neg())
+        }
+        _ => .None
+    }
+}
+
+priv fn unify_num_ty(a: ScalarTy, b: ScalarTy) -> Result<ScalarTy, str> {
+    if a == b { return .Ok(a) }
+    match (a, b) {
+        (.U32, .I32) | (.I32, .U32) => .Ok(.U32)
+        (.F32, .I32) | (.I32, .F32) | (.F32, .U32) | (.U32, .F32) => .Ok(.F32)
+        _ => .Err("incompatible operand types ${a.ir_name()} and ${b.ir_name()}")
+    }
+}
+
+priv fn compound_op_tag(op: lina.syntax.BinOp) -> Result<u32, str> {
+    match op {
+        .Add => .Ok(SKD_IRB_OP_ADD)
+        .Sub => .Ok(SKD_IRB_OP_SUB)
+        .Mul => .Ok(SKD_IRB_OP_MUL)
+        .Div | .IntDiv => .Ok(SKD_IRB_OP_DIV)
+        .Rem => .Ok(SKD_IRB_OP_REM)
+        .BitAnd => .Ok(SKD_IRB_OP_BAND)
+        .BitOr => .Ok(SKD_IRB_OP_BOR)
+        .BitXor => .Ok(SKD_IRB_OP_BXOR)
+        .Shl => .Ok(SKD_IRB_OP_SHL)
+        .Shr => .Ok(SKD_IRB_OP_SHR)
+        _ => .Err("unsupported assignment op in Shokado IR")
+    }
+}
+
+priv fn assign_local(
+    mut l: Lowerer,
+    slot: LocalSlot,
+    op: Option<lina.syntax.BinOp>,
+    rhs_id: lina.syntax.ExprId,
+) -> Result<(), str> {
+    let (rhs, rty) = match lower_expr(mut l, rhs_id, .Some(slot.ty)) {
+        .Ok(p) => p
+        .Err(e) => return .Err(e)
+    }
+    let rhs_c = match convert_val(mut l, rhs, rty, slot.ty) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let new_val = match op {
+        .None => rhs_c
+        .Some(bop) => {
+            let op_tag = match compound_op_tag(bop) {
+                .Ok(t) => t
+                .Err(e) => return .Err(e)
+            }
+            let cur = irb_load(mut l.irb, slot.ptr, slot.ty.tag())
+            irb_binary(mut l.irb, op_tag, slot.ty.tag(), slot.ty.tag(), cur, rhs_c)
+        }
+    }
+    irb_store(mut l.irb, slot.ptr, new_val)
+    .Ok(())
+}
+
+priv fn lower_bin_operands(
+    mut l: Lowerer,
+    lhs: lina.syntax.ExprId,
+    rhs: lina.syntax.ExprId,
+    expected: Option<ScalarTy>,
+) -> Result<(u32, ScalarTy, u32, ScalarTy), str> {
+    let left_is_lit = is_untyped_int_literal(l.module, lhs).is_some()
+    let right_is_lit = is_untyped_int_literal(l.module, rhs).is_some()
+    if left_is_lit && !right_is_lit {
+        let (rv, rt) = match lower_expr(mut l, rhs, expected) {
+            .Ok(p) => p
+            .Err(e) => return .Err(e)
+        }
+        let (lv, lt) = match lower_expr(mut l, lhs, .Some(rt)) {
+            .Ok(p) => p
+            .Err(e) => return .Err(e)
+        }
+        .Ok((lv, lt, rv, rt))
+    } else if right_is_lit && !left_is_lit {
+        let (lv, lt) = match lower_expr(mut l, lhs, expected) {
+            .Ok(p) => p
+            .Err(e) => return .Err(e)
+        }
+        let (rv, rt) = match lower_expr(mut l, rhs, .Some(lt)) {
+            .Ok(p) => p
+            .Err(e) => return .Err(e)
+        }
+        .Ok((lv, lt, rv, rt))
+    } else {
+        let (lv, lt) = match lower_expr(mut l, lhs, expected) {
+            .Ok(p) => p
+            .Err(e) => return .Err(e)
+        }
+        let rhs_exp: Option<ScalarTy> = match expected {
+            .Some(t) => .Some(t)
+            .None => .Some(lt)
+        }
+        let (rv, rt) = match lower_expr(mut l, rhs, rhs_exp) {
+            .Ok(p) => p
+            .Err(e) => return .Err(e)
+        }
+        .Ok((lv, lt, rv, rt))
+    }
+}
+
+priv fn lower_while(
+    mut l: Lowerer,
+    cond: lina.syntax.ExprId,
+    body: lina.syntax.BlockId,
+) -> Result<(u32, ScalarTy), str> {
+    let _ = irb_loop_begin(mut l.irb)
+    l.loop_depth += 1
+    l.terminated = false
+
+    let (cv, ct) = match lower_expr(mut l, cond, .Some(.B32)) {
+        .Ok(p) => p
+        .Err(e) => return .Err(e)
+    }
+    let cb = match convert_val(mut l, cv, ct, .B32) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let not_c = irb_unary(mut l.irb, SKD_IRB_OP_NOT, SKD_IRB_B32, SKD_IRB_B32, cb)
+    let _ = irb_if_begin(mut l.irb, not_c)
+    irb_break(mut l.irb, 0)
+    irb_if_end(mut l.irb)
+
+    l.terminated = false
+    match lower_block(mut l, body, .None) {
+        .Ok(_) => {}
+        .Err(e) => return .Err(e)
+    }
+    if !l.terminated {
+        irb_continue(mut l.irb, 0)
+    }
+
+    l.loop_depth -= 1
+    irb_loop_end(mut l.irb)
+    l.terminated = false
+    .Ok((0, .Void))
+}
+
+priv fn lower_loop(mut l: Lowerer, body: lina.syntax.BlockId) -> Result<(u32, ScalarTy), str> {
+    let _ = irb_loop_begin(mut l.irb)
+    l.loop_depth += 1
+    l.terminated = false
+    match lower_block(mut l, body, .None) {
+        .Ok(_) => {}
+        .Err(e) => return .Err(e)
+    }
+    if !l.terminated {
+        irb_continue(mut l.irb, 0)
+    }
+    l.loop_depth -= 1
+    irb_loop_end(mut l.irb)
+    l.terminated = false
+    .Ok((0, .Void))
+}
+
+priv fn lower_for_range(
+    mut l: Lowerer,
+    binders: [str],
+    iter: lina.syntax.ExprId,
+    body_block: Option<lina.syntax.BlockId>,
+    body_expr: Option<lina.syntax.ExprId>,
+) -> Result<(u32, ScalarTy), str> {
+    if binders.len() != 1 {
+        return .Err("unsupported for-loop pattern in Shokado kernel")
+    }
+    let var_name = binders[0].clone()
+    let iter_kind = l.module.expr(iter).kind.clone()
+    let .Range { start: .Some(r_start), end: .Some(r_end), inclusive } = iter_kind else {
+        return .Err("for-loops in Shokado kernels must iterate over a range `a..b` or `a..=b`")
+    }
+    let (sv, st, ev, et) = match lower_bin_operands(mut l, r_start, r_end, .None) {
+        .Ok(q) => q
+        .Err(e) => return .Err(e)
+    }
+    let ity = match unify_num_ty(st, et) {
+        .Ok(t) => t
+        .Err(e) => return .Err(e)
+    }
+    let sc = match convert_val(mut l, sv, st, ity) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let ec = match convert_val(mut l, ev, et, ity) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+
+    push_scope(mut l)
+    let iv_ptr = irb_alloca(mut l.irb, ity.tag())
+    irb_store(mut l.irb, iv_ptr, sc)
+    let started_ptr = irb_alloca(mut l.irb, SKD_IRB_B32)
+    let c_false = irb_const_bool(mut l.irb, false)
+    let c_true = irb_const_bool(mut l.irb, true)
+    irb_store(mut l.irb, started_ptr, c_false)
+    bind_slot(mut l, var_name, LocalSlot { ptr: iv_ptr, ty: ity })
+
+    let _ = irb_loop_begin(mut l.irb)
+    l.loop_depth += 1
+    l.terminated = false
+
+    let started = irb_load(mut l.irb, started_ptr, SKD_IRB_B32)
+    let _ = irb_if_begin(mut l.irb, started)
+    let cur_i = irb_load(mut l.irb, iv_ptr, ity.tag())
+    let one = if ity == .U32 { irb_const_u32(mut l.irb, 1) } else { irb_const_i32(mut l.irb, 1) }
+    let next_i = irb_binary(mut l.irb, SKD_IRB_OP_ADD, ity.tag(), ity.tag(), cur_i, one)
+    irb_store(mut l.irb, iv_ptr, next_i)
+    irb_yield(mut l.irb)
+    irb_if_end(mut l.irb)
+    irb_store(mut l.irb, started_ptr, c_true)
+
+    let cur_i2 = irb_load(mut l.irb, iv_ptr, ity.tag())
+    let cmp_op = if inclusive { SKD_IRB_OP_GT } else { SKD_IRB_OP_GEQ }
+    let done = irb_binary(mut l.irb, cmp_op, ity.tag(), SKD_IRB_B32, cur_i2, ec)
+    let _ = irb_if_begin(mut l.irb, done)
+    irb_break(mut l.irb, 0)
+    irb_if_end(mut l.irb)
+
+    l.terminated = false
+    if body_block is .Some(bid) {
+        match lower_block(mut l, bid, .None) {
+            .Ok(_) => {}
+            .Err(e) => return .Err(e)
+        }
+    } else if body_expr is .Some(eid) {
+        match lower_expr(mut l, eid, .None) {
+            .Ok(_) => {}
+            .Err(e) => return .Err(e)
+        }
+    }
+    if !l.terminated {
+        irb_continue(mut l.irb, 0)
+    }
+
+    l.loop_depth -= 1
+    irb_loop_end(mut l.irb)
+    pop_scope(mut l)
+    l.terminated = false
+    .Ok((0, .Void))
+}
+
+priv fn lower_break(mut l: Lowerer) -> Result<(u32, ScalarTy), str> {
+    if l.loop_depth == 0 {
+        return .Err("`break` outside loop")
+    }
+    irb_break(mut l.irb, 0)
+    l.terminated = true
+    .Ok((0, .Void))
+}
+
+priv fn lower_continue(mut l: Lowerer) -> Result<(u32, ScalarTy), str> {
+    if l.loop_depth == 0 {
+        return .Err("`continue` outside loop")
+    }
+    irb_continue(mut l.irb, 0)
+    l.terminated = true
+    .Ok((0, .Void))
+}
+
+priv fn lower_return(mut l: Lowerer, val_opt: Option<lina.syntax.ExprId>) -> Result<(u32, ScalarTy), str> {
+    if l.forbid_return {
+        return .Err("a fused ECS system cannot `return` early; end its body with the value")
+    }
+    match val_opt {
+        .Some(vexpr) => {
+            let (v, vt) = match lower_expr(mut l, vexpr, .Some(l.current_ret_ty)) {
+                .Ok(p) => p
+                .Err(e) => return .Err(e)
+            }
+            let cv = match convert_val(mut l, v, vt, l.current_ret_ty) {
+                .Ok(c) => c
+                .Err(e) => return .Err(e)
+            }
+            irb_return(mut l.irb, true, cv)
+        }
+        .None => irb_return(mut l.irb, false, 0)
+    }
+    l.terminated = true
+    .Ok((0, .Void))
+}
+
+priv fn lower_block(
+    mut l: Lowerer,
+    bid: lina.syntax.BlockId,
+    expected: Option<ScalarTy>,
+) -> Result<(u32, ScalarTy), str> {
+    let stmts = l.module.block(bid).stmts.clone()
+    let tail = l.module.block(bid).tail
+    push_scope(mut l)
+    for sid in stmts {
+        match lower_stmt(mut l, sid) {
+            .Ok(_) => {}
+            .Err(e) => {
+                pop_scope(mut l)
+                return .Err(e)
+            }
+        }
+        if l.terminated {
+            break
+        }
+    }
+    let res = if !l.terminated {
+        match tail {
+            .Some(y) => lower_expr(mut l, y, expected)
+            .None => .Ok((0, .Void))
+        }
+    } else {
+        .Ok((0, .Void))
+    }
+    pop_scope(mut l)
+    res
+}
+
+priv fn lower_stmt(mut l: Lowerer, sid: lina.syntax.StmtId) -> Result<(), str> {
+    if l.terminated { return .Ok(()) }
+    let sk = l.module.stmt(sid).kind.clone()
+    match sk {
+        .Let { name, ty: ann_opt, value, .. } => {
+            let sv = match struct_value(mut l, value) {
+                .Ok(v) => v
+                .Err(e) => return .Err(e)
+            }
+            if sv is .Some((sname, fields)) {
+                return declare_struct(mut l, name, sname, fields)
+            }
+            let expected: Option<ScalarTy> = match ann_opt {
+                .Some(tid) => match parse_scalar_ann(l.module, l.src, tid) {
+                    .Ok(t) => .Some(t)
+                    .Err(e) => return .Err(e)
+                }
+                .None => .None
+            }
+            let (val, vty) = match lower_expr(mut l, value, expected) {
+                .Ok(p) => p
+                .Err(e) => return .Err(e)
+            }
+            let final_ty = expected ?? vty
+            let cval = match convert_val(mut l, val, vty, final_ty) {
+                .Ok(v) => v
+                .Err(e) => return .Err(e)
+            }
+            declare_local(mut l, name, final_ty, cval)
+        }
+        .Assign { target, op, value } => {
+            let tk = l.module.expr(target).kind.clone()
+            match tk {
+                .Name(id) => {
+                    if struct_type(l, id).is_some() {
+                        return assign_struct(mut l, id, op, value)
+                    }
+                    let .Some(slot) = lookup_local(l, id) else {
+                        return .Err("cannot assign to unknown local variable `$id`")
+                    }
+                    assign_local(mut l, slot, op, value)
+                }
+                .Field { .. } => {
+                    let .Some(path) = dotted_path(l.module, target) else {
+                        let raw = span_text(l.src, l.module.expr(target).span)
+                        return .Err("unsupported assignment target `$raw`")
+                    }
+                    if struct_type(l, path).is_some() {
+                        return assign_struct(mut l, path, op, value)
+                    }
+                    let .Some(slot) = lookup_local(l, path) else {
+                        return .Err("cannot assign to unknown field `$path`")
+                    }
+                    assign_local(mut l, slot, op, value)
+                }
+                .Index { base, index } => {
+                    let .Name(bname) = l.module.expr(base).kind.clone() else {
+                        return .Err("storage store target must be a buffer parameter")
+                    }
+                    let .Some(sb) = l.storage_params.lookup(bname) else {
+                        return .Err("unknown storage buffer `$bname`")
+                    }
+                    if sb.bits != 32 {
+                        return .Err("packed storage columns are read-only")
+                    }
+                    let (idx_v, idx_t) = match lower_expr(mut l, index, .Some(.U32)) {
+                        .Ok(p) => p
+                        .Err(e) => return .Err(e)
+                    }
+                    let idx_u32 = match convert_val(mut l, idx_v, idx_t, .U32) {
+                        .Ok(v) => v
+                        .Err(e) => return .Err(e)
+                    }
+                    let ptr = irb_storage_elem_ptr(mut l.irb, sb.global_id, idx_u32, sb.elem_ty.tag())
+                    let (rhs, rty) = match lower_expr(mut l, value, .Some(sb.elem_ty)) {
+                        .Ok(p) => p
+                        .Err(e) => return .Err(e)
+                    }
+                    let rhs_c = match convert_val(mut l, rhs, rty, sb.elem_ty) {
+                        .Ok(v) => v
+                        .Err(e) => return .Err(e)
+                    }
+                    let final_v = match op {
+                        .None => rhs_c
+                        .Some(bop) => {
+                            let op_tag = match compound_op_tag(bop) {
+                                .Ok(t) => t
+                                .Err(e) => return .Err(e)
+                            }
+                            let cur = irb_load(mut l.irb, ptr, sb.elem_ty.tag())
+                            irb_binary(mut l.irb, op_tag, sb.elem_ty.tag(), sb.elem_ty.tag(), cur, rhs_c)
+                        }
+                    }
+                    irb_store(mut l.irb, ptr, final_v)
+                    .Ok(())
+                }
+                _ => {
+                    let raw = span_text(l.src, l.module.expr(target).span)
+                    .Err("unsupported assignment target `$raw`")
+                }
+            }
+        }
+        .Expr(eid) => {
+            match lower_expr(mut l, eid, .None) {
+                .Ok(_) => .Ok(())
+                .Err(e) => .Err(e)
+            }
+        }
+        .Return(vopt) => {
+            match lower_return(mut l, vopt) {
+                .Ok(_) => .Ok(())
+                .Err(e) => .Err(e)
+            }
+        }
+        .While { cond, body } => {
+            match lower_while(mut l, cond, body) {
+                .Ok(_) => .Ok(())
+                .Err(e) => .Err(e)
+            }
+        }
+        .Loop(body) => {
+            match lower_loop(mut l, body) {
+                .Ok(_) => .Ok(())
+                .Err(e) => .Err(e)
+            }
+        }
+        .For { binders, iter, body, .. } => {
+            match lower_for_range(mut l, binders, iter, .Some(body), .None) {
+                .Ok(_) => .Ok(())
+                .Err(e) => .Err(e)
+            }
+        }
+        .Break(_) => {
+            match lower_break(mut l) {
+                .Ok(_) => .Ok(())
+                .Err(e) => .Err(e)
+            }
+        }
+        .Continue => {
+            match lower_continue(mut l) {
+                .Ok(_) => .Ok(())
+                .Err(e) => .Err(e)
+            }
+        }
+        .Module(_) | .Needs(_) => .Ok(())
+        _ => {
+            let raw = span_text(l.src, l.module.stmt(sid).span)
+            .Err("unsupported statement `$raw` in Shokado IR lowering")
+        }
+    }
+}
+
+priv fn is_lifted_array_base(m: lina.syntax.Module, id: lina.syntax.ExprId) -> bool {
+    match m.expr(id).kind {
+        .Call { .. } | .Binary { .. } | .Unary { .. } => true
+        _ => false
+    }
+}
+
+priv fn lower_expr(
+    mut l: Lowerer,
+    id: lina.syntax.ExprId,
+    expected: Option<ScalarTy>,
+) -> Result<(u32, ScalarTy), str> {
+    let sp = l.module.expr(id).span
+    let ek = l.module.expr(id).kind.clone()
+    match ek {
+        .Bool(b) => .Ok((irb_const_bool(mut l.irb, b), .B32))
+        .Tuple(elems) => {
+            if elems.is_empty() { return .Ok((0, .Void)) }
+            let raw = span_text(l.src, sp)
+            .Err("unsupported expression `$raw` in Shokado IR lowering")
+        }
+        .Int(n) => {
+            if expr_is_hex_lit(l.src, sp) {
+                let u = n.to_u32()
+                if expected == .Some(.I32) {
+                    return .Ok((irb_const_i32(mut l.irb, u.to_i32()), .I32))
+                }
+                return .Ok((irb_const_u32(mut l.irb, u), .U32))
+            }
+            match expected {
+                .Some(.U32) => .Ok((irb_const_u32(mut l.irb, n.to_u32()), .U32))
+                .Some(.F32) => .Ok((irb_const_f32(mut l.irb, n.to_f32()), .F32))
+                _ => .Ok((irb_const_i32(mut l.irb, n.to_i32()), .I32))
+            }
+        }
+        .IntSuffix { value, width } => {
+            match width {
+                .U8 | .U16 | .U32 | .U64 => .Ok((irb_const_u32(mut l.irb, value.to_u32()), .U32))
+                .I8 | .I16 | .I32 => .Ok((irb_const_i32(mut l.irb, value.to_i64().to_i32()), .I32))
+                .F32 => .Ok((irb_const_f32(mut l.irb, value.to_f32()), .F32))
+            }
+        }
+        .Float(f) | .FloatSuffix { value: f, .. } => .Ok((irb_const_f32(mut l.irb, f.to_f32()), .F32))
+        .Quantity { number, .. } => lower_expr(mut l, number, expected)
+        .Name(name) => {
+            if lookup_local(l, name) is .Some(slot) {
+                return .Ok((irb_load(mut l.irb, slot.ptr, slot.ty.tag()), slot.ty))
+            }
+            if l.uniform_params.lookup(name) is .Some(uf) {
+                return .Ok((irb_uniform_field_load(mut l.irb, uf.global_id, uf.field_idx, uf.ty.tag()), uf.ty))
+            }
+            if l.lifted_lane is .Some(lane) && l.storage_params.lookup(name) is .Some(sb) {
+                return .Ok((storage_read(mut l.irb, sb, lane), sb.elem_ty))
+            }
+            .Err("unknown identifier `$name` in Shokado IR lowering")
+        }
+        .Index { base, index } => {
+            if is_lifted_array_base(l.module, base) {
+                let (idx_v, idx_t) = match lower_expr(mut l, index, .Some(.U32)) {
+                    .Ok(p) => p
+                    .Err(e) => return .Err(e)
+                }
+                let lane = match convert_val(mut l, idx_v, idx_t, .U32) {
+                    .Ok(v) => v
+                    .Err(e) => return .Err(e)
+                }
+                let prev = l.lifted_lane
+                l.lifted_lane = .Some(lane)
+                let res = lower_expr(mut l, base, expected)
+                l.lifted_lane = prev
+                return res
+            }
+            let .Name(bname) = l.module.expr(base).kind.clone() else {
+                return .Err("indexing is only supported on storage buffer parameters")
+            }
+            let .Some(sb) = l.storage_params.lookup(bname) else {
+                return .Err("unknown storage buffer `$bname`")
+            }
+            let (idx_v, idx_t) = match lower_expr(mut l, index, .Some(.U32)) {
+                .Ok(p) => p
+                .Err(e) => return .Err(e)
+            }
+            let idx_u32 = match convert_val(mut l, idx_v, idx_t, .U32) {
+                .Ok(v) => v
+                .Err(e) => return .Err(e)
+            }
+            .Ok((storage_read(mut l.irb, sb, idx_u32), sb.elem_ty))
+        }
+        .Field { .. } => {
+            let .Some(path) = dotted_path(l.module, id) else {
+                let raw = span_text(l.src, sp)
+                return .Err("unsupported field access `$raw` in Shokado IR")
+            }
+            let .Some(slot) = lookup_local(l, path) else {
+                return .Err("unknown field `$path` in Shokado IR lowering")
+            }
+            .Ok((irb_load(mut l.irb, slot.ptr, slot.ty.tag()), slot.ty))
+        }
+        .Unary { op, operand } => {
+            let (rv, rt) = match lower_expr(mut l, operand, expected) {
+                .Ok(p) => p
+                .Err(e) => return .Err(e)
+            }
+            match op {
+                .Neg => .Ok((irb_unary(mut l.irb, SKD_IRB_OP_NEG, rt.tag(), rt.tag(), rv), rt))
+                .Not => {
+                    let b = match convert_val(mut l, rv, rt, .B32) {
+                        .Ok(v) => v
+                        .Err(e) => return .Err(e)
+                    }
+                    .Ok((irb_unary(mut l.irb, SKD_IRB_OP_NOT, SKD_IRB_B32, SKD_IRB_B32, b), .B32))
+                }
+                .BitNot => .Ok((irb_unary(mut l.irb, SKD_IRB_OP_BNOT, rt.tag(), rt.tag(), rv), rt))
+                .Borrow => .Err("unsupported unary borrow `&` in Shokado IR")
+            }
+        }
+        .Binary { op, lhs, rhs } => {
+            if op == .And || op == .Or {
+                let (lv, lt) = match lower_expr(mut l, lhs, .Some(.B32)) {
+                    .Ok(p) => p
+                    .Err(e) => return .Err(e)
+                }
+                let (rv, rt) = match lower_expr(mut l, rhs, .Some(.B32)) {
+                    .Ok(p) => p
+                    .Err(e) => return .Err(e)
+                }
+                let lb = match convert_val(mut l, lv, lt, .B32) {
+                    .Ok(v) => v
+                    .Err(e) => return .Err(e)
+                }
+                let rb = match convert_val(mut l, rv, rt, .B32) {
+                    .Ok(v) => v
+                    .Err(e) => return .Err(e)
+                }
+                let tag = if op == .And { SKD_IRB_OP_LAND } else { SKD_IRB_OP_LOR }
+                return .Ok((irb_binary(mut l.irb, tag, SKD_IRB_B32, SKD_IRB_B32, lb, rb), .B32))
+            }
+            if op == .Eq || op == .Ne || op == .Lt || op == .Le || op == .Gt || op == .Ge {
+                let (lv, lt, rv, rt) = match lower_bin_operands(mut l, lhs, rhs, .None) {
+                    .Ok(q) => q
+                    .Err(e) => return .Err(e)
+                }
+                let op_ty = match unify_num_ty(lt, rt) {
+                    .Ok(t) => t
+                    .Err(e) => return .Err(e)
+                }
+                let lc = match convert_val(mut l, lv, lt, op_ty) {
+                    .Ok(v) => v
+                    .Err(e) => return .Err(e)
+                }
+                let rc = match convert_val(mut l, rv, rt, op_ty) {
+                    .Ok(v) => v
+                    .Err(e) => return .Err(e)
+                }
+                let tag = match op {
+                    .Eq => SKD_IRB_OP_EQ
+                    .Ne => SKD_IRB_OP_NEQ
+                    .Lt => SKD_IRB_OP_LT
+                    .Le => SKD_IRB_OP_LEQ
+                    .Gt => SKD_IRB_OP_GT
+                    _ => SKD_IRB_OP_GEQ
+                }
+                return .Ok((irb_binary(mut l.irb, tag, op_ty.tag(), SKD_IRB_B32, lc, rc), .B32))
+            }
+            let (lv, lt, rv, rt) = match lower_bin_operands(mut l, lhs, rhs, expected) {
+                .Ok(q) => q
+                .Err(e) => return .Err(e)
+            }
+            let op_ty = match unify_num_ty(lt, rt) {
+                .Ok(t) => t
+                .Err(e) => return .Err(e)
+            }
+            let lc = match convert_val(mut l, lv, lt, op_ty) {
+                .Ok(v) => v
+                .Err(e) => return .Err(e)
+            }
+            let rc = match convert_val(mut l, rv, rt, op_ty) {
+                .Ok(v) => v
+                .Err(e) => return .Err(e)
+            }
+            let op_tag = match op {
+                .Add => SKD_IRB_OP_ADD
+                .Sub => SKD_IRB_OP_SUB
+                .Mul => SKD_IRB_OP_MUL
+                .Div | .IntDiv => SKD_IRB_OP_DIV
+                .Rem => SKD_IRB_OP_REM
+                .BitAnd => SKD_IRB_OP_BAND
+                .BitOr => SKD_IRB_OP_BOR
+                .BitXor => SKD_IRB_OP_BXOR
+                .Shl => SKD_IRB_OP_SHL
+                .Shr => SKD_IRB_OP_SHR
+                _ => {
+                    let raw = span_text(l.src, sp)
+                    return .Err("unsupported binary operator `$raw` in Shokado IR")
+                }
+            }
+            let is_trap_op = op == .Add || op == .Sub || op == .Mul || op == .Div || op == .IntDiv || op == .Rem
+            if is_trap_op && checked_op_for(l, id) == .Proved {
+                l.proved_trap_count += 1
+            }
+            .Ok((irb_binary(mut l.irb, op_tag, op_ty.tag(), op_ty.tag(), lc, rc), op_ty))
+        }
+        .Call { callee, args } => lower_call(mut l, callee, args)
+        .Block(bid) => lower_block(mut l, bid, expected)
+        .If { cond, then, otherwise } => {
+            let (cv, ct) = match lower_expr(mut l, cond, .Some(.B32)) {
+                .Ok(p) => p
+                .Err(e) => return .Err(e)
+            }
+            let cb = match convert_val(mut l, cv, ct, .B32) {
+                .Ok(v) => v
+                .Err(e) => return .Err(e)
+            }
+            if expected is .Some(exp_ty) && exp_ty != .Void {
+                let tmp = irb_alloca(mut l.irb, exp_ty.tag())
+                let base = irb_if_begin(mut l.irb, cb)
+                l.terminated = false
+                let (tv, tt) = match lower_block(mut l, then, .Some(exp_ty)) {
+                    .Ok(p) => p
+                    .Err(e) => return .Err(e)
+                }
+                let then_term = l.terminated
+                if !then_term {
+                    if tt != .Void {
+                        let tc = match convert_val(mut l, tv, tt, exp_ty) {
+                            .Ok(v) => v
+                            .Err(e) => return .Err(e)
+                        }
+                        irb_store(mut l.irb, tmp, tc)
+                    }
+                    irb_yield(mut l.irb)
+                }
+                let else_term = false
+                if otherwise is .Some(els) {
+                    irb_if_else(mut l.irb, base)
+                    l.terminated = false
+                    let (ev, et) = match lower_expr(mut l, els, .Some(exp_ty)) {
+                        .Ok(p) => p
+                        .Err(e) => return .Err(e)
+                    }
+                    else_term = l.terminated
+                    if !else_term {
+                        if et != .Void {
+                            let ec = match convert_val(mut l, ev, et, exp_ty) {
+                                .Ok(v) => v
+                                .Err(e) => return .Err(e)
+                            }
+                            irb_store(mut l.irb, tmp, ec)
+                        }
+                        irb_yield(mut l.irb)
+                    }
+                }
+                irb_if_end(mut l.irb)
+                l.terminated = then_term && else_term
+                if l.terminated {
+                    .Ok((0, .Void))
+                } else {
+                    .Ok((irb_load(mut l.irb, tmp, exp_ty.tag()), exp_ty))
+                }
+            } else {
+                let base = irb_if_begin(mut l.irb, cb)
+                l.terminated = false
+                match lower_block(mut l, then, .None) {
+                    .Ok(_) => {}
+                    .Err(e) => return .Err(e)
+                }
+                let then_term = l.terminated
+                if !then_term {
+                    irb_yield(mut l.irb)
+                }
+                let else_term = false
+                if otherwise is .Some(els) {
+                    irb_if_else(mut l.irb, base)
+                    l.terminated = false
+                    match lower_expr(mut l, els, .None) {
+                        .Ok(_) => {}
+                        .Err(e) => return .Err(e)
+                    }
+                    else_term = l.terminated
+                    if !else_term {
+                        irb_yield(mut l.irb)
+                    }
+                }
+                irb_if_end(mut l.irb)
+                l.terminated = then_term && else_term
+                .Ok((0, .Void))
+            }
+        }
+        .While { cond, body } => lower_while(mut l, cond, body)
+        .Loop(body) => lower_loop(mut l, body)
+        .For { binders, iter, body, .. } => lower_for_range(mut l, binders, iter, .None, .Some(body))
+        .Break(_) => lower_break(mut l)
+        .Continue => lower_continue(mut l)
+        .Return(vopt) => lower_return(mut l, vopt)
+        _ => {
+            let raw = span_text(l.src, sp)
+            .Err("unsupported expression `$raw` in Shokado IR lowering")
+        }
+    }
+}
+
+priv fn lower_call(
+    mut l: Lowerer,
+    callee_id: lina.syntax.ExprId,
+    args: [lina.syntax.Arg],
+) -> Result<(u32, ScalarTy), str> {
+    let .Name(callee) = l.module.expr(callee_id).kind.clone() else {
+        let raw = span_text(l.src, l.module.expr(callee_id).span)
+        return .Err("unsupported call target `$raw` in Shokado IR")
+    }
+
+    if callee == "gpu_tid" {
+        return .Ok((irb_dispatch_tid_x(mut l.irb), .U32))
+    }
+    if callee == "gpu_wg_id" {
+        return .Ok((irb_wg_id_x(mut l.irb), .U32))
+    }
+    if callee == "gpu_lid" {
+        return .Ok((irb_wg_local_idx(mut l.irb), .U32))
+    }
+    if callee == "gpu_num_wgs" {
+        return .Ok((irb_wg_count_x(mut l.irb), .U32))
+    }
+    if callee == "u32" || callee == "i32" || callee == "int" || callee == "f32" || callee == "float" || callee == "bool" {
+        if args.len() != 1 {
+            return .Err("cast `$callee(...)` expects 1 argument")
+        }
+        let target: ScalarTy = if callee == "u32" {
+            .U32
+        } else if callee == "i32" || callee == "int" {
+            .I32
+        } else if callee == "f32" || callee == "float" {
+            .F32
+        } else {
+            .B32
+        }
+        let (v, vt) = match lower_expr(mut l, args[0].value, .Some(target)) {
+            .Ok(p) => p
+            .Err(e) => return .Err(e)
+        }
+        let c = match convert_val(mut l, v, vt, target) {
+            .Ok(cv) => cv
+            .Err(e) => return .Err(e)
+        }
+        return .Ok((c, target))
+    }
+    if callee == "atomic_add" {
+        if args.len() != 3 {
+            return .Err("atomic_add(buf, index, delta) expects 3 arguments")
+        }
+        let .Name(bname) = l.module.expr(args[0].value).kind.clone() else {
+            return .Err("atomic_add first argument must be a storage buffer parameter")
+        }
+        let .Some(sb) = l.storage_params.lookup(bname) else {
+            return .Err("atomic_add: unknown storage buffer `$bname`")
+        }
+        if sb.elem_ty != .U32 || sb.bits != 32 {
+            return .Err("atomic_add currently requires a [u32] storage buffer")
+        }
+        let (idx_v, idx_t) = match lower_expr(mut l, args[1].value, .Some(.U32)) {
+            .Ok(p) => p
+            .Err(e) => return .Err(e)
+        }
+        let idx_u32 = match convert_val(mut l, idx_v, idx_t, .U32) {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
+        }
+        let (dv, dt) = match lower_expr(mut l, args[2].value, .Some(.U32)) {
+            .Ok(p) => p
+            .Err(e) => return .Err(e)
+        }
+        let du32 = match convert_val(mut l, dv, dt, .U32) {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
+        }
+        let ptr = irb_storage_elem_ptr(mut l.irb, sb.global_id, idx_u32, SKD_IRB_U32)
+        let old = irb_atomic_add_u32(mut l.irb, ptr, du32)
+        return .Ok((old, .U32))
+    }
+
+    let .Some(sig) = l.fns.lookup(callee) else {
+        return .Err("unknown function `$callee` in Shokado IR lowering")
+    }
+    let fn_id = sig.fn_id
+    let param_tys = sig.param_tys.clone()
+    let ret_ty = sig.ret_ty
+    if args.len() != param_tys.len() {
+        return .Err("function `$callee` expects ${param_tys.len()} args, got ${args.len()}")
+    }
+    let arg_vals: Vec<u32> = []
+    for i in 0..args.len() {
+        let pty = param_tys[i]
+        let (v, vt) = match lower_expr(mut l, args[i].value, .Some(pty)) {
+            .Ok(p) => p
+            .Err(e) => return .Err(e)
+        }
+        let cv = match convert_val(mut l, v, vt, pty) {
+            .Ok(c) => c
+            .Err(e) => return .Err(e)
+        }
+        arg_vals.push(cv)
+    }
+    .Ok((irb_call(mut l.irb, fn_id, arg_vals, ret_ty.tag()), ret_ty))
+}
+
+priv fn lower_pure_fn(mut l: Lowerer, f: lina.syntax.FnDef) -> Result<(), str> {
+    let fname = f.name.clone()
+    let param_names: Vec<str> = []
+    let param_tys: Vec<ScalarTy> = []
+    let param_tags: Vec<u32> = []
+
+    for p in f.params {
+        let .Some(tid) = p.ty else {
+            return .Err("function `$fname` parameter `${p.name}` needs a type annotation")
+        }
+        let ty = match parse_scalar_ann(l.module, l.src, tid) {
+            .Ok(t) => t
+            .Err(e) => return .Err(e)
+        }
+        param_names.push(p.name.clone())
+        param_tys.push(ty)
+        param_tags.push(ty.tag())
+    }
+
+    let ret_ty: ScalarTy = match f.ret {
+        .Some(rtid) => match parse_scalar_ann(l.module, l.src, rtid) {
+            .Ok(t) => t
+            .Err(e) => return .Err(e)
+        }
+        .None => .Void
+    }
+
+    let fn_id = irb_fn_begin(mut l.irb, fname, param_tags, ret_ty.tag(), false, 0, 0, 0)
+    l.fns.insert(fname.clone(), FnSig {
+        fn_id,
+        param_tys: param_tys.clone(),
+        ret_ty,
+    })
+
+    l.storage_params.clear()
+    l.uniform_params.clear()
+    begin_body(mut l, ret_ty)
+
+    for idx in 0..param_names.len() {
+        let pval = irb_param(mut l.irb, idx.to_u32())
+        match declare_local(mut l, param_names[idx].clone(), param_tys[idx], pval) {
+            .Ok(_) => {}
+            .Err(e) => return .Err(e)
+        }
+    }
+
+    let body_exp: Option<ScalarTy> = if ret_ty == .Void { .None } else { .Some(ret_ty) }
+    let (bv, bt) = match lower_block(mut l, f.body, body_exp) {
+        .Ok(p) => p
+        .Err(e) => return .Err(e)
+    }
+    if !l.terminated {
+        if ret_ty == .Void {
+            irb_return(mut l.irb, false, 0)
+        } else {
+            let cv = match convert_val(mut l, bv, bt, ret_ty) {
+                .Ok(v) => v
+                .Err(e) => return .Err(e)
+            }
+            irb_return(mut l.irb, true, cv)
+        }
+    }
+    pop_scope(mut l)
+    irb_fn_end(mut l.irb)
+    .Ok(())
+}
+
+priv fn lower_kernel_fn(
+    mut l: Lowerer,
+    f: lina.syntax.FnDef,
+    km: KernelMeta,
+    mut next_binding: u32,
+) -> Result<(), str> {
+    let fname = f.name.clone()
+    l.storage_params.clear()
+    l.uniform_params.clear()
+
+    let uniform_fields: Vec<(str, ScalarTy)> = []
+    let col_fmts: Vec<str> = []
+
+    for p in f.params {
+        let .Some(tid) = p.ty else {
+            return .Err("kernel `$fname` parameter `${p.name}` needs a type annotation")
+        }
+        let pk = match parse_param_ann(l.module, l.src, tid) {
+            .Ok(k) => k
+            .Err(e) => return .Err(e)
+        }
+        match pk {
+            .Storage { elem_ty, bits } => {
+                let fmt = match elem_ty {
+                    .U32 => "u$bits"
+                    .I32 => "i32"
+                    .F32 => "f32"
+                    .B32 => "b32"
+                    .Void => return .Err("void storage element")
+                }
+                col_fmts.push(fmt)
+                let b = next_binding
+                next_binding += 1
+                let gid = irb_bind_storage(mut l.irb, p.name, b, elem_ty.tag())
+                l.storage_params.insert(p.name.clone(), StorageBinding { global_id: gid, elem_ty, bits })
+            }
+            .Scalar(sty) => {
+                uniform_fields.push((p.name.clone(), sty))
+            }
+        }
+    }
+    l.column_formats.insert(fname.clone(), col_fmts)
+
+    if !uniform_fields.is_empty() {
+        let b = next_binding
+        next_binding += 1
+        let irb_fields: Vec<IrbUniformField> = []
+        for (un, ut) in uniform_fields {
+            irb_fields.push(IrbUniformField { name: un.clone(), ty: ut.tag() })
+        }
+        let uname = "${fname}_params"
+        let ugid = irb_bind_uniform_struct(mut l.irb, uname, b, irb_fields)
+        for fi in 0..uniform_fields.len() {
+            let (un, ut) = uniform_fields[fi]
+            l.uniform_params.insert(un.clone(), UniformField {
+                global_id: ugid,
+                field_idx: fi.to_u32(),
+                ty: ut,
+            })
+        }
+    }
+
+    let _ = irb_fn_begin(mut l.irb, fname, [], SKD_IRB_VOID, true, km.wg_x, km.wg_y, km.wg_z)
+    begin_body(mut l, .Void)
+    match lower_block(mut l, f.body, .None) {
+        .Ok(_) => {}
+        .Err(e) => return .Err(e)
+    }
+    if !l.terminated {
+        irb_return(mut l.irb, false, 0)
+    }
+    pop_scope(mut l)
+    irb_fn_end(mut l.irb)
+    .Ok(())
+}
+
+priv fn lower_lina_module(mut l: Lowerer, src: str, _source_name: str) -> Result<(), str> {
+    let parsed = try lina.syntax.parse(src)
+    let m = match move parsed {
+        .Ok(ast) => ast
+        .Err(err) => return .Err("Lina parse error: ${err.message}")
+    }
+    let checked = lina.check.check(m)
+    l.proved_ops = prove_module_bounds(m, checked)
+    l.src = src.clone()
+    l.module = m
+
+    let helpers: Vec<lina.syntax.FnDef> = []
+    let kernels: Vec<(lina.syntax.FnDef, KernelMeta)> = []
+
+    for item in l.module.items.clone() {
+        if item is .Fn(f) {
+            if extract_kernel_attr(f.attrs) is .Some(km) {
+                kernels.push((f.clone(), km))
+            } else {
+                helpers.push(f.clone())
+            }
+        }
+    }
+
+    if helpers.is_empty() && kernels.is_empty() {
+        return .Err("no Lina functions found to lower to Shokado IR")
+    }
+
+    for f in helpers {
+        match lower_pure_fn(mut l, f) {
+            .Ok(_) => {}
+            .Err(e) => return .Err(e)
+        }
+    }
+
+    let next_binding: u32 = 0
+    for (f, km) in kernels {
+        match lower_kernel_fn(mut l, f, km, mut next_binding) {
+            .Ok(_) => {}
+            .Err(e) => return .Err(e)
+        }
+    }
+    .Ok(())
+}
+
+priv fn finish_lowerer_err(message: str) -> LowerResult {
+    LowerResult {
+        ok: false,
+        version: SHOKADO_VERSION,
+        diagnostics: [Diagnostic {
+            severity: "error",
+            line: 1,
+            col: 1,
+            message: message.clone(),
+        }],
+    }
+}
+
+/// Parse, bounds-check (`lina.check`), and lower a Lina′ kernel module into Shokado `.bento`
+/// source text, deterministic `SkdIrb` op tape, reflected binding metadata, and pure helper fns.
+pub fn lower_lina_to_shokado(source: str, source_name: str) -> LowerResult {
+    let l = lowerer_new()
+    match lower_lina_module(mut l, source, source_name) {
+        .Ok(_) => irb_finish(move l.irb, l.column_formats, l.proved_trap_count)
+        .Err(err) => finish_lowerer_err(err)
+    }
+}
+
+/// Evaluate a lowered Lina′ helper function on the checked Shokado CPU VM using typed lane words
+/// directly (`kinds`: `0` = f32 bits, `1` = signed i64, `2` = unsigned u64 / bool).
+pub fn eval_lina_shokado_vm_lanes(
+    source: str,
+    fn_name: str,
+    lanes: [u64],
+    kinds: [u8],
+) -> EvalResult {
+    if lanes.len() != kinds.len() {
+        return EvalResult {
+            ok: false,
+            diagnostics: [Diagnostic {
+                severity: "error",
+                line: 1,
+                col: 1,
+                message: "eval_lina_shokado_vm_lanes length mismatch: lanes=${lanes.len()} kinds=${kinds.len()}",
+            }],
+        }
+    }
+    let l = lowerer_new()
+    match lower_lina_module(mut l, source, "kernel.lina") {
+        .Ok(_) => eval_irb_vm_lanes(l.irb, fn_name, lanes, kinds)
+        .Err(err) => EvalResult {
+            ok: false,
+            diagnostics: [Diagnostic {
+                severity: "error",
+                line: 1,
+                col: 1,
+                message: err,
+            }],
+        }
+    }
+}
+
+/// Evaluate a lowered Lina′ helper function on the checked Shokado CPU VM with JSON arguments.
+pub fn eval_lina_shokado_vm(source: str, fn_name: str, args_json: str) -> EvalResult {
+    let l = lowerer_new()
+    match lower_lina_module(mut l, source, "kernel.lina") {
+        .Ok(_) => eval_irb_vm_json(l.irb, fn_name, args_json)
+        .Err(err) => EvalResult {
+            ok: false,
+            diagnostics: [Diagnostic {
+                severity: "error",
+                line: 1,
+                col: 1,
+                message: err,
+            }],
+        }
+    }
+}

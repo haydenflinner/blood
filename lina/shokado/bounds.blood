@@ -1,0 +1,515 @@
+namespace lina.shokado
+
+/// Closed integer interval `[lo, hi]` plus an explicit `non_zero` proof derived from
+/// `lina.check` refinements (`type Name = T where ...`, `fn f(x: T where ...) where ...`)
+/// and flow-sensitive `if` conditions.
+@derive(Copy, Eq, Show)
+pub struct Interval {
+    pub lo: i64
+    pub hi: i64
+    pub non_zero: bool = false
+}
+
+pub fn Interval.i32_full() -> Interval {
+    Interval { lo: std.i32.MIN.to_i64(), hi: std.i32.MAX.to_i64(), non_zero: false }
+}
+
+pub fn Interval.u32_full() -> Interval {
+    Interval { lo: 0, hi: std.u32.MAX.to_i64(), non_zero: false }
+}
+
+pub fn Interval.exact(v: i64) -> Interval {
+    Interval { lo: v, hi: v, non_zero: v != 0 }
+}
+
+pub fn Interval.prove_non_zero(iv: Interval) -> bool {
+    iv.non_zero || iv.lo > 0 || iv.hi < 0
+}
+
+pub fn Interval.fits_i32(iv: Interval) -> bool {
+    iv.lo >= std.i32.MIN.to_i64() && iv.hi <= std.i32.MAX.to_i64()
+}
+
+pub fn Interval.fits_u32(iv: Interval) -> bool {
+    iv.lo >= 0 && iv.hi <= std.u32.MAX.to_i64()
+}
+
+priv fn intersect_intervals(a: Interval, b: Interval) -> Interval {
+    let lo = std.num.max(a.lo, b.lo)
+    let hi = std.num.min(a.hi, b.hi)
+    let nz = a.non_zero || b.non_zero || lo > 0 || hi < 0
+    Interval { lo, hi, non_zero: nz }
+}
+
+priv fn eval_const_int(m: lina.syntax.Module, id: lina.syntax.ExprId) -> Option<i64> {
+    match m.expr(id).kind {
+        .Int(n) => .Some(n)
+        .IntSuffix { value, .. } => {
+            if value <= std.i64.MAX.to_u64() { .Some(value.to_i64()) } else { .None }
+        }
+        .Unary { op: .Neg, operand } => {
+            let .Some(v) = eval_const_int(m, operand) else { return .None }
+            if v != std.i64.MIN { .Some(0 - v) } else { .None }
+        }
+        _ => .None
+    }
+}
+
+priv fn apply_cmp_constraint(iv: Interval, op: lina.syntax.BinOp, bound: i64) -> Interval {
+    match op {
+        .Eq => Interval.exact(bound)
+        .Ne => {
+            let lo = if iv.lo == bound { bound + 1 } else { iv.lo }
+            let hi = if iv.hi == bound { bound - 1 } else { iv.hi }
+            let nz = iv.non_zero || bound == 0 || lo > 0 || hi < 0
+            Interval { lo, hi, non_zero: nz }
+        }
+        .Lt => intersect_intervals(iv, Interval { lo: iv.lo, hi: bound - 1, non_zero: false })
+        .Le => intersect_intervals(iv, Interval { lo: iv.lo, hi: bound, non_zero: false })
+        .Gt => intersect_intervals(iv, Interval { lo: bound + 1, hi: iv.hi, non_zero: false })
+        .Ge => intersect_intervals(iv, Interval { lo: bound, hi: iv.hi, non_zero: false })
+        _ => iv
+    }
+}
+
+priv fn flip_cmp_op(op: lina.syntax.BinOp) -> Option<lina.syntax.BinOp> {
+    match op {
+        .Eq => .Some(.Eq)
+        .Ne => .Some(.Ne)
+        .Lt => .Some(.Gt)
+        .Le => .Some(.Ge)
+        .Gt => .Some(.Lt)
+        .Ge => .Some(.Le)
+        _ => .None
+    }
+}
+
+priv fn negate_cmp_op(op: lina.syntax.BinOp) -> Option<lina.syntax.BinOp> {
+    match op {
+        .Eq => .Some(.Ne)
+        .Ne => .Some(.Eq)
+        .Lt => .Some(.Ge)
+        .Le => .Some(.Gt)
+        .Gt => .Some(.Le)
+        .Ge => .Some(.Lt)
+        _ => .None
+    }
+}
+
+priv fn apply_predicate_to_env(
+    m: lina.syntax.Module,
+    cond_id: lina.syntax.ExprId,
+    it_var: Option<str>,
+    mut env: Map<str, Interval>,
+    mut has_refinement: Map<str, bool>,
+) {
+    let e = m.expr(cond_id)
+    match e.kind {
+        .Binary { op: .And, lhs, rhs } => {
+            apply_predicate_to_env(m, lhs, it_var, mut env, mut has_refinement)
+            apply_predicate_to_env(m, rhs, it_var, mut env, mut has_refinement)
+        }
+        .ChainCmp { first, steps } => {
+            let prev = first
+            for st in steps {
+                apply_single_cmp_to_env(m, st.op, prev, st.rhs, it_var, mut env, mut has_refinement)
+                prev = st.rhs
+            }
+        }
+        .Binary { op, lhs, rhs } => {
+            apply_single_cmp_to_env(m, op, lhs, rhs, it_var, mut env, mut has_refinement)
+        }
+        .Unary { op: .Not, operand } => {
+            if m.expr(operand).kind is .Binary { op, lhs, rhs } {
+                if negate_cmp_op(op) is .Some(nop) {
+                    apply_single_cmp_to_env(m, nop, lhs, rhs, it_var, mut env, mut has_refinement)
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn resolve_pred_var(m: lina.syntax.Module, id: lina.syntax.ExprId, it_var: Option<str>) -> Option<str> {
+    if m.expr(id).kind is .Name(n) {
+        if n == "it" {
+            if it_var is .Some(v) { return .Some(v.clone()) }
+        }
+        return .Some(n.clone())
+    }
+    .None
+}
+
+priv fn apply_single_cmp_to_env(
+    m: lina.syntax.Module,
+    op: lina.syntax.BinOp,
+    lhs: lina.syntax.ExprId,
+    rhs: lina.syntax.ExprId,
+    it_var: Option<str>,
+    mut env: Map<str, Interval>,
+    mut has_refinement: Map<str, bool>,
+) {
+    if resolve_pred_var(m, lhs, it_var) is .Some(vname) && eval_const_int(m, rhs) is .Some(bound) {
+        let cur = env.lookup(vname) ?? Interval.i32_full()
+        env.insert(vname.clone(), apply_cmp_constraint(cur, op, bound))
+        has_refinement.insert(vname, true)
+        return
+    }
+    if resolve_pred_var(m, rhs, it_var) is .Some(vname) && eval_const_int(m, lhs) is .Some(bound) {
+        if flip_cmp_op(op) is .Some(fop) {
+            let cur = env.lookup(vname) ?? Interval.i32_full()
+            env.insert(vname.clone(), apply_cmp_constraint(cur, fop, bound))
+            has_refinement.insert(vname, true)
+        }
+    }
+}
+
+@derive(Copy)
+priv struct ExprBounds {
+    priv iv: Option<Interval>
+    priv refined_taint: bool
+}
+
+priv fn safe_i64_mul(a: i64, b: i64) -> Option<i64> {
+    let r: Option<i64> = try std.i64.checked_mul(a, b)
+    r
+}
+
+priv fn safe_i64_add(a: i64, b: i64) -> Option<i64> {
+    let r: Option<i64> = try std.i64.checked_add(a, b)
+    r
+}
+
+priv fn safe_i64_sub(a: i64, b: i64) -> Option<i64> {
+    let r: Option<i64> = try std.i64.checked_sub(a, b)
+    r
+}
+
+priv fn eval_expr_bounds(
+    m: lina.syntax.Module,
+    id: lina.syntax.ExprId,
+    env: Map<str, Interval>,
+    var_ty: Map<str, ScalarTy>,
+    has_refinement: Map<str, bool>,
+    fn_has_refinement: bool,
+    mut proved: Map<u32, CheckedOp>,
+) -> ExprBounds {
+    let e = m.expr(id)
+    match e.kind {
+        .Int(n) => ExprBounds { iv: .Some(Interval.exact(n)), refined_taint: false }
+        .IntSuffix { value, .. } => {
+            if value <= std.i64.MAX.to_u64() {
+                ExprBounds { iv: .Some(Interval.exact(value.to_i64())), refined_taint: false }
+            } else {
+                ExprBounds { iv: .None, refined_taint: false }
+            }
+        }
+        .Name(n) => {
+            let taint = has_refinement.lookup(n) ?? false
+            ExprBounds { iv: env.lookup(n), refined_taint: taint }
+        }
+        .Unary { op: .Neg, operand } => {
+            let inner = eval_expr_bounds(m, operand, env, var_ty, has_refinement, fn_has_refinement, mut proved)
+            let .Some(iv) = inner.iv else { return ExprBounds { iv: .None, refined_taint: inner.refined_taint } }
+            let .Some(nlo) = safe_i64_sub(0, iv.hi) else { return ExprBounds { iv: .None, refined_taint: inner.refined_taint } }
+            let .Some(nhi) = safe_i64_sub(0, iv.lo) else { return ExprBounds { iv: .None, refined_taint: inner.refined_taint } }
+            ExprBounds { iv: .Some(Interval { lo: nlo, hi: nhi, non_zero: iv.non_zero }), refined_taint: inner.refined_taint }
+        }
+        .Binary { op, lhs, rhs } => {
+            let lb = eval_expr_bounds(m, lhs, env, var_ty, has_refinement, fn_has_refinement, mut proved)
+            let rb = eval_expr_bounds(m, rhs, env, var_ty, has_refinement, fn_has_refinement, mut proved)
+            let taint = lb.refined_taint || rb.refined_taint
+            let .Some(li) = lb.iv else { return ExprBounds { iv: .None, refined_taint: taint } }
+            let .Some(ri) = rb.iv else { return ExprBounds { iv: .None, refined_taint: taint } }
+            let is_unsigned = infer_unsigned_expr(m, id, var_ty)
+            match op {
+                .Add => {
+                    let .Some(lo) = safe_i64_add(li.lo, ri.lo) else { return ExprBounds { iv: .None, refined_taint: taint } }
+                    let .Some(hi) = safe_i64_add(li.hi, ri.hi) else { return ExprBounds { iv: .None, refined_taint: taint } }
+                    let out = Interval { lo, hi, non_zero: lo > 0 || hi < 0 }
+                    if fn_has_refinement && taint && (if is_unsigned { out.fits_u32() } else { out.fits_i32() }) {
+                        proved.insert(id.raw, .Proved)
+                    }
+                    ExprBounds { iv: .Some(out), refined_taint: taint }
+                }
+                .Sub => {
+                    let .Some(lo) = safe_i64_sub(li.lo, ri.hi) else { return ExprBounds { iv: .None, refined_taint: taint } }
+                    let .Some(hi) = safe_i64_sub(li.hi, ri.lo) else { return ExprBounds { iv: .None, refined_taint: taint } }
+                    let out = Interval { lo, hi, non_zero: lo > 0 || hi < 0 }
+                    if fn_has_refinement && taint && (if is_unsigned { out.fits_u32() } else { out.fits_i32() }) {
+                        proved.insert(id.raw, .Proved)
+                    }
+                    ExprBounds { iv: .Some(out), refined_taint: taint }
+                }
+                .Mul => {
+                    let .Some(p0) = safe_i64_mul(li.lo, ri.lo) else { return ExprBounds { iv: .None, refined_taint: taint } }
+                    let .Some(p1) = safe_i64_mul(li.lo, ri.hi) else { return ExprBounds { iv: .None, refined_taint: taint } }
+                    let .Some(p2) = safe_i64_mul(li.hi, ri.lo) else { return ExprBounds { iv: .None, refined_taint: taint } }
+                    let .Some(p3) = safe_i64_mul(li.hi, ri.hi) else { return ExprBounds { iv: .None, refined_taint: taint } }
+                    let lo = std.num.min(std.num.min(p0, p1), std.num.min(p2, p3))
+                    let hi = std.num.max(std.num.max(p0, p1), std.num.max(p2, p3))
+                    let out = Interval { lo, hi, non_zero: (li.prove_non_zero() && ri.prove_non_zero()) || lo > 0 || hi < 0 }
+                    if fn_has_refinement && taint && (if is_unsigned { out.fits_u32() } else { out.fits_i32() }) {
+                        proved.insert(id.raw, .Proved)
+                    }
+                    ExprBounds { iv: .Some(out), refined_taint: taint }
+                }
+                .Div | .IntDiv => {
+                    if ri.prove_non_zero() {
+                        let no_min_ovf = is_unsigned || !(li.lo <= std.i32.MIN.to_i64() && ri.lo <= -1 && ri.hi >= -1)
+                        if fn_has_refinement && taint && no_min_ovf {
+                            proved.insert(id.raw, .Proved)
+                        }
+                        if ri.lo > 0 && li.lo >= 0 {
+                            return ExprBounds {
+                                iv: .Some(Interval { lo: li.lo / ri.hi, hi: li.hi / ri.lo, non_zero: false }),
+                                refined_taint: taint,
+                            }
+                        }
+                    }
+                    ExprBounds { iv: .None, refined_taint: taint }
+                }
+                .Rem => {
+                    if ri.prove_non_zero() {
+                        let no_min_ovf = is_unsigned || !(li.lo <= std.i32.MIN.to_i64() && ri.lo <= -1 && ri.hi >= -1)
+                        if fn_has_refinement && taint && no_min_ovf {
+                            proved.insert(id.raw, .Proved)
+                        }
+                        if ri.lo > 0 && li.lo >= 0 {
+                            return ExprBounds {
+                                iv: .Some(Interval { lo: 0, hi: ri.hi - 1, non_zero: false }),
+                                refined_taint: taint,
+                            }
+                        }
+                    }
+                    ExprBounds { iv: .None, refined_taint: taint }
+                }
+                .BitAnd => {
+                    if li.lo >= 0 && ri.lo >= 0 {
+                        let hi = std.num.min(li.hi, ri.hi)
+                        return ExprBounds { iv: .Some(Interval { lo: 0, hi, non_zero: false }), refined_taint: taint }
+                    }
+                    ExprBounds { iv: .None, refined_taint: taint }
+                }
+                _ => ExprBounds { iv: .None, refined_taint: taint }
+            }
+        }
+        .If { cond, then, otherwise } => {
+            let _ = eval_expr_bounds(m, cond, env, var_ty, has_refinement, fn_has_refinement, mut proved)
+            let then_env = env.clone()
+            let then_ref = has_refinement.clone()
+            apply_predicate_to_env(m, cond, .None, mut then_env, mut then_ref)
+            walk_block_bounds(m, then, then_env, var_ty, then_ref, fn_has_refinement, mut proved)
+            if otherwise is .Some(els) {
+                let else_env = env.clone()
+                let else_ref = has_refinement.clone()
+                if m.expr(els).kind is .Block(eblk) {
+                    walk_block_bounds(m, eblk, else_env, var_ty, else_ref, fn_has_refinement, mut proved)
+                } else {
+                    let _ = eval_expr_bounds(m, els, else_env, var_ty, else_ref, fn_has_refinement, mut proved)
+                }
+            }
+            ExprBounds { iv: .None, refined_taint: false }
+        }
+        .Block(bid) => {
+            walk_block_bounds(m, bid, env, var_ty, has_refinement, fn_has_refinement, mut proved)
+            ExprBounds { iv: .None, refined_taint: false }
+        }
+        _ => ExprBounds { iv: .None, refined_taint: false }
+    }
+}
+
+priv fn infer_unsigned_expr(m: lina.syntax.Module, id: lina.syntax.ExprId, var_ty: Map<str, ScalarTy>) -> bool {
+    match m.expr(id).kind {
+        .Name(n) => (var_ty.lookup(n) ?? .I32) == .U32
+        .IntSuffix { width: .U32, .. } | .IntSuffix { width: .U16, .. } | .IntSuffix { width: .U8, .. } => true
+        .Binary { lhs, rhs, .. } => infer_unsigned_expr(m, lhs, var_ty) || infer_unsigned_expr(m, rhs, var_ty)
+        _ => false
+    }
+}
+
+priv fn walk_block_bounds(
+    m: lina.syntax.Module,
+    bid: lina.syntax.BlockId,
+    in_env: Map<str, Interval>,
+    var_ty: Map<str, ScalarTy>,
+    in_has_refinement: Map<str, bool>,
+    fn_has_refinement: bool,
+    mut proved: Map<u32, CheckedOp>,
+) {
+    let env = in_env.clone()
+    let has_refinement = in_has_refinement.clone()
+    let blk = m.block(bid)
+    for sid in blk.stmts {
+        let st = m.stmt(sid)
+        match st.kind {
+            .Let { name, value, .. } => {
+                let eb = eval_expr_bounds(m, value, env, var_ty, has_refinement, fn_has_refinement, mut proved)
+                if eb.iv is .Some(iv) {
+                    env.insert(name.clone(), iv)
+                } else {
+                    let _ = env.remove(name)
+                }
+                has_refinement.insert(name.clone(), eb.refined_taint)
+            }
+            .Assign { target, value, .. } => {
+                let _ = eval_expr_bounds(m, value, env, var_ty, has_refinement, fn_has_refinement, mut proved)
+                if m.expr(target).kind is .Name(n) {
+                    let _ = env.remove(n)
+                    has_refinement.insert(n.clone(), false)
+                }
+            }
+            .Return(vopt) => {
+                if vopt is .Some(v) {
+                    let _ = eval_expr_bounds(m, v, env, var_ty, has_refinement, fn_has_refinement, mut proved)
+                }
+            }
+            .Expr(eid) => {
+                let _ = eval_expr_bounds(m, eid, env, var_ty, has_refinement, fn_has_refinement, mut proved)
+            }
+            .While { cond, body } => {
+                let _ = eval_expr_bounds(m, cond, env, var_ty, has_refinement, fn_has_refinement, mut proved)
+                // Conservatively drop mutated locals across loops.
+                invalidate_mutated_in_block(m, body, mut env, mut has_refinement)
+                let body_env = env.clone()
+                let body_ref = has_refinement.clone()
+                apply_predicate_to_env(m, cond, .None, mut body_env, mut body_ref)
+                walk_block_bounds(m, body, body_env, var_ty, body_ref, fn_has_refinement, mut proved)
+            }
+            .For { binders, iter, body, .. } => {
+                let loop_env = env.clone()
+                let loop_ref = has_refinement.clone()
+                invalidate_mutated_in_block(m, body, mut env, mut has_refinement)
+                if binders.len() == 1 && m.expr(iter).kind is .Range { start: .Some(s), end: .Some(e_end), inclusive } {
+                    let sb = eval_expr_bounds(m, s, loop_env, var_ty, loop_ref, fn_has_refinement, mut proved)
+                    let eb = eval_expr_bounds(m, e_end, loop_env, var_ty, loop_ref, fn_has_refinement, mut proved)
+                    if sb.iv is .Some(siv) && eb.iv is .Some(eiv) {
+                        let hi = if inclusive { eiv.hi } else { eiv.hi - 1 }
+                        if siv.lo <= hi {
+                            loop_env.insert(binders[0].clone(), Interval { lo: siv.lo, hi, non_zero: siv.lo > 0 || hi < 0 })
+                            loop_ref.insert(binders[0].clone(), sb.refined_taint || eb.refined_taint)
+                        }
+                    }
+                }
+                walk_block_bounds(m, body, loop_env, var_ty, loop_ref, fn_has_refinement, mut proved)
+            }
+            .Loop(body) => {
+                invalidate_mutated_in_block(m, body, mut env, mut has_refinement)
+                walk_block_bounds(m, body, env, var_ty, has_refinement, fn_has_refinement, mut proved)
+            }
+            _ => {}
+        }
+    }
+    if blk.tail is .Some(t) {
+        let _ = eval_expr_bounds(m, t, env, var_ty, has_refinement, fn_has_refinement, mut proved)
+    }
+}
+
+priv fn invalidate_mutated_in_block(
+    m: lina.syntax.Module,
+    bid: lina.syntax.BlockId,
+    mut env: Map<str, Interval>,
+    mut has_refinement: Map<str, bool>,
+) {
+    let blk = m.block(bid)
+    for sid in blk.stmts {
+        match m.stmt(sid).kind {
+            .Assign { target, .. } => {
+                if m.expr(target).kind is .Name(n) {
+                    let _ = env.remove(n)
+                    has_refinement.insert(n.clone(), false)
+                }
+            }
+            .While { body, .. } | .For { body, .. } | .Loop(body) => {
+                invalidate_mutated_in_block(m, body, mut env, mut has_refinement)
+            }
+            .Expr(eid) => {
+                if m.expr(eid).kind is .If { then, otherwise, .. } {
+                    invalidate_mutated_in_block(m, then, mut env, mut has_refinement)
+                    if otherwise is .Some(els) && m.expr(els).kind is .Block(eblk) {
+                        invalidate_mutated_in_block(m, eblk, mut env, mut has_refinement)
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Propagates `lina.check` refinements (`Checked.refined` nominal refined types and
+/// `Checked.fn_wheres` parameter/function `where` clauses) through each function body,
+/// returning `ExprId.raw -> CheckedOp.Proved` for every arithmetic operation statically
+/// proven free of overflow and division-by-zero traps.
+pub fn prove_module_bounds(m: lina.syntax.Module, checked: lina.check.Checked) -> Map<u32, CheckedOp> {
+    let proved: Map<u32, CheckedOp> = Map.new()
+    let fn_idx: u64 = 0
+    for item in m.items {
+        let .Fn(fdef) = item else { continue }
+        let env: Map<str, Interval> = Map.new()
+        let var_ty: Map<str, ScalarTy> = Map.new()
+        let has_refinement: Map<str, bool> = Map.new()
+        let fn_has_refinement = false
+
+        // Seed parameter base intervals and `Checked.refined` nominal type predicates.
+        for pi in 0..fdef.params.len() {
+            let p = fdef.params[pi]
+            let is_u32 = if p.ty is .Some(tid) { param_type_is_u32(m, tid) } else { false }
+            let sty = if is_u32 { ScalarTy.U32 } else { ScalarTy.I32 }
+            var_ty.insert(p.name.clone(), sty)
+            env.insert(p.name.clone(), if is_u32 { Interval.u32_full() } else { Interval.i32_full() })
+
+            if fn_idx < checked.fns.len() && pi < checked.fns[fn_idx].params.len() {
+                let cparam = checked.fns[fn_idx].params[pi]
+                if cparam.ty is .Refined(r) {
+                    fn_has_refinement = true
+                    let chain = checked.refined_chain(r)
+                    for ridx in chain {
+                        for cond in checked.refined[ridx].conds {
+                            apply_predicate_to_env(m, cond, .Some(p.name.clone()), mut env, mut has_refinement)
+                        }
+                    }
+                }
+            }
+            if p.ty is .Some(tid) && m.type_expr(tid).kind is .Refined { cond, .. } {
+                fn_has_refinement = true
+                apply_predicate_to_env(m, cond, .Some(p.name.clone()), mut env, mut has_refinement)
+            }
+        }
+
+        // Apply function-level `where` clauses from `Checked.fn_wheres` (and AST `where_clauses`).
+        if fn_idx < checked.fn_wheres.len() && !checked.fn_wheres[fn_idx].is_empty() {
+            fn_has_refinement = true
+            for wc in checked.fn_wheres[fn_idx] {
+                let it_name: Option<str> = if wc.param_name.is_empty() { .None } else { .Some(wc.param_name.clone()) }
+                apply_predicate_to_env(m, wc.expr, it_name, mut env, mut has_refinement)
+            }
+        } else if !fdef.where_clauses.is_empty() {
+            fn_has_refinement = true
+            for wc in fdef.where_clauses {
+                apply_predicate_to_env(m, wc, .None, mut env, mut has_refinement)
+            }
+        }
+
+        if fn_has_refinement {
+            walk_block_bounds(m, fdef.body, env, var_ty, has_refinement, true, mut proved)
+        }
+        fn_idx += 1
+    }
+    proved
+}
+
+priv fn param_type_is_u32(m: lina.syntax.Module, tid: lina.syntax.TypeId) -> bool {
+    match m.type_expr(tid).kind {
+        .Name(n) => {
+            if n == "u32" || n == "u16" || n == "u8" { return true }
+            for item in m.items {
+                if item is .TypeAlias(ta) && ta.name == n {
+                    return param_type_is_u32(m, ta.ty)
+                }
+            }
+            false
+        }
+        .Refined { base, .. } => param_type_is_u32(m, base)
+        _ => false
+    }
+}
