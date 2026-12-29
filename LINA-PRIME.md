@@ -151,6 +151,13 @@ State on 2026-12-28 (run `lina test lina/examples` for the live answer):
   `sys::exit`, `fs::read`/`write`/`exists`, `int::random`; each becomes a
   Blood capability on exactly the functions that reach it.
   `lina run lina/examples/wordcount.lina -- FILE` prints what `wc` prints.
+- **Effects.** A function says what it `needs { Clock }` and calls
+  `Clock::now()`; a caller supplies a handler for a region with `with
+  Clock = handler { ... }` (`with Clock = &tick { ... }` lends a handler
+  whose state the region changes). `time::now_ms()` and `int::random` run
+  on the built-in `Clock` and `Random`, so a `check` can pin the time and
+  the seed. A handler is passed as a hidden generic parameter, the same
+  way top-level state is, so calls are direct and nothing is shared.
 - **A second engine.** `lina/vm` (built by a separate agent on this
   frontend) checks a source and runs it on a register tape in 0.19 ms
   natively and 12 ms cold in a browser, for the subset it supports; see
@@ -179,6 +186,25 @@ forced a choice (each has tests beside the code that implements it):
   at a last use, which Blood's own checker verifies.
 - An `inout` argument is written `f(&place)` at the call site, for every
   type including spans; `inout` is written only in the declaration.
+
+### Owner direction for `lina/ui` (recorded 2026-12-29, not yet built)
+
+Fast UI contact sheets and composable model exploration are to be a native
+`ui::Face` capability on Blood's `pkg/ui`, not separate tooling:
+
+- Offscreen contact sheets over (scenario x viewport 390/768/1440 x theme
+  light/dark), rendered in milliseconds.
+- Frame invariants over the pixels and layout boxes actually rendered:
+  text legible against its real background (WCAG contrast), no unintended
+  occlusion or clipping, bounded popover and modal stacks, no dead clicks.
+- A state-space explorer over the value-semantic `Model`: copy, branch and
+  shrink arbitrary click sequences (for example four popovers opened in a
+  row that never close) and put the failing trace on the contact sheet.
+
+`lina/ui` therefore keeps three hooks clean as `ui::Face` grows: a pure
+step (model, event) -> model, an enumeration of the controls a frame
+offers, and an offscreen frame. Value semantics is what makes the explorer
+cheap: a model is a value, so a branch is a copy.
 
 Where things live: `lina/syntax` (lexer, parser), `lina/check` (types,
 units, nullability, members, closures), `lina/elab` (Blood text),
