@@ -209,6 +209,118 @@ priv fn compile_with_opts(path: str, text: str, compact: bool, built: bool = fal
     }
 }
 
+priv fn collect_census_dir(dir: str, mut out: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let entries = std.sys.Fs.list(dir)?
+    entries.sort_by { a, b => a.name.cmp(b.name) }
+    for entry in entries {
+        if entry.name == "target" && entry.kind is .Dir { continue }
+        let full = std.path.join(dir, entry.name)
+        if entry.kind is .Dir {
+            collect_census_dir(full, mut out)?
+        } else if entry.kind is .File && entry.name.ends_with(".lina") {
+            out.push(full)
+        }
+    }
+}
+
+priv fn expand_census_paths(paths: [str]) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<str> = []
+    for p in paths {
+        if is_dir_path(p) {
+            collect_census_dir(p, mut out)?
+        } else {
+            out.push(p.clone())
+        }
+    }
+    out
+}
+
+priv fn read_census_cached(path: str, mut cache: Map<str, Option<str>>) -> Option<str> needs { std.sys.Fs } {
+    if cache.get_cloned(path) is .Some(prev) {
+        return prev
+    }
+    let found: Option<str> = if (try std.sys.Fs.exists(path)) is .Ok(true) {
+        try std.sys.Fs.read_text(path)
+    } else {
+        .None
+    }
+    cache.insert(path.clone(), found.clone())
+    found
+}
+
+priv fn exec_core_census(paths: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let files = expand_census_paths(paths)?
+    if files.len() == 0 {
+        let joined = std.text.join(paths.to_vec(), ", ")
+        std.sys.Stdio.eprintln("lina: no .lina files found in $joined")
+        return 2
+    }
+    let std_dir = find_std_dir()
+    let std_kits = list_std_kits(std_dir)
+    let raw_cache: Map<str, Option<str>> = Map.new()
+    let resolved_cache: Map<str, str> = Map.new()
+    let census = lina.core.Census {}
+
+    for path in files {
+        census.files_total += 1
+        let src_opt: Option<str> = try std.sys.Fs.read_text(path)
+        let .Some(src) = src_opt else {
+            census.files_skipped += 1
+            continue
+        }
+        raw_cache.insert(lina.load.normalize_path(path), .Some(src.clone()))
+        if (try lina.syntax.parse(src)).is_err() {
+            census.files_skipped += 1
+            continue
+        }
+        let loader = lina.load.Loader.new_with_std_kits(path, src, std_dir, std_kits)
+        while loader.next_request() is .Some(req_path) {
+            let contents = read_census_cached(req_path, mut raw_cache)
+            loader.supply(req_path, contents)
+        }
+        let loaded = loader.finish()
+        if loaded.diags.len() > 0 {
+            census.files_skipped += 1
+            continue
+        }
+        let sm = loaded.source_map
+        let sources: Vec<lina.check.SourceFileSpan> = []
+        for sf in sm.files {
+            let abs: str = match resolved_cache.get_cloned(sf.path) {
+                .Some(prev) => prev
+                .None => {
+                    let r = match (try std.sys.Fs.resolve(sf.path)) {
+                        .Ok(res) => lina.check.trim_dir_sep(res)
+                        .Err(_) => sf.path.clone()
+                    }
+                    resolved_cache.insert(sf.path.clone(), r.clone())
+                    r
+                }
+            }
+            sources.push(lina.check.SourceFileSpan { base: sf.base, end: sf.base + sf.len, path: abs })
+        }
+        let checked = lina.check.check_with_sources(loaded.module, sources)
+        if checked.diags.len() > 0 {
+            census.files_skipped += 1
+            continue
+        }
+        census.files_checked += 1
+        let prog = lina.core.lower(loaded.module, checked)
+        let faults = lina.core.verify(prog)
+        if faults.len() > 0 {
+            census.verify_faults += faults.len()
+            for f in faults {
+                std.sys.Stdio.eprintln("verify fault in $path: ${f.site} ${f.message}")
+            }
+        }
+        let root_base: u32 = if sm.files.len() > 0 { sm.files[sm.files.len() - 1].base } else { 0u32 }
+        census.add_program(prog, loaded.module, root_base)
+    }
+
+    std.sys.Stdio.write_out(census.format_report())?
+    if census.verify_faults > 0 { 1 } else { 0 }
+}
+
 /// Loads and type-checks `path` for `lina core`, printing any refusals and returning `.None`
 /// when the program does not pass `lina check`.
 priv fn check_for_core(path: str, text: str) -> Option<(lina.syntax.Module, lina.check.Checked)> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
@@ -1655,7 +1767,11 @@ priv fn dispatch(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Std
         .Check { paths, options } => {
             if options.watch { watch_loop(paths, false, options)? } else { exec_check(paths, options)? }
         }
-        .Core { path } => {
+        .Core { paths, census } => {
+            if census {
+                return exec_core_census(paths)?
+            }
+            let path = paths[0]
             let text = std.sys.Fs.read_text(path)?
             let .Some((m, c)) = check_for_core(path, text) else { return 1 }
             let prog = lina.core.lower(m, c)
