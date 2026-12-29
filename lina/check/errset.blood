@@ -41,6 +41,7 @@ pub fn err_ty_sort_key(out: Checked, t: Ty) -> str {
             s.push(">")
             s
         }
+        .EnumVariant(e, v) => "1_e_${out.enums[e].name}::${out.enums[e].variants[v].name}"
         .Struct(i) => "2_s_${out.structs[i].name}"
         .GenericStruct { idx, args } => {
             let s = "2_gs_${out.structs[idx].name}<"
@@ -56,9 +57,18 @@ pub fn err_ty_sort_key(out: Checked, t: Ty) -> str {
 }
 
 /// Inserts normalized error type `t` into sorted, deduplicated `set`. Returns `true` when added.
+/// A set holds an enum whole (`Enum`) or as some of its variants (`EnumVariant`, left by a
+/// selective `catch`), never both: the whole enum absorbs its variants, and a full set of
+/// variants becomes the whole enum.
 pub fn add_err_ty(out: Checked, mut set: Vec<Ty>, move t: Ty) -> bool {
     for existing in set {
         if existing == t { return false }
+    }
+    if t is .EnumVariant(e, _) && set.contains(.Enum(e)) { return false }
+    if t is .Enum(e) { drop_enum_variants(mut set, e) }
+    if t is .EnumVariant(e, _) && enum_variants_in(set, e) + 1 == out.enums[e].variants.len() {
+        drop_enum_variants(mut set, e)
+        return add_err_ty(out, mut set, .Enum(e))
     }
     let key = err_ty_sort_key(out, t)
     let pos = set.len()
@@ -278,8 +288,9 @@ priv fn queue_annot_slot_check(
 /// Records a non-`str` normalized error type into `Checked.raised_types` without aliasing `out`.
 priv fn note_program_raised_ty(mut out: Checked, move rt: Ty) {
     if rt is .Str { return }
+    let whole: Ty = if rt is .EnumVariant(e, _) { .Enum(e) } else { rt }
     let raised = std.mem.take(mut out.raised_types)
-    let _ = add_err_ty(out, mut raised, move rt)
+    let _ = add_err_ty(out, mut raised, move whole)
     out.raised_types = raised
 }
 
@@ -416,6 +427,19 @@ priv fn fallible_expr_sources(
             }
             return
         }
+        // A `catch` stops what its body raises; a fallible value it yields comes from a
+        // `try` body's value or from the handler. Errors a selective `catch` leaves unmatched
+        // were already recorded where it was checked.
+        .Catch { body, handler, is_try, .. } => {
+            if is_try { fallible_expr_sources(c, m, body, mut tys, mut callees, depth + 1) }
+            fallible_expr_sources(c, m, handler, mut tys, mut callees, depth + 1)
+            return
+        }
+        .Absolve { handler, .. } => {
+            let (_, h_body) = absolve_parts(m, handler)
+            fallible_expr_sources(c, m, h_body, mut tys, mut callees, depth + 1)
+            return
+        }
         _ => {}
     }
     match c.out.target[id.raw] {
@@ -541,7 +565,7 @@ priv fn validate_declared_err_sets(mut c: Checker, inferred: [Vec<Ty>]) {
             report(mut c, fallback_span, "`@blood` function `$fname` raises `str`, which is not in declared error type `$decl_shown`")
         }
         for rt in inferred[fi] {
-            if !decl_set.contains(rt) {
+            if !err_set_covers(decl_set, rt) {
                 let site_span = fallback_span
                 let found = false
                 if fi < c.fn_raise_sites.len() {
@@ -557,7 +581,7 @@ priv fn validate_declared_err_sets(mut c: Checker, inferred: [Vec<Ty>]) {
                 if !found && fi < c.fn_prop_sites.len() {
                     for pair in c.fn_prop_sites[fi] {
                         let (sp, callee) = pair
-                        if callee.to_u64() < inferred.len() && inferred[callee.to_u64()].contains(rt) {
+                        if callee.to_u64() < inferred.len() && err_set_covers(inferred[callee.to_u64()], rt) {
                             site_span = sp
                             break
                         }
@@ -580,7 +604,7 @@ priv fn validate_declared_err_sets(mut c: Checker, inferred: [Vec<Ty>]) {
             }
         }
         for rt in actual {
-            if !chk.allowed.contains(rt) {
+            if !err_set_covers(chk.allowed, rt) {
                 let decl_shown = format_err_slice(c.out, chk.allowed)
                 let got_shown = c.out.show_ty(rt)
                 report(mut c, chk.at, "${chk.label} is declared to raise `$decl_shown`, but can raise `$got_shown`")
@@ -695,6 +719,8 @@ priv fn find_err_set_enum_with_variant(c: Checker, set_id: u32, owner: Option<st
         if enum_of(members[i]) is .Some((e, _)) {
             if owner is .Some(own) && c.out.enums[e].name != own { continue }
             if find_variant(c, e, vname) is .Some(v) {
+                // A member that is one variant (left by a selective `catch`) holds only that variant.
+                if members[i] is .EnumVariant(_, mv) && mv != v { continue }
                 if found is .Some(_) && owner is .None {
                     // Ambiguous bare variant name across two enums in the caught set.
                     return .None
@@ -767,6 +793,19 @@ priv fn check_any_err_pat(
     scrut_name: Option<str>,
     mut binds: Vec<PatBind>,
 ) -> NormPat {
+    let np = check_any_err_pat_inner(mut c, m, pat, set_id, scrut_name, mut binds)
+    note_err_pat_member(mut c.out, m, pat, set_id, norm_clone(np))
+    np
+}
+
+priv fn check_any_err_pat_inner(
+    mut c: Checker,
+    m: lina.syntax.Module,
+    pat: lina.syntax.Pat,
+    set_id: u32,
+    scrut_name: Option<str>,
+    mut binds: Vec<PatBind>,
+) -> NormPat {
     let set_desc = describe_err_set(c.out, set_id)
     match pat {
         .Wild(_) => .Wild
@@ -778,31 +817,31 @@ priv fn check_any_err_pat(
             }
             let norm = c.out.unwrap_refined(resolved)
             c.out.pat_resolved_ty.insert(ty.raw, norm.clone())
-            let .Some(midx) = find_err_set_member(c.out, set_id, norm) else {
+            let .Some((np, bty)) = err_set_type_pat(c.out, set_id, norm) else {
                 let shown = c.out.show_ty(resolved)
                 report(mut c, span, "this pattern can never match: caught error is `$set_desc`, not `$shown`")
                 if name != "_" { binds.push(PatBind { name: name.clone(), ty: norm }) }
                 return .Invalid
             }
             if name != "_" {
-                binds.push(PatBind { name: name.clone(), ty: norm })
+                binds.push(PatBind { name: name.clone(), ty: bty })
             }
-            .ErrMember { idx: midx, inner: Box.new(.Wild) }
+            np
         }
         .IsType { ty, span } => {
             let resolved = resolve_type(mut c, m, ty)
             if resolved is .Error { return .Invalid }
             let norm = c.out.unwrap_refined(resolved)
             c.out.pat_resolved_ty.insert(ty.raw, norm.clone())
-            let .Some(midx) = find_err_set_member(c.out, set_id, norm) else {
+            let .Some((np, bty)) = err_set_type_pat(c.out, set_id, norm) else {
                 let shown = c.out.show_ty(resolved)
                 report(mut c, span, "this pattern can never match: caught error is `$set_desc`, not `$shown`")
                 return .Invalid
             }
             if scrut_name is .Some(sn) {
-                binds.push(PatBind { name: sn.clone(), ty: norm })
+                binds.push(PatBind { name: sn.clone(), ty: bty })
             }
-            .ErrMember { idx: midx, inner: Box.new(.Wild) }
+            np
         }
         .Bind { name, span } => {
             if find_err_set_named_member(c.out, set_id, name) is .Some((midx, mty)) {
@@ -812,6 +851,10 @@ priv fn check_any_err_pat(
                 return .ErrMember { idx: midx, inner: Box.new(.Wild) }
             }
             if starts_upper(name) {
+                if find_enum(c, name) is .Some(ne) && err_set_type_pat(c.out, set_id, .Enum(ne)) is .Some((np, bty)) {
+                    if scrut_name is .Some(sn) { binds.push(PatBind { name: sn.clone(), ty: bty }) }
+                    return np
+                }
                 if find_struct(c, name) is .Some(_) || find_enum(c, name) is .Some(_) {
                     report(mut c, span, "this pattern can never match: caught error is `$set_desc`, not `$name`")
                     return .Invalid
@@ -826,10 +869,18 @@ priv fn check_any_err_pat(
             binds.push(PatBind { name: name.clone(), ty: .AnyErr(set_id) })
             .Wild
         }
-        .Path { owner, span, .. } => {
+        .Path { owner, name, span } => {
             if find_err_set_named_member(c.out, set_id, owner) is .Some((midx, mty)) && enum_of(mty) is .Some(_) {
                 let sub = check_pat(mut c, m, pat, mty, mut binds)
                 return .ErrMember { idx: midx, inner: Box.new(sub) }
+            }
+            if find_err_set_enum_with_variant(c, set_id, .Some(owner.clone()), name) is .Some((midx, mty, _, _)) {
+                let sub = check_pat(mut c, m, pat, mty, mut binds)
+                return .ErrMember { idx: midx, inner: Box.new(sub) }
+            }
+            if find_enum(c, owner) is .Some(pe) && err_set_type_pat(c.out, set_id, .Enum(pe)) is .Some(_) {
+                report(mut c, span, "this pattern can never match: `$owner::$name` is not in `$set_desc`")
+                return .Invalid
             }
             report(mut c, span, "this pattern can never match: `$owner` is not in `$set_desc`")
             .Invalid

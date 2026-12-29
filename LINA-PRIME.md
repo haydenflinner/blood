@@ -312,7 +312,13 @@ Language:
   text-only, `E` when it is one concrete type `{E}`, and the closed error
   value when mixed — matched exhaustively by type, variant, or struct pattern
   without a `_ =>` arm (an arm outside the caught set is refused as
-  unreachable), while `f"{e}"` and `str` slots format via `Show`. Because a
+  unreachable), while `f"{e}"` and `str` slots format via `Show`. A selective
+  `catch { Pattern => expr, .. }` (also after `try { .. }`) handles only what
+  its arms match and re-raises the rest unchanged; the variants it handles
+  outright leave the caller's set (`{Locked, OverQuota}` after
+  `StoreError::Missing { .. } => ..`), so a later `catch` neither needs nor
+  accepts an arm for them, and in a function that cannot fail it must handle
+  every error. The TypeScript generator refuses it and typed raises. Because a
   raised template is rendered to `str` where raised, `e is Template` and
   `e.holes()` on a caught error remain refused (`host/web/lessons/tyro-kit.lina`,
   the block at lines 988-990 and the `check _bad_flag_holes == 2` line).
