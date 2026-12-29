@@ -105,16 +105,174 @@ pub fn err_set_binder_ty(mut out: Checked, move set: Vec<Ty>) -> Ty {
     .AnyErr(intern_err_set(mut out, move set))
 }
 
-/// Formats an interned error set for diagnostics (e.g. `` `str` | `NetErr` ``).
-pub fn describe_err_set(out: Checked, set_id: u32) -> str {
-    if set_id.to_u64() >= out.err_sets.len() { return "error" }
-    let items = out.err_sets[set_id.to_u64()]
+/// Deferred check that an expression's raised error set fits inside an annotated `T!ErrType` slot.
+priv struct AnnotSlotCheck {
+    at: lina.syntax.Span
+    label: str
+    allowed: Vec<Ty>
+    tys: Vec<Ty>
+    callees: Vec<u32>
+}
+
+/// Formats a slice of error types for diagnostics (e.g. `ParseErr | IoErr`).
+priv fn format_err_slice(out: Checked, items: [Ty]) -> str {
     let s = ""
     for i in 0..items.len() {
         if i > 0 { s.push(" | ") }
         s.push(out.show_ty(items[i]))
     }
     s
+}
+
+/// Formats an interned error set for diagnostics (e.g. `` `str` | `NetErr` ``).
+pub fn describe_err_set(out: Checked, set_id: u32) -> str {
+    if set_id.to_u64() >= out.err_sets.len() { return "error" }
+    format_err_slice(out, out.err_sets[set_id.to_u64()])
+}
+
+priv fn resolve_err_annotation_into(
+    mut c: Checker,
+    m: lina.syntax.Module,
+    err_tid: lina.syntax.TypeId,
+    mut set: Vec<Ty>,
+    mut had_error: bool,
+) {
+    let te = m.type_expr(err_tid)
+    if te.kind is .Union(parts) {
+        for part in parts {
+            resolve_err_annotation_into(mut c, m, part, mut set, mut had_error)
+        }
+        return
+    }
+    let t = resolve_type(mut c, m, err_tid)
+    if t is .Error {
+        had_error = true
+        return
+    }
+    let base_t = c.out.unwrap_refined(t)
+    if normalize_err_ty(c.out, base_t) is .Some(norm) {
+        note_program_raised_ty(mut c.out, norm.clone())
+        let _ = add_err_ty(c.out, mut set, norm)
+        return
+    }
+    had_error = true
+    let is_lin = match base_t {
+        .Struct(s) => c.out.structs[s].linear
+        .GenericStruct { idx: s, .. } => c.out.structs[s].linear
+        .Enum(e) | .EnumVariant(e, _) => c.out.enums[e].linear
+        .GenericEnum { idx: e, .. } => c.out.enums[e].linear
+        _ => false
+    }
+    if base_t is .Param { name, .. } {
+        report(mut c, te.span, "cannot use generic type parameter `$name` as an error type in `T!ErrType`; error types must be concrete")
+    } else if is_lin {
+        report(mut c, te.span, "cannot use linear type `${c.out.show_ty(t)}` as an error type in `T!ErrType`")
+    } else {
+        report(mut c, te.span, "invalid error type `${c.out.show_ty(t)}` in `T!ErrType`; expected `str`, an enum, or a struct")
+    }
+}
+
+/// Resolves and caches the optional `ErrType` attached to `.Fallible` `TypeId` `fallible_tid`.
+priv fn resolve_fallible_err_type(mut c: Checker, m: lina.syntax.Module, fallible_tid: lina.syntax.TypeId) {
+    let .Some(err_tid) = m.fallible_err_types.lookup(fallible_tid.raw) else { return }
+    if c.out.fallible_type_errs.lookup(fallible_tid.raw) is .Some(_) || c.bad_fallible_types.contains(fallible_tid.raw) {
+        return
+    }
+    let set: Vec<Ty> = []
+    let had_error = false
+    resolve_err_annotation_into(mut c, m, err_tid, mut set, mut had_error)
+    if had_error {
+        c.bad_fallible_types.push(fallible_tid.raw)
+    } else {
+        c.out.fallible_type_errs.insert(fallible_tid.raw, set)
+    }
+}
+
+/// Extracts `(declared_err_set, span)` when `tid` (or a `type` alias it names) is `T!ErrType`.
+priv fn declared_fallible_err_of_type(
+    c: Checker,
+    m: lina.syntax.Module,
+    tid: lina.syntax.TypeId,
+    depth: u64,
+) -> Option<(Vec<Ty>, lina.syntax.Span)> {
+    if depth > 16 { return .None }
+    match m.type_expr(tid).kind {
+        .Fallible(_) => {
+            if c.out.fallible_type_errs.lookup(tid.raw) is .Some(set) {
+                let sp = match m.fallible_err_types.lookup(tid.raw) {
+                    .Some(et) => m.type_expr(et).span
+                    .None => m.type_expr(tid).span
+                }
+                return .Some((set, sp))
+            }
+            .None
+        }
+        .Name(n) => {
+            if find_alias(c, n) is .Some(ai) {
+                return declared_fallible_err_of_type(c, m, c.aliases[ai].ty, depth + 1)
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+/// Extracts `(declared_err_set, span)` when `tid` (or a `type` alias) is `(T!ErrType)?`.
+priv fn declared_wrapped_fallible_err_of_type(
+    c: Checker,
+    m: lina.syntax.Module,
+    tid: lina.syntax.TypeId,
+    depth: u64,
+) -> Option<(Vec<Ty>, lina.syntax.Span)> {
+    if depth > 16 { return .None }
+    match m.type_expr(tid).kind {
+        .Nullable(inner) => declared_fallible_err_of_type(c, m, inner, depth + 1)
+        .Name(n) => {
+            if find_alias(c, n) is .Some(ai) {
+                return declared_wrapped_fallible_err_of_type(c, m, c.aliases[ai].ty, depth + 1)
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+/// Records declared `T!ErrType` annotations on function `fn_idx`'s parameters and return type.
+priv fn record_fn_decl_err_annotations(mut c: Checker, m: lina.syntax.Module, fn_idx: u32, def: lina.syntax.FnDef) {
+    for k in 0..def.params.len() {
+        if def.params[k].ty is .Some(ptid) && declared_fallible_err_of_type(c, m, ptid, 0) is .Some((pset, _)) {
+            c.param_declared_err_sets.insert((fn_idx, k.to_u32()), pset)
+        }
+    }
+    let decl_err: Option<Vec<Ty>> = .None
+    let decl_span: Option<lina.syntax.Span> = .None
+    if def.ret is .Some(rtid) {
+        if declared_fallible_err_of_type(c, m, rtid, 0) is .Some((dset, dsp)) {
+            decl_err = .Some(dset)
+            decl_span = .Some(dsp)
+        } else if declared_wrapped_fallible_err_of_type(c, m, rtid, 0) is .Some((wset, _)) {
+            c.out.fn_wrapped_err_sets.insert(fn_idx, wset)
+        }
+    }
+    c.out.fn_declared_err_sets.push(decl_err)
+    c.fn_declared_err_spans.push(decl_span)
+}
+
+/// Queues a post-fixpoint check that fallible `expr_id` only raises types inside `allowed`.
+priv fn queue_annot_slot_check(
+    mut c: Checker,
+    m: lina.syntax.Module,
+    at: lina.syntax.Span,
+    move label: str,
+    allowed: [Ty],
+    expr_id: lina.syntax.ExprId,
+) {
+    let tys: Vec<Ty> = []
+    let callees: Vec<u32> = []
+    fallible_expr_sources(c, m, expr_id, mut tys, mut callees, 0)
+    let allowed_vec: Vec<Ty> = []
+    for a in allowed { allowed_vec.push(a.clone()) }
+    c.annot_slot_checks.push(AnnotSlotCheck { at, label, allowed: allowed_vec, tys, callees })
 }
 
 /// Records a non-`str` normalized error type into `Checked.raised_types` without aliasing `out`.
@@ -127,7 +285,7 @@ priv fn note_program_raised_ty(mut out: Checked, move rt: Ty) {
 
 /// Records normalized error type `norm` into `Checked.raised_types` (when non-`str`) and into
 /// the innermost active `try` frame or enclosing function raise set.
-priv fn record_raised_ty(mut c: Checker, norm: Ty) {
+priv fn record_raised_ty(mut c: Checker, at: lina.syntax.Span, norm: Ty) {
     note_program_raised_ty(mut c.out, norm.clone())
     if c.try_err_stack.len() > 0 {
         let top = c.try_err_stack.len() - 1
@@ -138,6 +296,7 @@ priv fn record_raised_ty(mut c: Checker, norm: Ty) {
         let cur = std.mem.take(mut c.cur_fn_raises)
         let _ = add_err_ty(c.out, mut cur, norm.clone())
         c.cur_fn_raises = cur
+        c.cur_fn_raise_sites.push((at, norm.clone()))
     }
 }
 
@@ -145,6 +304,74 @@ priv fn is_ok_wrap_coercion(co: Coercion) -> bool {
     match co {
         .OkWrap | .IntToFloatOkWrap | .WrapOkWrap | .IntToFloatWrapOkWrap => true
         _ => false
+    }
+}
+
+priv fn add_fn_err_sources(c: Checker, f: u32, mut tys: Vec<Ty>, mut callees: Vec<u32>) {
+    if f.to_u64() < c.out.fn_declared_err_sets.len() && c.out.fn_declared_err_sets[f.to_u64()] is .Some(decl_set) {
+        let _ = merge_err_set(c.out, mut tys, decl_set)
+    } else if c.out.fns[f].blood_bind is .Some(_) {
+        let _ = add_err_ty(c.out, mut tys, .Str)
+    } else {
+        add_u32_unique(mut callees, f)
+        if f.to_u64() < c.pre_fn_err_sets.len() {
+            let _ = merge_err_set(c.out, mut tys, c.pre_fn_err_sets[f.to_u64()])
+        }
+    }
+}
+
+priv fn add_closure_err_sources(c: Checker, k: u32, mut tys: Vec<Ty>, mut callees: Vec<u32>) {
+    if k.to_u64() < c.out.closures.len() && c.out.closures[k.to_u64()].named is .Some(f) {
+        add_fn_err_sources(c, f, mut tys, mut callees)
+    } else if k.to_u64() < c.closure_err_sets.len() {
+        let _ = merge_err_set(c.out, mut tys, c.closure_err_sets[k.to_u64()])
+    } else {
+        let _ = add_err_ty(c.out, mut tys, .Str)
+    }
+}
+
+priv fn unwrapped_fallible_sources(
+    c: Checker,
+    m: lina.syntax.Module,
+    id: lina.syntax.ExprId,
+    mut tys: Vec<Ty>,
+    mut callees: Vec<u32>,
+    depth: u64,
+) {
+    if depth > 24 { return }
+    if m.expr(id).kind is .Null { return }
+    if c.out.expr_ty[id.raw] is .Fallible(_) {
+        fallible_expr_sources(c, m, id, mut tys, mut callees, depth + 1)
+        return
+    }
+    match m.expr(id).kind {
+        .Block(bid) => {
+            if m.block(bid).tail is .Some(t) {
+                unwrapped_fallible_sources(c, m, t, mut tys, mut callees, depth + 1)
+            }
+            return
+        }
+        .If { then, otherwise, .. } | .IfLet { then, otherwise, .. } => {
+            if m.block(then).tail is .Some(t) {
+                unwrapped_fallible_sources(c, m, t, mut tys, mut callees, depth + 1)
+            }
+            if otherwise is .Some(o) {
+                unwrapped_fallible_sources(c, m, o, mut tys, mut callees, depth + 1)
+            }
+            return
+        }
+        .Match { arms, .. } => {
+            for arm in arms {
+                unwrapped_fallible_sources(c, m, arm.body, mut tys, mut callees, depth + 1)
+            }
+            return
+        }
+        _ => {}
+    }
+    if c.out.target[id.raw] is .Fn(f) && c.out.fn_wrapped_err_sets.lookup(f) is .Some(wset) {
+        let _ = merge_err_set(c.out, mut tys, wset)
+    } else {
+        let _ = add_err_ty(c.out, mut tys, .Str)
     }
 }
 
@@ -162,6 +389,12 @@ priv fn fallible_expr_sources(
     if is_ok_wrap_coercion(c.out.coerce[id.raw]) { return }
     if !(c.out.expr_ty[id.raw] is .Fallible(_)) { return }
     match m.expr(id).kind {
+        .Unwrap(inner_id) => {
+            if c.out.expr_ty[inner_id.raw] is .Nullable(.Fallible(_)) {
+                unwrapped_fallible_sources(c, m, inner_id, mut tys, mut callees, depth + 1)
+                return
+            }
+        }
         .Block(bid) => {
             if m.block(bid).tail is .Some(t) {
                 fallible_expr_sources(c, m, t, mut tys, mut callees, depth + 1)
@@ -186,29 +419,16 @@ priv fn fallible_expr_sources(
         _ => {}
     }
     match c.out.target[id.raw] {
-        .Fn(f) => {
-            if c.out.fns[f].blood_bind is .Some(_) {
-                let _ = add_err_ty(c.out, mut tys, .Str)
-            } else {
-                add_u32_unique(mut callees, f)
-                if f.to_u64() < c.pre_fn_err_sets.len() {
-                    let _ = merge_err_set(c.out, mut tys, c.pre_fn_err_sets[f.to_u64()])
-                }
-            }
-        }
-        .Closure(k) => {
-            if k.to_u64() < c.closure_err_sets.len() {
-                let _ = merge_err_set(c.out, mut tys, c.closure_err_sets[k.to_u64()])
-            } else {
-                let _ = add_err_ty(c.out, mut tys, .Str)
-            }
-        }
+        .Fn(f) => add_fn_err_sources(c, f, mut tys, mut callees)
+        .Closure(k) => add_closure_err_sources(c, k, mut tys, mut callees)
         .CallValue => {
-            if c.out.local_calls.lookup(id.raw) is .Some(k) && k.to_u64() < c.closure_err_sets.len() {
-                let _ = merge_err_set(c.out, mut tys, c.closure_err_sets[k.to_u64()])
+            if c.out.local_calls.lookup(id.raw) is .Some(k) {
+                add_closure_err_sources(c, k, mut tys, mut callees)
+            } else if m.expr(id).kind is .Call { callee, .. } && c.out.target[callee.raw] is .Closure(k) {
+                add_closure_err_sources(c, k, mut tys, mut callees)
             } else if m.expr(id).kind is .Call { callee, .. } && c.out.target[callee.raw] is .Local(slot) {
-                if c.closure_of_local.lookup(slot) is .Some(k) && k.to_u64() < c.closure_err_sets.len() {
-                    let _ = merge_err_set(c.out, mut tys, c.closure_err_sets[k.to_u64()])
+                if c.closure_of_local.lookup(slot) is .Some(k) {
+                    add_closure_err_sources(c, k, mut tys, mut callees)
                 } else {
                     let _ = add_err_ty(c.out, mut tys, .Str)
                 }
@@ -223,7 +443,16 @@ priv fn fallible_expr_sources(
                 let _ = add_err_ty(c.out, mut tys, .Str)
             }
         }
-        .Builtin(_) | .ServiceCall(_, _) | .LibCall(_, _) | .PactMethod(_, _) => {
+        .PactMethod(p_idx, m_idx) => {
+            if p_idx.to_u64() < c.out.pacts.len()
+                && m_idx.to_u64() < c.out.pacts[p_idx.to_u64()].methods.len()
+                && c.out.pacts[p_idx.to_u64()].methods[m_idx.to_u64()].declared_err_set is .Some(dset) {
+                let _ = merge_err_set(c.out, mut tys, dset)
+            } else {
+                let _ = add_err_ty(c.out, mut tys, .Str)
+            }
+        }
+        .Builtin(_) | .ServiceCall(_, _) | .LibCall(_, _) => {
             let _ = add_err_ty(c.out, mut tys, .Str)
         }
         _ => {
@@ -269,15 +498,94 @@ priv fn record_propagated_expr(mut c: Checker, m: lina.syntax.Module, expr_id: l
         }
         c.try_err_stack[top] = frame
     } else if c.in_fn {
+        let site_span = m.expr(expr_id).span
         let cur = std.mem.take(mut c.cur_fn_raises)
         let _ = merge_err_set(c.out, mut cur, tys)
+        for rt in tys {
+            c.cur_fn_raise_sites.push((site_span, rt.clone()))
+        }
         for f in callees {
             add_u32_unique(mut c.cur_fn_callees, f)
+            c.cur_fn_prop_sites.push((site_span, f))
             if f.to_u64() < c.pre_fn_err_sets.len() {
                 let _ = merge_err_set(c.out, mut cur, c.pre_fn_err_sets[f.to_u64()])
             }
         }
         c.cur_fn_raises = cur
+    }
+}
+
+/// Replaces `sets[f]` with `out.fn_declared_err_sets[f]` wherever a function has an explicit `T!ErrType`.
+priv fn apply_declared_err_overrides(out: Checked, mut sets: Vec<Vec<Ty>>) {
+    let lim = if sets.len() < out.fn_declared_err_sets.len() { sets.len() } else { out.fn_declared_err_sets.len() }
+    for i in 0..lim {
+        if out.fn_declared_err_sets[i] is .Some(decl_set) {
+            sets[i] = decl_set.clone()
+        }
+    }
+}
+
+/// Validates every function's inferred error set and deferred annotated slot against declared `T!ErrType` bounds.
+priv fn validate_declared_err_sets(mut c: Checker, inferred: [Vec<Ty>]) {
+    let final_sets: Vec<Vec<Ty>> = []
+    for s in inferred {
+        final_sets.push(s.clone())
+    }
+    let lim = if final_sets.len() < c.out.fn_declared_err_sets.len() { final_sets.len() } else { c.out.fn_declared_err_sets.len() }
+    for fi in 0..lim {
+        let .Some(decl_set) = c.out.fn_declared_err_sets[fi].clone() else { continue }
+        let fname = c.out.fns[fi].name.clone()
+        let fallback_span = c.fn_declared_err_spans[fi] ?? lina.syntax.Span { start: 0, end: 0 }
+        if c.out.fns[fi].blood_bind is .Some(_) && !decl_set.contains(.Str) {
+            let decl_shown = format_err_slice(c.out, decl_set)
+            report(mut c, fallback_span, "`@blood` function `$fname` raises `str`, which is not in declared error type `$decl_shown`")
+        }
+        for rt in inferred[fi] {
+            if !decl_set.contains(rt) {
+                let site_span = fallback_span
+                let found = false
+                if fi < c.fn_raise_sites.len() {
+                    for pair in c.fn_raise_sites[fi] {
+                        let (sp, sty) = pair
+                        if sty == rt {
+                            site_span = sp
+                            found = true
+                            break
+                        }
+                    }
+                }
+                if !found && fi < c.fn_prop_sites.len() {
+                    for pair in c.fn_prop_sites[fi] {
+                        let (sp, callee) = pair
+                        if callee.to_u64() < inferred.len() && inferred[callee.to_u64()].contains(rt) {
+                            site_span = sp
+                            break
+                        }
+                    }
+                }
+                let decl_shown = format_err_slice(c.out, decl_set)
+                let got_shown = c.out.show_ty(rt)
+                report(mut c, site_span, "function `$fname` is declared to raise `$decl_shown`, but can raise `$got_shown`")
+            }
+        }
+        final_sets[fi] = decl_set
+    }
+    c.out.fn_err_sets = final_sets
+    let slot_checks = std.mem.take(mut c.annot_slot_checks)
+    for chk in slot_checks {
+        let actual = chk.tys.clone()
+        for g in chk.callees {
+            if g.to_u64() < c.out.fn_err_sets.len() {
+                let _ = merge_err_set(c.out, mut actual, c.out.fn_err_sets[g.to_u64()])
+            }
+        }
+        for rt in actual {
+            if !chk.allowed.contains(rt) {
+                let decl_shown = format_err_slice(c.out, chk.allowed)
+                let got_shown = c.out.show_ty(rt)
+                report(mut c, chk.at, "${chk.label} is declared to raise `$decl_shown`, but can raise `$got_shown`")
+            }
+        }
     }
 }
 
@@ -309,6 +617,9 @@ priv fn solve_err_set_fixpoint(out: Checked, direct: [Vec<Ty>], edges: [Vec<u32>
 /// True when `m` contains at least one `raise` whose operand is not a literal string or template,
 /// so functions in `m` may raise non-`str` types and benefit from pre-solved fixed-point error sets.
 priv fn module_needs_err_prepass(m: lina.syntax.Module) -> bool {
+    if m.fallible_err_types.len() > 0 {
+        return true
+    }
     for ex in m.exprs {
         if ex.kind is .Raise(val) {
             let vk = m.expr(val).kind
