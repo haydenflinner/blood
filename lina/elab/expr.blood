@@ -40,6 +40,8 @@ priv struct Out {
     show_self_raw: Option<lina.check.Ty> = .None
     /// Temporary receiver overrides for optional-chain calls (`r?.shout()`, `r?.name.len()`).
     var_overrides: Map<u32, VarOverride> = Map.new()
+    /// Temporary local overrides for late-initialized `LinaWorld` globals unwrapped for mutation.
+    late_overrides: Map<u32, str> = Map.new()
     /// Index into `Checked.fns` of the function currently being emitted (used to inline recursive HOF callbacks).
     cur_fn: Option<u32> = .None
 }
@@ -269,13 +271,24 @@ priv fn member_text(mut o: Out, m: lina.syntax.Module, c: lina.check.Checked, re
         return wide_tuple_list_contains_text(mut o, c, elem, rv, av)
     }
     let .Some(mem) = lina.check.member_of(rty_pre, name) else { return "()" }
+    let late_gs: Vec<u32> = []
+    if mem.recv == .Mut {
+        if late_place_global(o, m, c, recv) is .Some(g) { push_unique_late(mut late_gs, g) }
+    }
+    for i in 0..args.len() {
+        if i < mem.passes.len() && mem.passes[i] == .Mut {
+            if late_place_global(o, m, c, args[i].value) is .Some(g) { push_unique_late(mut late_gs, g) }
+        }
+    }
+    let late_scope: Option<LateScope> = if late_gs.len() > 0 { .Some(begin_late_globals(mut o, late_gs)) } else { .None }
+    let call_depth = if late_scope is .Some(_) { depth + 1 } else { depth }
     let s = ""
     s.push(mem.function)
     s.push("(")
     if lina.check.is_rx_cached_path(mem.function) {
         s.push("mut lina_rx, ")
     }
-    let rv = pass_text(mut o, m, c, mem.recv, recv, depth)
+    let rv = pass_text(mut o, m, c, mem.recv, recv, call_depth)
     if rty_pre is .List(_) && mem.recv == .Borrow {
         let rt_s = ty_text(c, rty_pre)
         if rv.starts_with("lina.rt.unwrap_ok(") {
@@ -288,7 +301,7 @@ priv fn member_text(mut o: Out, m: lina.syntax.Module, c: lina.check.Checked, re
     for i in 0..args.len() {
         if i < mem.passes.len() {
             s.push(", ")
-            let arg_t = pass_text(mut o, m, c, mem.passes[i], args[i].value, depth)
+            let arg_t = pass_text(mut o, m, c, mem.passes[i], args[i].value, call_depth)
             if i == 0 && c.expr_ty[recv.raw] is .Dict(_, _) && m.expr(args[i].value).kind is .ListLit(_) {
                 s.push("$arg_t.to_vec()")
             } else {
@@ -298,10 +311,15 @@ priv fn member_text(mut o: Out, m: lina.syntax.Module, c: lina.check.Checked, re
     }
     s.push(")")
     let rty = c.unwrap_refined(recv_ty_of(o, c, recv))
-    if mem.ret is .Nullable(inner_shape) && inner_shape.under(rty) is .Nullable(_) {
-        return "lina.rt.flatten_opt(move $s)"
+    let out_s = if mem.ret is .Nullable(inner_shape) && inner_shape.under(rty) is .Nullable(_) {
+        "lina.rt.flatten_opt(move $s)"
+    } else {
+        s
     }
-    s
+    if late_scope is .Some(scope) {
+        return end_late_globals(mut o, c, move scope, out_s, mem.ret is .Unit, depth)
+    }
+    out_s
 }
 
 /// The Blood text of `id`. `owned` says the context keeps the value, so a place that is
@@ -396,6 +414,9 @@ priv fn bare(mut o: Out, m: lina.syntax.Module, c: lina.check.Checked, id: lina.
                 .Global(g) => {
                     if o.world_mode != .None && c.world.is_world_global(g) {
                         if o.world_mode == .Field {
+                            if o.late_overrides.lookup(g) is .Some(tmp) {
+                                return kept_out(mut o, c, id, tmp, owned)
+                            }
                             let place = "lina_world.${world_field(c, g)}"
                             if c.world.is_late_global(g) {
                                 let inner = if is_copy(c, c.globals[g].ty, 0) { place } else { "$place.clone()" }
@@ -549,6 +570,21 @@ priv fn bare(mut o: Out, m: lina.syntax.Module, c: lina.check.Checked, id: lina.
                                 return "\"${escaped(src_file)}\""
                             }
                         }
+                    }
+                    let late_gs = collect_late_mut_globals(o, m, c, f, .None, args)
+                    if late_gs.len() > 0 {
+                        let scope = begin_late_globals(mut o, late_gs)
+                        let inner = if uses_inout_tuple(c, f) {
+                            inout_tuple_call_text(mut o, m, c, id, f, .None, args, depth + 1)
+                        } else {
+                            let list = args_text(mut o, m, c, id, f, .None, args, depth + 1)
+                            if mono_call_fn_name(c, f, .None, c.expr_ty[id.raw]) is .Some(mfn) {
+                                "$mfn$list"
+                            } else {
+                                "${fn_name(c, f)}${call_targs(c, id)}$list"
+                            }
+                        }
+                        return end_late_globals(mut o, c, move scope, inner, c.expr_ty[id.raw] is .Unit, depth)
                     }
                     if uses_inout_tuple(c, f) {
                         return inout_tuple_call_text(mut o, m, c, id, f, .None, args, depth)
@@ -885,6 +921,21 @@ priv fn bare(mut o: Out, m: lina.syntax.Module, c: lina.check.Checked, id: lina.
                             }
                         }
                     }
+                    let late_gs = collect_late_mut_globals(o, m, c, f, .None, args)
+                    if late_gs.len() > 0 {
+                        let scope = begin_late_globals(mut o, late_gs)
+                        let inner = if uses_inout_tuple(c, f) {
+                            inout_tuple_call_text(mut o, m, c, id, f, .None, args, depth + 1)
+                        } else {
+                            let list = args_text(mut o, m, c, id, f, .None, args, depth + 1)
+                            if mono_call_fn_name(c, f, .None, c.expr_ty[id.raw]) is .Some(mfn) {
+                                "$mfn$list"
+                            } else {
+                                "${fn_name(c, f)}${call_targs(c, id)}$list"
+                            }
+                        }
+                        return end_late_globals(mut o, c, move scope, inner, c.expr_ty[id.raw] is .Unit, depth)
+                    }
                     if uses_inout_tuple(c, f) {
                         return inout_tuple_call_text(mut o, m, c, id, f, .None, args, depth)
                     }
@@ -961,6 +1012,21 @@ priv fn as_f64_expr(c: lina.check.Checked, id: lina.syntax.ExprId, move text: st
 priv fn emit_method_call(mut o: Out, m: lina.syntax.Module, c: lina.check.Checked, id: lina.syntax.ExprId, recv: lina.syntax.ExprId, name: str, args: [lina.syntax.Arg], depth: u64) -> str {
     match c.target[id.raw] {
         .Fn(f) => {
+            let late_gs = collect_late_mut_globals(o, m, c, f, .Some(recv), args)
+            if late_gs.len() > 0 {
+                let scope = begin_late_globals(mut o, late_gs)
+                let inner = if uses_inout_tuple(c, f) {
+                    inout_tuple_call_text(mut o, m, c, id, f, .Some(recv), args, depth + 1)
+                } else {
+                    let list = args_text(mut o, m, c, id, f, .Some(recv), args, depth + 1)
+                    if mono_call_fn_name(c, f, .Some(recv_ty_of(o, c, recv)), c.expr_ty[id.raw]) is .Some(mfn) {
+                        "$mfn$list"
+                    } else {
+                        "${fn_name(c, f)}${call_targs(c, id)}$list"
+                    }
+                }
+                return end_late_globals(mut o, c, move scope, inner, c.expr_ty[id.raw] is .Unit, depth)
+            }
             if uses_inout_tuple(c, f) {
                 return inout_tuple_call_text(mut o, m, c, id, f, .Some(recv), args, depth)
             }
@@ -1033,7 +1099,14 @@ priv fn emit_method_call(mut o: Out, m: lina.syntax.Module, c: lina.check.Checke
         .SimdOp => simd_method_text(mut o, m, c, recv, name, args, depth)
         .ServiceCall(svc_idx, op_idx) => service_call_text(mut o, m, c, svc_idx, op_idx, args, depth)
         .PactMethod(p_idx, m_idx) => pact_method_call_text(mut o, m, c, id, p_idx, m_idx, .Some(recv), args, depth)
-        .Hof => hof_text(mut o, m, c, id, recv, name, args, depth)
+        .Hof => {
+            if name == "sort_by" && late_place_global(o, m, c, recv) is .Some(g) {
+                let scope = begin_late_globals(mut o, [g])
+                let inner = hof_text(mut o, m, c, id, recv, name, args, depth + 1)
+                return end_late_globals(mut o, c, move scope, inner, true, depth)
+            }
+            hof_text(mut o, m, c, id, recv, name, args, depth)
+        }
         .CallValue => field_call_text(mut o, m, c, recv, name, args, depth)
         _ => "()"
     }
