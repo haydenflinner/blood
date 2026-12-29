@@ -1,0 +1,336 @@
+namespace lina.check
+
+/// One operation inside an `extern service`.
+pub struct ExternOpInfo {
+    pub name: str
+    pub params: Vec<ParamInfo>
+    pub ret: Ty
+    pub symbol: str
+}
+
+/// A declared `extern service Name { ... }` importing host symbols.
+pub struct ExternServiceInfo {
+    pub name: str
+    pub ops: Vec<ExternOpInfo>
+}
+
+priv fn is_ffi_scalar_ty(t: Ty) -> bool {
+    match t {
+        .Int | .Float | .Bool | .Num(_) => true
+        _ => false
+    }
+}
+
+priv fn is_ffi_param_ty(t: Ty) -> bool {
+    match t {
+        .Error => true
+        .Span(inner) => inner is .Error || is_ffi_scalar_ty(inner)
+        _ => is_ffi_scalar_ty(t)
+    }
+}
+
+priv fn is_ffi_ret_ty(t: Ty) -> bool {
+    t is .Error || t is .Unit || is_ffi_scalar_ty(t)
+}
+
+priv const FFI_TYPE_HINT: str = "only fixed-width numbers, `int`, `float`, `bool`, and `span<T>` are allowed at the host boundary"
+
+priv fn find_extern_service(c: Checker, name: str) -> Option<u32> {
+    for i in 0..c.out.extern_services.len() {
+        if c.out.extern_services[i].name == name { return .Some(i.to_u32()) }
+    }
+    .None
+}
+
+priv fn register_extern_service(mut c: Checker, m: lina.syntax.Module, def: lina.syntax.ExternServiceDef) {
+    if find_extern_service(c, def.name) is .Some(_) {
+        report(mut c, def.span, "the extern service `${def.name}` is defined twice")
+    }
+    let ops: Vec<ExternOpInfo> = []
+    for op in def.ops {
+        let params: Vec<ParamInfo> = []
+        for p in op.params {
+            let ty: Ty = if p.ty is .Some(t) { resolve_type(mut c, m, t) } else { .Error }
+            if !is_ffi_param_ty(ty) {
+                let shown = c.out.show_ty(ty)
+                report(mut c, p.span, "extern service parameter `${p.name}` cannot have type `$shown`: $FFI_TYPE_HINT")
+            }
+            if p.inout && !(ty is .Span(_)) {
+                report(mut c, p.span, "`inout` parameters are currently only supported for `span<T>`")
+            }
+            params.push(ParamInfo { name: p.name.clone(), ty, inout: p.inout })
+        }
+        let ret: Ty = if op.ret is .Some(t) { resolve_type(mut c, m, t) } else { .Unit }
+        if !is_ffi_ret_ty(ret) {
+            let shown = c.out.show_ty(ret)
+            if ret is .Span(_) {
+                report(mut c, op.span, "a `span` cannot be returned from an extern service operation")
+            } else {
+                report(mut c, op.span, "extern service result cannot have type `$shown`: $FFI_TYPE_HINT")
+            }
+        }
+        if op.symbol.len() == 0 {
+            report(mut c, op.span, "extern service operation `${op.name}` needs a non-empty symbol name")
+        }
+        ops.push(ExternOpInfo { name: op.name.clone(), params, ret, symbol: op.symbol.clone() })
+    }
+    c.out.extern_services.push(ExternServiceInfo { name: def.name.clone(), ops })
+}
+
+priv fn try_service_call(
+    mut c: Checker,
+    m: lina.syntax.Module,
+    at: lina.syntax.Span,
+    id: lina.syntax.ExprId,
+    svc_name: str,
+    op_name: str,
+    args: [lina.syntax.Arg],
+) -> Option<Ty> {
+    let .Some(svc_idx) = find_extern_service(c, svc_name) else { return .None }
+    let svc = c.out.extern_services[svc_idx]
+    let op_idx: Option<u32> = .None
+    for i in 0..svc.ops.len() {
+        if svc.ops[i].name == op_name {
+            op_idx = .Some(i.to_u32())
+            break
+        }
+    }
+    let .Some(oi) = op_idx else {
+        for a in args { let _ = infer(mut c, m, a.value, .None) }
+        report(mut c, at, "extern service `$svc_name` has no operation named `$op_name`")
+        return .Some(.Error)
+    }
+    c.out.target[id.raw] = .ServiceCall(svc_idx, oi)
+    let op = c.out.extern_services[svc_idx].ops[oi]
+    let want = op.params.len()
+    if args.len() != want {
+        report(mut c, at, "`$svc_name.$op_name` takes $want argument(s), found ${args.len()}")
+    }
+    for i in 0..args.len() {
+        if i < want {
+            let pty = op.params[i].ty.clone()
+            let pinout = op.params[i].inout
+            if pinout {
+                check_inout_span_arg(mut c, m, args[i], pty)
+            } else {
+                if args[i].inout {
+                    report(mut c, m.expr(args[i].value).span, "parameter `${op.params[i].name}` is not `inout`: remove `inout` here")
+                }
+                expect(mut c, m, args[i].value, pty)
+            }
+        } else {
+            let _ = infer(mut c, m, args[i].value, .None)
+        }
+    }
+    .Some(op.ret.clone())
+}
+
+priv fn collect_expr_needs(c: Checked, m: lina.syntax.Module, id: lina.syntax.ExprId, mut svcs: Vec<u32>, mut calls: Vec<u32>) {
+    match c.target[id.raw] {
+        .ServiceCall(svc, _) => {
+            if !svcs.contains(svc) { svcs.push(svc) }
+        }
+        .Fn(f) => {
+            if !calls.contains(f) { calls.push(f) }
+        }
+        _ => {}
+    }
+    match m.expr(id).kind {
+        .Quantity { number, .. } => collect_expr_needs(c, m, number, mut svcs, mut calls)
+        .Field { base, .. } => collect_expr_needs(c, m, base, mut svcs, mut calls)
+        .Index { base, index } => {
+            collect_expr_needs(c, m, base, mut svcs, mut calls)
+            collect_expr_needs(c, m, index, mut svcs, mut calls)
+        }
+        .Call { callee, args } => {
+            collect_expr_needs(c, m, callee, mut svcs, mut calls)
+            for a in args { collect_expr_needs(c, m, a.value, mut svcs, mut calls) }
+        }
+        .MethodCall { recv, args, .. } => {
+            collect_expr_needs(c, m, recv, mut svcs, mut calls)
+            for a in args { collect_expr_needs(c, m, a.value, mut svcs, mut calls) }
+        }
+        .GenericCall { callee, args, .. } => {
+            collect_expr_needs(c, m, callee, mut svcs, mut calls)
+            for a in args { collect_expr_needs(c, m, a.value, mut svcs, mut calls) }
+        }
+        .GenericMethodCall { recv, args, .. } => {
+            collect_expr_needs(c, m, recv, mut svcs, mut calls)
+            for a in args { collect_expr_needs(c, m, a.value, mut svcs, mut calls) }
+        }
+        .Unary { operand, .. } | .Try(operand) | .Unwrap(operand) | .Raise(operand) | .Collect(operand) | .Is { value: operand, .. } | .OptionalField { base: operand, .. } | .PostfixGlyph { operand, .. } => {
+            collect_expr_needs(c, m, operand, mut svcs, mut calls)
+        }
+        .Binary { lhs, rhs, .. } | .OptionalIndex { base: lhs, index: rhs } => {
+            collect_expr_needs(c, m, lhs, mut svcs, mut calls)
+            collect_expr_needs(c, m, rhs, mut svcs, mut calls)
+        }
+        .If { cond, then, otherwise } => {
+            collect_expr_needs(c, m, cond, mut svcs, mut calls)
+            collect_block_needs(c, m, then, mut svcs, mut calls)
+            if otherwise is .Some(o) { collect_expr_needs(c, m, o, mut svcs, mut calls) }
+        }
+        .IfLet { value, then, otherwise, .. } => {
+            collect_expr_needs(c, m, value, mut svcs, mut calls)
+            collect_block_needs(c, m, then, mut svcs, mut calls)
+            if otherwise is .Some(o) { collect_expr_needs(c, m, o, mut svcs, mut calls) }
+        }
+        .Block(b) | .Loop(b) => collect_block_needs(c, m, b, mut svcs, mut calls)
+        .While { cond, body } => {
+            collect_expr_needs(c, m, cond, mut svcs, mut calls)
+            collect_block_needs(c, m, body, mut svcs, mut calls)
+        }
+        .WhileLet { value, body, .. } => {
+            collect_expr_needs(c, m, value, mut svcs, mut calls)
+            collect_block_needs(c, m, body, mut svcs, mut calls)
+        }
+        .For { iter, body, guard, .. } => {
+            collect_expr_needs(c, m, iter, mut svcs, mut calls)
+            if guard is .Some(g) { collect_expr_needs(c, m, g, mut svcs, mut calls) }
+            collect_expr_needs(c, m, body, mut svcs, mut calls)
+        }
+        .Match { scrutinee, arms, .. } => {
+            collect_expr_needs(c, m, scrutinee, mut svcs, mut calls)
+            for arm in arms {
+                if arm.guard is .Some(g) { collect_expr_needs(c, m, g, mut svcs, mut calls) }
+                collect_expr_needs(c, m, arm.body, mut svcs, mut calls)
+            }
+        }
+        .Catch { body, handler, .. } | .Absolve { body, handler } => {
+            collect_expr_needs(c, m, body, mut svcs, mut calls)
+            collect_expr_needs(c, m, handler, mut svcs, mut calls)
+        }
+        .StructLit { fields, base, .. } | .PathStructLit { fields, base, .. } => {
+            for f in fields { collect_expr_needs(c, m, f.value, mut svcs, mut calls) }
+            if base is .Some(b) { collect_expr_needs(c, m, b, mut svcs, mut calls) }
+        }
+        .ListLit(xs) | .Tuple(xs) | .SetLit(xs) => {
+            for x in xs { collect_expr_needs(c, m, x, mut svcs, mut calls) }
+        }
+        .MapLit(entries) => {
+            for e in entries {
+                collect_expr_needs(c, m, e.key, mut svcs, mut calls)
+                collect_expr_needs(c, m, e.value, mut svcs, mut calls)
+            }
+        }
+        .FStr(parts) => {
+            for p in parts {
+                if p is .Hole(h) { collect_expr_needs(c, m, h, mut svcs, mut calls) }
+            }
+        }
+        .Lambda { body, .. } | .TypedLambda { body, .. } => collect_expr_needs(c, m, body, mut svcs, mut calls)
+        .Return(v) | .Break(v) => {
+            if v is .Some(x) { collect_expr_needs(c, m, x, mut svcs, mut calls) }
+        }
+        .Range { start, end, .. } => {
+            if start is .Some(s) { collect_expr_needs(c, m, s, mut svcs, mut calls) }
+            if end is .Some(e) { collect_expr_needs(c, m, e, mut svcs, mut calls) }
+        }
+        .ChainCmp { first, steps } => {
+            collect_expr_needs(c, m, first, mut svcs, mut calls)
+            for st in steps { collect_expr_needs(c, m, st.rhs, mut svcs, mut calls) }
+        }
+        _ => {}
+    }
+}
+
+priv fn collect_stmt_needs(c: Checked, m: lina.syntax.Module, id: lina.syntax.StmtId, mut svcs: Vec<u32>, mut calls: Vec<u32>) {
+    match m.stmt(id).kind {
+        .Let { value, otherwise, .. } | .LetPat { value, otherwise, .. } => {
+            collect_expr_needs(c, m, value, mut svcs, mut calls)
+            if otherwise is .Some(b) { collect_block_needs(c, m, b, mut svcs, mut calls) }
+        }
+        .Assign { target, value, .. } => {
+            collect_expr_needs(c, m, target, mut svcs, mut calls)
+            collect_expr_needs(c, m, value, mut svcs, mut calls)
+        }
+        .Expr(e) | .Check(e) | .Collect(e) | .Raise(e) | .Yield(e) => {
+            collect_expr_needs(c, m, e, mut svcs, mut calls)
+        }
+        .Return(v) | .Break(v) => {
+            if v is .Some(e) { collect_expr_needs(c, m, e, mut svcs, mut calls) }
+        }
+        .While { cond, body } => {
+            collect_expr_needs(c, m, cond, mut svcs, mut calls)
+            collect_block_needs(c, m, body, mut svcs, mut calls)
+        }
+        .WhileLet { value, body, .. } => {
+            collect_expr_needs(c, m, value, mut svcs, mut calls)
+            collect_block_needs(c, m, body, mut svcs, mut calls)
+        }
+        .For { iter, body, guard, .. } => {
+            collect_expr_needs(c, m, iter, mut svcs, mut calls)
+            if guard is .Some(g) { collect_expr_needs(c, m, g, mut svcs, mut calls) }
+            collect_block_needs(c, m, body, mut svcs, mut calls)
+        }
+        .ForCollect { iter, body, guard, .. } => {
+            collect_expr_needs(c, m, iter, mut svcs, mut calls)
+            if guard is .Some(g) { collect_expr_needs(c, m, g, mut svcs, mut calls) }
+            collect_expr_needs(c, m, body, mut svcs, mut calls)
+        }
+        .Loop(b) => collect_block_needs(c, m, b, mut svcs, mut calls)
+        _ => {}
+    }
+}
+
+priv fn collect_block_needs(c: Checked, m: lina.syntax.Module, id: lina.syntax.BlockId, mut svcs: Vec<u32>, mut calls: Vec<u32>) {
+    let b = m.block(id)
+    for st in b.stmts { collect_stmt_needs(c, m, st, mut svcs, mut calls) }
+    if b.tail is .Some(t) { collect_expr_needs(c, m, t, mut svcs, mut calls) }
+}
+
+/// Computes `Checked.fn_needs` as a fixed point over the call graph, then refuses any
+/// top-level `check` that reaches an extern service directly or transitively.
+priv fn compute_extern_needs(mut c: Checker, m: lina.syntax.Module) {
+    let n_fns = c.out.fns.len()
+    let needs: Vec<Vec<u32>> = []
+    let edges: Vec<Vec<u32>> = []
+    let fi: u64 = 0
+    for item in m.items {
+        if item is .Fn(def) {
+            let svcs: Vec<u32> = []
+            let calls: Vec<u32> = []
+            collect_block_needs(c.out, m, def.body, mut svcs, mut calls)
+            needs.push(svcs)
+            edges.push(calls)
+            fi += 1
+        }
+    }
+    let _ = fi
+    let changed = true
+    while changed {
+        changed = false
+        for i in 0..n_fns {
+            for callee in edges[i] {
+                let ci = callee.to_u64()
+                if ci >= n_fns { continue }
+                for svc in needs[ci].clone() {
+                    if !needs[i].contains(svc) {
+                        needs[i].push(svc)
+                        changed = true
+                    }
+                }
+            }
+        }
+    }
+    c.out.fn_needs = needs
+    if c.out.extern_services.len() == 0 { return }
+    for item in m.items {
+        if item is .Stmt(s) && m.stmt(s).kind is .Check(e) {
+            let svcs: Vec<u32> = []
+            let calls: Vec<u32> = []
+            collect_expr_needs(c.out, m, e, mut svcs, mut calls)
+            for callee in calls {
+                let ci = callee.to_u64()
+                if ci >= c.out.fn_needs.len() { continue }
+                for svc in c.out.fn_needs[ci] {
+                    if !svcs.contains(svc) { svcs.push(svc) }
+                }
+            }
+            if svcs.len() > 0 {
+                let sname = c.out.extern_services[svcs[0]].name.clone()
+                report(mut c, m.stmt(s).span, "this `check` reaches extern service `$sname`, but the host is not there during checks: test the pure part instead")
+            }
+        }
+    }
+}
