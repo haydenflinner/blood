@@ -6,6 +6,37 @@ priv struct HubChild {
     detached: bool
 }
 
+/// One recorded request answered by a `serve_dir` background server.
+pub struct HubServed {
+    pub method: str
+    pub path: str
+    pub range: Option<str>
+    pub status: i64
+    pub bytes: i64
+}
+
+/// Shared state between a `serve_dir` background thread and `Hub` (`served`, `stop`, `close`).
+pub struct HubServeState {
+    pub stop: bool
+    pub ready: bool
+    pub port: u16
+    pub err: Option<str>
+    pub log: Vec<HubServed>
+}
+
+/// Registered `serve_dir` handle owned by `Hub`.
+priv struct HubServeEntry {
+    pub state: std.sync.Shared<std.sync.Mutex<HubServeState>>
+    pub wake_host: str
+    pub thread: Option<std.sys.Thread<()>>
+}
+
+/// Internal linear entry for a read-only memory-mapped file handle (`fs::Mmap`).
+priv enum HubMmap {
+    Empty
+    Mapped { map: std.ReadMap }
+}
+
 /// Per-program host resource table threaded through `@hub` bound functions as `mut hub: Hub`.
 ///
 /// Owns linear OS handles (`IoChild`s today; signal watchers, file locks, and sockets next)
@@ -28,6 +59,9 @@ pub struct Hub {
     priv locks: Vec<Option<std.os.Fd>>
     priv tcp_conns: Vec<Option<std.os.Fd>>
     priv tcp_listeners: Vec<Option<std.os.Fd>>
+    priv udps: Vec<Option<std.os.Fd>>
+    priv mmaps: Vec<Option<HubMmap>>
+    priv http_serves: Vec<Option<HubServeEntry>>
 }
 
 /// Creates an empty host handle table.
@@ -48,6 +82,9 @@ pub fn Hub.new() -> Hub {
         locks: Vec.new_linear<Option<std.os.Fd>>()
         tcp_conns: Vec.new_linear<Option<std.os.Fd>>()
         tcp_listeners: Vec.new_linear<Option<std.os.Fd>>()
+        udps: Vec.new_linear<Option<std.os.Fd>>()
+        mmaps: Vec.new_linear<Option<HubMmap>>()
+        http_serves: Vec.new_linear<Option<HubServeEntry>>()
     }
 }
 
@@ -71,7 +108,25 @@ priv fn dispose_hub_child(move entry: HubChild) needs { std.sys.Process } {
 /// (killed and reaped, matching Rust Lina's `ProcessHubInner::drop`); detached children are
 /// detached so they keep running.
 pub fn Hub.close(move hub: Hub) needs { std.sys.Process, std.sys.Signals, std.sys.Fs, std.sys.Net } {
-    let Hub { children, out_bufs: _, err_bufs: _, out_eof: _, err_eof: _, exited: _, pids: _, exit_codes: _, exit_signals: _, pending: _, signal_watcher, watched_signals: _, locks, tcp_conns, tcp_listeners } = move hub
+    let Hub { children, out_bufs: _, err_bufs: _, out_eof: _, err_eof: _, exited: _, pids: _, exit_codes: _, exit_signals: _, pending: _, signal_watcher, watched_signals: _, locks, tcp_conns, tcp_listeners, udps, mmaps, http_serves } = move hub
+    Vec.drain_with(move http_serves) { move slot =>
+        match move slot {
+            .Some(entry) => wake_and_stop_serve(move entry)
+            .None => {}
+        }
+    }
+    Vec.drain_with(move mmaps) { move slot =>
+        match move slot {
+            .Some(HubMmap.Mapped { map }) => { let _ = try std.ReadMap.close(move map) }
+            .Some(HubMmap.Empty) | .None => {}
+        }
+    }
+    Vec.drain_with(move udps) { move slot =>
+        match move slot {
+            .Some(fd) => std.sys.Net.close_quiet(move fd)
+            .None => {}
+        }
+    }
     match move signal_watcher {
         .Some(w) => {
             let _ = try std.sys.SignalWatcher.close(move w)
@@ -871,5 +926,482 @@ pub fn process_child_read_stderr_bytes(mut hub: Hub, id: i64) -> Result<Vec<i64>
         }
         .Err(std.sys.IoError { kind: .TimedOut, .. }) => .Ok([])
         .Err(e) => .Err("read_stderr_bytes: $e")
+    }
+}
+
+priv fn wake_and_stop_serve(move entry: HubServeEntry) needs { std.sys.Net } {
+    let HubServeEntry { state, wake_host, thread } = move entry
+    let port: u16 = std.sync.Shared.with_mutex(state, { mut st =>
+        st.stop = true
+        st.port
+    })
+    if port != 0u16 {
+        let addr_res: Option<std.sys.SocketAddr> = try std.sys.SocketAddr.parse_ip(wake_host, port)
+        if addr_res is .Some(addr) {
+            let ts = std.os.Timespec { sec: 0i64, nsec: 200_000_000i64 }
+            let fd_opt: Option<std.os.Fd> = try std.sys.Net.connect(addr, .Some(ts))
+            match move fd_opt {
+                .Some(fd) => std.sys.Net.close_quiet(move fd)
+                .None => {}
+            }
+        }
+    }
+    match move thread {
+        .Some(t) => { let _ = std.sys.Thread.join(move t) }
+        .None => {}
+    }
+    std.sync.Shared.release_mutex(move state)
+}
+
+/// Registers a new `serve_dir` background server slot on `hub` and returns `(id, shared_state)`.
+pub fn hub_new_serve(mut hub: Hub, wake_host: str) -> (i64, std.sync.Shared<std.sync.Mutex<HubServeState>>) {
+    let state = std.sync.Shared.new_mutex<HubServeState>(HubServeState {
+        stop: false
+        ready: false
+        port: 0u16
+        err: .None
+        log: []
+    })
+    let caller_copy = std.sync.Shared.share(state)
+    let id = hub.http_serves.len_linear().to_i64()
+    Vec.push_linear(mut hub.http_serves, .Some(HubServeEntry {
+        state: move state
+        wake_host: wake_host.clone()
+        thread: .None
+    }))
+    (id, caller_copy)
+}
+
+/// Attaches the worker thread handle for `serve_dir` slot `id` so `hub_stop_serve` and `Hub.close` join it.
+pub fn hub_attach_serve_thread(mut hub: Hub, id: i64, move thread: std.sys.Thread<()>) needs { std.sys.Net } {
+    if id < 0i64 || id.to_u64() >= hub.http_serves.len_linear() {
+        let _ = std.sys.Thread.join(move thread)
+        return
+    }
+    let idx = id.to_u64()
+    let prev = std.mem.replace(mut hub.http_serves.items[idx], .None)
+    match move prev {
+        .Some(entry) => {
+            let HubServeEntry { state, wake_host, thread: old_t } = move entry
+            match move old_t {
+                .Some(ot) => { let _ = std.sys.Thread.join(move ot) }
+                .None => {}
+            }
+            let replaced = std.mem.replace(mut hub.http_serves.items[idx], .Some(HubServeEntry {
+                state: move state
+                wake_host
+                thread: .Some(move thread)
+            }))
+            match move replaced {
+                .Some(other) => wake_and_stop_serve(move other)
+                .None => {}
+            }
+        }
+        .None => {
+            let _ = std.sys.Thread.join(move thread)
+        }
+    }
+}
+
+/// Reads and optionally clears the served request log for `serve_dir` slot `id`.
+pub fn hub_read_serve_log(mut hub: Hub, id: i64, clear: bool) -> Vec<HubServed> needs { std.sys.Net } {
+    if id < 0i64 || id.to_u64() >= hub.http_serves.len_linear() { return [] }
+    let idx = id.to_u64()
+    let prev = std.mem.replace(mut hub.http_serves.items[idx], .None)
+    match move prev {
+        .Some(entry) => {
+            let HubServeEntry { state, wake_host, thread } = move entry
+            let out: Vec<HubServed> = std.sync.Shared.with_mutex(state, { mut st =>
+                let copy: Vec<HubServed> = []
+                for r in st.log {
+                    copy.push(HubServed {
+                        method: r.method.clone()
+                        path: r.path.clone()
+                        range: r.range.clone()
+                        status: r.status
+                        bytes: r.bytes
+                    })
+                }
+                if clear { st.log = [] }
+                copy
+            })
+            let replaced = std.mem.replace(mut hub.http_serves.items[idx], .Some(HubServeEntry {
+                state: move state
+                wake_host
+                thread: move thread
+            }))
+            match move replaced {
+                .Some(other) => wake_and_stop_serve(move other)
+                .None => {}
+            }
+            out
+        }
+        .None => []
+    }
+}
+
+/// Stops and removes a `serve_dir` server registered on `hub`. Stopping twice is a no-op.
+pub fn hub_stop_serve(mut hub: Hub, id: i64) needs { std.sys.Net } {
+    if id < 0i64 || id.to_u64() >= hub.http_serves.len_linear() { return }
+    let prev = std.mem.replace(mut hub.http_serves.items[id.to_u64()], .None)
+    match move prev {
+        .Some(entry) => wake_and_stop_serve(move entry)
+        .None => {}
+    }
+}
+
+// ── UDP socket handles on Hub ────────────────────────────────────────────────
+
+/// Binds a UDP socket on `host:port` (defaults `"127.0.0.1"`, ephemeral `0`).
+/// Returns `(id, port, addr)`.
+pub fn net_udp_bind(mut hub: Hub, port: Option<i64>, host: Option<str>) -> Result<(i64, i64, str), str> needs { std.sys.Net, std.sys.Dns } {
+    let want = match port {
+        .Some(p) if p >= 0i64 && p <= 65535i64 => p.to_u16()
+        .Some(p) => return .Err("std::net::udp_bind: bad port $p")
+        .None => 0u16
+    }
+    let bind_host = match host {
+        .Some(h) if h.trim().len() > 0 => h.trim()
+        _ => "127.0.0.1"
+    }
+    let addrs = match resolve_addrs(bind_host, want) {
+        .Ok(list) if list.len() > 0 => list
+        .Ok(_) => return .Err("std::net::udp_bind: `$bind_host` resolved to no address")
+        .Err(e) => return .Err(e.clone())
+    }
+    let sock = match (try std.sys.bind_udp(addrs[0])) {
+        .Ok(fd) => fd
+        .Err(e) => return .Err("std::net::udp_bind $bind_host:$want: $e")
+    }
+    let _ = try std.sys.Net.set_nonblocking(sock, true)
+    let local_port = match (try std.sys.Net.local_port(sock)) {
+        .Ok(p) => p.to_i64()
+        .Err(e) => {
+            std.sys.Net.close_quiet(move sock)
+            return .Err("std::net::udp_bind: local_port: $e")
+        }
+    }
+    let id = hub.udps.len_linear().to_i64()
+    Vec.push_linear(mut hub.udps, .Some(move sock))
+    .Ok((id, local_port, "$bind_host:$local_port"))
+}
+
+/// Sends raw bytes (`0..=255`) as a single UDP datagram from `sock_id` to `host:port`.
+pub fn net_udp_send_to(mut hub: Hub, sock_id: i64, host: str, port: i64, data: Vec<i64>) -> Result<i64, str> needs { std.sys.Net, std.sys.Dns } {
+    if sock_id < 0i64 || sock_id.to_u64() >= hub.udps.len_linear() {
+        return .Err("std::net::udp_send_to: unknown/closed socket $sock_id")
+    }
+    if port <= 0i64 || port > 65535i64 {
+        return .Err("std::net::udp_send_to: invalid port $port")
+    }
+    let addrs = match resolve_addrs(host, port.to_u16()) {
+        .Ok(list) if list.len() > 0 => list
+        .Ok(_) => return .Err("std::net::udp_send_to: `$host:$port` resolved to no address")
+        .Err(e) => return .Err(e.clone())
+    }
+    let bytes: Vec<u8> = Vec.with_capacity(data.len())
+    for b in data {
+        if b < 0i64 || b > 255i64 {
+            return .Err("std::net::udp_send_to: byte value $b is out of range 0..=255")
+        }
+        bytes.push(b.to_u8())
+    }
+    let idx = sock_id.to_u64()
+    let slot = std.mem.replace(mut hub.udps.items[idx], .None)
+    let .Some(fd) = move slot else {
+        return .Err("std::net::udp_send_to: unknown/closed socket $sock_id")
+    }
+    let res = try std.sys.Net.send_to(fd, addrs[0], bytes.view_of())
+    put_net_fd(mut hub.udps, idx, move fd)
+    match res {
+        .Ok(n) => .Ok(n.to_i64())
+        .Err(e) => .Err("std::net::udp_send_to: $e")
+    }
+}
+
+/// Waits up to `timeout_ms` (default 1000 ms) for one UDP datagram on `sock_id`.
+/// Returns `Ok(Some((bytes, peer)))`, `Ok(None)` on timeout, or `Err(...)`.
+pub fn net_udp_recv_from(mut hub: Hub, sock_id: i64, max_bytes: i64, timeout_ms: Option<i64>) -> Result<Option<(Vec<i64>, str)>, str> needs { std.sys.Net, std.sys.Clock } {
+    if sock_id < 0i64 || sock_id.to_u64() >= hub.udps.len_linear() {
+        return .Err("std::net::udp_recv_from: unknown/closed socket $sock_id")
+    }
+    if max_bytes <= 0i64 {
+        return .Err("std::net::udp_recv_from: max_bytes must be > 0, got $max_bytes")
+    }
+    let wait_ms = match timeout_ms {
+        .Some(v) if v >= 0i64 => v
+        .Some(_) => 0i64
+        .None => 1000i64
+    }
+    let deadline_ms = (std.sys.Clock.wall().ns / 1_000_000i64) + wait_ms
+    let idx = sock_id.to_u64()
+    let buf = std.bytes.Bytes.new()
+    loop {
+        let slot = std.mem.replace(mut hub.udps.items[idx], .None)
+        let .Some(fd) = move slot else {
+            return .Err("std::net::udp_recv_from: unknown/closed socket $sock_id")
+        }
+        let res = try std.sys.Net.recv_from(fd, mut buf, max_bytes.to_u64())
+        put_net_fd(mut hub.udps, idx, move fd)
+        match res {
+            .Ok(info) => {
+                let out: Vec<i64> = Vec.with_capacity(info.len)
+                for i in 0..info.len {
+                    out.push(buf.view_of()[i].to_i64())
+                }
+                return .Ok(.Some((out, info.addr.text())))
+            }
+            .Err(std.sys.IoError { kind: .WouldBlock, .. }) => {
+                let now_ms = std.sys.Clock.wall().ns / 1_000_000i64
+                if now_ms >= deadline_ms { return .Ok(.None) }
+                let rem = deadline_ms - now_ms
+                let step = if rem < 5i64 { rem } else { 5i64 }
+                std.sys.Clock.sleep(std.time.millis(step))
+            }
+            .Err(e) => return .Err("std::net::udp_recv_from: $e")
+        }
+    }
+}
+
+/// Closes UDP socket `sock_id`. Closing an already-closed or unknown handle is a no-op.
+pub fn net_udp_close(mut hub: Hub, sock_id: i64) needs { std.sys.Net } {
+    if sock_id < 0i64 || sock_id.to_u64() >= hub.udps.len_linear() { return }
+    let prev = std.mem.replace(mut hub.udps.items[sock_id.to_u64()], .None)
+    match move prev {
+        .Some(fd) => std.sys.Net.close_quiet(move fd)
+        .None => {}
+    }
+}
+
+// ── Read-only memory-mapped file handles (`fs::Mmap`) on Hub ─────────────────
+
+priv const MMAP_MAX_SLICE: u64 = 67_108_864u64
+
+priv fn put_hub_mmap(mut slots: Vec<Option<HubMmap>>, idx: u64, move m: HubMmap) {
+    let prev = std.mem.replace(mut slots.items[idx], .Some(move m))
+    match move prev {
+        .Some(HubMmap.Mapped { map }) => { let _ = try std.ReadMap.close(move map) }
+        .Some(HubMmap.Empty) | .None => {}
+    }
+}
+
+priv fn find_subslice(hay: [u8], needle: [u8], from: u64) -> Option<u64> {
+    if from > hay.len() { return .None }
+    if needle.len() == 0 { return .Some(from) }
+    if needle.len() > hay.len() - from { return .None }
+    let limit = hay.len() - needle.len()
+    let i = from
+    while i <= limit {
+        let ok = true
+        for j in 0..needle.len() {
+            if hay[i + j] != needle[j] {
+                ok = false
+                break
+            }
+        }
+        if ok { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+priv fn rfind_subslice(hay: [u8], needle: [u8], end_excl: u64) -> Option<u64> {
+    let end = if end_excl > hay.len() { hay.len() } else { end_excl }
+    if needle.len() == 0 { return .Some(end) }
+    if needle.len() > end { return .None }
+    let i = end - needle.len()
+    loop {
+        let ok = true
+        for j in 0..needle.len() {
+            if hay[i + j] != needle[j] {
+                ok = false
+                break
+            }
+        }
+        if ok { return .Some(i) }
+        if i == 0 { return .None }
+        i -= 1
+    }
+}
+
+/// Opens a read-only memory mapping of `path` on `hub` (`std.sys.Fs.mmap_ro_fd`).
+pub fn fs_mmap_open(mut hub: Hub, path: str) -> Result<i64, str> needs { std.sys.Fs } {
+    let fd = match (try std.sys.Fs.open(path, std.sys.OpenHow.Read)) {
+        .Ok(f) => f
+        .Err(e) => return .Err("Mmap::open `$path`: $e")
+    }
+    let map_res = try std.sys.Fs.mmap_ro_fd(fd)
+    std.sys.Fs.close_quiet(move fd)
+    match move map_res {
+        .Ok(map) => {
+            let entry: HubMmap = if map.len() == 0u64 {
+                let _ = try std.ReadMap.close(move map)
+                .Empty
+            } else {
+                .Mapped { map }
+            }
+            let id = hub.mmaps.len_linear().to_i64()
+            Vec.push_linear(mut hub.mmaps, .Some(move entry))
+            .Ok(id)
+        }
+        .Err(e) => .Err("Mmap::open `$path`: $e")
+    }
+}
+
+/// Length in bytes of mapping `id`, or `0` if closed/unknown.
+pub fn fs_mmap_len(mut hub: Hub, id: i64) -> i64 {
+    if id < 0i64 || id.to_u64() >= hub.mmaps.len_linear() { return 0i64 }
+    let idx = id.to_u64()
+    let slot = std.mem.replace(mut hub.mmaps.items[idx], .None)
+    match move slot {
+        .Some(HubMmap.Mapped { map }) => {
+            let n = map.len().to_i64()
+            put_hub_mmap(mut hub.mmaps, idx, .Mapped { map })
+            n
+        }
+        .Some(HubMmap.Empty) => {
+            put_hub_mmap(mut hub.mmaps, idx, .Empty)
+            0i64
+        }
+        .None => 0i64
+    }
+}
+
+/// Byte value (`0..=255`) at `index` in mapping `id`, or `None`.
+pub fn fs_mmap_byte_at(mut hub: Hub, id: i64, index: i64) -> Option<i64> {
+    if index < 0i64 || id < 0i64 || id.to_u64() >= hub.mmaps.len_linear() { return .None }
+    let idx = id.to_u64()
+    let slot = std.mem.replace(mut hub.mmaps.items[idx], .None)
+    match move slot {
+        .Some(HubMmap.Mapped { map }) => {
+            let view = map.view_of()
+            let pos = index.to_u64()
+            let out: Option<i64> = if pos < view.len() { .Some(view[pos].to_i64()) } else { .None }
+            put_hub_mmap(mut hub.mmaps, idx, .Mapped { map })
+            out
+        }
+        .Some(HubMmap.Empty) => {
+            put_hub_mmap(mut hub.mmaps, idx, .Empty)
+            .None
+        }
+        .None => .None
+    }
+}
+
+/// Searches mapping `id` forward from `start` for `needle` bytes.
+pub fn fs_mmap_find_bytes(mut hub: Hub, id: i64, needle: Vec<i64>, start: i64) -> Option<i64> {
+    if id < 0i64 || id.to_u64() >= hub.mmaps.len_linear() { return .None }
+    let pat: Vec<u8> = []
+    for b in needle {
+        if b < 0i64 || b > 255i64 { return .None }
+        pat.push(b.to_u8())
+    }
+    let from = if start < 0i64 { 0u64 } else { start.to_u64() }
+    let idx = id.to_u64()
+    let slot = std.mem.replace(mut hub.mmaps.items[idx], .None)
+    match move slot {
+        .Some(HubMmap.Mapped { map }) => {
+            let found = find_subslice(map.view_of(), pat.view_of(), from)
+            put_hub_mmap(mut hub.mmaps, idx, .Mapped { map })
+            match found { .Some(p) => .Some(p.to_i64()), .None => .None }
+        }
+        .Some(HubMmap.Empty) => {
+            put_hub_mmap(mut hub.mmaps, idx, .Empty)
+            if from == 0u64 && pat.len() == 0 { .Some(0i64) } else { .None }
+        }
+        .None => .None
+    }
+}
+
+/// Searches mapping `id` backward before `end_exclusive` for `needle` bytes.
+pub fn fs_mmap_rfind_bytes(mut hub: Hub, id: i64, needle: Vec<i64>, end_exclusive: i64) -> Option<i64> {
+    if end_exclusive < 0i64 || id < 0i64 || id.to_u64() >= hub.mmaps.len_linear() { return .None }
+    let pat: Vec<u8> = []
+    for b in needle {
+        if b < 0i64 || b > 255i64 { return .None }
+        pat.push(b.to_u8())
+    }
+    let end = end_exclusive.to_u64()
+    let idx = id.to_u64()
+    let slot = std.mem.replace(mut hub.mmaps.items[idx], .None)
+    match move slot {
+        .Some(HubMmap.Mapped { map }) => {
+            let found = rfind_subslice(map.view_of(), pat.view_of(), end)
+            put_hub_mmap(mut hub.mmaps, idx, .Mapped { map })
+            match found { .Some(p) => .Some(p.to_i64()), .None => .None }
+        }
+        .Some(HubMmap.Empty) => {
+            put_hub_mmap(mut hub.mmaps, idx, .Empty)
+            if pat.len() == 0 { .Some(0i64) } else { .None }
+        }
+        .None => .None
+    }
+}
+
+/// Searches mapping `id` forward from `start` for UTF-8 bytes of `needle`.
+pub fn fs_mmap_find_str(mut hub: Hub, id: i64, needle: str, start: i64) -> Option<i64> {
+    let pat: Vec<i64> = []
+    for i in 0..needle.len() { pat.push(needle.byte(i).to_i64()) }
+    fs_mmap_find_bytes(mut hub, id, pat, start)
+}
+
+/// Searches mapping `id` backward before `end_exclusive` for UTF-8 bytes of `needle`.
+pub fn fs_mmap_rfind_str(mut hub: Hub, id: i64, needle: str, end_exclusive: i64) -> Option<i64> {
+    let pat: Vec<i64> = []
+    for i in 0..needle.len() { pat.push(needle.byte(i).to_i64()) }
+    fs_mmap_rfind_bytes(mut hub, id, pat, end_exclusive)
+}
+
+/// Returns up to `len` raw bytes (`0..=255`) starting at `start` from mapping `id`.
+pub fn fs_mmap_slice_bytes(mut hub: Hub, id: i64, start: i64, len: i64) -> Result<Vec<i64>, str> {
+    if start < 0i64 || len < 0i64 {
+        return .Err("Mmap::slice_bytes: start ($start) and len ($len) must be non-negative")
+    }
+    let req_len = len.to_u64()
+    if req_len > MMAP_MAX_SLICE {
+        return .Err("Mmap::slice_bytes: requested length $req_len exceeds cap $MMAP_MAX_SLICE")
+    }
+    if id < 0i64 || id.to_u64() >= hub.mmaps.len_linear() {
+        return .Err("Mmap::slice_bytes: mapping is closed")
+    }
+    let idx = id.to_u64()
+    let slot = std.mem.replace(mut hub.mmaps.items[idx], .None)
+    match move slot {
+        .Some(HubMmap.Mapped { map }) => {
+            let view = map.view_of()
+            let lo = if start.to_u64() > view.len() { view.len() } else { start.to_u64() }
+            let avail = view.len() - lo
+            let take = if req_len > avail { avail } else { req_len }
+            let out: Vec<i64> = Vec.with_capacity(take)
+            for i in lo..(lo + take) { out.push(view[i].to_i64()) }
+            put_hub_mmap(mut hub.mmaps, idx, .Mapped { map })
+            .Ok(out)
+        }
+        .Some(HubMmap.Empty) => {
+            put_hub_mmap(mut hub.mmaps, idx, .Empty)
+            .Ok([])
+        }
+        .None => .Err("Mmap::slice_bytes: mapping is closed")
+    }
+}
+
+/// Returns up to `len` bytes starting at `start` from mapping `id`, decoded with lossy UTF-8.
+pub fn fs_mmap_slice_utf8_lossy(mut hub: Hub, id: i64, start: i64, len: i64) -> Result<str, str> {
+    let raw = match fs_mmap_slice_bytes(mut hub, id, start, len) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let bytes: Vec<u8> = Vec.with_capacity(raw.len())
+    for b in raw { bytes.push(b.to_u8()) }
+    .Ok(std.text.from_utf8_lossy(bytes.view_of()))
+}
+
+/// Closes mapping `id`. Closing twice or an unknown id is a no-op.
+pub fn fs_mmap_close(mut hub: Hub, id: i64) {
+    if id < 0i64 || id.to_u64() >= hub.mmaps.len_linear() { return }
+    let prev = std.mem.replace(mut hub.mmaps.items[id.to_u64()], .None)
+    match move prev {
+        .Some(HubMmap.Mapped { map }) => { let _ = try std.ReadMap.close(move map) }
+        .Some(HubMmap.Empty) | .None => {}
     }
 }
