@@ -86,7 +86,7 @@ Serve `site/` with any static file server and open `index.html`. The first progr
 
 ## In an editor
 
-`lina lsp` is a language server on stdin and stdout: diagnostics as you type (under 1 ms for a 150-line file), hover (types with their units, signatures), go to definition, document symbols, and completion after `.` and `::`. It never runs `blood`, so it answers while a test run is in progress. Point any LSP client at the command `lina lsp` for files ending in `.lina`.
+`lina lsp` is a language server on stdin and stdout: diagnostics as you type (under 1 ms for a 150-line file), hover (types with their units, signatures), inlay hints (the inferred type after a `let` or loop variable written without one, such as `: m/s`), go to definition, document symbols, and completion after `.` and `::`. It never runs `blood`, so it answers while a test run is in progress. Point any LSP client at the command `lina lsp` for files ending in `.lina`.
 
 ## When something traps
 
