@@ -159,6 +159,8 @@ priv struct BindingInfo {
     is_inout: bool
     ty_text: str
     is_list: bool
+    /// True when the binding holds a `struct`, `list`, `dict`, `set`, or `tuple` value.
+    is_container: bool = false
     /// Skip reporting (e.g. `Ty.Error`, read-only `span`, or `_` wildcard).
     skip: bool
 }
@@ -258,14 +260,14 @@ priv fn format_lost_message(fn_name: str, info: BindingInfo) -> str {
         return "`$name` is changed here and never used again"
     }
     if name == "self" {
-        return "`self` is changed here, but `$fn_name` never returns it and the caller keeps its own copy: return `self`, or declare `inout self`"
+        return "`self` is changed here, but `$fn_name` never returns it and the caller keeps its own copy: return `self`, declare `inout self`, or copy `self` into a local first and change the copy"
     }
     let sample = if info.is_list { "list" } else { "value" }
     if info.ty_text.len() > 0 {
         let ty = info.ty_text
-        "`$name` is changed here, but `$fn_name` never returns it and the caller keeps its own copy: return `$name`, or declare `inout $name: $ty` and call `$fn_name(&$sample)`"
+        "`$name` is changed here, but `$fn_name` never returns it and the caller keeps its own copy: return `$name`, declare `inout $name: $ty` and pass `&$sample`, or copy `$name` into a local first and change the copy"
     } else {
-        "`$name` is changed here, but `$fn_name` never returns it and the caller keeps its own copy: return `$name`, or declare `inout $name` and call `$fn_name(&$sample)`"
+        "`$name` is changed here, but `$fn_name` never returns it and the caller keeps its own copy: return `$name`, declare `inout $name` and pass `&$sample`, or copy `$name` into a local first and change the copy"
     }
 }
 
@@ -281,6 +283,8 @@ priv struct LostCtx {
     seen_spans: Vec<u32> = []
     /// Expressions whose value nothing reads (`xs.pop()` on its own line, `let _ = ..`).
     discarded: Vec<u32> = []
+    /// Parameter local IDs returned whole (directly or as a direct tuple/struct literal element).
+    returned_whole: Vec<u32> = []
 }
 
 priv fn has_seen_span(seen: [u32], start: u32) -> bool {
@@ -321,9 +325,10 @@ priv fn mark_discarded_tail(mut ctx: LostCtx, m: lina.syntax.Module, id: lina.sy
     if m.block(id).tail is .Some(t) { mark_discarded(mut ctx, m, t) }
 }
 
-/// Records a lost change if `id` is a non-`inout`, non-skipped local that is not in `obs_after`.
-/// When `from_inout_call` is true, only by-value parameters are flagged (a local passed to
-/// an `inout` helper such as `swap(&x, &y)` may be read or used for another argument/result).
+/// Records a lost change if `id` is a non-`inout`, non-skipped local that is not in `obs_after`,
+/// or if `id` is a by-value container parameter (`struct`, `list`, `dict`, `set`, `tuple`,
+/// including `self`) modified by a member write when the function never gives the whole
+/// parameter back (reads inside the body do not save it).
 priv fn check_mutation(
     mut ctx: LostCtx,
     at: lina.syntax.Span,
@@ -332,12 +337,18 @@ priv fn check_mutation(
     is_call: bool,
     method_name: str,
     from_inout_call: bool,
+    is_member_write: bool,
 ) {
     if id.to_u64() >= ctx.facts.locals.len() { return }
     let info = ctx.facts.locals[id]
     if info.is_inout || info.skip { return }
     if from_inout_call && !info.is_param { return }
-    if set_has(obs_after, id) { return }
+    let param_member_loss = info.is_param && info.is_container && is_member_write
+    if param_member_loss {
+        if set_has(ctx.returned_whole, id) { return }
+    } else if set_has(obs_after, id) {
+        return
+    }
     if has_seen_span(ctx.seen_spans, at.start) { return }
     ctx.seen_spans.push(at.start)
     let message = format_lost_message(ctx.facts.fn_name, info)
@@ -354,6 +365,157 @@ priv fn check_mutation(
         method_name: method_name.clone()
         message
     })
+}
+
+priv fn record_direct_return_local(facts: FnFacts, m: lina.syntax.Module, id: lina.syntax.ExprId, mut out: Vec<u32>) {
+    if m.expr(id).kind is .Name(_) {
+        if facts.expr_local.lookup(id.raw) is .Some(lid) {
+            set_add(mut out, lid)
+        }
+    }
+}
+
+/// Collects local IDs returned whole by `id` (directly or as a direct element of a
+/// returned tuple or struct literal), recursing through branch expressions only.
+priv fn collect_returned_whole_expr(m: lina.syntax.Module, facts: FnFacts, id: lina.syntax.ExprId, mut out: Vec<u32>) {
+    match m.expr(id).kind {
+        .Name(_) => record_direct_return_local(facts, m, id, mut out)
+        .Tuple(items) => {
+            for item in items { record_direct_return_local(facts, m, item, mut out) }
+        }
+        .StructLit { fields, .. } | .PathStructLit { fields, .. } => {
+            for f in fields { record_direct_return_local(facts, m, f.value, mut out) }
+        }
+        .Block(b) => {
+            if m.block(b).tail is .Some(t) { collect_returned_whole_expr(m, facts, t, mut out) }
+        }
+        .If { then, otherwise, .. } => {
+            if m.block(then).tail is .Some(t) { collect_returned_whole_expr(m, facts, t, mut out) }
+            if otherwise is .Some(o) { collect_returned_whole_expr(m, facts, o, mut out) }
+        }
+        .IfLet { then, otherwise, .. } => {
+            if m.block(then).tail is .Some(t) { collect_returned_whole_expr(m, facts, t, mut out) }
+            if otherwise is .Some(o) { collect_returned_whole_expr(m, facts, o, mut out) }
+        }
+        .Match { arms, .. } => {
+            for arm in arms { collect_returned_whole_expr(m, facts, arm.body, mut out) }
+        }
+        .Catch { body, handler, .. } | .Absolve { body, handler } => {
+            collect_returned_whole_expr(m, facts, body, mut out)
+            collect_returned_whole_expr(m, facts, handler, mut out)
+        }
+        _ => {}
+    }
+}
+
+/// Scans `expr` for explicit `return e` statements belonging to the enclosing function
+/// (stopping at closure bodies so a closure's `return` does not count).
+priv fn scan_returns_expr(m: lina.syntax.Module, facts: FnFacts, id: lina.syntax.ExprId, mut out: Vec<u32>) {
+    match m.expr(id).kind {
+        .Lambda { .. } | .TypedLambda { .. } => {}
+        .Return(v) => {
+            if v is .Some(inner) {
+                collect_returned_whole_expr(m, facts, inner, mut out)
+                scan_returns_expr(m, facts, inner, mut out)
+            }
+        }
+        .Block(b) | .Loop(b) => scan_returns_block(m, facts, b, mut out)
+        .If { cond, then, otherwise } => {
+            scan_returns_expr(m, facts, cond, mut out)
+            scan_returns_block(m, facts, then, mut out)
+            if otherwise is .Some(o) { scan_returns_expr(m, facts, o, mut out) }
+        }
+        .IfLet { value, then, otherwise, .. } => {
+            scan_returns_expr(m, facts, value, mut out)
+            scan_returns_block(m, facts, then, mut out)
+            if otherwise is .Some(o) { scan_returns_expr(m, facts, o, mut out) }
+        }
+        .While { cond, body } => {
+            scan_returns_expr(m, facts, cond, mut out)
+            scan_returns_block(m, facts, body, mut out)
+        }
+        .WhileLet { value, body, .. } => {
+            scan_returns_expr(m, facts, value, mut out)
+            scan_returns_block(m, facts, body, mut out)
+        }
+        .For { iter, guard, body, .. } => {
+            scan_returns_expr(m, facts, iter, mut out)
+            if guard is .Some(g) { scan_returns_expr(m, facts, g, mut out) }
+            scan_returns_expr(m, facts, body, mut out)
+        }
+        .Match { scrutinee, arms, .. } => {
+            scan_returns_expr(m, facts, scrutinee, mut out)
+            for arm in arms {
+                if arm.guard is .Some(g) { scan_returns_expr(m, facts, g, mut out) }
+                scan_returns_expr(m, facts, arm.body, mut out)
+            }
+        }
+        .With { bindings, body } => {
+            for b in bindings { scan_returns_expr(m, facts, b.value, mut out) }
+            scan_returns_block(m, facts, body, mut out)
+        }
+        .Catch { body, handler, .. } | .Absolve { body, handler } => {
+            scan_returns_expr(m, facts, body, mut out)
+            scan_returns_expr(m, facts, handler, mut out)
+        }
+        .Binary { lhs, rhs, .. } | .NamedOp { lhs, rhs, .. } => {
+            scan_returns_expr(m, facts, lhs, mut out)
+            scan_returns_expr(m, facts, rhs, mut out)
+        }
+        .Call { callee, args } | .GenericCall { callee, args, .. } => {
+            scan_returns_expr(m, facts, callee, mut out)
+            for a in args { scan_returns_expr(m, facts, a.value, mut out) }
+        }
+        .MethodCall { recv, args, .. } | .GenericMethodCall { recv, args, .. } => {
+            scan_returns_expr(m, facts, recv, mut out)
+            for a in args { scan_returns_expr(m, facts, a.value, mut out) }
+        }
+        _ => {}
+    }
+}
+
+priv fn scan_returns_block(m: lina.syntax.Module, facts: FnFacts, id: lina.syntax.BlockId, mut out: Vec<u32>) {
+    let b = m.block(id)
+    for st in b.stmts {
+        match m.stmt(st).kind {
+            .Return(v) => {
+                if v is .Some(e) {
+                    collect_returned_whole_expr(m, facts, e, mut out)
+                    scan_returns_expr(m, facts, e, mut out)
+                }
+            }
+            .Let { value, otherwise, .. } | .LetPat { value, otherwise, .. } => {
+                scan_returns_expr(m, facts, value, mut out)
+                if otherwise is .Some(ob) { scan_returns_block(m, facts, ob, mut out) }
+            }
+            .Assign { target, value, .. } => {
+                scan_returns_expr(m, facts, target, mut out)
+                scan_returns_expr(m, facts, value, mut out)
+            }
+            .Expr(e) | .Check(e) | .Collect(e) | .Raise(e) | .Yield(e) => scan_returns_expr(m, facts, e, mut out)
+            .While { cond, body } => {
+                scan_returns_expr(m, facts, cond, mut out)
+                scan_returns_block(m, facts, body, mut out)
+            }
+            .WhileLet { value, body, .. } => {
+                scan_returns_expr(m, facts, value, mut out)
+                scan_returns_block(m, facts, body, mut out)
+            }
+            .Loop(lb) => scan_returns_block(m, facts, lb, mut out)
+            .For { iter, guard, body, .. } => {
+                scan_returns_expr(m, facts, iter, mut out)
+                if guard is .Some(g) { scan_returns_expr(m, facts, g, mut out) }
+                scan_returns_block(m, facts, body, mut out)
+            }
+            .ForCollect { iter, guard, body, .. } => {
+                scan_returns_expr(m, facts, iter, mut out)
+                if guard is .Some(g) { scan_returns_expr(m, facts, g, mut out) }
+                scan_returns_expr(m, facts, body, mut out)
+            }
+            _ => {}
+        }
+    }
+    if b.tail is .Some(t) { scan_returns_expr(m, facts, t, mut out) }
 }
 
 /// Collects every local id referenced inside `expr` (for closures / lambdas in read position).
@@ -683,7 +845,7 @@ priv fn obs_expr(
                     let root = place_root_expr(m, place)
                     if ctx.facts.expr_local.lookup(root.raw) is .Some(lid) {
                         if record {
-                            check_mutation(mut ctx, e.span, lid, cur, false, "", true)
+                            check_mutation(mut ctx, e.span, lid, cur, false, "", true, true)
                         }
                         // An `inout` call (such as `run_pure(..., &data)`) may read a local
                         // through the borrow. Do NOT mark by-value parameters observed here,
@@ -706,10 +868,13 @@ priv fn obs_expr(
             // Check receiver mutation against `obs` AFTER this call (arguments run before
             // the receiver changes, so reads of the receiver in arguments do not observe
             // the mutation itself).
-            if record && is_mut is .Some((mname, from_io)) && !takes_value_out(ctx, id, mname) {
+            if record && is_mut is .Some((mname, from_io)) {
                 let root = place_root_expr(m, recv)
                 if ctx.facts.expr_local.lookup(root.raw) is .Some(lid) {
-                    check_mutation(mut ctx, e.span, lid, cur, true, mname, from_io)
+                    let is_cparam = lid.to_u64() < ctx.facts.locals.len() && ctx.facts.locals[lid].is_param && ctx.facts.locals[lid].is_container
+                    if is_cparam || !takes_value_out(ctx, id, mname) {
+                        check_mutation(mut ctx, e.span, lid, cur, true, mname, from_io, true)
+                    }
                 }
             }
             let i = args.len()
@@ -721,7 +886,7 @@ priv fn obs_expr(
                     let root = place_root_expr(m, place)
                     if ctx.facts.expr_local.lookup(root.raw) is .Some(lid) {
                         if record {
-                            check_mutation(mut ctx, e.span, lid, cur, false, "", true)
+                            check_mutation(mut ctx, e.span, lid, cur, false, "", true, true)
                         }
                         // An `inout` call (such as `run_pure(..., &data)`) may read a local
                         // through the borrow. Do NOT mark by-value parameters observed here,
@@ -837,7 +1002,7 @@ priv fn obs_expr(
                 let root = place_root_expr(m, place)
                 if record {
                     if ctx.facts.expr_local.lookup(root.raw) is .Some(lid) {
-                        check_mutation(mut ctx, m.expr(place).span, lid, cur, false, "", true)
+                        check_mutation(mut ctx, m.expr(place).span, lid, cur, false, "", true, true)
                     }
                 }
                 if ctx.facts.expr_local.lookup(root.raw) is .Some(lid) {
@@ -936,7 +1101,8 @@ priv fn obs_stmt(
             let root = place_root_expr(m, target)
             if record {
                 if ctx.facts.expr_local.lookup(root.raw) is .Some(lid) {
-                    check_mutation(mut ctx, st.span, lid, obs, false, "", false)
+                    let is_member_write = !(te.kind is .Name(_))
+                    check_mutation(mut ctx, st.span, lid, obs, false, "", false, is_member_write)
                 }
             }
             let cur = obs
@@ -1015,7 +1181,14 @@ priv fn sort_lost_changes(mut found: Vec<LostChange>) {
 }
 
 priv fn analyze_fn(m: lina.syntax.Module, move facts: FnFacts, body: lina.syntax.BlockId, returns_value: bool) -> Vec<LostChange> {
-    let ctx = LostCtx { facts }
+    let returned_whole: Vec<u32> = []
+    scan_returns_block(m, facts, body, mut returned_whole)
+    if returns_value {
+        if m.block(body).tail is .Some(t) {
+            collect_returned_whole_expr(m, facts, t, mut returned_whole)
+        }
+    }
+    let ctx = LostCtx { facts, returned_whole }
     if !returns_value { mark_discarded_tail(mut ctx, m, body) }
     let _ = obs_block(mut ctx, m, body, [], true)
     sort_lost_changes(mut ctx.found)
@@ -1028,6 +1201,14 @@ priv fn analyze_fn(m: lina.syntax.Module, move facts: FnFacts, body: lina.syntax
 
 priv fn checked_skip_ty(ty: Ty) -> bool {
     ty is .Error || ty is .Span(_)
+}
+
+priv fn is_container_ty(c: Checked, ty: Ty) -> bool {
+    match c.unwrap_refined(ty) {
+        .Struct(_) | .GenericStruct { .. } | .List(_) | .Dict(_, _) | .Set(_) | .Tuple(_) => true
+        .Nullable(inner) => is_container_ty(c, inner)
+        _ => false
+    }
 }
 
 priv fn ensure_checked_local(
@@ -1063,6 +1244,7 @@ priv fn ensure_checked_local(
     }
     let ty_text = if is_p { c.show_ty(loc.ty) } else { "" }
     let is_list = c.unwrap_refined(loc.ty) is .List(_)
+    let is_container = is_container_ty(c, loc.ty)
     let skip = loc.name == "_" || checked_skip_ty(loc.ty)
     facts.locals.push(BindingInfo {
         name: loc.name.clone()
@@ -1071,6 +1253,7 @@ priv fn ensure_checked_local(
         is_inout: loc.inout
         ty_text
         is_list
+        is_container
         skip
     })
     id
@@ -1417,6 +1600,25 @@ priv fn scope_lookup(scopes: [ParsedScope], name: str) -> Option<u32> {
     .None
 }
 
+priv fn is_scalar_type_name(name: str) -> bool {
+    match name {
+        "int" | "float" | "bool" | "str" | "char" | "byte" | "()"
+        | "i8" | "i16" | "i32" | "i64" | "u8" | "u16" | "u32" | "u64"
+        | "f32" | "f64" => true
+        _ => false
+    }
+}
+
+priv fn parsed_is_container_type(m: lina.syntax.Module, tid: lina.syntax.TypeId) -> bool {
+    match m.type_expr(tid).kind {
+        .List(_) | .Map { .. } | .Set(_) | .Tuple(_) | .Generic { .. } => true
+        .Nullable(inner) => parsed_is_container_type(m, inner)
+        .Refined { base, .. } => parsed_is_container_type(m, base)
+        .Name(n) => !is_scalar_type_name(n)
+        _ => false
+    }
+}
+
 priv fn scope_push_local(
     mut scopes: Vec<ParsedScope>,
     mut facts: FnFacts,
@@ -1426,6 +1628,7 @@ priv fn scope_push_local(
     is_inout: bool,
     ty_text: str,
     is_list: bool,
+    is_container: bool = false,
 ) -> u32 {
     let id = facts.locals.len().to_u32()
     facts.locals.push(BindingInfo {
@@ -1435,6 +1638,7 @@ priv fn scope_push_local(
         is_inout
         ty_text: ty_text.clone()
         is_list
+        is_container
         skip: name == "_"
     })
     let last = scopes.len() - 1
@@ -1800,7 +2004,8 @@ pub fn find_lost_changes_parsed(m: lina.syntax.Module) -> Vec<LostChange> {
                     let p = def.params[pi]
                     let ty_text = if p.ty is .Some(t) { type_expr_text(m, t) } else { "" }
                     let is_list = if p.ty is .Some(t) { m.type_expr(t).kind is .List(_) } else { false }
-                    let _ = scope_push_local(mut scopes, mut facts, p.name.clone(), true, pi.to_u32(), p.inout, ty_text, is_list)
+                    let is_container = if p.ty is .Some(t) { parsed_is_container_type(m, t) } else { p.name == "self" }
+                    let _ = scope_push_local(mut scopes, mut facts, p.name.clone(), true, pi.to_u32(), p.inout, ty_text, is_list, is_container)
                 }
                 build_facts_parsed_block(m, fidx, def.body, mut scopes, mut facts)
                 let found = analyze_fn(m, move facts, def.body, def.ret is .Some(_))
