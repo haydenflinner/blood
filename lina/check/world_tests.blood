@@ -1,0 +1,249 @@
+namespace lina.check
+
+priv fn checked_world(src: str) -> Checked fails { lina.syntax.Error } {
+    check(lina.syntax.parse(src)?)
+}
+
+test "a program with no reassigned top-level lets has no world" {
+    let out = checked_world("""
+        let a = 1
+        let b = a + 2
+        fn double(x: int) -> int { x * 2 + a }
+        check double(b) == 7
+        """)?
+    assert !out.world.has_world
+    assert out.world.is_world == [false, false]
+    assert out.world.fn_world(0) == .None
+}
+
+test "reassigned top-level lets mark only themselves and dependent snapshots as world" {
+    let out = checked_world("""
+        let a = 1
+        let fixed = 10
+        let snap = a + 1
+        a = 2
+        fn get_fixed() -> int { fixed }
+        fn get_a() -> int { a }
+        fn get_snap() -> int { snap }
+        check a == 2 && snap == 2 && fixed == 10
+        """)?
+    assert out.world.has_world
+    // globals: 0=a, 1=fixed, 2=snap
+    assert out.world.is_world == [true, false, true]
+    assert out.world.mutated_global == [true, false, false]
+    assert out.world.fn_world(0) == .None
+    assert out.world.fn_world(1) == .Read
+    assert out.world.fn_world(2) == .Read
+}
+
+test "world analysis propagates reads and writes through calls and mutual recursion" {
+    let out = checked_world("""
+        let count = 0
+        fn read_count() -> int { count }
+        fn show_count() -> int { read_count() + 1 }
+        fn bump() { count = count + 1 }
+        fn ping(n: int) {
+            if n > 0 { pong(n - 1) }
+        }
+        fn pong(n: int) {
+            bump()
+            ping(n)
+        }
+        fn pure(x: int) -> int { x + 1 }
+        """)?
+    assert out.world.has_world
+    assert out.world.is_world == [true]
+    assert out.world.mutated_global == [true]
+    // 0=read_count, 1=show_count, 2=bump, 3=ping, 4=pong, 5=pure
+    assert out.world.fn_world(0) == .Read
+    assert out.world.fn_world(1) == .Read
+    assert out.world.fn_world(2) == .Write
+    assert out.world.fn_world(3) == .Write
+    assert out.world.fn_world(4) == .Write
+    assert out.world.fn_world(5) == .None
+    assert out.world.fn_globals[0] == [0u32]
+    assert out.world.fn_globals[3] == [0u32]
+    assert out.world.fn_globals[5] == []
+}
+
+test "world analysis tracks mutating member calls and index assignments" {
+    let out = checked_world("""
+        let log: [str] = []
+        fn add_entry(s: str) { log.add(s) }
+        fn read_len() -> int { log.len() }
+        """)?
+    assert out.world.has_world
+    assert out.world.is_world == [true]
+    assert out.world.mutated_global == [true]
+    assert out.world.fn_world(0) == .Write
+    assert out.world.fn_world(1) == .Read
+}
+
+test "world analysis propagates through closures and function values" {
+    let out = checked_world("""
+        let count = 0
+        fn inc(n: int) -> int {
+            count = count + n
+            count
+        }
+        fn dbl(n: int) -> int { n * 2 }
+        fn apply(f: (int) -> int, x: int) -> int { f(x) }
+        fn run_inline(xs: [int]) -> [int] {
+            xs.map(|x| {
+                count = count + x
+                x
+            })
+        }
+        let r1 = apply(inc, 2)
+        let r2 = apply(dbl, 3)
+        """)?
+    assert out.world.has_world
+    // 0=inc, 1=dbl, 2=apply, 3=run_inline
+    assert out.world.fn_world(0) == .Write
+    assert out.world.fn_world(1) == .None
+    assert out.world.fn_world(2) == .Write
+    assert out.world.fn_world(3) == .Write
+    assert out.world.fn_type_world(0) == .Write
+}
+
+test "world analysis tracks shadowed top-level lets as world" {
+    let out = checked_world("""
+        let x = 1
+        let x = "hi"
+        fn plain() -> int { 1 }
+        """)?
+    assert out.world.has_world
+    assert out.world.is_world == [true, true]
+    assert out.world.shadowed_global == [true, true]
+    assert out.world.fn_world(0) == .None
+}
+
+test "assigning to top-level lets from inside functions is accepted" {
+    let src = """
+        let count = 0
+        let log: [str] = []
+        fn inc(n: int) {
+            count += n
+            log.add(f"+{n}")
+        }
+        fn apply(f: (int) -> int, x: int) -> int { f(x) }
+        fn add_and_get(n: int) -> int {
+            count += n
+            count
+        }
+        let r = apply(add_and_get, 2)
+        inc(1)
+        """
+    assert messages(src)? == []
+}
+
+test "assigning to a top-level field or element inside a function is accepted while const stays refused" {
+    assert messages("struct S { n: int }\nlet s = S { n: 0 }\nfn bump() { s.n += 1 }")? == []
+    assert messages("let s = \"abc\"\ns[0] = \"x\"")? == ["strings can't be assigned into"]
+    assert messages("const C = 1\nfn bad() { C = 2 }")? == ["cannot assign to constant value `C`"]
+    assert messages("const XS = [1, 2]\nfn bad() { XS.push(3) }")? == ["cannot change a constant with `push`"]
+}
+
+test "storing a world function or closure in a struct is refused with a clear message" {
+    assert messages("""
+        let count = 0
+        fn inc(n: int) -> int { count += n; count }
+        struct Hook { step: (int) -> int }
+        let h = Hook { step: inc }
+        """)? == ["a function that changes top-level `count` cannot be stored in a struct; pass the value in and return the new one instead"]
+    assert messages("""
+        let count = 0
+        fn inc(n: int) -> int { count += n; count }
+        struct Hook { step: (int) -> int }
+        fn set_hook(h: Hook) -> Hook {
+            h.step = inc
+            h
+        }
+        """)? == ["a function that changes top-level `count` cannot be stored in a struct; pass the value in and return the new one instead"]
+    assert messages("""
+        let count = 0
+        struct Hook { step: (int) -> int }
+        let h = Hook { step: |n: int| { count += n; count } }
+        """)? == ["a function that changes top-level `count` cannot be stored in a struct; pass the value in and return the new one instead"]
+}
+
+test "returning a world function or closure is refused while pure siblings stay allowed" {
+    assert messages("""
+        let count = 0
+        fn inc(n: int) -> int { count += n; count }
+        fn get_inc() -> (int) -> int { inc }
+        """)? == ["a function that changes top-level `count` cannot be returned; pass the value in and return the new one instead"]
+    assert messages("""
+        let count = 0
+        fn inc(n: int) -> int { count += n; count }
+        fn get_inc() -> (int) -> int { return inc }
+        """)? == ["a function that changes top-level `count` cannot be returned; pass the value in and return the new one instead"]
+    assert messages("""
+        let count = 0
+        count = 1
+        fn read_it(n: int) -> int { count + n }
+        fn get_reader() -> (int) -> int { read_it }
+        """)? == ["a function that reads top-level `count` cannot be returned; pass the value in and return the new one instead"]
+    assert messages("""
+        let count = 0
+        fn inc(n: int) -> int { count += n; count }
+        fn dbl(n: int) -> int { n * 2 }
+        fn apply(f: (int) -> int, x: int) -> int { f(x) }
+        struct Hook { step: (int) -> int }
+        let h = Hook { step: dbl }
+        fn get_dbl() -> (int) -> int { dbl }
+        let r = apply(inc, 2)
+        """)? == []
+}
+
+test "aliased world function stored in a struct or returned is refused" {
+    assert messages("""
+        let count = 0
+        fn inc(n: int) -> int { count += n; count }
+        struct Hook { step: (int) -> int }
+        let f = inc
+        let h = Hook { step: f }
+        """)? == ["a function that changes top-level `count` cannot be stored in a struct; pass the value in and return the new one instead"]
+}
+
+test "a ui::Face model whose view or handler depends on the world is refused" {
+    assert messages("""
+        let total = 0
+        total = 1
+        struct Counter { n: int }
+        impl ui::Face for Counter {
+            fn view(self) -> ui::View<Counter> {
+                ui::text(f"{total}")
+            }
+        }
+        let c = ui::outline(Counter { n: 0 })
+        """)? == ["`Counter`'s view cannot depend on top-level `total`; put the state in `Counter` instead"]
+    assert messages("""
+        let clicks = 0
+        struct Counter { n: int }
+        fn inc(c: Counter) -> Counter {
+            clicks += 1
+            Counter { n: c.n + 1 }
+        }
+        impl ui::Face for Counter {
+            fn view(self) -> ui::View<Counter> {
+                ui::button("+", inc)
+            }
+        }
+        let c = ui::click(Counter { n: 0 }, "+")
+        """)? == ["`Counter`'s view cannot depend on top-level `clicks`; put the state in `Counter` instead"]
+    assert messages("""
+        let ticks = 0
+        struct Counter { n: int }
+        fn on_tick(c: Counter, dt: s) -> Counter {
+            ticks += 1
+            c
+        }
+        impl ui::Face for Counter {
+            fn view(self) -> ui::View<Counter> {
+                ui::text(f"{self.n}")
+            }
+        }
+        ui::run_ticking("t", Counter { n: 0 }, on_tick)
+        """)? == ["`ui::run_ticking` handler for `Counter` cannot depend on top-level `ticks`; put the state in `Counter` instead"]
+}

@@ -1,0 +1,254 @@
+namespace lina.elab
+
+/// How `Global(g)` references should be emitted in the current context.
+@derive(Copy, Eq)
+priv enum WorldMode {
+    /// No world in scope: globals are zero-argument functions.
+    None
+    /// Inside `lina_top()` or `main()` while initializing world `let` locals.
+    Init
+    /// A `lina_world: LinaWorld` local or parameter is in scope.
+    Field
+}
+
+/// The Blood parameter declaration for `lina_world`, or `""` when not needed.
+priv fn world_param_decl(acc: lina.check.WorldAccess) -> str {
+    match acc {
+        .None => ""
+        .Read => "lina_world: LinaWorld"
+        .Write => "mut lina_world: LinaWorld"
+    }
+}
+
+/// The Blood parameter declaration for `lina_world` followed by `", "`, or `""`.
+priv fn world_pass_decl_lead(acc: lina.check.WorldAccess) -> str {
+    let d = world_param_decl(acc)
+    if d.len() > 0 { "$d, " } else { "" }
+}
+
+/// The Blood argument text passing `lina_world` to a callee, or `""` when not needed.
+priv fn world_pass_arg(acc: lina.check.WorldAccess, has_more: bool) -> str {
+    let arg = match acc {
+        .None => return ""
+        .Read => "lina_world"
+        .Write => "mut lina_world"
+    }
+    if has_more { "$arg, " } else { arg }
+}
+
+/// The `WorldAccess` of function type `ty` (looked up in `Checked.fn_types`).
+priv fn fn_type_world_of(c: lina.check.Checked, ty: lina.check.Ty) -> lina.check.WorldAccess {
+    for i in 0..c.fn_types.len() {
+        if c.fn_types[i] == ty { return c.world.fn_type_world(i.to_u32()) }
+    }
+    .None
+}
+
+/// The Blood field name (and init-local name) for world global `g`.
+/// Plain unique names stay as written; shadowed top-level `let`s gain a `_<index>` suffix.
+priv fn world_field(c: lina.check.Checked, g: u32) -> str {
+    let name = c.globals[g].name
+    let shadowed = c.world.shadowed_global.len() > g.to_u64() && c.world.shadowed_global[g.to_u64()]
+    if shadowed {
+        "${ident(name)}_${g}"
+    } else {
+        ident(name)
+    }
+}
+
+/// The single place defining which top-level statements are `print(...)` calls
+/// that run only in `main` (and are skipped when building the check world).
+priv fn is_top_print(m: lina.syntax.Module, c: lina.check.Checked, s: lina.syntax.StmtId) -> bool {
+    match m.stmt(s).kind {
+        .Expr(pe) => c.target[pe.raw] is .Builtin(.Print)
+        _ => false
+    }
+}
+
+/// True when statement `s` is the top-level `ui::run` / `ui::run_ticking` call.
+priv fn is_top_app_call(m: lina.syntax.Module, c: lina.check.Checked, s: lina.syntax.StmtId) -> bool {
+    match (m.stmt(s).kind, c.app) {
+        (.Expr(e), .Some(a)) => a.call == e.raw
+        _ => false
+    }
+}
+
+/// Emits `pub struct LinaWorld { ... }` when the module has any world `let`s.
+priv fn world_struct_text(c: lina.check.Checked) -> str {
+    if !c.world.has_world { return "" }
+    let all_copy = true
+    let fields = ""
+    for i in 0..c.globals.len() {
+        let g = i.to_u32()
+        if !c.world.is_world_global(g) { continue }
+        if !is_copy(c, c.globals[i].ty, 0) { all_copy = false }
+        let field_ty = if c.world.is_late_global(g) {
+            "Option<${ty_text(c, c.globals[i].ty)}>"
+        } else {
+            ty_text(c, c.globals[i].ty)
+        }
+        fields.push("    pub ${world_field(c, g)}: $field_ty\n")
+    }
+    let s = ""
+    if all_copy { s.push("@derive(Copy)\n") }
+    s.push("pub struct LinaWorld {\n$fields}\n\n")
+    s
+}
+
+/// Emits one top-level world `let` statement as a local bound to `world_field(c, g)`.
+priv fn world_let_stmt(mut o: Out, m: lina.syntax.Module, c: lina.check.Checked, s: lina.syntax.StmtId, g: u32, depth: u64) -> str {
+    let st = m.stmt(s)
+    let .Let { value, unwrap, otherwise, .. } = st.kind else { return "()" }
+    let name = world_field(c, g)
+    let v = expr(mut o, m, c, value, true, depth)
+    if unwrap {
+        let fallback = if otherwise is .Some(b) { block(mut o, m, c, b, .Discard, depth) } else { "{ return }" }
+        return "let .Some($name) = $v else $fallback"
+    }
+    "let $name: ${ty_text(c, c.globals[g].ty)} = $v"
+}
+
+/// Builds `let lina_world = LinaWorld { ... }` for `emit_world_top_body`.
+priv fn world_init_literal(c: lina.check.Checked) -> str {
+    let fields = ""
+    let count: u64 = 0
+    for i in 0..c.globals.len() {
+        let g = i.to_u32()
+        if !c.world.is_world_global(g) { continue }
+        if count > 0 { fields.push(", ") }
+        let fname = world_field(c, g)
+        if c.world.is_late_global(g) {
+            fields.push("$fname: Option.None")
+        } else {
+            fields.push("$fname: $fname")
+        }
+        count += 1
+    }
+    "LinaWorld { $fields }"
+}
+
+/// Emits the body of `lina_top()` (when `include_prints` is false) or `main()`
+/// (when `include_prints` is true). When `return_world` is true, finishes with the
+/// `LinaWorld` value.
+priv fn emit_world_top_body(m: lina.syntax.Module, c: lina.check.Checked, include_prints: bool, return_world: bool) -> str {
+    let has_calls = false
+    for item in m.items {
+        if item is .Stmt(s) {
+            let st = m.stmt(s)
+            if st.kind is .Check(_) || is_top_app_call(m, c, s) { continue }
+            if !include_prints && is_top_print(m, c, s) { continue }
+            if lina.check.stmt_uses_world_fn(c, m, s) { has_calls = true }
+        }
+    }
+    let mode: WorldMode = .Init
+    let body = ""
+    let next_global: u64 = 0
+    for item in m.items {
+        match item {
+            .Const(_) => next_global += 1
+            .Stmt(s) => {
+                let st = m.stmt(s)
+                if mode == .Init && has_calls && !(st.kind is .Check(_)) && !is_top_app_call(m, c, s) && (include_prints || !is_top_print(m, c, s)) {
+                    if lina.check.stmt_uses_world_fn(c, m, s) {
+                        body.push("    let lina_world = ${world_init_literal(c)}\n")
+                        mode = .Field
+                    }
+                }
+                match st.kind {
+                    .Let { value, unwrap, otherwise, .. } => {
+                        let g = next_global.to_u32()
+                        next_global += 1
+                        if c.world.is_world_global(g) {
+                            let o = Out { world_mode: mode }
+                            if mode == .Field {
+                                let v = expr(mut o, m, c, value, true, 1)
+                                let fname = world_field(c, g)
+                                let rhs = if unwrap {
+                                    let fb = if otherwise is .Some(b) { block(mut o, m, c, b, .Discard, 1) } else { "{ return }" }
+                                    let tmp = "lina_opt_$g"
+                                    o.pre.push("let .Some($tmp) = $v else $fb")
+                                    tmp
+                                } else {
+                                    v
+                                }
+                                let stored = if c.world.is_late_global(g) { "Option.Some($rhs)" } else { rhs }
+                                flush(mut o, mut body, "lina_world.$fname = $stored", 1)
+                            } else {
+                                let line = world_let_stmt(mut o, m, c, s, g, 1)
+                                flush(mut o, mut body, line, 1)
+                            }
+                        }
+                    }
+                    .Check(_) => {}
+                    _ => {
+                        if is_top_app_call(m, c, s) { continue }
+                        if !include_prints && is_top_print(m, c, s) { continue }
+                        let o = Out { world_mode: mode }
+                        let line = stmt(mut o, m, c, s, 1)
+                        flush(mut o, mut body, line, 1)
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if return_world {
+        if mode == .Field {
+            body.push("    lina_world\n")
+        } else {
+            body.push("    ${world_init_literal(c)}\n")
+        }
+    }
+    body
+}
+
+/// True when any top-level statement emitted into `lina_top()` calls `print`.
+priv fn lina_top_uses_print(m: lina.syntax.Module, c: lina.check.Checked, fn_prints: [bool]) -> bool {
+    for item in m.items {
+        if item is .Stmt(s) {
+            let st = m.stmt(s)
+            if st.kind is .Check(_) || is_top_app_call(m, c, s) || is_top_print(m, c, s) { continue }
+            if stmt_print_scan(m, c, s, fn_prints) { return true }
+        }
+    }
+    false
+}
+
+/// Emits `pub fn lina_top() -> LinaWorld` when the module has a world.
+priv fn lina_top_text(m: lina.syntax.Module, c: lina.check.Checked, fn_prints: [bool]) -> str {
+    if !c.world.has_world { return "" }
+    let needs = if lina_top_uses_print(m, c, fn_prints) { " needs { std.sys.Stdio }" } else { "" }
+    let body = emit_world_top_body(m, c, false, true)
+    "pub fn lina_top() -> LinaWorld$needs {\n$body}\n\n"
+}
+
+/// Emits an assignment to a late-initialized world global (`Option<T>` field in `LinaWorld`).
+priv fn late_world_assign_text(c: lina.check.Checked, g: u32, op: Option<lina.syntax.BinOp>, target_ty: lina.check.Ty, move v: str, depth: u64) -> str {
+    let fname = world_field(c, g)
+    match op {
+        .None => "lina_world.$fname = Option.Some($v)"
+        .Some(bin) => {
+            let p = pad(depth)
+            let pin = pad(depth + 1)
+            let cur = if is_copy(c, target_ty, 0) { "lina_world.$fname" } else { "lina_world.$fname.clone()" }
+            let step = if bin == .Add && target_ty is .Str {
+                "lina_late.push($v)"
+            } else if bin == .Add && target_ty is .List(_) {
+                "lina.rt.list_extend(mut lina_late, $v)"
+            } else {
+                "lina_late ${bin_text(bin)}= $v"
+            }
+            "{\n${pin}let lina_late = lina.rt.unwrap_some(move $cur)\n${pin}$step\n${pin}lina_world.$fname = Option.Some(lina_late)\n$p}"
+        }
+    }
+}
+
+/// Emits the `main()` body for a module that has a world.
+/// When the top level has no `print` calls, `main()` simply calls `lina_top()`.
+priv fn world_main_body(m: lina.syntax.Module, c: lina.check.Checked, main_prints: bool) -> str {
+    if main_prints {
+        emit_world_top_body(m, c, true, false)
+    } else {
+        "    let _ = lina_top()\n"
+    }
+}
