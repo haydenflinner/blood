@@ -252,8 +252,13 @@ multi-file program; the others are hand edits and should stay few.
 Language:
 
 - **A value is its own.** Assigning or passing a struct, list or dict copies
-  it. A function that changes a parameter and does not return it is refused
-  as a lost change; the fix is `inout` on the parameter and `&name` at the
+  it (Lina shares that storage: a member write `p.f = v` reaches the caller).
+  A function that writes a member of a struct, list, dict, set or tuple
+  parameter (a field or index assignment, a mutating member call, or a lend
+  with `&`) and does not give the whole parameter back is refused as a lost
+  change, whether or not it reads the parameter afterwards; storing a whole
+  scalar parameter again (`n = n + 1`) stays legal. The fix is `inout` on the
+  parameter and `&name` at the
   call (auto), and a temporary passed to such a parameter is first bound with
   `let` before the enclosing statement (auto; left with a note inside a lambda
   body, on the right of `&&`, `||` or `??`, in a handler, and in a one-line
@@ -273,7 +278,9 @@ Language:
   value directly.
 - **Float `==` is refused.** Compare with a tolerance or an ordering.
 - **An error is its message text.** `raise` takes text (a template string is
-  rendered where it is raised); `catch |e|` binds a `str`. `e is Template`
+  rendered where it is raised); `catch |e|` binds a `str`. `raise` of an enum
+  value is refused (70 sites in `memex-blood-port/runtime/blood_compress.lina`;
+  the edits are in `dsa-tools-corpus-edits.patch`). `e is Template`
   and `e.holes()` on an error are refused with that explanation. One file in
   the owner's tree uses them (`host/web/lessons/tyro-kit.lina`, the block at
   lines 988-990 and the `check _bad_flag_holes == 2` line).
@@ -292,7 +299,11 @@ Language:
   lesson files) is not a comment. Rewritten automatically by `lina migrate`
   (auto, before loading).
 - **A closure that escapes may not change a captured variable**; a local
-  closure that is only called in place may.
+  closure that is only called in place may. Lina captures by reference
+  everywhere; 44 files under `tools/` are refused for this today.
+- **An enum variant is a type** (`E::V`), as in Lina.
+- **`Path.remove` removes a directory and what is in it**, as in Lina; a
+  symbolic link to a directory is removed as a link.
 - **Unknown backslash escapes keep the backslash**, so a regular expression
   in a plain string reads as written; `re"..."` literals are checked when
   the program is checked.
@@ -319,6 +330,17 @@ Library:
 Where the takeover stands is measured, not listed here: see the receipts
 file named in the final report (binary sizes, build time and memory, the
 smoke table of the owner's own commands).
+
+Running:
+
+- **`lina run` builds natively and keeps the build.** An unchanged program
+  starts its kept build at once (a run stamp records the size and change time
+  of every source, std kit, runtime file and the `lina` binary). `--vm` runs
+  on the bundled VM with no build; `--json` needs the VM.
+- **`lina` finds its sources beside its own binary** when `LINA_HOME` is not
+  set: a folder that holds `lina` next to `rt/`, `sys/`, `sysx/`, `std/` and
+  `pkg/` is complete. `<cwd>/lina` is the last choice.
+- **`x.test.lina` and `x.lina` are separate generated packages.**
 
 ## 8. Evidence (measured on this machine)
 
