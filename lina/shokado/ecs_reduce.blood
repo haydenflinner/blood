@@ -1,0 +1,1435 @@
+namespace lina.shokado
+
+priv fn reduce_err_result(msg: str) -> LowerResult {
+    LowerResult {
+        ok: false,
+        version: "ecs-reduce",
+        diagnostics: [Diagnostic {
+            severity: "error",
+            line: 0,
+            col: 0,
+            message: msg.clone(),
+        }],
+    }
+}
+
+priv fn rjson_str(obj: view std.json.Value, key: str) -> Result<str, str> {
+    let .Some(fv) = obj.get_view(key) else {
+        return .Err("missing string field `$key`")
+    }
+    let .Some(s) = fv.as_str() else {
+        return .Err("field `$key` must be a string")
+    }
+    .Ok(s)
+}
+
+priv fn rjson_opt_str(obj: view std.json.Value, key: str, fallback: str) -> str {
+    let .Some(fv) = obj.get_view(key) else { return fallback.clone() }
+    fv.as_str() ?? fallback.clone()
+}
+
+priv fn rjson_bool(obj: view std.json.Value, key: str) -> Result<bool, str> {
+    let .Some(fv) = obj.get_view(key) else {
+        return .Err("missing boolean field `$key`")
+    }
+    let .Some(b) = fv.as_bool() else {
+        return .Err("field `$key` must be a boolean")
+    }
+    .Ok(b)
+}
+
+priv fn rjson_u32(obj: view std.json.Value, key: str) -> Result<u32, str> {
+    let .Some(fv) = obj.get_view(key) else {
+        return .Err("missing unsigned field `$key`")
+    }
+    let .Some(u) = fv.as_u64() else {
+        return .Err("field `$key` must be an unsigned integer")
+    }
+    .Ok(u.to_u32())
+}
+
+priv fn rjson_i32(obj: view std.json.Value, key: str) -> Result<i32, str> {
+    let .Some(fv) = obj.get_view(key) else {
+        return .Err("missing integer field `$key`")
+    }
+    let .Some(n) = fv.as_i64() else {
+        return .Err("field `$key` must be a signed integer")
+    }
+    .Ok(n.to_i32())
+}
+
+/// Validate a stateless affine-LCG stream specification (`state_mask = 2^k - 1`, shifts `< 32`).
+pub fn validate_lcg_source(src: LcgRowSource) -> Result<(), str> {
+    if src.state_mask == 0 || (src.state_mask.wrapping_add(1) & src.state_mask) != 0 {
+        let hx = std.enc.hex_str([
+            ((src.state_mask >> 24) & 0xff).to_u8(),
+            ((src.state_mask >> 16) & 0xff).to_u8(),
+            ((src.state_mask >> 8) & 0xff).to_u8(),
+            (src.state_mask & 0xff).to_u8(),
+        ])
+        return .Err("LCG state_mask must be (2^k - 1) for 1 <= k <= 32, got 0x$hx")
+    }
+    if src.sample_shift >= 32 {
+        return .Err("LCG sample_shift must be < 32, got ${src.sample_shift}")
+    }
+    if src.weight_shift >= 32 {
+        return .Err("LCG weight_shift must be < 32, got ${src.weight_shift}")
+    }
+    .Ok(())
+}
+
+/// Parse an `LcgRowSource` JSON object.
+pub fn parse_lcg_source(lcg_json: str) -> Result<LcgRowSource, str> {
+    let root = std.json.Value.parse(lcg_json) catch {
+        std.json.Bad { .. } => return .Err("invalid LCG row source JSON")
+    }
+    let mult = match rjson_u32(root, "mult") { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let inc = match rjson_u32(root, "inc") { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let state_mask = match rjson_u32(root, "state_mask") { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let sample_shift = match rjson_u32(root, "sample_shift") { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let weight_shift = match rjson_u32(root, "weight_shift") { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let draw_mask = match rjson_u32(root, "draw_mask") { .Ok(v) => v, .Err(e) => return .Err(e) }
+    let empty_raw = match rjson_u32(root, "empty_raw") { .Ok(v) => v, .Err(e) => return .Err(e) }
+    .Ok(LcgRowSource {
+        mult,
+        inc,
+        state_mask,
+        sample_shift,
+        weight_shift,
+        draw_mask,
+        empty_raw,
+    })
+}
+
+/// Parse an `EcsReducePlan` JSON document produced by `batch_ecs_gpu.lina`.
+pub fn parse_reduce_plan(spec_json: str) -> Result<EcsReducePlan, str> {
+    let root = std.json.Value.parse(spec_json) catch {
+        std.json.Bad { .. } => return .Err("invalid ECS reduce plan JSON: malformed JSON")
+    }
+    let protocol = match rjson_str(root, "protocol") {
+        .Ok(v) => v
+        .Err(e) => return .Err("invalid ECS reduce plan JSON: $e")
+    }
+    let spec_hash = match rjson_str(root, "spec_hash") {
+        .Ok(v) => v
+        .Err(e) => return .Err("invalid ECS reduce plan JSON: $e")
+    }
+    let observer = match rjson_str(root, "observer") {
+        .Ok(v) => v
+        .Err(e) => return .Err("invalid ECS reduce plan JSON: $e")
+    }
+    let gpu_eligible = match rjson_bool(root, "gpu_eligible") {
+        .Ok(v) => v
+        .Err(e) => return .Err("invalid ECS reduce plan JSON: $e")
+    }
+    let rejection_reason = rjson_opt_str(root, "rejection_reason", "")
+
+    let .Some(lv) = root.get_view("layout") else {
+        return .Err("invalid ECS reduce plan JSON: missing `layout`")
+    }
+    let layout_mode = match rjson_str(lv, "mode") { .Ok(v) => v, .Err(e) => return .Err("invalid ECS reduce plan JSON: $e") }
+    let row_bytes = match rjson_u32(lv, "row_bytes") { .Ok(v) => v, .Err(e) => return .Err("invalid ECS reduce plan JSON: $e") }
+    let key_bits = match rjson_u32(lv, "key_bits") { .Ok(v) => v, .Err(e) => return .Err("invalid ECS reduce plan JSON: $e") }
+    let key_mask = match rjson_u32(lv, "key_mask") { .Ok(v) => v, .Err(e) => return .Err("invalid ECS reduce plan JSON: $e") }
+    let empty_sentinel = match rjson_i32(lv, "empty_sentinel") { .Ok(v) => v, .Err(e) => return .Err("invalid ECS reduce plan JSON: $e") }
+    let layout_lo = match rjson_i32(lv, "lo") { .Ok(v) => v, .Err(e) => return .Err("invalid ECS reduce plan JSON: $e") }
+    let layout = ReduceLayoutSpec {
+        mode: layout_mode,
+        row_bytes,
+        key_bits,
+        key_mask,
+        empty_sentinel,
+        lo: layout_lo,
+    }
+
+    let .Some(acts_v) = root.get_view("actions") else {
+        return .Err("invalid ECS reduce plan JSON: missing `actions`")
+    }
+    if !acts_v.is_array() {
+        return .Err("invalid ECS reduce plan JSON: `actions` must be an array")
+    }
+    let actions: Vec<ReduceActionSpec> = []
+    for ai in 0..acts_v.len() {
+        let .Some(av) = acts_v.at_view(ai) else { continue }
+        let name = match rjson_str(av, "name") { .Ok(v) => v, .Err(e) => return .Err("invalid ECS reduce plan JSON: $e") }
+        let rank = match rjson_u32(av, "rank") { .Ok(v) => v, .Err(e) => return .Err("invalid ECS reduce plan JSON: $e") }
+        let kind = match rjson_str(av, "kind") { .Ok(v) => v, .Err(e) => return .Err("invalid ECS reduce plan JSON: $e") }
+        let eval_mode = match rjson_str(av, "eval_mode") { .Ok(v) => v, .Err(e) => return .Err("invalid ECS reduce plan JSON: $e") }
+        let hist_offset = match rjson_i32(av, "hist_offset") { .Ok(v) => v, .Err(e) => return .Err("invalid ECS reduce plan JSON: $e") }
+        let empty_slot = match rjson_i32(av, "empty_slot") { .Ok(v) => v, .Err(e) => return .Err("invalid ECS reduce plan JSON: $e") }
+        let oob_slot = match rjson_i32(av, "oob_slot") { .Ok(v) => v, .Err(e) => return .Err("invalid ECS reduce plan JSON: $e") }
+        let lo = match rjson_i32(av, "lo") { .Ok(v) => v, .Err(e) => return .Err("invalid ECS reduce plan JSON: $e") }
+        let size = match rjson_u32(av, "size") { .Ok(v) => v, .Err(e) => return .Err("invalid ECS reduce plan JSON: $e") }
+        let has_guard = match rjson_bool(av, "has_guard") { .Ok(v) => v, .Err(e) => return .Err("invalid ECS reduce plan JSON: $e") }
+        let guard_draw_index = match rjson_u32(av, "guard_draw_index") { .Ok(v) => v, .Err(e) => return .Err("invalid ECS reduce plan JSON: $e") }
+        let key_op = match rjson_str(av, "key_op") { .Ok(v) => v, .Err(e) => return .Err("invalid ECS reduce plan JSON: $e") }
+        let draw_index = match rjson_u32(av, "draw_index") { .Ok(v) => v, .Err(e) => return .Err("invalid ECS reduce plan JSON: $e") }
+        let modulus = match rjson_i32(av, "modulus") { .Ok(v) => v, .Err(e) => return .Err("invalid ECS reduce plan JSON: $e") }
+        let hit_val = match rjson_i32(av, "hit_val") { .Ok(v) => v, .Err(e) => return .Err("invalid ECS reduce plan JSON: $e") }
+        let miss_val = match rjson_i32(av, "miss_val") { .Ok(v) => v, .Err(e) => return .Err("invalid ECS reduce plan JSON: $e") }
+        let empty_val = match rjson_i32(av, "empty_val") { .Ok(v) => v, .Err(e) => return .Err("invalid ECS reduce plan JSON: $e") }
+        let world_sign = match rjson_i32(av, "world_sign") { .Ok(v) => v, .Err(e) => return .Err("invalid ECS reduce plan JSON: $e") }
+        actions.push(ReduceActionSpec {
+            name,
+            rank,
+            kind,
+            eval_mode,
+            hist_offset,
+            empty_slot,
+            oob_slot,
+            lo,
+            size,
+            has_guard,
+            guard_draw_index,
+            key_op,
+            draw_index,
+            modulus,
+            hit_val,
+            miss_val,
+            empty_val,
+            world_sign,
+        })
+    }
+
+    let .Some(ks_v) = root.get_view("kernels") else {
+        return .Err("invalid ECS reduce plan JSON: missing `kernels`")
+    }
+    if !ks_v.is_array() {
+        return .Err("invalid ECS reduce plan JSON: `kernels` must be an array")
+    }
+    let kernels: Vec<ReduceKernelSpec> = []
+    for ki in 0..ks_v.len() {
+        let .Some(kv) = ks_v.at_view(ki) else { continue }
+        let name = match rjson_str(kv, "name") { .Ok(v) => v, .Err(e) => return .Err("invalid ECS reduce plan JSON: $e") }
+        let strategy = match rjson_str(kv, "strategy") { .Ok(v) => v, .Err(e) => return .Err("invalid ECS reduce plan JSON: $e") }
+        let workgroup = match rjson_u32(kv, "workgroup") { .Ok(v) => v, .Err(e) => return .Err("invalid ECS reduce plan JSON: $e") }
+        let items_per_thread = match rjson_u32(kv, "items_per_thread") { .Ok(v) => v, .Err(e) => return .Err("invalid ECS reduce plan JSON: $e") }
+        let total_words = match rjson_u32(kv, "total_words") { .Ok(v) => v, .Err(e) => return .Err("invalid ECS reduce plan JSON: $e") }
+        let total_weight_slot = match rjson_u32(kv, "total_weight_slot") { .Ok(v) => v, .Err(e) => return .Err("invalid ECS reduce plan JSON: $e") }
+        let overflow_flag_slot = match rjson_u32(kv, "overflow_flag_slot") { .Ok(v) => v, .Err(e) => return .Err("invalid ECS reduce plan JSON: $e") }
+        let oob_count_slot = match rjson_u32(kv, "oob_count_slot") { .Ok(v) => v, .Err(e) => return .Err("invalid ECS reduce plan JSON: $e") }
+        let .Some(ridx_v) = kv.get_view("reduction_indices") else {
+            return .Err("invalid ECS reduce plan JSON: missing `reduction_indices`")
+        }
+        if !ridx_v.is_array() {
+            return .Err("invalid ECS reduce plan JSON: `reduction_indices` must be an array")
+        }
+        let reduction_indices: Vec<u64> = []
+        for ri in 0..ridx_v.len() {
+            let .Some(rv) = ridx_v.at_view(ri) else { continue }
+            let .Some(idx_u) = rv.as_u64() else {
+                return .Err("invalid ECS reduce plan JSON: `reduction_indices` entry must be u64")
+            }
+            reduction_indices.push(idx_u)
+        }
+        kernels.push(ReduceKernelSpec {
+            name,
+            strategy,
+            workgroup,
+            items_per_thread,
+            total_words,
+            total_weight_slot,
+            overflow_flag_slot,
+            oob_count_slot,
+            reduction_indices,
+        })
+    }
+
+    .Ok(EcsReducePlan {
+        protocol,
+        spec_hash,
+        observer,
+        gpu_eligible,
+        rejection_reason,
+        layout,
+        actions,
+        kernels,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Shokado IR Reduction Helpers
+// ---------------------------------------------------------------------------
+
+priv fn rc_u32(mut irb: IrbBuilder, v: u32) -> u32 {
+    irb_const_u32(mut irb, v)
+}
+
+priv fn rc_i32(mut irb: IrbBuilder, v: i32) -> u32 {
+    irb_const_i32(mut irb, v)
+}
+
+priv fn rbin_u32(mut irb: IrbBuilder, op: u32, a: u32, b: u32) -> u32 {
+    irb_binary(mut irb, op, SKD_IRB_U32, SKD_IRB_U32, a, b)
+}
+
+priv fn rcmp_u32(mut irb: IrbBuilder, op: u32, a: u32, b: u32) -> u32 {
+    irb_binary(mut irb, op, SKD_IRB_U32, SKD_IRB_B32, a, b)
+}
+
+priv fn rcmp_i32(mut irb: IrbBuilder, op: u32, a: u32, b: u32) -> u32 {
+    irb_binary(mut irb, op, SKD_IRB_I32, SKD_IRB_B32, a, b)
+}
+
+priv fn rnew_u32_slot(mut irb: IrbBuilder, init: u32) -> u32 {
+    let p = irb_alloca(mut irb, SKD_IRB_U32)
+    let c = rc_u32(mut irb, init)
+    irb_store(mut irb, p, c)
+    p
+}
+
+priv fn rload_u32(mut irb: IrbBuilder, ptr: u32) -> u32 {
+    irb_load(mut irb, ptr, SKD_IRB_U32)
+}
+
+priv fn rload_i32(mut irb: IrbBuilder, ptr: u32) -> u32 {
+    irb_load(mut irb, ptr, SKD_IRB_I32)
+}
+
+priv fn emit_global_add_checked(
+    mut irb: IrbBuilder,
+    totals_gid: i32,
+    slot: u32,
+    delta: u32,
+    ovf_slot: u32,
+) {
+    let zero = rc_u32(mut irb, 0)
+    let nz = rcmp_u32(mut irb, SKD_IRB_OP_NEQ, delta, zero)
+    let _ = irb_if_begin(mut irb, nz)
+    let ptr = irb_storage_elem_ptr(mut irb, totals_gid, slot, SKD_IRB_U32)
+    let old = irb_atomic_add_u32(mut irb, ptr, delta)
+    let max_u = rc_u32(mut irb, std.u32.MAX)
+    let room = rbin_u32(mut irb, SKD_IRB_OP_SUB, max_u, old)
+    let ovf = rcmp_u32(mut irb, SKD_IRB_OP_GT, delta, room)
+    let _ = irb_if_begin(mut irb, ovf)
+    let ovf_idx = rc_u32(mut irb, ovf_slot)
+    let optr = irb_storage_elem_ptr(mut irb, totals_gid, ovf_idx, SKD_IRB_U32)
+    let one = rc_u32(mut irb, 1)
+    let _ = irb_atomic_add_u32(mut irb, optr, one)
+    irb_yield(mut irb)
+    irb_if_end(mut irb)
+    irb_yield(mut irb)
+    irb_if_end(mut irb)
+}
+
+priv fn emit_wg_add_checked(
+    mut irb: IrbBuilder,
+    wg_gid: i32,
+    slot: u32,
+    delta: u32,
+    ovf_slot: u32,
+) {
+    let zero = rc_u32(mut irb, 0)
+    let nz = rcmp_u32(mut irb, SKD_IRB_OP_NEQ, delta, zero)
+    let _ = irb_if_begin(mut irb, nz)
+    let ptr = irb_workgroup_elem_ptr(mut irb, wg_gid, slot, SKD_IRB_U32)
+    let old = irb_atomic_add_u32_wg(mut irb, ptr, delta)
+    let max_u = rc_u32(mut irb, std.u32.MAX)
+    let room = rbin_u32(mut irb, SKD_IRB_OP_SUB, max_u, old)
+    let ovf = rcmp_u32(mut irb, SKD_IRB_OP_GT, delta, room)
+    let _ = irb_if_begin(mut irb, ovf)
+    let ovf_idx = rc_u32(mut irb, ovf_slot)
+    let optr = irb_workgroup_elem_ptr(mut irb, wg_gid, ovf_idx, SKD_IRB_U32)
+    let one = rc_u32(mut irb, 1)
+    let _ = irb_atomic_add_u32_wg(mut irb, optr, one)
+    irb_yield(mut irb)
+    irb_if_end(mut irb)
+    irb_yield(mut irb)
+    irb_if_end(mut irb)
+}
+
+priv fn emit_accum_add(
+    mut irb: IrbBuilder,
+    totals_gid: i32,
+    wg_gid: Option<i32>,
+    slot: u32,
+    delta: u32,
+    ovf_slot: u32,
+) {
+    match wg_gid {
+        .Some(wg) => emit_wg_add_checked(mut irb, wg, slot, delta, ovf_slot)
+        .None => emit_global_add_checked(mut irb, totals_gid, slot, delta, ovf_slot)
+    }
+}
+
+priv fn emit_reg_add_checked(
+    mut irb: IrbBuilder,
+    acc_ptr: u32,
+    delta: u32,
+    ovf_ptr: u32,
+) {
+    let old = rload_u32(mut irb, acc_ptr)
+    let max_u = rc_u32(mut irb, std.u32.MAX)
+    let room = rbin_u32(mut irb, SKD_IRB_OP_SUB, max_u, old)
+    let ovf = rcmp_u32(mut irb, SKD_IRB_OP_GT, delta, room)
+    let _ = irb_if_begin(mut irb, ovf)
+    let one = rc_u32(mut irb, 1)
+    irb_store(mut irb, ovf_ptr, one)
+    irb_yield(mut irb)
+    irb_if_end(mut irb)
+    let next = rbin_u32(mut irb, SKD_IRB_OP_ADD, old, delta)
+    irb_store(mut irb, acc_ptr, next)
+}
+
+priv fn emit_emod_i32(mut irb: IrbBuilder, x: u32, m: i32) -> u32 {
+    let zero_i = rc_i32(mut irb, 0)
+    let neg = rcmp_i32(mut irb, SKD_IRB_OP_LT, x, zero_i)
+    let mag_p = rnew_u32_slot(mut irb, 0)
+    let base = irb_if_begin(mut irb, neg)
+    let x_u = irb_convert(mut irb, x, SKD_IRB_I32, SKD_IRB_U32)
+    let max_c = rc_u32(mut irb, std.u32.MAX)
+    let inv = rbin_u32(mut irb, SKD_IRB_OP_BXOR, x_u, max_c)
+    let one_c = rc_u32(mut irb, 1)
+    let neg_mag = rbin_u32(mut irb, SKD_IRB_OP_ADD, inv, one_c)
+    irb_store(mut irb, mag_p, neg_mag)
+    irb_yield(mut irb)
+    irb_if_else(mut irb, base)
+    let pos_mag = irb_convert(mut irb, x, SKD_IRB_I32, SKD_IRB_U32)
+    irb_store(mut irb, mag_p, pos_mag)
+    irb_yield(mut irb)
+    irb_if_end(mut irb)
+
+    let rem_p = rnew_u32_slot(mut irb, 0)
+    let mag_v0 = rload_u32(mut irb, mag_p)
+    irb_store(mut irb, rem_p, mag_v0)
+    let m_u = rc_u32(mut irb, m.to_u32())
+    let q_p = rnew_u32_slot(mut irb, 0)
+    let bit_p = rnew_u32_slot(mut irb, 32)
+    let dividend_p = rnew_u32_slot(mut irb, 0)
+    let mag_v1 = rload_u32(mut irb, mag_p)
+    irb_store(mut irb, dividend_p, mag_v1)
+    let z0 = rc_u32(mut irb, 0)
+    irb_store(mut irb, rem_p, z0)
+    let _ = irb_loop_begin(mut irb)
+    let b = rload_u32(mut irb, bit_p)
+    let z1 = rc_u32(mut irb, 0)
+    let done = rcmp_u32(mut irb, SKD_IRB_OP_EQ, b, z1)
+    let _ = irb_if_begin(mut irb, done)
+    irb_break(mut irb, 0)
+    irb_if_end(mut irb)
+    let one1 = rc_u32(mut irb, 1)
+    let b1 = rbin_u32(mut irb, SKD_IRB_OP_SUB, b, one1)
+    irb_store(mut irb, bit_p, b1)
+    let dval = rload_u32(mut irb, dividend_p)
+    let dshr = rbin_u32(mut irb, SKD_IRB_OP_SHR, dval, b1)
+    let one2 = rc_u32(mut irb, 1)
+    let bit = rbin_u32(mut irb, SKD_IRB_OP_BAND, dshr, one2)
+    let rcur0 = rload_u32(mut irb, rem_p)
+    let rcur1 = rload_u32(mut irb, rem_p)
+    let rdbl = rbin_u32(mut irb, SKD_IRB_OP_ADD, rcur0, rcur1)
+    let r_sh = rbin_u32(mut irb, SKD_IRB_OP_ADD, rdbl, bit)
+    irb_store(mut irb, rem_p, r_sh)
+    let ge = rcmp_u32(mut irb, SKD_IRB_OP_GEQ, r_sh, m_u)
+    let _ = irb_if_begin(mut irb, ge)
+    let rsub = rbin_u32(mut irb, SKD_IRB_OP_SUB, r_sh, m_u)
+    irb_store(mut irb, rem_p, rsub)
+    let qcur = rload_u32(mut irb, q_p)
+    let one3 = rc_u32(mut irb, 1)
+    let qnext = rbin_u32(mut irb, SKD_IRB_OP_ADD, qcur, one3)
+    irb_store(mut irb, q_p, qnext)
+    irb_yield(mut irb)
+    irb_if_end(mut irb)
+    irb_continue(mut irb, 0)
+    irb_loop_end(mut irb)
+
+    let r_u = rload_u32(mut irb, rem_p)
+    let out_p = irb_alloca(mut irb, SKD_IRB_I32)
+    let z2 = rc_u32(mut irb, 0)
+    let r_nz = rcmp_u32(mut irb, SKD_IRB_OP_NEQ, r_u, z2)
+    let neg_nz = irb_binary(mut irb, SKD_IRB_OP_LAND, SKD_IRB_B32, SKD_IRB_B32, neg, r_nz)
+    let b2 = irb_if_begin(mut irb, neg_nz)
+    let fixed_u = rbin_u32(mut irb, SKD_IRB_OP_SUB, m_u, r_u)
+    let fixed_i = irb_convert(mut irb, fixed_u, SKD_IRB_U32, SKD_IRB_I32)
+    irb_store(mut irb, out_p, fixed_i)
+    irb_yield(mut irb)
+    irb_if_else(mut irb, b2)
+    let pos_i = irb_convert(mut irb, r_u, SKD_IRB_U32, SKD_IRB_I32)
+    irb_store(mut irb, out_p, pos_i)
+    irb_yield(mut irb)
+    irb_if_end(mut irb)
+    rload_i32(mut irb, out_p)
+}
+
+priv fn emit_row_accum_packed(
+    mut irb: IrbBuilder,
+    plan: EcsReducePlan,
+    k: ReduceKernelSpec,
+    totals_gid: i32,
+    wg_gid: Option<i32>,
+    packed_word: u32,
+) {
+    let kb = rc_u32(mut irb, plan.layout.key_bits)
+    let w = rbin_u32(mut irb, SKD_IRB_OP_SHR, packed_word, kb)
+    let z0 = rc_u32(mut irb, 0)
+    let nz = rcmp_u32(mut irb, SKD_IRB_OP_NEQ, w, z0)
+    let _ = irb_if_begin(mut irb, nz)
+
+    let km = rc_u32(mut irb, plan.layout.key_mask)
+    let key = rbin_u32(mut irb, SKD_IRB_OP_BAND, packed_word, km)
+    let tw_slot = rc_u32(mut irb, k.total_weight_slot)
+    emit_accum_add(mut irb, totals_gid, wg_gid, tw_slot, w, k.overflow_flag_slot)
+
+    for ai in k.reduction_indices {
+        let act = plan.actions[ai]
+        if act.kind == "equality_histogram" || act.kind == "mod_hom_bucket" {
+            if act.has_guard && plan.layout.empty_sentinel >= 0 {
+                let es = rc_u32(mut irb, plan.layout.empty_sentinel.to_u32())
+                let is_empty = rcmp_u32(mut irb, SKD_IRB_OP_EQ, key, es)
+                let base = irb_if_begin(mut irb, is_empty)
+                let eslot = rc_u32(mut irb, act.empty_slot.to_u32())
+                emit_accum_add(mut irb, totals_gid, wg_gid, eslot, w, k.overflow_flag_slot)
+                irb_yield(mut irb)
+                irb_if_else(mut irb, base)
+                let sz = rc_u32(mut irb, act.size)
+                let in_hi = rcmp_u32(mut irb, SKD_IRB_OP_LT, key, sz)
+                let b2 = irb_if_begin(mut irb, in_hi)
+                let hoff = rc_u32(mut irb, act.hist_offset.to_u32())
+                let slot = rbin_u32(mut irb, SKD_IRB_OP_ADD, hoff, key)
+                emit_accum_add(mut irb, totals_gid, wg_gid, slot, w, k.overflow_flag_slot)
+                irb_yield(mut irb)
+                irb_if_else(mut irb, b2)
+                let oslot = rc_u32(mut irb, act.oob_slot.to_u32())
+                emit_accum_add(mut irb, totals_gid, wg_gid, oslot, w, k.overflow_flag_slot)
+                let ocslot = rc_u32(mut irb, k.oob_count_slot)
+                let one = rc_u32(mut irb, 1)
+                emit_accum_add(mut irb, totals_gid, wg_gid, ocslot, one, k.overflow_flag_slot)
+                irb_yield(mut irb)
+                irb_if_end(mut irb)
+                irb_yield(mut irb)
+                irb_if_end(mut irb)
+            } else {
+                let sz = rc_u32(mut irb, act.size)
+                let in_hi = rcmp_u32(mut irb, SKD_IRB_OP_LT, key, sz)
+                let b2 = irb_if_begin(mut irb, in_hi)
+                let hoff = rc_u32(mut irb, act.hist_offset.to_u32())
+                let slot = rbin_u32(mut irb, SKD_IRB_OP_ADD, hoff, key)
+                emit_accum_add(mut irb, totals_gid, wg_gid, slot, w, k.overflow_flag_slot)
+                irb_yield(mut irb)
+                irb_if_else(mut irb, b2)
+                let oslot = rc_u32(mut irb, act.oob_slot.to_u32())
+                emit_accum_add(mut irb, totals_gid, wg_gid, oslot, w, k.overflow_flag_slot)
+                let ocslot = rc_u32(mut irb, k.oob_count_slot)
+                let one = rc_u32(mut irb, 1)
+                emit_accum_add(mut irb, totals_gid, wg_gid, ocslot, one, k.overflow_flag_slot)
+                irb_yield(mut irb)
+                irb_if_end(mut irb)
+            }
+        } else if act.kind == "linear_moment" {
+            if act.key_op == "has_draw" && plan.layout.empty_sentinel >= 0 {
+                let es = rc_u32(mut irb, plan.layout.empty_sentinel.to_u32())
+                let not_empty = rcmp_u32(mut irb, SKD_IRB_OP_NEQ, key, es)
+                let _ = irb_if_begin(mut irb, not_empty)
+                let eslot = rc_u32(mut irb, act.empty_slot.to_u32())
+                emit_accum_add(mut irb, totals_gid, wg_gid, eslot, w, k.overflow_flag_slot)
+                let hslot = rc_u32(mut irb, act.hist_offset.to_u32())
+                emit_accum_add(mut irb, totals_gid, wg_gid, hslot, w, k.overflow_flag_slot)
+                irb_yield(mut irb)
+                irb_if_end(mut irb)
+            }
+        }
+    }
+
+    irb_yield(mut irb)
+    irb_if_end(mut irb)
+}
+
+priv fn emit_unpacked_bucket(
+    mut irb: IrbBuilder,
+    act: ReduceActionSpec,
+    k: ReduceKernelSpec,
+    totals_gid: i32,
+    wg_gid: Option<i32>,
+    draw0_i32: u32,
+    w_u32: u32,
+) {
+    let key_i32 = if act.key_op == "emod" && act.modulus > 0 {
+        emit_emod_i32(mut irb, draw0_i32, act.modulus)
+    } else {
+        draw0_i32
+    }
+    let lo_c = rc_i32(mut irb, act.lo)
+    let off_i32 = irb_binary(mut irb, SKD_IRB_OP_SUB, SKD_IRB_I32, SKD_IRB_I32, key_i32, lo_c)
+    let z_i = rc_i32(mut irb, 0)
+    let ge0 = rcmp_i32(mut irb, SKD_IRB_OP_GEQ, off_i32, z_i)
+    let sz_i = rc_i32(mut irb, act.size.to_i32())
+    let ltsz = rcmp_i32(mut irb, SKD_IRB_OP_LT, off_i32, sz_i)
+    let ok = irb_binary(mut irb, SKD_IRB_OP_LAND, SKD_IRB_B32, SKD_IRB_B32, ge0, ltsz)
+    let b = irb_if_begin(mut irb, ok)
+    let off_u32 = irb_convert(mut irb, off_i32, SKD_IRB_I32, SKD_IRB_U32)
+    let hoff = rc_u32(mut irb, act.hist_offset.to_u32())
+    let slot = rbin_u32(mut irb, SKD_IRB_OP_ADD, hoff, off_u32)
+    emit_accum_add(mut irb, totals_gid, wg_gid, slot, w_u32, k.overflow_flag_slot)
+    irb_yield(mut irb)
+    irb_if_else(mut irb, b)
+    let oslot = rc_u32(mut irb, act.oob_slot.to_u32())
+    emit_accum_add(mut irb, totals_gid, wg_gid, oslot, w_u32, k.overflow_flag_slot)
+    let ocslot = rc_u32(mut irb, k.oob_count_slot)
+    let one = rc_u32(mut irb, 1)
+    emit_accum_add(mut irb, totals_gid, wg_gid, ocslot, one, k.overflow_flag_slot)
+    irb_yield(mut irb)
+    irb_if_end(mut irb)
+}
+
+priv fn emit_row_accum_unpacked(
+    mut irb: IrbBuilder,
+    plan: EcsReducePlan,
+    k: ReduceKernelSpec,
+    totals_gid: i32,
+    wg_gid: Option<i32>,
+    draw0_i32: u32,
+    has0_u32: u32,
+    w_u32: u32,
+) {
+    let z0 = rc_u32(mut irb, 0)
+    let nz = rcmp_u32(mut irb, SKD_IRB_OP_NEQ, w_u32, z0)
+    let _ = irb_if_begin(mut irb, nz)
+    let tw_slot = rc_u32(mut irb, k.total_weight_slot)
+    emit_accum_add(mut irb, totals_gid, wg_gid, tw_slot, w_u32, k.overflow_flag_slot)
+
+    for ai in k.reduction_indices {
+        let act = plan.actions[ai]
+        if act.kind == "equality_histogram" || act.kind == "mod_hom_bucket" {
+            if act.has_guard {
+                let z1 = rc_u32(mut irb, 0)
+                let is_empty = rcmp_u32(mut irb, SKD_IRB_OP_EQ, has0_u32, z1)
+                let base = irb_if_begin(mut irb, is_empty)
+                let eslot = rc_u32(mut irb, act.empty_slot.to_u32())
+                emit_accum_add(mut irb, totals_gid, wg_gid, eslot, w_u32, k.overflow_flag_slot)
+                irb_yield(mut irb)
+                irb_if_else(mut irb, base)
+                emit_unpacked_bucket(mut irb, act, k, totals_gid, wg_gid, draw0_i32, w_u32)
+                irb_yield(mut irb)
+                irb_if_end(mut irb)
+            } else {
+                emit_unpacked_bucket(mut irb, act, k, totals_gid, wg_gid, draw0_i32, w_u32)
+            }
+        } else if act.kind == "linear_moment" {
+            if act.key_op == "has_draw" {
+                let z1 = rc_u32(mut irb, 0)
+                let present = rcmp_u32(mut irb, SKD_IRB_OP_NEQ, has0_u32, z1)
+                let _ = irb_if_begin(mut irb, present)
+                let eslot = rc_u32(mut irb, act.empty_slot.to_u32())
+                emit_accum_add(mut irb, totals_gid, wg_gid, eslot, w_u32, k.overflow_flag_slot)
+                let hslot = rc_u32(mut irb, act.hist_offset.to_u32())
+                emit_accum_add(mut irb, totals_gid, wg_gid, hslot, w_u32, k.overflow_flag_slot)
+                irb_yield(mut irb)
+                irb_if_end(mut irb)
+            }
+        }
+    }
+
+    irb_yield(mut irb)
+    irb_if_end(mut irb)
+}
+
+priv fn emit_wg_zero_and_barrier(
+    mut irb: IrbBuilder,
+    wg_gid: i32,
+    lid: u32,
+    wg_size: u32,
+    total_words: u32,
+) {
+    let idx_p = rnew_u32_slot(mut irb, 0)
+    irb_store(mut irb, idx_p, lid)
+    let _ = irb_loop_begin(mut irb)
+    let cur = rload_u32(mut irb, idx_p)
+    let tw = rc_u32(mut irb, total_words)
+    let done = rcmp_u32(mut irb, SKD_IRB_OP_GEQ, cur, tw)
+    let _ = irb_if_begin(mut irb, done)
+    irb_break(mut irb, 0)
+    irb_if_end(mut irb)
+    let ptr = irb_workgroup_elem_ptr(mut irb, wg_gid, cur, SKD_IRB_U32)
+    let z = rc_u32(mut irb, 0)
+    irb_store(mut irb, ptr, z)
+    let wgs = rc_u32(mut irb, wg_size)
+    let next = rbin_u32(mut irb, SKD_IRB_OP_ADD, cur, wgs)
+    irb_store(mut irb, idx_p, next)
+    irb_continue(mut irb, 0)
+    irb_loop_end(mut irb)
+    irb_wg_barrier(mut irb)
+}
+
+priv fn emit_wg_flush_global(
+    mut irb: IrbBuilder,
+    wg_gid: i32,
+    totals_gid: i32,
+    lid: u32,
+    wg_size: u32,
+    total_words: u32,
+    overflow_flag_slot: u32,
+) {
+    irb_wg_barrier(mut irb)
+    let idx_p = rnew_u32_slot(mut irb, 0)
+    irb_store(mut irb, idx_p, lid)
+    let _ = irb_loop_begin(mut irb)
+    let cur = rload_u32(mut irb, idx_p)
+    let tw = rc_u32(mut irb, total_words)
+    let done = rcmp_u32(mut irb, SKD_IRB_OP_GEQ, cur, tw)
+    let _ = irb_if_begin(mut irb, done)
+    irb_break(mut irb, 0)
+    irb_if_end(mut irb)
+    let wptr = irb_workgroup_elem_ptr(mut irb, wg_gid, cur, SKD_IRB_U32)
+    let v = rload_u32(mut irb, wptr)
+    emit_global_add_checked(mut irb, totals_gid, cur, v, overflow_flag_slot)
+    let wgs = rc_u32(mut irb, wg_size)
+    let next = rbin_u32(mut irb, SKD_IRB_OP_ADD, cur, wgs)
+    irb_store(mut irb, idx_p, next)
+    irb_continue(mut irb, 0)
+    irb_loop_end(mut irb)
+}
+
+priv fn emit_wg_reg_flush(
+    mut irb: IrbBuilder,
+    plan: EcsReducePlan,
+    k: ReduceKernelSpec,
+    wg: i32,
+    regs: [u32],
+    ovf_p: u32,
+) {
+    let tw_p = rnew_u32_slot(mut irb, 0)
+    let non_empty_p = rnew_u32_slot(mut irb, 0)
+    for s in 0..regs.len() {
+        let rv = rload_u32(mut irb, regs[s])
+        emit_reg_add_checked(mut irb, tw_p, rv, ovf_p)
+        if plan.layout.empty_sentinel >= 0 && s.to_i32() != plan.layout.empty_sentinel {
+            emit_reg_add_checked(mut irb, non_empty_p, rv, ovf_p)
+        }
+    }
+    let tw_slot = rc_u32(mut irb, k.total_weight_slot)
+    let tw_val = rload_u32(mut irb, tw_p)
+    emit_wg_add_checked(mut irb, wg, tw_slot, tw_val, k.overflow_flag_slot)
+    let ovf_slot_c = rc_u32(mut irb, k.overflow_flag_slot)
+    let ovf_v = rload_u32(mut irb, ovf_p)
+    emit_wg_add_checked(mut irb, wg, ovf_slot_c, ovf_v, k.overflow_flag_slot)
+
+    for ai in k.reduction_indices {
+        let act = plan.actions[ai]
+        if act.kind == "equality_histogram" || act.kind == "mod_hom_bucket" {
+            for s in 0..regs.len() {
+                let rv = rload_u32(mut irb, regs[s])
+                if act.has_guard && s.to_i32() == plan.layout.empty_sentinel {
+                    let eslot = rc_u32(mut irb, act.empty_slot.to_u32())
+                    emit_wg_add_checked(mut irb, wg, eslot, rv, k.overflow_flag_slot)
+                } else if s.to_u32() < act.size {
+                    let hslot = rc_u32(mut irb, act.hist_offset.to_u32().wrapping_add(s.to_u32()))
+                    emit_wg_add_checked(mut irb, wg, hslot, rv, k.overflow_flag_slot)
+                } else {
+                    let oslot = rc_u32(mut irb, act.oob_slot.to_u32())
+                    emit_wg_add_checked(mut irb, wg, oslot, rv, k.overflow_flag_slot)
+                    let z = rc_u32(mut irb, 0)
+                    let nz = rcmp_u32(mut irb, SKD_IRB_OP_NEQ, rv, z)
+                    let _ = irb_if_begin(mut irb, nz)
+                    let ocslot = rc_u32(mut irb, k.oob_count_slot)
+                    let one = rc_u32(mut irb, 1)
+                    emit_wg_add_checked(mut irb, wg, ocslot, one, k.overflow_flag_slot)
+                    irb_yield(mut irb)
+                    irb_if_end(mut irb)
+                }
+            }
+        } else if act.kind == "linear_moment" {
+            if act.key_op == "has_draw" && plan.layout.empty_sentinel >= 0 {
+                let ne = rload_u32(mut irb, non_empty_p)
+                let eslot = rc_u32(mut irb, act.empty_slot.to_u32())
+                emit_wg_add_checked(mut irb, wg, eslot, ne, k.overflow_flag_slot)
+                let hslot = rc_u32(mut irb, act.hist_offset.to_u32())
+                emit_wg_add_checked(mut irb, wg, hslot, ne, k.overflow_flag_slot)
+            }
+        }
+    }
+}
+
+priv fn lower_one_reduce_kernel(
+    plan: EcsReducePlan,
+    k: ReduceKernelSpec,
+) -> Result<LowerResult, str> {
+    if !plan.gpu_eligible {
+        return .Err("plan `${plan.protocol}` rejected from GPU reduction: ${plan.rejection_reason}")
+    }
+    if k.reduction_indices.is_empty() {
+        return .Err("kernel `${k.name}` has zero reduction actions")
+    }
+    let packed = plan.layout.mode == "packed_u32"
+    let wg_size = std.num.max(k.workgroup, 1u32)
+    let items = std.num.max(k.items_per_thread, 1u32)
+    let use_wg = k.strategy == "wg_shared" || k.strategy == "wg_tiled" || k.strategy == "wg_reg"
+    let use_reg = k.strategy == "wg_reg"
+    let n_reg_slots: u64 = if use_reg {
+        let ns = plan.layout.key_mask.to_u64() + 1
+        if !packed || ns == 0 || ns > 8 {
+            return .Err("strategy `wg_reg` requires packed_u32 with <= 8 slots (got mode=${plan.layout.mode}, slots=$ns)")
+        }
+        ns
+    } else {
+        0
+    }
+
+    let irb = irb_new()
+    let next_binding: u32 = 0
+    let packed_gid: i32 = if packed {
+        let g = irb_bind_storage(mut irb, "packed_rows", next_binding, SKD_IRB_U32)
+        next_binding += 1
+        g
+    } else {
+        -1
+    }
+    let draw0_gid: i32 = if packed {
+        -1
+    } else {
+        let g = irb_bind_storage(mut irb, "draw0", next_binding, SKD_IRB_I32)
+        next_binding += 1
+        g
+    }
+    let has0_gid: i32 = if packed {
+        -1
+    } else {
+        let g = irb_bind_storage(mut irb, "has0", next_binding, SKD_IRB_U32)
+        next_binding += 1
+        g
+    }
+    let weight_gid: i32 = if packed {
+        -1
+    } else {
+        let g = irb_bind_storage(mut irb, "weight", next_binding, SKD_IRB_U32)
+        next_binding += 1
+        g
+    }
+    let totals_gid = irb_bind_storage(mut irb, "totals", next_binding, SKD_IRB_U32)
+
+    let uname = "${k.name}_params"
+    let ugid = irb_bind_uniform_struct(mut irb, uname, 0, [IrbUniformField { name: "n", ty: SKD_IRB_U32 }])
+
+    let wg_gid: Option<i32> = if use_wg {
+        let tw = std.num.max(k.total_words, 1u32)
+        .Some(irb_declare_workgroup_array(mut irb, "wg_acc", SKD_IRB_U32, tw))
+    } else {
+        .None
+    }
+
+    let _ = irb_fn_begin(mut irb, k.name, [], SKD_IRB_VOID, true, wg_size, 1, 1)
+    let n = irb_uniform_field_load(mut irb, ugid, 0, SKD_IRB_U32)
+    let lid = irb_wg_local_idx(mut irb)
+    let wg_id = irb_wg_id_x(mut irb)
+
+    if wg_gid is .Some(wg) {
+        emit_wg_zero_and_barrier(mut irb, wg, lid, wg_size, k.total_words)
+    }
+
+    if use_reg {
+        let regs: Vec<u32> = []
+        for _ in 0..n_reg_slots {
+            regs.push(rnew_u32_slot(mut irb, 0))
+        }
+        let ovf_p = rnew_u32_slot(mut irb, 0)
+        let tile_span = rc_u32(mut irb, wg_size.wrapping_mul(items))
+        let base_idx = rbin_u32(mut irb, SKD_IRB_OP_MUL, wg_id, tile_span)
+        let j_p = rnew_u32_slot(mut irb, 0)
+        let _ = irb_loop_begin(mut irb)
+        let j = rload_u32(mut irb, j_p)
+        let items_c = rc_u32(mut irb, items)
+        let done = rcmp_u32(mut irb, SKD_IRB_OP_GEQ, j, items_c)
+        let _ = irb_if_begin(mut irb, done)
+        irb_break(mut irb, 0)
+        irb_if_end(mut irb)
+
+        let wgs_c = rc_u32(mut irb, wg_size)
+        let jw = rbin_u32(mut irb, SKD_IRB_OP_MUL, j, wgs_c)
+        let off = rbin_u32(mut irb, SKD_IRB_OP_ADD, jw, lid)
+        let idx = rbin_u32(mut irb, SKD_IRB_OP_ADD, base_idx, off)
+        let in_range = rcmp_u32(mut irb, SKD_IRB_OP_LT, idx, n)
+        let _ = irb_if_begin(mut irb, in_range)
+        let rp = irb_storage_elem_ptr(mut irb, packed_gid, idx, SKD_IRB_U32)
+        let word = rload_u32(mut irb, rp)
+        let kb_c = rc_u32(mut irb, plan.layout.key_bits)
+        let w = rbin_u32(mut irb, SKD_IRB_OP_SHR, word, kb_c)
+        let km_c = rc_u32(mut irb, plan.layout.key_mask)
+        let key = rbin_u32(mut irb, SKD_IRB_OP_BAND, word, km_c)
+
+        let open_ifs: u64 = 0
+        for s in 0..n_reg_slots {
+            if s + 1 < n_reg_slots {
+                let sc = rc_u32(mut irb, s.to_u32())
+                let eq = rcmp_u32(mut irb, SKD_IRB_OP_EQ, key, sc)
+                let b = irb_if_begin(mut irb, eq)
+                emit_reg_add_checked(mut irb, regs[s], w, ovf_p)
+                irb_yield(mut irb)
+                irb_if_else(mut irb, b)
+                open_ifs += 1
+            } else {
+                emit_reg_add_checked(mut irb, regs[s], w, ovf_p)
+                irb_yield(mut irb)
+            }
+        }
+        for _ in 0..open_ifs {
+            irb_if_end(mut irb)
+            irb_yield(mut irb)
+        }
+        irb_if_end(mut irb)
+
+        let one = rc_u32(mut irb, 1)
+        let jnext = rbin_u32(mut irb, SKD_IRB_OP_ADD, j, one)
+        irb_store(mut irb, j_p, jnext)
+        irb_continue(mut irb, 0)
+        irb_loop_end(mut irb)
+
+        if wg_gid is .Some(wg) {
+            emit_wg_reg_flush(mut irb, plan, k, wg, regs, ovf_p)
+        }
+    } else if k.strategy == "wg_tiled" {
+        let tile_span = rc_u32(mut irb, wg_size.wrapping_mul(items))
+        let base_idx = rbin_u32(mut irb, SKD_IRB_OP_MUL, wg_id, tile_span)
+        let j_p = rnew_u32_slot(mut irb, 0)
+        let _ = irb_loop_begin(mut irb)
+        let j = rload_u32(mut irb, j_p)
+        let items_c = rc_u32(mut irb, items)
+        let done = rcmp_u32(mut irb, SKD_IRB_OP_GEQ, j, items_c)
+        let _ = irb_if_begin(mut irb, done)
+        irb_break(mut irb, 0)
+        irb_if_end(mut irb)
+        let wgs_c = rc_u32(mut irb, wg_size)
+        let jw = rbin_u32(mut irb, SKD_IRB_OP_MUL, j, wgs_c)
+        let off = rbin_u32(mut irb, SKD_IRB_OP_ADD, jw, lid)
+        let idx = rbin_u32(mut irb, SKD_IRB_OP_ADD, base_idx, off)
+        let in_range = rcmp_u32(mut irb, SKD_IRB_OP_LT, idx, n)
+        let _ = irb_if_begin(mut irb, in_range)
+        if packed {
+            let rp = irb_storage_elem_ptr(mut irb, packed_gid, idx, SKD_IRB_U32)
+            let word = rload_u32(mut irb, rp)
+            emit_row_accum_packed(mut irb, plan, k, totals_gid, wg_gid, word)
+        } else {
+            let dp = irb_storage_elem_ptr(mut irb, draw0_gid, idx, SKD_IRB_I32)
+            let hp = irb_storage_elem_ptr(mut irb, has0_gid, idx, SKD_IRB_U32)
+            let wp = irb_storage_elem_ptr(mut irb, weight_gid, idx, SKD_IRB_U32)
+            let d0 = rload_i32(mut irb, dp)
+            let h0 = rload_u32(mut irb, hp)
+            let w0 = rload_u32(mut irb, wp)
+            emit_row_accum_unpacked(mut irb, plan, k, totals_gid, wg_gid, d0, h0, w0)
+        }
+        irb_yield(mut irb)
+        irb_if_end(mut irb)
+        let one = rc_u32(mut irb, 1)
+        let jnext = rbin_u32(mut irb, SKD_IRB_OP_ADD, j, one)
+        irb_store(mut irb, j_p, jnext)
+        irb_continue(mut irb, 0)
+        irb_loop_end(mut irb)
+    } else {
+        let tid = irb_dispatch_tid_x(mut irb)
+        let in_range = rcmp_u32(mut irb, SKD_IRB_OP_LT, tid, n)
+        let _ = irb_if_begin(mut irb, in_range)
+        if packed {
+            let rp = irb_storage_elem_ptr(mut irb, packed_gid, tid, SKD_IRB_U32)
+            let word = rload_u32(mut irb, rp)
+            emit_row_accum_packed(mut irb, plan, k, totals_gid, wg_gid, word)
+        } else {
+            let dp = irb_storage_elem_ptr(mut irb, draw0_gid, tid, SKD_IRB_I32)
+            let hp = irb_storage_elem_ptr(mut irb, has0_gid, tid, SKD_IRB_U32)
+            let wp = irb_storage_elem_ptr(mut irb, weight_gid, tid, SKD_IRB_U32)
+            let d0 = rload_i32(mut irb, dp)
+            let h0 = rload_u32(mut irb, hp)
+            let w0 = rload_u32(mut irb, wp)
+            emit_row_accum_unpacked(mut irb, plan, k, totals_gid, wg_gid, d0, h0, w0)
+        }
+        irb_yield(mut irb)
+        irb_if_end(mut irb)
+    }
+
+    if wg_gid is .Some(wg) {
+        emit_wg_flush_global(mut irb, wg, totals_gid, lid, wg_size, k.total_words, k.overflow_flag_slot)
+    }
+
+    irb_return(mut irb, false, 0)
+    irb_fn_end(mut irb)
+    .Ok(irb_finish(move irb, Map.new(), 0))
+}
+
+priv fn clone_reduce_kernel(k: ReduceKernelSpec) -> ReduceKernelSpec {
+    ReduceKernelSpec {
+        name: k.name.clone(),
+        strategy: k.strategy.clone(),
+        workgroup: k.workgroup,
+        items_per_thread: k.items_per_thread,
+        total_words: k.total_words,
+        total_weight_slot: k.total_weight_slot,
+        overflow_flag_slot: k.overflow_flag_slot,
+        oob_count_slot: k.oob_count_slot,
+        reduction_indices: k.reduction_indices.clone(),
+    }
+}
+
+/// Lower the named kernel from a typed `EcsReducePlan`. Synthesizes `"reduce_wg_reg"` and
+/// `"reduce_wg_reg16"` automatically from the `"wg_tiled"` kernel when requested.
+pub fn lower_ecs_reduce_plan(plan: EcsReducePlan, kernel_name: str) -> LowerResult {
+    let chosen: Option<ReduceKernelSpec> = .None
+    if kernel_name == "reduce_wg_reg" || kernel_name == "reduce_wg_reg16" {
+        for k in plan.kernels {
+            if k.strategy == "wg_tiled" {
+                let synth = clone_reduce_kernel(k)
+                synth.name = kernel_name.clone()
+                synth.strategy = "wg_reg"
+                synth.items_per_thread = if kernel_name == "reduce_wg_reg16" { 16 } else { 8 }
+                chosen = .Some(synth)
+                break
+            }
+        }
+    }
+    if chosen is .None {
+        for k in plan.kernels {
+            if k.name == kernel_name {
+                chosen = .Some(clone_reduce_kernel(k))
+                break
+            }
+        }
+    }
+    let .Some(k) = chosen else {
+        let msg = if !plan.gpu_eligible {
+            "plan `${plan.protocol}` rejected from GPU reduction: ${plan.rejection_reason}"
+        } else {
+            "no kernel `$kernel_name` in reduce plan `${plan.protocol}`"
+        }
+        return reduce_err_result(msg)
+    }
+    match lower_one_reduce_kernel(plan, k) {
+        .Ok(r) => r
+        .Err(e) => reduce_err_result(e)
+    }
+}
+
+/// Parse `spec_json` and lower the named ECS batch reduction kernel.
+pub fn lower_ecs_reduce_kernel(spec_json: str, kernel_name: str) -> LowerResult {
+    match parse_reduce_plan(spec_json) {
+        .Ok(plan) => lower_ecs_reduce_plan(plan, kernel_name)
+        .Err(e) => reduce_err_result(e)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Fused Affine-LCG Generation + Reduction Lowering
+// ---------------------------------------------------------------------------
+
+priv fn emit_lcg_jump_ahead(
+    mut irb: IrbBuilder,
+    src: LcgRowSource,
+    seed_u: u32,
+    steps_u: u32,
+) -> u32 {
+    let zero = rc_u32(mut irb, 0)
+    let one = rc_u32(mut irb, 1)
+    let mask = rc_u32(mut irb, src.state_mask)
+
+    let s_p = rnew_u32_slot(mut irb, 0)
+    let seed_masked = rbin_u32(mut irb, SKD_IRB_OP_BAND, seed_u, mask)
+    irb_store(mut irb, s_p, seed_masked)
+    let k_p = rnew_u32_slot(mut irb, 0)
+    irb_store(mut irb, k_p, steps_u)
+    let a_p = rnew_u32_slot(mut irb, src.mult & src.state_mask)
+    let c_p = rnew_u32_slot(mut irb, src.inc & src.state_mask)
+
+    let _ = irb_loop_begin(mut irb)
+    let k = rload_u32(mut irb, k_p)
+    let done = rcmp_u32(mut irb, SKD_IRB_OP_EQ, k, zero)
+    let _ = irb_if_begin(mut irb, done)
+    irb_break(mut irb, 0)
+    irb_if_end(mut irb)
+
+    let k_and = rbin_u32(mut irb, SKD_IRB_OP_BAND, k, one)
+    let odd = rcmp_u32(mut irb, SKD_IRB_OP_NEQ, k_and, zero)
+    let _ = irb_if_begin(mut irb, odd)
+    let cur_s = rload_u32(mut irb, s_p)
+    let cur_a = rload_u32(mut irb, a_p)
+    let cur_c = rload_u32(mut irb, c_p)
+    let mul_as = rbin_u32(mut irb, SKD_IRB_OP_MUL, cur_a, cur_s)
+    let add_asc = rbin_u32(mut irb, SKD_IRB_OP_ADD, mul_as, cur_c)
+    let next_s = rbin_u32(mut irb, SKD_IRB_OP_BAND, add_asc, mask)
+    irb_store(mut irb, s_p, next_s)
+    irb_yield(mut irb)
+    irb_if_end(mut irb)
+
+    let ca = rload_u32(mut irb, a_p)
+    let cc = rload_u32(mut irb, c_p)
+    let mul_ac = rbin_u32(mut irb, SKD_IRB_OP_MUL, ca, cc)
+    let add_acc = rbin_u32(mut irb, SKD_IRB_OP_ADD, mul_ac, cc)
+    let next_c = rbin_u32(mut irb, SKD_IRB_OP_BAND, add_acc, mask)
+    let mul_aa = rbin_u32(mut irb, SKD_IRB_OP_MUL, ca, ca)
+    let next_a = rbin_u32(mut irb, SKD_IRB_OP_BAND, mul_aa, mask)
+    irb_store(mut irb, c_p, next_c)
+    irb_store(mut irb, a_p, next_a)
+    let k_next = rbin_u32(mut irb, SKD_IRB_OP_SHR, k, one)
+    irb_store(mut irb, k_p, k_next)
+    irb_continue(mut irb, 0)
+    irb_loop_end(mut irb)
+
+    rload_u32(mut irb, s_p)
+}
+
+priv fn emit_u32_mod(mut irb: IrbBuilder, val_u: u32, m: u32) -> u32 {
+    let m_u = rc_u32(mut irb, m)
+    let out_p = rnew_u32_slot(mut irb, 0)
+    let lt = rcmp_u32(mut irb, SKD_IRB_OP_LT, val_u, m_u)
+    let br = irb_if_begin(mut irb, lt)
+    irb_store(mut irb, out_p, val_u)
+    irb_yield(mut irb)
+    irb_if_else(mut irb, br)
+    let rem_p = rnew_u32_slot(mut irb, 0)
+    let bit_p = rnew_u32_slot(mut irb, 32)
+    let _ = irb_loop_begin(mut irb)
+    let b = rload_u32(mut irb, bit_p)
+    let z = rc_u32(mut irb, 0)
+    let done = rcmp_u32(mut irb, SKD_IRB_OP_EQ, b, z)
+    let _ = irb_if_begin(mut irb, done)
+    irb_break(mut irb, 0)
+    irb_if_end(mut irb)
+    let one0 = rc_u32(mut irb, 1)
+    let b1 = rbin_u32(mut irb, SKD_IRB_OP_SUB, b, one0)
+    irb_store(mut irb, bit_p, b1)
+    let vshr = rbin_u32(mut irb, SKD_IRB_OP_SHR, val_u, b1)
+    let one1 = rc_u32(mut irb, 1)
+    let bit = rbin_u32(mut irb, SKD_IRB_OP_BAND, vshr, one1)
+    let rcur = rload_u32(mut irb, rem_p)
+    let one2 = rc_u32(mut irb, 1)
+    let rshl = rbin_u32(mut irb, SKD_IRB_OP_SHL, rcur, one2)
+    let r_sh = rbin_u32(mut irb, SKD_IRB_OP_ADD, rshl, bit)
+    irb_store(mut irb, rem_p, r_sh)
+    let ge = rcmp_u32(mut irb, SKD_IRB_OP_GEQ, r_sh, m_u)
+    let _ = irb_if_begin(mut irb, ge)
+    let rsub = rbin_u32(mut irb, SKD_IRB_OP_SUB, r_sh, m_u)
+    irb_store(mut irb, rem_p, rsub)
+    irb_yield(mut irb)
+    irb_if_end(mut irb)
+    irb_continue(mut irb, 0)
+    irb_loop_end(mut irb)
+    let rfinal = rload_u32(mut irb, rem_p)
+    irb_store(mut irb, out_p, rfinal)
+    irb_yield(mut irb)
+    irb_if_end(mut irb)
+    rload_u32(mut irb, out_p)
+}
+
+priv fn find_common_packed_mod(plan: EcsReducePlan, k: ReduceKernelSpec) -> (Option<u32>, bool) {
+    let common_mod: Option<u32> = .None
+    let need_empty = false
+    for ai in k.reduction_indices {
+        let act = plan.actions[ai]
+        if act.kind == "equality_histogram" || act.kind == "mod_hom_bucket" {
+            if act.modulus > 0 {
+                common_mod = .Some(act.modulus.to_u32())
+            }
+            if act.has_guard {
+                need_empty = true
+            }
+        }
+    }
+    (common_mod, need_empty)
+}
+
+priv fn lower_one_reduce_lcg_kernel(
+    plan: EcsReducePlan,
+    src: LcgRowSource,
+    kernel_name: str,
+    workgroup: u32,
+    items_per_thread: u32,
+) -> Result<LowerResult, str> {
+    if !plan.gpu_eligible {
+        return .Err("plan `${plan.protocol}` rejected from GPU fused LCG reduction: ${plan.rejection_reason}")
+    }
+    match validate_lcg_source(src) {
+        .Ok(_) => {}
+        .Err(e) => return .Err(e)
+    }
+    if plan.kernels.is_empty() {
+        return .Err("plan `${plan.protocol}` has zero kernels")
+    }
+    let base_k = plan.kernels[0]
+    if base_k.reduction_indices.is_empty() {
+        return .Err("plan `${plan.protocol}` has zero reduction actions")
+    }
+
+    let wg_size = std.num.max(workgroup, 1u32)
+    let items = std.num.max(items_per_thread, 1u32)
+    let packed = plan.layout.mode == "packed_u32"
+    let (common_mod_opt, need_empty) = find_common_packed_mod(plan, base_k)
+    let n_reg_slots: u64 = if packed {
+        let ns = plan.layout.key_mask.to_u64() + 1
+        if common_mod_opt.is_some() && ns > 0 && ns <= 8 { ns } else { 0 }
+    } else {
+        0
+    }
+    let use_reg = n_reg_slots > 0
+
+    let k = clone_reduce_kernel(base_k)
+    k.name = kernel_name.clone()
+    k.workgroup = wg_size
+    k.items_per_thread = items
+    k.strategy = if use_reg { "wg_reg" } else { "wg_tiled" }
+
+    let irb = irb_new()
+    let totals_gid = irb_bind_storage(mut irb, "totals", 0, SKD_IRB_U32)
+    let uname = "${kernel_name}_params"
+    let ugid = irb_bind_uniform_struct(mut irb, uname, 0, [
+        IrbUniformField { name: "n", ty: SKD_IRB_U32 },
+        IrbUniformField { name: "seed", ty: SKD_IRB_U32 },
+    ])
+    let wg_gid = irb_declare_workgroup_array(mut irb, "wg_acc", SKD_IRB_U32, std.num.max(k.total_words, 1u32))
+
+    let _ = irb_fn_begin(mut irb, kernel_name, [], SKD_IRB_VOID, true, wg_size, 1, 1)
+    let n = irb_uniform_field_load(mut irb, ugid, 0, SKD_IRB_U32)
+    let seed = irb_uniform_field_load(mut irb, ugid, 1, SKD_IRB_U32)
+    let lid = irb_wg_local_idx(mut irb)
+    let wg_id = irb_wg_id_x(mut irb)
+    let wgs_c0 = rc_u32(mut irb, wg_size)
+    let wg_mul = rbin_u32(mut irb, SKD_IRB_OP_MUL, wg_id, wgs_c0)
+    let tid = rbin_u32(mut irb, SKD_IRB_OP_ADD, wg_mul, lid)
+
+    emit_wg_zero_and_barrier(mut irb, wg_gid, lid, wg_size, k.total_words)
+
+    let items_c0 = rc_u32(mut irb, items)
+    let start = rbin_u32(mut irb, SKD_IRB_OP_MUL, tid, items_c0)
+    let active = rcmp_u32(mut irb, SKD_IRB_OP_LT, start, n)
+
+    if use_reg {
+        let common_mod = common_mod_opt ?? 1u32
+        let regs: Vec<u32> = []
+        for _ in 0..n_reg_slots {
+            regs.push(rnew_u32_slot(mut irb, 0))
+        }
+        let ovf_p = rnew_u32_slot(mut irb, 0)
+
+        let _ = irb_if_begin(mut irb, active)
+        let rem = rbin_u32(mut irb, SKD_IRB_OP_SUB, n, start)
+        let count_p = rnew_u32_slot(mut irb, 0)
+        let items_c1 = rc_u32(mut irb, items)
+        let full_chunk = rcmp_u32(mut irb, SKD_IRB_OP_GEQ, rem, items_c1)
+        let cb = irb_if_begin(mut irb, full_chunk)
+        let items_c2 = rc_u32(mut irb, items)
+        irb_store(mut irb, count_p, items_c2)
+        irb_yield(mut irb)
+        irb_if_else(mut irb, cb)
+        irb_store(mut irb, count_p, rem)
+        irb_yield(mut irb)
+        irb_if_end(mut irb)
+
+        let s_init = emit_lcg_jump_ahead(mut irb, src, seed, start)
+        let s_p = rnew_u32_slot(mut irb, 0)
+        irb_store(mut irb, s_p, s_init)
+
+        let mult_c = rc_u32(mut irb, src.mult)
+        let inc_c = rc_u32(mut irb, src.inc)
+        let mask_c = rc_u32(mut irb, src.state_mask)
+        let sshift_c = rc_u32(mut irb, src.sample_shift)
+        let wshift_c = rc_u32(mut irb, src.weight_shift)
+        let dmask_c = rc_u32(mut irb, src.draw_mask)
+
+        let has_empty = need_empty && src.empty_raw != std.u32.MAX
+        let empty_sent = std.num.max(plan.layout.empty_sentinel, 0).to_u32()
+        let identity_slot = if has_empty {
+            src.empty_raw == empty_sent && empty_sent == common_mod && src.draw_mask <= common_mod
+        } else {
+            src.draw_mask < common_mod
+        }
+        let direct_non_empty = src.draw_mask < common_mod
+
+        let count = rload_u32(mut irb, count_p)
+        let j_p = rnew_u32_slot(mut irb, 0)
+        let _ = irb_loop_begin(mut irb)
+        let j = rload_u32(mut irb, j_p)
+        let done = rcmp_u32(mut irb, SKD_IRB_OP_GEQ, j, count)
+        let _ = irb_if_begin(mut irb, done)
+        irb_break(mut irb, 0)
+        irb_if_end(mut irb)
+
+        let s0 = rload_u32(mut irb, s_p)
+        let smul = rbin_u32(mut irb, SKD_IRB_OP_MUL, s0, mult_c)
+        let sadd = rbin_u32(mut irb, SKD_IRB_OP_ADD, smul, inc_c)
+        let s1 = rbin_u32(mut irb, SKD_IRB_OP_BAND, sadd, mask_c)
+        irb_store(mut irb, s_p, s1)
+
+        let x = if src.sample_shift == 0 { s1 } else { rbin_u32(mut irb, SKD_IRB_OP_SHR, s1, sshift_c) }
+        let w = if src.weight_shift == 0 { x } else { rbin_u32(mut irb, SKD_IRB_OP_SHR, x, wshift_c) }
+        let raw = rbin_u32(mut irb, SKD_IRB_OP_BAND, x, dmask_c)
+
+        let slot = if identity_slot {
+            raw
+        } else if has_empty {
+            let slot_p = rnew_u32_slot(mut irb, 0)
+            let eraw_c = rc_u32(mut irb, src.empty_raw)
+            let is_e = rcmp_u32(mut irb, SKD_IRB_OP_EQ, raw, eraw_c)
+            let eb = irb_if_begin(mut irb, is_e)
+            let esent_c = rc_u32(mut irb, empty_sent)
+            irb_store(mut irb, slot_p, esent_c)
+            irb_yield(mut irb)
+            irb_if_else(mut irb, eb)
+            let non_e = if direct_non_empty { raw } else { emit_u32_mod(mut irb, raw, common_mod) }
+            irb_store(mut irb, slot_p, non_e)
+            irb_yield(mut irb)
+            irb_if_end(mut irb)
+            rload_u32(mut irb, slot_p)
+        } else if direct_non_empty {
+            raw
+        } else {
+            emit_u32_mod(mut irb, raw, common_mod)
+        }
+
+        let total_shift = src.sample_shift.to_u64() + src.weight_shift.to_u64()
+        let max_w: u64 = if total_shift >= 32 { 0 } else { src.state_mask.to_u64() >> total_shift }
+        let reg_loop_safe = (items.to_u64() * max_w) <= std.u32.MAX.to_u64()
+
+        let open_ifs: u64 = 0
+        for s_idx in 0..n_reg_slots {
+            if s_idx + 1 < n_reg_slots {
+                let sc = rc_u32(mut irb, s_idx.to_u32())
+                let eq = rcmp_u32(mut irb, SKD_IRB_OP_EQ, slot, sc)
+                let b = irb_if_begin(mut irb, eq)
+                if reg_loop_safe {
+                    let old = rload_u32(mut irb, regs[s_idx])
+                    let nxt = rbin_u32(mut irb, SKD_IRB_OP_ADD, old, w)
+                    irb_store(mut irb, regs[s_idx], nxt)
+                } else {
+                    emit_reg_add_checked(mut irb, regs[s_idx], w, ovf_p)
+                }
+                irb_yield(mut irb)
+                irb_if_else(mut irb, b)
+                open_ifs += 1
+            } else {
+                if reg_loop_safe {
+                    let old = rload_u32(mut irb, regs[s_idx])
+                    let nxt = rbin_u32(mut irb, SKD_IRB_OP_ADD, old, w)
+                    irb_store(mut irb, regs[s_idx], nxt)
+                } else {
+                    emit_reg_add_checked(mut irb, regs[s_idx], w, ovf_p)
+                }
+                irb_yield(mut irb)
+            }
+        }
+        for idx in 0..open_ifs {
+            irb_if_end(mut irb)
+            if idx + 1 < open_ifs {
+                irb_yield(mut irb)
+            }
+        }
+
+        let one = rc_u32(mut irb, 1)
+        let jnext = rbin_u32(mut irb, SKD_IRB_OP_ADD, j, one)
+        irb_store(mut irb, j_p, jnext)
+        irb_continue(mut irb, 0)
+        irb_loop_end(mut irb)
+
+        emit_wg_reg_flush(mut irb, plan, k, wg_gid, regs, ovf_p)
+        irb_yield(mut irb)
+        irb_if_end(mut irb)
+    } else {
+        let _ = irb_if_begin(mut irb, active)
+        let rem = rbin_u32(mut irb, SKD_IRB_OP_SUB, n, start)
+        let count_p = rnew_u32_slot(mut irb, 0)
+        let items_c1 = rc_u32(mut irb, items)
+        let full_chunk = rcmp_u32(mut irb, SKD_IRB_OP_GEQ, rem, items_c1)
+        let cb = irb_if_begin(mut irb, full_chunk)
+        let items_c2 = rc_u32(mut irb, items)
+        irb_store(mut irb, count_p, items_c2)
+        irb_yield(mut irb)
+        irb_if_else(mut irb, cb)
+        irb_store(mut irb, count_p, rem)
+        irb_yield(mut irb)
+        irb_if_end(mut irb)
+
+        let s_init = emit_lcg_jump_ahead(mut irb, src, seed, start)
+        let s_p = rnew_u32_slot(mut irb, 0)
+        irb_store(mut irb, s_p, s_init)
+
+        let mult_c = rc_u32(mut irb, src.mult)
+        let inc_c = rc_u32(mut irb, src.inc)
+        let mask_c = rc_u32(mut irb, src.state_mask)
+        let sshift_c = rc_u32(mut irb, src.sample_shift)
+        let wshift_c = rc_u32(mut irb, src.weight_shift)
+        let dmask_c = rc_u32(mut irb, src.draw_mask)
+
+        let count = rload_u32(mut irb, count_p)
+        let j_p = rnew_u32_slot(mut irb, 0)
+        let _ = irb_loop_begin(mut irb)
+        let j = rload_u32(mut irb, j_p)
+        let done = rcmp_u32(mut irb, SKD_IRB_OP_GEQ, j, count)
+        let _ = irb_if_begin(mut irb, done)
+        irb_break(mut irb, 0)
+        irb_if_end(mut irb)
+
+        let s0 = rload_u32(mut irb, s_p)
+        let smul = rbin_u32(mut irb, SKD_IRB_OP_MUL, s0, mult_c)
+        let sadd = rbin_u32(mut irb, SKD_IRB_OP_ADD, smul, inc_c)
+        let s1 = rbin_u32(mut irb, SKD_IRB_OP_BAND, sadd, mask_c)
+        irb_store(mut irb, s_p, s1)
+
+        let x = if src.sample_shift == 0 { s1 } else { rbin_u32(mut irb, SKD_IRB_OP_SHR, s1, sshift_c) }
+        let w = if src.weight_shift == 0 { x } else { rbin_u32(mut irb, SKD_IRB_OP_SHR, x, wshift_c) }
+        let raw = rbin_u32(mut irb, SKD_IRB_OP_BAND, x, dmask_c)
+
+        let has0_p = rnew_u32_slot(mut irb, 1)
+        let draw0_p = irb_alloca(mut irb, SKD_IRB_I32)
+        if src.empty_raw != std.u32.MAX {
+            let eraw_c = rc_u32(mut irb, src.empty_raw)
+            let is_e = rcmp_u32(mut irb, SKD_IRB_OP_EQ, raw, eraw_c)
+            let eb = irb_if_begin(mut irb, is_e)
+            let z_u = rc_u32(mut irb, 0)
+            let z_i = rc_i32(mut irb, 0)
+            irb_store(mut irb, has0_p, z_u)
+            irb_store(mut irb, draw0_p, z_i)
+            irb_yield(mut irb)
+            irb_if_else(mut irb, eb)
+            let one_u = rc_u32(mut irb, 1)
+            irb_store(mut irb, has0_p, one_u)
+            let raw_i = irb_convert(mut irb, raw, SKD_IRB_U32, SKD_IRB_I32)
+            irb_store(mut irb, draw0_p, raw_i)
+            irb_yield(mut irb)
+            irb_if_end(mut irb)
+        } else {
+            let raw_i = irb_convert(mut irb, raw, SKD_IRB_U32, SKD_IRB_I32)
+            irb_store(mut irb, draw0_p, raw_i)
+        }
+        let d0 = rload_i32(mut irb, draw0_p)
+        let h0 = rload_u32(mut irb, has0_p)
+        emit_row_accum_unpacked(mut irb, plan, k, totals_gid, .Some(wg_gid), d0, h0, w)
+
+        let one = rc_u32(mut irb, 1)
+        let jnext = rbin_u32(mut irb, SKD_IRB_OP_ADD, j, one)
+        irb_store(mut irb, j_p, jnext)
+        irb_continue(mut irb, 0)
+        irb_loop_end(mut irb)
+
+        irb_yield(mut irb)
+        irb_if_end(mut irb)
+    }
+
+    emit_wg_flush_global(mut irb, wg_gid, totals_gid, lid, wg_size, k.total_words, k.overflow_flag_slot)
+    irb_return(mut irb, false, 0)
+    irb_fn_end(mut irb)
+    .Ok(irb_finish(move irb, Map.new(), 0))
+}
+
+/// Lower a fused affine-LCG stream generation + ECS reduction compute kernel.
+pub fn lower_ecs_reduce_lcg_plan(
+    plan: EcsReducePlan,
+    src: LcgRowSource,
+    kernel_name: str,
+    workgroup: u32,
+    items_per_thread: u32,
+) -> LowerResult {
+    match lower_one_reduce_lcg_kernel(plan, src, kernel_name, workgroup, items_per_thread) {
+        .Ok(r) => r
+        .Err(e) => reduce_err_result(e)
+    }
+}
+
+/// Parse `spec_json` and `lcg_json` and lower the fused affine-LCG reduction kernel.
+pub fn lower_ecs_reduce_lcg_kernel(
+    spec_json: str,
+    lcg_json: str,
+    kernel_name: str,
+    workgroup: u32,
+    items_per_thread: u32,
+) -> LowerResult {
+    let plan = match parse_reduce_plan(spec_json) {
+        .Ok(p) => p
+        .Err(e) => return reduce_err_result(e)
+    }
+    let src = match parse_lcg_source(lcg_json) {
+        .Ok(s) => s
+        .Err(e) => return reduce_err_result(e)
+    }
+    lower_ecs_reduce_lcg_plan(plan, src, kernel_name, workgroup, items_per_thread)
+}

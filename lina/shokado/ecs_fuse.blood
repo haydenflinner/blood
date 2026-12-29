@@ -1,0 +1,895 @@
+namespace lina.shokado
+
+/// Storage buffer name for one ECS component field (`Pos.x` -> `"pos_x"`).
+pub fn column_name(component: str, field: str) -> str {
+    "${std.text.ascii_lower_str(component)}_$field"
+}
+
+/// Uniform struct field name for one live ECS resource field (`Clock.dt` -> `"clock_dt"`).
+pub fn uniform_name(res: str, field: str) -> str {
+    "${std.text.ascii_lower_str(res)}_$field"
+}
+
+/// Pure lane function name executed by the checked Shokado CPU VM (`"fused_0__pos_x"`).
+pub fn lane_fn_name(kernel: str, column: str) -> str {
+    "${kernel}__$column"
+}
+
+priv fn compare_str_lex(a: str, b: str) -> Ordering {
+    let n = std.num.min(a.len(), b.len())
+    for i in 0..n {
+        let ba = a.byte(i)
+        let bb = b.byte(i)
+        if ba < bb { return .Less }
+        if ba > bb { return .Greater }
+    }
+    if a.len() < b.len() { return .Less }
+    if a.len() > b.len() { return .Greater }
+    .Equal
+}
+
+priv fn json_req_str(obj: view std.json.Value, key: str) -> Result<str, str> {
+    let .Some(fv) = obj.get_view(key) else {
+        return .Err("missing string field `$key`")
+    }
+    let .Some(s) = fv.as_str() else {
+        return .Err("field `$key` must be a string")
+    }
+    .Ok(s)
+}
+
+priv fn json_opt_u32(obj: view std.json.Value, key: str, fallback: u32) -> Result<u32, str> {
+    let .Some(fv) = obj.get_view(key) else {
+        return .Ok(fallback)
+    }
+    if fv.is_null() { return .Ok(fallback) }
+    let .Some(u) = fv.as_u64() else {
+        return .Err("field `$key` must be an unsigned integer")
+    }
+    .Ok(u.to_u32())
+}
+
+priv fn json_opt_bool(obj: view std.json.Value, key: str, fallback: bool) -> Result<bool, str> {
+    let .Some(fv) = obj.get_view(key) else {
+        return .Ok(fallback)
+    }
+    if fv.is_null() { return .Ok(fallback) }
+    let .Some(b) = fv.as_bool() else {
+        return .Err("field `$key` must be a boolean")
+    }
+    .Ok(b)
+}
+
+/// Parse an `EcsFuseSpec` JSON payload written by `ecs-gpu-kit.lina`.
+pub fn parse_ecs_fuse_spec(spec_json: str) -> Result<EcsFuseSpec, str> {
+    let root = std.json.Value.parse(spec_json) catch {
+        std.json.Bad { .. } => return .Err("invalid ECS fuse spec: malformed JSON")
+    }
+    let .Some(kernels_v) = root.get_view("kernels") else {
+        return .Err("invalid ECS fuse spec: missing `kernels`")
+    }
+    if !kernels_v.is_array() {
+        return .Err("invalid ECS fuse spec: `kernels` must be an array")
+    }
+    let kernels: Vec<EcsKernelSpec> = []
+    for ki in 0..kernels_v.len() {
+        let .Some(kv) = kernels_v.at_view(ki) else { continue }
+        let kname = match json_req_str(kv, "name") {
+            .Ok(s) => s
+            .Err(e) => return .Err("invalid ECS fuse spec: $e")
+        }
+        let workgroup = match json_opt_u32(kv, "workgroup", 256) {
+            .Ok(u) => u
+            .Err(e) => return .Err("invalid ECS fuse spec: $e")
+        }
+        let has_mask = match json_opt_bool(kv, "has_mask", false) {
+            .Ok(b) => b
+            .Err(e) => return .Err("invalid ECS fuse spec: $e")
+        }
+
+        let .Some(sys_v) = kv.get_view("systems") else {
+            return .Err("invalid ECS fuse spec: kernel `$kname` missing `systems`")
+        }
+        if !sys_v.is_array() {
+            return .Err("invalid ECS fuse spec: `systems` must be an array")
+        }
+        let systems: Vec<EcsSystemSpec> = []
+        for si in 0..sys_v.len() {
+            let .Some(sv) = sys_v.at_view(si) else { continue }
+            let sname = match json_req_str(sv, "name") {
+                .Ok(s) => s
+                .Err(e) => return .Err("invalid ECS fuse spec: $e")
+            }
+            let with_bits = match json_opt_u32(sv, "with_bits", 0) {
+                .Ok(u) => u
+                .Err(e) => return .Err("invalid ECS fuse spec: $e")
+            }
+            let without_bits = match json_opt_u32(sv, "without_bits", 0) {
+                .Ok(u) => u
+                .Err(e) => return .Err("invalid ECS fuse spec: $e")
+            }
+            systems.push(EcsSystemSpec { name: sname, with_bits, without_bits })
+        }
+
+        let .Some(cols_v) = kv.get_view("columns") else {
+            return .Err("invalid ECS fuse spec: kernel `$kname` missing `columns`")
+        }
+        if !cols_v.is_array() {
+            return .Err("invalid ECS fuse spec: `columns` must be an array")
+        }
+        let columns: Vec<EcsColumnSpec> = []
+        for ci in 0..cols_v.len() {
+            let .Some(cv) = cols_v.at_view(ci) else { continue }
+            let comp = match json_req_str(cv, "component") {
+                .Ok(s) => s
+                .Err(e) => return .Err("invalid ECS fuse spec: $e")
+            }
+            let fld = match json_req_str(cv, "field") {
+                .Ok(s) => s
+                .Err(e) => return .Err("invalid ECS fuse spec: $e")
+            }
+            let write = match json_opt_bool(cv, "write", false) {
+                .Ok(b) => b
+                .Err(e) => return .Err("invalid ECS fuse spec: $e")
+            }
+            columns.push(EcsColumnSpec { component: comp, field: fld, write })
+        }
+
+        let constants: Vec<EcsBake> = []
+        if kv.get_view("constants") is .Some(consts_v) && consts_v.is_array() {
+            for bi in 0..consts_v.len() {
+                let .Some(bv) = consts_v.at_view(bi) else { continue }
+                let res = match json_req_str(bv, "res") {
+                    .Ok(s) => s
+                    .Err(e) => return .Err("invalid ECS fuse spec: $e")
+                }
+                let fld = match json_req_str(bv, "field") {
+                    .Ok(s) => s
+                    .Err(e) => return .Err("invalid ECS fuse spec: $e")
+                }
+                let .Some(val_v) = bv.get_view("value") else {
+                    return .Err("invalid ECS fuse spec: constant missing `value`")
+                }
+                let .Some(val) = val_v.as_f64() else {
+                    return .Err("invalid ECS fuse spec: constant `value` must be a number")
+                }
+                constants.push(EcsBake { res, field: fld, value: val })
+            }
+        }
+
+        kernels.push(EcsKernelSpec {
+            name: kname,
+            workgroup,
+            systems,
+            columns,
+            constants,
+            has_mask,
+        })
+    }
+    .Ok(EcsFuseSpec { kernels })
+}
+
+priv fn field_lane(
+    m: lina.syntax.Module,
+    src: str,
+    tid: lina.syntax.TypeId,
+    struct_names: [str],
+) -> Option<ScalarTy> {
+    match m.type_expr(tid).kind {
+        .UnitQuotient { .. } | .UnitProduct { .. } | .UnitPow { .. } => .Some(.F32)
+        .Name(name) => {
+            if name == "bool" || name == "b32" { return .None }
+            for sn in struct_names {
+                if sn == name { return .None }
+            }
+            match parse_scalar_ann(m, src, tid) {
+                .Ok(.Void) | .Ok(.B32) => .None
+                .Ok(ty) => .Some(ty)
+                .Err(_) => {
+                    if !name.is_empty() && name.byte(0) >= 'a' && name.byte(0) <= 'z' {
+                        .Some(.F32)
+                    } else {
+                        .None
+                    }
+                }
+            }
+        }
+        _ => match parse_scalar_ann(m, src, tid) {
+            .Ok(.Void) | .Ok(.B32) | .Err(_) => .None
+            .Ok(ty) => .Some(ty)
+        }
+    }
+}
+
+priv fn is_ecs_scalar_helper(m: lina.syntax.Module, src: str, f: lina.syntax.FnDef) -> bool {
+    for p in f.params {
+        if p.inout { return false }
+        let .Some(tid) = p.ty else { return false }
+        if m.type_expr(tid).kind is .List(_) { return false }
+        if parse_scalar_ann(m, src, tid).is_err() { return false }
+    }
+    if f.ret is .Some(rtid) {
+        return parse_scalar_ann(m, src, rtid).is_ok()
+    }
+    true
+}
+
+priv fn res_type(m: lina.syntax.Module, tid: lina.syntax.TypeId) -> Option<str> {
+    if m.type_expr(tid).kind is .Generic { name, args, .. } {
+        if name == "Res" && args.len() == 1 {
+            if m.type_expr(args[0]).kind is .Name(rname) {
+                return .Some(rname.clone())
+            }
+        }
+    }
+    .None
+}
+
+priv fn ecs_column_ty(l: Lowerer, col: EcsColumnSpec) -> Result<ScalarTy, str> {
+    if l.structs.lookup(col.component) is .Some(fields) {
+        for (fname, fty) in fields {
+            if fname == col.field {
+                return .Ok(fty)
+            }
+        }
+    }
+    .Err("`${col.component}.${col.field}` is not a flat GPU field")
+}
+
+priv struct ResFieldPlan {
+    priv res: str
+    priv field: str
+    priv ty: ScalarTy
+    priv baked: Option<f64>
+}
+
+priv fn collect_res_fields(
+    l: Lowerer,
+    k: EcsKernelSpec,
+    order: [lina.syntax.FnDef],
+) -> Result<Vec<ResFieldPlan>, str> {
+    let out: Vec<ResFieldPlan> = []
+    let seen_res: Vec<str> = []
+    for f in order {
+        for p in f.params {
+            let .Some(tid) = p.ty else { continue }
+            if p.inout { continue }
+            let .Some(rname) = res_type(l.module, tid) else { continue }
+            if seen_res.contains(rname) { continue }
+            seen_res.push(rname.clone())
+            let .Some(fields) = l.structs.lookup(rname) else {
+                return .Err("resource `$rname` has no flat GPU layout")
+            }
+            for (fld, fty) in fields {
+                let baked: Option<f64> = .None
+                for b in k.constants {
+                    if b.res == rname && b.field == fld {
+                        baked = .Some(b.value)
+                        break
+                    }
+                }
+                out.push(ResFieldPlan {
+                    res: rname.clone(),
+                    field: fld.clone(),
+                    ty: fty,
+                    baked,
+                })
+            }
+        }
+    }
+    .Ok(out)
+}
+
+priv fn emit_ecs_const(mut irb: IrbBuilder, ty: ScalarTy, value: f64) -> u32 {
+    match ty {
+        .U32 => irb_const_u32(mut irb, value.to_u32())
+        .I32 => irb_const_i32(mut irb, value.to_i32())
+        _ => irb_const_f32(mut irb, value.to_f32())
+    }
+}
+
+priv fn load_uniform_by_name(mut l: Lowerer, name: str) -> Result<u32, str> {
+    let .Some(uf) = l.uniform_params.lookup(name) else {
+        return .Err("no uniform field `$name`")
+    }
+    .Ok(irb_uniform_field_load(mut l.irb, uf.global_id, uf.field_idx, uf.ty.tag()))
+}
+
+priv struct BoundEcsCol {
+    priv name: str
+    priv sb: StorageBinding
+    priv write: bool
+    priv component: str
+    priv field: str
+}
+
+priv fn inline_ecs_system(
+    mut l: Lowerer,
+    f: lina.syntax.FnDef,
+    sys: EcsSystemSpec,
+    comps: Map<str, Vec<(str, LocalSlot)>>,
+    res_slots: Map<str, Vec<(str, LocalSlot)>>,
+    mask_slot: Option<LocalSlot>,
+) -> Result<(), str> {
+    let fname = f.name.clone()
+    let gated = mask_slot.is_some() && (sys.with_bits != 0 || sys.without_bits != 0)
+    if gated {
+        let .Some(ms) = mask_slot else { return .Err("missing mask slot") }
+        let mval = load_slot(mut l, ms)
+        let with_c = irb_const_u32(mut l.irb, sys.with_bits)
+        let has = irb_binary(mut l.irb, SKD_IRB_OP_BAND, SKD_IRB_U32, SKD_IRB_U32, mval, with_c)
+        let ok_with = irb_binary(mut l.irb, SKD_IRB_OP_EQ, SKD_IRB_U32, SKD_IRB_B32, has, with_c)
+        let without_c = irb_const_u32(mut l.irb, sys.without_bits)
+        let hit = irb_binary(mut l.irb, SKD_IRB_OP_BAND, SKD_IRB_U32, SKD_IRB_U32, mval, without_c)
+        let zero = irb_const_u32(mut l.irb, 0)
+        let ok_without = irb_binary(mut l.irb, SKD_IRB_OP_EQ, SKD_IRB_U32, SKD_IRB_B32, hit, zero)
+        let cond = irb_binary(mut l.irb, SKD_IRB_OP_LAND, SKD_IRB_B32, SKD_IRB_B32, ok_with, ok_without)
+        let _ = irb_if_begin(mut l.irb, cond)
+    }
+    push_scope(mut l)
+
+    for p in f.params {
+        let pname = p.name.clone()
+        let .Some(tid) = p.ty else {
+            pop_scope(mut l)
+            return .Err("system `$fname` parameter `$pname` needs a type")
+        }
+        if p.inout {
+            if res_type(l.module, tid).is_some() {
+                pop_scope(mut l)
+                return .Err("system `$fname` lends a resource; a fold over entities runs on the CPU")
+            }
+            let .Name(cname) = l.module.type_expr(tid).kind.clone() else {
+                let raw = span_text(l.src, l.module.type_expr(tid).span)
+                pop_scope(mut l)
+                return .Err("system `$fname` parameter `$pname: $raw` is not a component")
+            }
+            let .Some(fields) = comps.lookup(cname) else {
+                pop_scope(mut l)
+                return .Err("system `$fname`: `$cname` is not a column of this kernel")
+            }
+            for (fld, slot) in fields {
+                bind_slot(mut l, "$pname.$fld", slot)
+            }
+            bind_struct_type(mut l, pname, cname)
+            continue
+        }
+
+        if res_type(l.module, tid) is .Some(rname) {
+            let .Some(fields) = res_slots.lookup(rname) else {
+                pop_scope(mut l)
+                return .Err("system `$fname`: resource `$rname` is not bound")
+            }
+            for (fld, slot) in fields {
+                bind_slot(mut l, "$pname.value.$fld", slot)
+            }
+            bind_struct_type(mut l, "$pname.value", rname)
+            continue
+        }
+
+        if l.module.type_expr(tid).kind is .Name(cname_v) && comps.contains(cname_v) {
+            let cname = cname_v.clone()
+            let fields = comps.lookup(cname) ?? []
+            for (fld, slot) in fields {
+                let v = load_slot(mut l, slot)
+                match declare_local(mut l, "$pname.$fld", slot.ty, v) {
+                    .Ok(_) => {}
+                    .Err(e) => {
+                        pop_scope(mut l)
+                        return .Err(e)
+                    }
+                }
+            }
+            bind_struct_type(mut l, pname, cname)
+            continue
+        }
+
+        let raw = span_text(l.src, l.module.type_expr(tid).span)
+        pop_scope(mut l)
+        return .Err("system `$fname` parameter `$pname: $raw` has no GPU column")
+    }
+
+    l.forbid_return = true
+    l.terminated = false
+    let res = lower_ecs_system_body(mut l, f, comps)
+    l.forbid_return = false
+    match res {
+        .Ok(_) => {}
+        .Err(e) => {
+            pop_scope(mut l)
+            return .Err(e)
+        }
+    }
+
+    pop_scope(mut l)
+    if gated {
+        irb_yield(mut l.irb)
+        irb_if_end(mut l.irb)
+    }
+    .Ok(())
+}
+
+priv fn lower_ecs_system_body(
+    mut l: Lowerer,
+    f: lina.syntax.FnDef,
+    comps: Map<str, Vec<(str, LocalSlot)>>,
+) -> Result<(), str> {
+    let target_opt: Option<str> = match f.ret {
+        .None => .None
+        .Some(rtid) => match l.module.type_expr(rtid).kind.clone() {
+            .Tuple(elems) => {
+                if elems.is_empty() {
+                    .None
+                } else {
+                    let raw = span_text(l.src, l.module.type_expr(rtid).span)
+                    return .Err("system `${f.name}` returns `$raw`; a GPU system returns one component")
+                }
+            }
+            .Name(cname) => .Some(cname)
+            _ => {
+                let raw = span_text(l.src, l.module.type_expr(rtid).span)
+                return .Err("system `${f.name}` returns `$raw`; a GPU system returns one component")
+            }
+        }
+    }
+    let .Some(target) = target_opt else {
+        match lower_block(mut l, f.body, .None) {
+            .Ok(_) => return .Ok(())
+            .Err(e) => return .Err(e)
+        }
+    }
+    let .Some(slots) = comps.lookup(target) else {
+        return .Err("system `${f.name}` returns `$target`, which is not a column of this kernel")
+    }
+
+    let stmts = l.module.block(f.body).stmts.clone()
+    let tail_opt = l.module.block(f.body).tail
+    push_scope(mut l)
+    for sid in stmts {
+        match lower_stmt(mut l, sid) {
+            .Ok(_) => {}
+            .Err(e) => {
+                pop_scope(mut l)
+                return .Err(e)
+            }
+        }
+    }
+    let .Some(tail_id) = tail_opt else {
+        pop_scope(mut l)
+        return .Err("system `${f.name}` must end with its `$target` value")
+    }
+    let sv_res = struct_value(mut l, tail_id)
+    pop_scope(mut l)
+    let sv_opt = match sv_res {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let .Some((sname, fields)) = sv_opt else {
+        return .Err("system `${f.name}` must end with a `$target` literal or local")
+    }
+    if sname != target {
+        return .Err("system `${f.name}` returns a `$sname`, not a `$target`")
+    }
+    for (fld, val, ty) in fields {
+        let found_slot: Option<LocalSlot> = .None
+        for (sname_f, sslot) in slots {
+            if sname_f == fld {
+                found_slot = .Some(sslot)
+                break
+            }
+        }
+        let .Some(slot) = found_slot else {
+            return .Err("`$target` has no column `$fld`")
+        }
+        let cval = match convert_val(mut l, val, ty, slot.ty) {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
+        }
+        irb_store(mut l.irb, slot.ptr, cval)
+    }
+    .Ok(())
+}
+
+priv fn lower_ecs_kernel(
+    mut l: Lowerer,
+    k: EcsKernelSpec,
+    order: [lina.syntax.FnDef],
+    mut next_storage: u32,
+    mut next_uniform: u32,
+) -> Result<(), str> {
+    l.storage_params.clear()
+    l.uniform_params.clear()
+
+    let columns: Vec<BoundEcsCol> = []
+    for col in k.columns {
+        let ty = match ecs_column_ty(l, col) {
+            .Ok(t) => t
+            .Err(e) => return .Err(e)
+        }
+        let cname = column_name(col.component, col.field)
+        let gid = irb_bind_storage(mut l.irb, cname, next_storage, ty.tag())
+        next_storage += 1
+        columns.push(BoundEcsCol {
+            name: cname,
+            sb: StorageBinding { global_id: gid, elem_ty: ty, bits: 32 },
+            write: col.write,
+            component: col.component.clone(),
+            field: col.field.clone(),
+        })
+    }
+
+    let mask_sb: Option<StorageBinding> = if k.has_mask {
+        let gid = irb_bind_storage(mut l.irb, "ecs_mask", next_storage, SKD_IRB_U32)
+        next_storage += 1
+        .Some(StorageBinding { global_id: gid, elem_ty: .U32, bits: 32 })
+    } else {
+        .None
+    }
+
+    let res = match collect_res_fields(l, k, order) {
+        .Ok(r) => r
+        .Err(e) => return .Err(e)
+    }
+    let uniforms: Vec<(str, ScalarTy)> = [("n", .U32)]
+    for rf in res {
+        if rf.baked is .None {
+            uniforms.push((uniform_name(rf.res, rf.field), rf.ty))
+        }
+    }
+    let irb_ufields: Vec<IrbUniformField> = []
+    for (un, ut) in uniforms {
+        irb_ufields.push(IrbUniformField { name: un.clone(), ty: ut.tag() })
+    }
+    let uname = "${k.name}_params"
+    let ugid = irb_bind_uniform_struct(mut l.irb, uname, next_uniform, irb_ufields)
+    next_uniform += 1
+    for i in 0..uniforms.len() {
+        let (un, ut) = uniforms[i]
+        l.uniform_params.insert(un.clone(), UniformField {
+            global_id: ugid,
+            field_idx: i.to_u32(),
+            ty: ut,
+        })
+    }
+
+    let wg_x = std.num.max(k.workgroup, 1u32)
+    let _ = irb_fn_begin(mut l.irb, k.name, [], SKD_IRB_VOID, true, wg_x, 1, 1)
+    begin_body(mut l, .Void)
+
+    let i_tid = irb_dispatch_tid_x(mut l.irb)
+    let n_val = match load_uniform_by_name(mut l, "n") {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let in_range = irb_binary(mut l.irb, SKD_IRB_OP_LT, SKD_IRB_U32, SKD_IRB_B32, i_tid, n_val)
+    let _ = irb_if_begin(mut l.irb, in_range)
+
+    let comps: Map<str, Vec<(str, LocalSlot)>> = Map.new()
+    for bc in columns {
+        let value = storage_read(mut l.irb, bc.sb, i_tid)
+        let slot = fresh_slot(mut l, bc.sb.elem_ty, value)
+        let cur = comps.lookup(bc.component) ?? []
+        cur.push((bc.field.clone(), slot))
+        comps.insert(bc.component.clone(), cur)
+    }
+    let mask_slot: Option<LocalSlot> = match mask_sb {
+        .Some(sb) => {
+            let v = storage_read(mut l.irb, sb, i_tid)
+            .Some(fresh_slot(mut l, .U32, v))
+        }
+        .None => .None
+    }
+    let res_slots: Map<str, Vec<(str, LocalSlot)>> = Map.new()
+    for rf in res {
+        let value = match rf.baked {
+            .Some(v) => emit_ecs_const(mut l.irb, rf.ty, v)
+            .None => match load_uniform_by_name(mut l, uniform_name(rf.res, rf.field)) {
+                .Ok(uv) => uv
+                .Err(e) => return .Err(e)
+            }
+        }
+        let slot = fresh_slot(mut l, rf.ty, value)
+        let cur = res_slots.lookup(rf.res) ?? []
+        cur.push((rf.field.clone(), slot))
+        res_slots.insert(rf.res.clone(), cur)
+    }
+
+    for si in 0..order.len() {
+        match inline_ecs_system(mut l, order[si], k.systems[si], comps, res_slots, mask_slot) {
+            .Ok(_) => {}
+            .Err(e) => return .Err(e)
+        }
+    }
+
+    for bc in columns {
+        if !bc.write { continue }
+        let comp_fields = comps.lookup(bc.component) ?? []
+        let found: Option<LocalSlot> = .None
+        for (fnm, fslot) in comp_fields {
+            if fnm == bc.field {
+                found = .Some(fslot)
+                break
+            }
+        }
+        let .Some(slot) = found else {
+            return .Err("lost column `${bc.component}.${bc.field}`")
+        }
+        let value = load_slot(mut l, slot)
+        let ptr = irb_storage_elem_ptr(mut l.irb, bc.sb.global_id, i_tid, bc.sb.elem_ty.tag())
+        irb_store(mut l.irb, ptr, value)
+    }
+
+    irb_yield(mut l.irb)
+    irb_if_end(mut l.irb)
+    irb_return(mut l.irb, false, 0)
+    pop_scope(mut l)
+    irb_fn_end(mut l.irb)
+    .Ok(())
+}
+
+priv fn lower_ecs_lane(
+    mut l: Lowerer,
+    k: EcsKernelSpec,
+    order: [lina.syntax.FnDef],
+    target: str,
+) -> Result<(), str> {
+    l.storage_params.clear()
+    l.uniform_params.clear()
+
+    let res = match collect_res_fields(l, k, order) {
+        .Ok(r) => r
+        .Err(e) => return .Err(e)
+    }
+    let params: Vec<ScalarTy> = []
+    let col_tys: Vec<ScalarTy> = []
+    for col in k.columns {
+        let cty = match ecs_column_ty(l, col) {
+            .Ok(t) => t
+            .Err(e) => return .Err(e)
+        }
+        params.push(cty)
+        col_tys.push(cty)
+    }
+    if k.has_mask {
+        params.push(.U32)
+    }
+    for rf in res {
+        if rf.baked is .None {
+            params.push(rf.ty)
+        }
+    }
+
+    let target_col_opt: Option<EcsColumnSpec> = .None
+    for col in k.columns {
+        if column_name(col.component, col.field) == target {
+            target_col_opt = .Some(EcsColumnSpec {
+                component: col.component.clone(),
+                field: col.field.clone(),
+                write: col.write,
+            })
+            break
+        }
+    }
+    let .Some(target_col) = target_col_opt else {
+        return .Err("kernel `${k.name}` has no column `$target`")
+    }
+    let ret = match ecs_column_ty(l, target_col) {
+        .Ok(t) => t
+        .Err(e) => return .Err(e)
+    }
+    let name = lane_fn_name(k.name, target)
+    let tags: Vec<u32> = []
+    for pt in params {
+        tags.push(pt.tag())
+    }
+    let fn_id = irb_fn_begin(mut l.irb, name, tags, ret.tag(), false, 0, 0, 0)
+    begin_body(mut l, ret)
+
+    let next_p: u32 = 0
+    let comps: Map<str, Vec<(str, LocalSlot)>> = Map.new()
+    for ci in 0..k.columns.len() {
+        let col = k.columns[ci]
+        let cty = col_tys[ci]
+        let pval = irb_param(mut l.irb, next_p)
+        next_p += 1
+        let slot = fresh_slot(mut l, cty, pval)
+        let cur = comps.lookup(col.component) ?? []
+        cur.push((col.field.clone(), slot))
+        comps.insert(col.component.clone(), cur)
+    }
+    let mask_slot: Option<LocalSlot> = if k.has_mask {
+        let pval = irb_param(mut l.irb, next_p)
+        next_p += 1
+        .Some(fresh_slot(mut l, .U32, pval))
+    } else {
+        .None
+    }
+    let res_slots: Map<str, Vec<(str, LocalSlot)>> = Map.new()
+    for rf in res {
+        let slot = match rf.baked {
+            .Some(v) => {
+                let cval = emit_ecs_const(mut l.irb, rf.ty, v)
+                fresh_slot(mut l, rf.ty, cval)
+            }
+            .None => {
+                let pval = irb_param(mut l.irb, next_p)
+                next_p += 1
+                fresh_slot(mut l, rf.ty, pval)
+            }
+        }
+        let cur = res_slots.lookup(rf.res) ?? []
+        cur.push((rf.field.clone(), slot))
+        res_slots.insert(rf.res.clone(), cur)
+    }
+
+    for si in 0..order.len() {
+        match inline_ecs_system(mut l, order[si], k.systems[si], comps, res_slots, mask_slot) {
+            .Ok(_) => {}
+            .Err(e) => return .Err(e)
+        }
+    }
+
+    let comp_fields = comps.lookup(target_col.component) ?? []
+    let found_slot: Option<LocalSlot> = .None
+    for (fnm, fslot) in comp_fields {
+        if fnm == target_col.field {
+            found_slot = .Some(fslot)
+            break
+        }
+    }
+    let .Some(slot) = found_slot else {
+        return .Err("lost column `$target`")
+    }
+    let value = load_slot(mut l, slot)
+    irb_return(mut l.irb, true, value)
+    pop_scope(mut l)
+    irb_fn_end(mut l.irb)
+    l.fns.insert(name, FnSig {
+        fn_id,
+        param_tys: params,
+        ret_ty: ret,
+    })
+    .Ok(())
+}
+
+priv fn lower_ecs_module(mut l: Lowerer, src: str, spec: EcsFuseSpec) -> Result<(), str> {
+    let parsed = try lina.syntax.parse(src)
+    let m = match move parsed {
+        .Ok(ast) => ast
+        .Err(err) => return .Err("Lina parse error: ${err.message}")
+    }
+    let checked = lina.check.check(m)
+    l.proved_ops = prove_module_bounds(m, checked)
+    l.src = src.clone()
+    l.module = m
+
+    let struct_names: Vec<str> = []
+    let fns_map: Map<str, lina.syntax.FnDef> = Map.new()
+    let all_fns: Vec<lina.syntax.FnDef> = []
+
+    for item in l.module.items.clone() {
+        match item {
+            .Struct(st) => struct_names.push(st.name.clone())
+            .Fn(f) => {
+                fns_map.insert(f.name.clone(), f.clone())
+                all_fns.push(f.clone())
+            }
+            _ => {}
+        }
+    }
+
+    for item in l.module.items.clone() {
+        if item is .Struct(st) {
+            let fields: Vec<(str, ScalarTy)> = []
+            let valid = for fld in st.fields {
+                if field_lane(l.module, l.src, fld.ty, struct_names) is .Some(fty) {
+                    fields.push((fld.name.clone(), fty))
+                } else {
+                    break false
+                }
+            } else {
+                true
+            }
+            if valid && !fields.is_empty() {
+                l.structs.insert(st.name.clone(), fields)
+            }
+        }
+    }
+
+    let system_names: Vec<str> = []
+    for k in spec.kernels {
+        for s in k.systems {
+            system_names.push(s.name.clone())
+        }
+    }
+
+    let helpers: Vec<lina.syntax.FnDef> = []
+    for f in all_fns {
+        if !system_names.contains(f.name) && is_ecs_scalar_helper(l.module, l.src, f) {
+            helpers.push(f.clone())
+        }
+    }
+    helpers.sort_by { a, b => compare_str_lex(a.name, b.name) }
+    for f in helpers {
+        match lower_pure_fn(mut l, f) {
+            .Ok(_) => {}
+            .Err(e) => return .Err(e)
+        }
+    }
+
+    let next_storage: u32 = 0
+    let next_uniform: u32 = 0
+    for k in spec.kernels {
+        let order: Vec<lina.syntax.FnDef> = []
+        for s in k.systems {
+            let .Some(f) = fns_map.lookup(s.name) else {
+                return .Err("kernel `${k.name}`: no system `${s.name}`")
+            }
+            order.push(f)
+        }
+        match lower_ecs_kernel(mut l, k, order, mut next_storage, mut next_uniform) {
+            .Ok(_) => {}
+            .Err(e) => return .Err(e)
+        }
+        for col in k.columns {
+            if col.write {
+                match lower_ecs_lane(mut l, k, order, column_name(col.component, col.field)) {
+                    .Ok(_) => {}
+                    .Err(e) => return .Err(e)
+                }
+            }
+        }
+    }
+    .Ok(())
+}
+
+/// Lower the systems named by an `EcsFuseSpec` into fused Shokado compute kernels plus
+/// `<kernel>__<column>` checked-VM lane functions.
+pub fn lower_ecs_fused_spec(source: str, spec: EcsFuseSpec) -> LowerResult {
+    let l = lowerer_new()
+    match lower_ecs_module(mut l, source, spec) {
+        .Ok(_) => irb_finish(move l.irb, l.column_formats, l.proved_trap_count)
+        .Err(err) => finish_lowerer_err(err)
+    }
+}
+
+/// Parse `spec_json` and lower the fused ECS compute kernels + lane functions.
+pub fn lower_ecs_fused(source: str, spec_json: str) -> LowerResult {
+    match parse_ecs_fuse_spec(spec_json) {
+        .Ok(spec) => lower_ecs_fused_spec(source, spec)
+        .Err(err) => finish_lowerer_err(err)
+    }
+}
+
+/// Evaluate one `<kernel>__<column>` lane function of a fused ECS schedule on the checked CPU VM.
+pub fn eval_ecs_lane_vm(
+    source: str,
+    spec_json: str,
+    call: VmCall,
+) -> EvalResult {
+    let spec = match parse_ecs_fuse_spec(spec_json) {
+        .Ok(s) => s
+        .Err(err) => return EvalResult {
+            ok: false,
+            diagnostics: [Diagnostic {
+                severity: "error",
+                line: 1,
+                col: 1,
+                message: err,
+            }],
+        }
+    }
+    let l = lowerer_new()
+    match lower_ecs_module(mut l, source, spec) {
+        .Ok(_) => eval_irb_vm_json(l.irb, call.fn_name, call.args_json)
+        .Err(err) => EvalResult {
+            ok: false,
+            diagnostics: [Diagnostic {
+                severity: "error",
+                line: 1,
+                col: 1,
+                message: err,
+            }],
+        }
+    }
+}

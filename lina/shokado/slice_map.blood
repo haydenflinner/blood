@@ -1,0 +1,1079 @@
+namespace lina.shokado
+
+priv struct SliceMapPlan {
+    priv fn_name: str
+    priv struct_name: str
+    priv fields: Vec<(str, ScalarTy)>
+    priv uniforms: Vec<(str, ScalarTy)>
+    priv closure_param: str
+    priv closure_body: lina.syntax.ExprId
+    priv step_fn_name: Option<str>
+}
+
+priv fn storage_ty_for(ty: ScalarTy) -> ScalarTy {
+    match ty {
+        .B32 => .U32
+        other => other
+    }
+}
+
+priv fn pod_field_ty(m: lina.syntax.Module, tid: lina.syntax.TypeId) -> Option<ScalarTy> {
+    match m.type_expr(tid).kind {
+        .UnitQuotient { .. } | .UnitProduct { .. } | .UnitPow { .. } => .Some(.F32)
+        .Refined { base, .. } => pod_field_ty(m, base)
+        .Name(name) => {
+            if name == "f32" || name == "float" { return .Some(.F32) }
+            if name == "i32" || name == "int" { return .Some(.I32) }
+            if name == "u32" { return .Some(.U32) }
+            if name == "bool" || name == "b32" { return .Some(.B32) }
+            for item in m.items {
+                if item is .UnitDecl { name: uname, .. } && uname == name {
+                    return .Some(.F32)
+                }
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+priv fn array_struct_name(m: lina.syntax.Module, tid: lina.syntax.TypeId) -> Option<str> {
+    if m.type_expr(tid).kind is .List(inner) {
+        if m.type_expr(inner).kind is .Name(sname) {
+            return .Some(sname.clone())
+        }
+    }
+    .None
+}
+
+priv fn is_pure_scalar_fn(m: lina.syntax.Module, src: str, f: lina.syntax.FnDef) -> bool {
+    for p in f.params {
+        if p.inout { return false }
+        let .Some(tid) = p.ty else { return false }
+        if m.type_expr(tid).kind is .List(_) { return false }
+        if parse_scalar_ann(m, src, tid).is_err() { return false }
+    }
+    if f.ret is .Some(rtid) {
+        return parse_scalar_ann(m, src, rtid).is_ok()
+    }
+    true
+}
+
+priv fn unwrap_body_expr(m: lina.syntax.Module, id: lina.syntax.ExprId) -> lina.syntax.ExprId {
+    if m.expr(id).kind is .Block(bid) {
+        let blk = m.block(bid)
+        if blk.stmts.is_empty() && blk.tail is .Some(tail_id) {
+            return unwrap_body_expr(m, tail_id)
+        }
+    }
+    id
+}
+
+priv fn extract_map_closure(
+    m: lina.syntax.Module,
+    src: str,
+    f: lina.syntax.FnDef,
+    structs: Map<str, Vec<(str, ScalarTy)>>,
+) -> Option<SliceMapPlan> {
+    if f.params.is_empty() { return .None }
+    let slice_param = f.params[0].name.clone()
+    let .Some(p0_tid) = f.params[0].ty else { return .None }
+    let .Some(struct_name) = array_struct_name(m, p0_tid) else { return .None }
+    let .Some(ret_tid) = f.ret else { return .None }
+    let .Some(ret_struct) = array_struct_name(m, ret_tid) else { return .None }
+    if ret_struct != struct_name { return .None }
+    let .Some(fields) = structs.lookup(struct_name) else { return .None }
+    if fields.is_empty() { return .None }
+
+    let uniforms: Vec<(str, ScalarTy)> = []
+    for pi in 1..f.params.len() {
+        let p = f.params[pi]
+        if p.inout { return .None }
+        let .Some(ptid) = p.ty else { return .None }
+        let .Ok(uty) = parse_scalar_ann(m, src, ptid) else { return .None }
+        if uty == .Void { return .None }
+        uniforms.push((p.name.clone(), uty))
+    }
+
+    let blk = m.block(f.body)
+    if !blk.stmts.is_empty() { return .None }
+    let .Some(raw_tail) = blk.tail else { return .None }
+    let body_id = unwrap_body_expr(m, raw_tail)
+
+    let closure_arg_opt: Option<lina.syntax.ExprId> = match m.expr(body_id).kind.clone() {
+        .MethodCall { recv, name, args } => {
+            if name == "map" && args.len() == 1 && m.expr(recv).kind is .Name(rn) && rn == slice_param {
+                .Some(args[0].value)
+            } else {
+                .None
+            }
+        }
+        .Call { callee, args } => {
+            if args.len() == 1 && m.expr(callee).kind is .Field { base, name } && name == "map" && m.expr(base).kind is .Name(rn) && rn == slice_param {
+                .Some(args[0].value)
+            } else {
+                .None
+            }
+        }
+        _ => .None
+    }
+    let .Some(raw_cl) = closure_arg_opt else { return .None }
+    let cl_id = unwrap_body_expr(m, raw_cl)
+
+    let (closure_param, closure_body) = match m.expr(cl_id).kind.clone() {
+        .Lambda { params, body, .. } => {
+            if params.len() != 1 { return .None }
+            (params[0].clone(), body)
+        }
+        .TypedLambda { params, body, .. } => {
+            if params.len() != 1 { return .None }
+            (params[0].name.clone(), body)
+        }
+        _ => return .None
+    }
+
+    let unwrapped_cbody = unwrap_body_expr(m, closure_body)
+    let step_fn_name: Option<str> = if m.expr(unwrapped_cbody).kind is .Call { callee, .. } {
+        if m.expr(callee).kind is .Name(sn) { .Some(sn.clone()) } else { .None }
+    } else {
+        .None
+    }
+
+    .Some(SliceMapPlan {
+        fn_name: f.name.clone(),
+        struct_name,
+        fields,
+        uniforms,
+        closure_param,
+        closure_body,
+        step_fn_name,
+    })
+}
+
+priv fn bool_to_u32_irb(mut irb: IrbBuilder, cond_b32: u32) -> u32 {
+    let tmp = irb_alloca(mut irb, SKD_IRB_U32)
+    let base = irb_if_begin(mut irb, cond_b32)
+    let one = irb_const_u32(mut irb, 1)
+    irb_store(mut irb, tmp, one)
+    irb_yield(mut irb)
+    irb_if_else(mut irb, base)
+    let zero = irb_const_u32(mut irb, 0)
+    irb_store(mut irb, tmp, zero)
+    irb_yield(mut irb)
+    irb_if_end(mut irb)
+    irb_load(mut irb, tmp, SKD_IRB_U32)
+}
+
+priv fn u32_to_bool_irb(mut irb: IrbBuilder, raw_u32: u32) -> u32 {
+    let zero = irb_const_u32(mut irb, 0)
+    irb_binary(mut irb, SKD_IRB_OP_NEQ, SKD_IRB_U32, SKD_IRB_B32, raw_u32, zero)
+}
+
+priv fn eval_struct_block(
+    mut l: Lowerer,
+    bid: lina.syntax.BlockId,
+    expected_struct: str,
+) -> Result<Vec<(str, u32, ScalarTy)>, str> {
+    let stmts = l.module.block(bid).stmts.clone()
+    let tail_opt = l.module.block(bid).tail
+    push_scope(mut l)
+    for sid in stmts {
+        match lower_stmt(mut l, sid) {
+            .Ok(_) => {}
+            .Err(e) => {
+                pop_scope(mut l)
+                return .Err(e)
+            }
+        }
+    }
+    let .Some(tail_id) = tail_opt else {
+        pop_scope(mut l)
+        return .Err("expected `$expected_struct` tail expression in slice-map block")
+    }
+    let fields_res = eval_struct_expr(mut l, tail_id, expected_struct)
+    pop_scope(mut l)
+    fields_res
+}
+
+priv fn eval_struct_expr(
+    mut l: Lowerer,
+    id: lina.syntax.ExprId,
+    expected_struct: str,
+) -> Result<Vec<(str, u32, ScalarTy)>, str> {
+    if l.module.expr(id).kind is .Block(bid) {
+        return eval_struct_block(mut l, bid, expected_struct)
+    }
+    let sv_opt = match struct_value(mut l, id) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let .Some((sname, fields)) = sv_opt else {
+        return .Err("expected `$expected_struct` struct value")
+    }
+    if sname != expected_struct {
+        return .Err("slice-map body returned `$sname`, expected `$expected_struct`")
+    }
+    .Ok(fields)
+}
+
+priv fn inline_struct_step_fn(
+    mut l: Lowerer,
+    step_fn: lina.syntax.FnDef,
+    args: [lina.syntax.Arg],
+    expected_struct: str,
+) -> Result<Vec<(str, u32, ScalarTy)>, str> {
+    if step_fn.params.len() != args.len() {
+        return .Err("step function `${step_fn.name}` expects ${step_fn.params.len()} arguments, got ${args.len()}")
+    }
+
+    let bound_structs: Vec<(str, str, Vec<(str, u32, ScalarTy)>)> = []
+    let bound_scalars: Vec<(str, ScalarTy, u32)> = []
+
+    for i in 0..step_fn.params.len() {
+        let p = step_fn.params[i]
+        let arg = args[i]
+        let pname = p.name.clone()
+        let .Some(tid) = p.ty else {
+            return .Err("step `${step_fn.name}` parameter `$pname` needs a type")
+        }
+        if l.module.type_expr(tid).kind is .Name(tname) && l.structs.contains(tname) {
+            let sv_opt = match struct_value(mut l, arg.value) {
+                .Ok(v) => v
+                .Err(e) => return .Err(e)
+            }
+            let .Some((sname, fields)) = sv_opt else {
+                return .Err("argument for `$pname` must be a `$tname` value")
+            }
+            if sname != tname {
+                return .Err("argument for `$pname` has type `$sname`, expected `$tname`")
+            }
+            bound_structs.push((pname, sname, fields))
+            continue
+        }
+        let sty = match parse_scalar_ann(l.module, l.src, tid) {
+            .Ok(t) => t
+            .Err(e) => return .Err(e)
+        }
+        let (av, aty) = match lower_expr(mut l, arg.value, .Some(sty)) {
+            .Ok(pair) => pair
+            .Err(e) => return .Err(e)
+        }
+        let cv = match convert_val(mut l, av, aty, sty) {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
+        }
+        bound_scalars.push((pname, sty, cv))
+    }
+
+    push_scope(mut l)
+    for (pname, sname, fields) in bound_structs {
+        match declare_struct(mut l, pname, sname, fields) {
+            .Ok(_) => {}
+            .Err(e) => {
+                pop_scope(mut l)
+                return .Err(e)
+            }
+        }
+    }
+    for (pname, sty, val) in bound_scalars {
+        match declare_local(mut l, pname, sty, val) {
+            .Ok(_) => {}
+            .Err(e) => {
+                pop_scope(mut l)
+                return .Err(e)
+            }
+        }
+    }
+
+    l.forbid_return = true
+    l.terminated = false
+    let out = eval_struct_block(mut l, step_fn.body, expected_struct)
+    l.forbid_return = false
+    pop_scope(mut l)
+    out
+}
+
+priv fn eval_slice_map_body(
+    mut l: Lowerer,
+    plan: SliceMapPlan,
+    fns: Map<str, lina.syntax.FnDef>,
+    elem_slots: [(str, LocalSlot)],
+    uniform_slots: [(str, LocalSlot)],
+) -> Result<Vec<(str, u32, ScalarTy)>, str> {
+    push_scope(mut l)
+    for (fname, slot) in elem_slots {
+        let v = irb_load(mut l.irb, slot.ptr, slot.ty.tag())
+        match declare_local(mut l, "${plan.closure_param}.$fname", slot.ty, v) {
+            .Ok(_) => {}
+            .Err(e) => {
+                pop_scope(mut l)
+                return .Err(e)
+            }
+        }
+    }
+    bind_struct_type(mut l, plan.closure_param, plan.struct_name)
+
+    for (uname, slot) in uniform_slots {
+        let v = irb_load(mut l.irb, slot.ptr, slot.ty.tag())
+        match declare_local(mut l, uname, slot.ty, v) {
+            .Ok(_) => {}
+            .Err(e) => {
+                pop_scope(mut l)
+                return .Err(e)
+            }
+        }
+    }
+
+    let body_id = unwrap_body_expr(l.module, plan.closure_body)
+    let res = if l.module.expr(body_id).kind.clone() is .Call { callee, args } {
+        if l.module.expr(callee).kind.clone() is .Name(cname) {
+            if fns.lookup(cname) is .Some(step_fn) {
+                inline_struct_step_fn(mut l, step_fn, args, plan.struct_name)
+            } else {
+                eval_struct_expr(mut l, body_id, plan.struct_name)
+            }
+        } else {
+            eval_struct_expr(mut l, body_id, plan.struct_name)
+        }
+    } else {
+        eval_struct_expr(mut l, body_id, plan.struct_name)
+    }
+
+    pop_scope(mut l)
+    res
+}
+
+priv fn lower_slice_map_compute_entry(
+    mut l: Lowerer,
+    plan: SliceMapPlan,
+    fns: Map<str, lina.syntax.FnDef>,
+) -> Result<(), str> {
+    l.storage_params.clear()
+    l.uniform_params.clear()
+
+    let next_binding: u32 = 0
+    let in_bindings: Vec<(str, ScalarTy, StorageBinding)> = []
+    let out_bindings: Vec<(str, ScalarTy, StorageBinding)> = []
+
+    for (fname, fty) in plan.fields {
+        let st_ty = storage_ty_for(fty)
+        let in_name = "in_$fname"
+        let gid = irb_bind_storage(mut l.irb, in_name, next_binding, st_ty.tag())
+        next_binding += 1
+        in_bindings.push((fname.clone(), fty, StorageBinding { global_id: gid, elem_ty: st_ty, bits: 32 }))
+    }
+
+    for (fname, fty) in plan.fields {
+        let st_ty = storage_ty_for(fty)
+        let out_name = "out_$fname"
+        let gid = irb_bind_storage(mut l.irb, out_name, next_binding, st_ty.tag())
+        next_binding += 1
+        out_bindings.push((fname.clone(), fty, StorageBinding { global_id: gid, elem_ty: st_ty, bits: 32 }))
+    }
+
+    let uniform_fields: Vec<(str, ScalarTy)> = [("len", .U32)]
+    for (uname, uty) in plan.uniforms {
+        uniform_fields.push((uname.clone(), storage_ty_for(uty)))
+    }
+    let irb_ufields: Vec<IrbUniformField> = []
+    for (un, ut) in uniform_fields {
+        irb_ufields.push(IrbUniformField { name: un.clone(), ty: ut.tag() })
+    }
+    let uname_block = "${plan.fn_name}_params"
+    let ugid = irb_bind_uniform_struct(mut l.irb, uname_block, next_binding, irb_ufields)
+    for idx in 0..uniform_fields.len() {
+        let (un, ut) = uniform_fields[idx]
+        l.uniform_params.insert(un.clone(), UniformField {
+            global_id: ugid,
+            field_idx: idx.to_u32(),
+            ty: ut,
+        })
+    }
+
+    let _ = irb_fn_begin(mut l.irb, plan.fn_name, [], SKD_IRB_VOID, true, SLICE_MAP_WORKGROUP_X, 1, 1)
+    begin_body(mut l, .Void)
+
+    let tid = irb_dispatch_tid_x(mut l.irb)
+    let .Some(len_uf) = l.uniform_params.lookup("len") else {
+        return .Err("missing `len` uniform field")
+    }
+    let len_val = irb_uniform_field_load(mut l.irb, len_uf.global_id, len_uf.field_idx, SKD_IRB_U32)
+    let in_bounds = irb_binary(mut l.irb, SKD_IRB_OP_LT, SKD_IRB_U32, SKD_IRB_B32, tid, len_val)
+    let _ = irb_if_begin(mut l.irb, in_bounds)
+
+    let elem_slots: Vec<(str, LocalSlot)> = []
+    for (fname, fty, sb) in in_bindings {
+        let raw = storage_read(mut l.irb, sb, tid)
+        l.proved_trap_count += 1
+        let val = if fty == .B32 { u32_to_bool_irb(mut l.irb, raw) } else { raw }
+        let ptr = irb_alloca(mut l.irb, fty.tag())
+        irb_store(mut l.irb, ptr, val)
+        elem_slots.push((fname.clone(), LocalSlot { ptr, ty: fty }))
+    }
+
+    let uniform_slots: Vec<(str, LocalSlot)> = []
+    for (uname, uty) in plan.uniforms {
+        let .Some(uf) = l.uniform_params.lookup(uname) else {
+            return .Err("missing uniform `$uname`")
+        }
+        let raw = irb_uniform_field_load(mut l.irb, uf.global_id, uf.field_idx, uf.ty.tag())
+        let val = if uty == .B32 { u32_to_bool_irb(mut l.irb, raw) } else { raw }
+        let ptr = irb_alloca(mut l.irb, uty.tag())
+        irb_store(mut l.irb, ptr, val)
+        uniform_slots.push((uname.clone(), LocalSlot { ptr, ty: uty }))
+    }
+
+    let out_fields = match eval_slice_map_body(mut l, plan, fns, elem_slots, uniform_slots) {
+        .Ok(fs) => fs
+        .Err(e) => return .Err(e)
+    }
+
+    for i in 0..out_bindings.len() {
+        let (fname, fty, sb) = out_bindings[i]
+        let (ofname, oval, oty) = out_fields[i]
+        if fname != ofname {
+            return .Err("output field order mismatch: `$fname` vs `$ofname`")
+        }
+        let converted = match convert_val(mut l, oval, oty, fty) {
+            .Ok(v) => v
+            .Err(e) => return .Err(e)
+        }
+        let store_val = if fty == .B32 { bool_to_u32_irb(mut l.irb, converted) } else { converted }
+        let ptr = irb_storage_elem_ptr(mut l.irb, sb.global_id, tid, sb.elem_ty.tag())
+        irb_store(mut l.irb, ptr, store_val)
+        l.proved_trap_count += 1
+    }
+
+    irb_yield(mut l.irb)
+    irb_if_end(mut l.irb)
+    irb_return(mut l.irb, false, 0)
+    pop_scope(mut l)
+    irb_fn_end(mut l.irb)
+    .Ok(())
+}
+
+priv fn lower_slice_map_lane_fn(
+    mut l: Lowerer,
+    plan: SliceMapPlan,
+    fns: Map<str, lina.syntax.FnDef>,
+    target_field: str,
+    target_ty: ScalarTy,
+) -> Result<(), str> {
+    l.storage_params.clear()
+    l.uniform_params.clear()
+
+    let param_tys: Vec<ScalarTy> = []
+    let tags: Vec<u32> = []
+    for (_, fty) in plan.fields {
+        param_tys.push(fty)
+        tags.push(fty.tag())
+    }
+    for (_, uty) in plan.uniforms {
+        param_tys.push(uty)
+        tags.push(uty.tag())
+    }
+    let name = lane_fn_name(plan.fn_name, target_field)
+    let fn_id = irb_fn_begin(mut l.irb, name, tags, target_ty.tag(), false, 0, 0, 0)
+    begin_body(mut l, target_ty)
+
+    let pidx: u32 = 0
+    let elem_slots: Vec<(str, LocalSlot)> = []
+    for (fname, fty) in plan.fields {
+        let pv = irb_param(mut l.irb, pidx)
+        pidx += 1
+        let ptr = irb_alloca(mut l.irb, fty.tag())
+        irb_store(mut l.irb, ptr, pv)
+        elem_slots.push((fname.clone(), LocalSlot { ptr, ty: fty }))
+    }
+    let uniform_slots: Vec<(str, LocalSlot)> = []
+    for (uname, uty) in plan.uniforms {
+        let pv = irb_param(mut l.irb, pidx)
+        pidx += 1
+        let ptr = irb_alloca(mut l.irb, uty.tag())
+        irb_store(mut l.irb, ptr, pv)
+        uniform_slots.push((uname.clone(), LocalSlot { ptr, ty: uty }))
+    }
+
+    let out_fields = match eval_slice_map_body(mut l, plan, fns, elem_slots, uniform_slots) {
+        .Ok(fs) => fs
+        .Err(e) => return .Err(e)
+    }
+    let found_out: Option<(u32, ScalarTy)> = .None
+    for (fname, oval, oty) in out_fields {
+        if fname == target_field {
+            found_out = .Some((oval, oty))
+            break
+        }
+    }
+    let .Some((oval, oty)) = found_out else {
+        return .Err("missing output field `$target_field` in lane `$name`")
+    }
+    let ret_val = match convert_val(mut l, oval, oty, target_ty) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    irb_return(mut l.irb, true, ret_val)
+    pop_scope(mut l)
+    irb_fn_end(mut l.irb)
+    l.fns.insert(name, FnSig {
+        fn_id,
+        param_tys,
+        ret_ty: target_ty,
+    })
+    .Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// GLSL ES 3.00 (WebGL2 Transform Feedback) Emitter
+// ---------------------------------------------------------------------------
+
+priv fn glsl_type(ty: ScalarTy) -> str {
+    match ty {
+        .F32 => "float"
+        .I32 => "int"
+        .U32 => "uint"
+        .B32 => "bool"
+        .Void => "void"
+    }
+}
+
+priv fn count_outer_parens(raw: str) -> u32 {
+    let s = raw.trim()
+    let count: u32 = 0
+    while s.len() >= 2 && s.byte(0) == '(' && s.byte(s.len() - 1) == ')' {
+        let depth: i32 = 0
+        let wraps_whole = true
+        let i: u64 = 1
+        while i + 1 < s.len() {
+            let ch = s.byte(i)
+            if ch == '(' {
+                depth += 1
+            } else if ch == ')' {
+                depth -= 1
+                if depth < 0 {
+                    wraps_whole = false
+                    break
+                }
+            }
+            i += 1
+        }
+        if !wraps_whole || depth != 0 {
+            break
+        }
+        count += 1
+        s = s[1..(s.len() - 1)].trim()
+    }
+    count
+}
+
+priv fn wrap_glsl_parens(inner: str, outer_count: u32) -> str {
+    if outer_count == 0 { return inner.clone() }
+    let out = inner.clone()
+    for _ in 0..outer_count.to_u64() {
+        out = "($out)"
+    }
+    out
+}
+
+priv fn format_glsl_f64(f: f64) -> str {
+    let s = ""
+    std.text.push_f64_shortest(mut s, f)
+    if !s.contains(".") && !s.contains("e") && !s.contains("E") {
+        s.push(".0")
+    }
+    s
+}
+
+priv fn glsl_expr(
+    m: lina.syntax.Module,
+    src: str,
+    id: lina.syntax.ExprId,
+    struct_param: str,
+    struct_fields: [(str, ScalarTy)],
+    uniform_map: Map<str, str>,
+) -> Result<str, str> {
+    let sp = m.expr(id).span
+    let outer_parens = count_outer_parens(span_text(src, sp))
+    let core: str = match m.expr(id).kind.clone() {
+        .Bool(b) => if b { "true" } else { "false" }
+        .Int(n) => "$n"
+        .IntSuffix { value, .. } => "$value"
+        .Float(f) | .FloatSuffix { value: f, .. } => format_glsl_f64(f)
+        .Quantity { number, .. } => match glsl_expr(m, src, number, struct_param, struct_fields, uniform_map) {
+            .Ok(s) => s
+            .Err(e) => return .Err(e)
+        }
+        .Name(name) => {
+            if uniform_map.lookup(name) is .Some(u) {
+                u
+            } else {
+                "v_$name"
+            }
+        }
+        .Field { base, name: field_name } => {
+            let .Name(bname) = m.expr(base).kind.clone() else {
+                let raw = span_text(src, sp)
+                return .Err("unsupported GLSL dot access `$raw`")
+            }
+            if bname == struct_param {
+                let is_bool = for (fnm, fty) in struct_fields {
+                    if fnm == field_name && fty == .B32 {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if is_bool {
+                    "(in_$field_name != 0u)"
+                } else {
+                    "in_$field_name"
+                }
+            } else {
+                "v_${bname}_$field_name"
+            }
+        }
+        .Unary { op, operand } => {
+            let rhs = match glsl_expr(m, src, operand, struct_param, struct_fields, uniform_map) {
+                .Ok(s) => s
+                .Err(e) => return .Err(e)
+            }
+            let op_s = match op {
+                .Neg => "-"
+                .Not => "!"
+                .BitNot => "~"
+                .Borrow => return .Err("unsupported GLSL borrow operator")
+            }
+            "($op_s$rhs)"
+        }
+        .Binary { op, lhs, rhs } => {
+            let l_s = match glsl_expr(m, src, lhs, struct_param, struct_fields, uniform_map) {
+                .Ok(s) => s
+                .Err(e) => return .Err(e)
+            }
+            let r_s = match glsl_expr(m, src, rhs, struct_param, struct_fields, uniform_map) {
+                .Ok(s) => s
+                .Err(e) => return .Err(e)
+            }
+            let op_s = match op {
+                .Add => "+"
+                .Sub => "-"
+                .Mul => "*"
+                .Div | .IntDiv => "/"
+                .Rem => "%"
+                .BitAnd => "&"
+                .BitOr => "|"
+                .BitXor => "^"
+                .Shl => "<<"
+                .Shr => ">>"
+                .Eq => "=="
+                .Ne => "!="
+                .Lt => "<"
+                .Le => "<="
+                .Gt => ">"
+                .Ge => ">="
+                .And => "&&"
+                .Or => "||"
+                _ => {
+                    let raw = span_text(src, sp)
+                    return .Err("unsupported GLSL operator `$raw`")
+                }
+            }
+            "($l_s $op_s $r_s)"
+        }
+        .If { cond, then, otherwise } => {
+            let c_s = match glsl_expr(m, src, cond, struct_param, struct_fields, uniform_map) {
+                .Ok(s) => s
+                .Err(e) => return .Err(e)
+            }
+            let .Some(then_tail) = m.block(then).tail else {
+                return .Err("GLSL ternary if requires then expression")
+            }
+            let t_id = unwrap_body_expr(m, then_tail)
+            let t_s = match glsl_expr(m, src, t_id, struct_param, struct_fields, uniform_map) {
+                .Ok(s) => s
+                .Err(e) => return .Err(e)
+            }
+            let .Some(els_raw) = otherwise else {
+                return .Err("GLSL ternary if requires else branch")
+            }
+            let e_id = unwrap_body_expr(m, els_raw)
+            let e_s = match glsl_expr(m, src, e_id, struct_param, struct_fields, uniform_map) {
+                .Ok(s) => s
+                .Err(e) => return .Err(e)
+            }
+            "($c_s ? $t_s : $e_s)"
+        }
+        _ => {
+            let raw = span_text(src, sp)
+            return .Err("unsupported GLSL expression `$raw`")
+        }
+    }
+    .Ok(wrap_glsl_parens(core, outer_parens))
+}
+
+priv fn infer_glsl_local_ty(
+    m: lina.syntax.Module,
+    id: lina.syntax.ExprId,
+    struct_fields: [(str, ScalarTy)],
+) -> ScalarTy {
+    match m.expr(id).kind.clone() {
+        .Bool(_) => .B32
+        .Binary { op, .. } => {
+            if op == .Eq || op == .Ne || op == .Lt || op == .Le || op == .Gt || op == .Ge || op == .And || op == .Or {
+                .B32
+            } else {
+                .F32
+            }
+        }
+        .Int(_) => .I32
+        .Float(_) | .FloatSuffix { .. } => .F32
+        .Field { name: fname, .. } => {
+            for (n, ty) in struct_fields {
+                if n == fname { return ty }
+            }
+            .F32
+        }
+        _ => .F32
+    }
+}
+
+priv fn emit_glsl_es300_transform_feedback(
+    m: lina.syntax.Module,
+    src: str,
+    plan: SliceMapPlan,
+    fns: Map<str, lina.syntax.FnDef>,
+) -> Result<str, str> {
+    let lines: Vec<str> = [
+        "#version 300 es",
+        "precision highp float;",
+        "// Auto-lowered WebGL2 transform-feedback shader for ${plan.fn_name}(${plan.struct_name})",
+    ]
+
+    for loc in 0..plan.fields.len() {
+        let (fname, fty) = plan.fields[loc]
+        let in_ty = if fty == .B32 { "uint" } else { glsl_type(fty) }
+        lines.push("layout(location = $loc) in $in_ty in_$fname;")
+    }
+    for (fname, fty) in plan.fields {
+        let out_ty = if fty == .B32 { "uint" } else { glsl_type(fty) }
+        if fty == .I32 || fty == .U32 || fty == .B32 {
+            lines.push("flat out $out_ty out_$fname;")
+        } else {
+            lines.push("out $out_ty out_$fname;")
+        }
+    }
+
+    let uniform_map: Map<str, str> = Map.new()
+    for (uname, uty) in plan.uniforms {
+        let gname = "u_$uname"
+        lines.push("uniform ${glsl_type(uty)} $gname;")
+        uniform_map.insert(uname.clone(), gname)
+    }
+
+    lines.push("void main() {")
+
+    let use_step_fn: Option<lina.syntax.FnDef> = match plan.step_fn_name {
+        .Some(sname) => fns.lookup(sname)
+        .None => .None
+    }
+
+    let struct_param = match use_step_fn {
+        .Some(sf) => if !sf.params.is_empty() { sf.params[0].name.clone() } else { plan.closure_param.clone() }
+        .None => plan.closure_param.clone()
+    }
+    let step_uniform_map: Map<str, str> = match use_step_fn {
+        .Some(sf) => {
+            let umap: Map<str, str> = Map.new()
+            let ui: u64 = 0
+            let pi: u64 = 1
+            while pi < sf.params.len() && ui < plan.uniforms.len() {
+                let (uname, _) = plan.uniforms[ui]
+                umap.insert(sf.params[pi].name.clone(), "u_$uname")
+                pi += 1
+                ui += 1
+            }
+            umap
+        }
+        .None => uniform_map
+    }
+
+    let step_stmts: Vec<lina.syntax.StmtId> = match use_step_fn {
+        .Some(sf) => m.block(sf.body).stmts.clone()
+        .None => {
+            if m.expr(plan.closure_body).kind is .Block(cbid) {
+                m.block(cbid).stmts.clone()
+            } else {
+                []
+            }
+        }
+    }
+
+    for sid in step_stmts {
+        if m.stmt(sid).kind.clone() is .Let { name, ty: ann_opt, value, .. } {
+            let lty: ScalarTy = match ann_opt {
+                .Some(tid) => match parse_scalar_ann(m, src, tid) {
+                    .Ok(t) => t
+                    .Err(_) => infer_glsl_local_ty(m, value, plan.fields)
+                }
+                .None => infer_glsl_local_ty(m, value, plan.fields)
+            }
+            let rhs = match glsl_expr(m, src, value, struct_param, plan.fields, step_uniform_map) {
+                .Ok(s) => s
+                .Err(e) => return .Err(e)
+            }
+            lines.push("  ${glsl_type(lty)} v_$name = $rhs;")
+        }
+    }
+
+    let tail_id: lina.syntax.ExprId = match use_step_fn {
+        .Some(sf) => {
+            let .Some(t) = m.block(sf.body).tail else {
+                return .Err("GLSL step body missing yielded struct literal")
+            }
+            t
+        }
+        .None => {
+            if m.expr(plan.closure_body).kind is .Block(cbid) {
+                let .Some(t) = m.block(cbid).tail else {
+                    return .Err("GLSL step body missing yielded struct literal")
+                }
+                t
+            } else {
+                plan.closure_body
+            }
+        }
+    }
+
+    let unwrapped_tail = unwrap_body_expr(m, tail_id)
+    if m.expr(unwrapped_tail).kind.clone() is .StructLit { fields: lit_fields, .. } {
+        for (fname, fty) in plan.fields {
+            let found_expr: Option<lina.syntax.ExprId> = .None
+            for fi in lit_fields {
+                if fi.name == fname {
+                    found_expr = .Some(fi.value)
+                    break
+                }
+            }
+            if found_expr is .Some(fe) {
+                let rhs = match glsl_expr(m, src, fe, struct_param, plan.fields, step_uniform_map) {
+                    .Ok(s) => s
+                    .Err(e) => return .Err(e)
+                }
+                if fty == .B32 {
+                    lines.push("  out_$fname = ($rhs) ? 1u : 0u;")
+                } else {
+                    lines.push("  out_$fname = $rhs;")
+                }
+            }
+        }
+    } else {
+        for (fname, _) in plan.fields {
+            lines.push("  out_$fname = in_$fname;")
+        }
+    }
+
+    lines.push("}")
+    let out = std.text.join(lines, "\n")
+    out.push("\n")
+    .Ok(out)
+}
+
+priv fn lower_slice_map_module(
+    mut l: Lowerer,
+    src: str,
+    target_hint: str,
+) -> Result<(SliceMapPlan, str), str> {
+    let parsed = try lina.syntax.parse(src)
+    let m = match move parsed {
+        .Ok(ast) => ast
+        .Err(err) => return .Err("Lina parse error: ${err.message}")
+    }
+    let checked = lina.check.check(m)
+    l.proved_ops = prove_module_bounds(m, checked)
+    l.src = src.clone()
+    l.module = m
+
+    let fns: Map<str, lina.syntax.FnDef> = Map.new()
+    let ordered_fns: Vec<lina.syntax.FnDef> = []
+
+    for item in l.module.items.clone() {
+        match item {
+            .Struct(st) => {
+                let fields: Vec<(str, ScalarTy)> = []
+                let ok = for fld in st.fields {
+                    if pod_field_ty(l.module, fld.ty) is .Some(fty) {
+                        fields.push((fld.name.clone(), fty))
+                    } else {
+                        break false
+                    }
+                } else {
+                    true
+                }
+                if ok && !fields.is_empty() {
+                    l.structs.insert(st.name.clone(), fields)
+                }
+            }
+            .Fn(f) => {
+                fns.insert(f.name.clone(), f.clone())
+                ordered_fns.push(f.clone())
+            }
+            _ => {}
+        }
+    }
+
+    let chosen: Option<SliceMapPlan> = .None
+    for f in ordered_fns {
+        if extract_map_closure(l.module, l.src, f, l.structs) is .Some(plan) {
+            if target_hint.is_empty() || target_hint.ends_with(".lina") || plan.fn_name == target_hint {
+                chosen = .Some(plan)
+                break
+            }
+        }
+    }
+    let .Some(plan) = chosen else {
+        return .Err("no slice-map function `fn f(xs: [S], ...) -> [S] { xs.map(|x| ...) }` found over a flat pod struct")
+    }
+
+    for f in ordered_fns {
+        let is_step = match plan.step_fn_name {
+            .Some(sn) => sn == f.name
+            .None => false
+        }
+        if f.name != plan.fn_name && !is_step && is_pure_scalar_fn(l.module, l.src, f) {
+            match lower_pure_fn(mut l, f) {
+                .Ok(_) => {}
+                .Err(e) => return .Err(e)
+            }
+        }
+    }
+
+    match lower_slice_map_compute_entry(mut l, plan, fns) {
+        .Ok(_) => {}
+        .Err(e) => return .Err(e)
+    }
+
+    for (field_name, field_ty) in plan.fields {
+        match lower_slice_map_lane_fn(mut l, plan, fns, field_name, field_ty) {
+            .Ok(_) => {}
+            .Err(e) => return .Err(e)
+        }
+    }
+
+    let glsl = match emit_glsl_es300_transform_feedback(l.module, l.src, plan, fns) {
+        .Ok(g) => g
+        .Err(e) => return .Err(e)
+    }
+    .Ok((plan, glsl))
+}
+
+/// Lower a top-level slice-map Lina′ function `fn f(xs: [S], u1: T1, ...) -> [S] { xs.map(|x| ...) }`
+/// into a `@kernel(256)` Shokado compute kernel with `tid < len` bounds proof, `.bento` source,
+/// `SkdIrb` op tape, GLSL ES 3.00 WebGL2 transform-feedback shader, and `<fn>__<field>` VM lane fns.
+pub fn lower_slice_map_kernel(source: str, name: str) -> SliceMapResult {
+    let l = lowerer_new()
+    let mod_res = lower_slice_map_module(mut l, source, name)
+    match move mod_res {
+        .Err(err) => {
+            let lower = finish_lowerer_err(err)
+            let diags = lower.diagnostics.clone()
+            let ir = lower.ir.clone()
+            SliceMapResult {
+                ok: false,
+                fn_name: name.clone(),
+                struct_name: "",
+                fields: [],
+                uniforms: [],
+                workgroup_size: [SLICE_MAP_WORKGROUP_X, 1, 1],
+                bounds_proven: false,
+                proved_trap_count: 0,
+                bento: "",
+                wgsl: "",
+                glsl_es300: "",
+                ir,
+                spirv_bytes: 0,
+                air_bytes: 0,
+                dxil_bytes: 0,
+                lane_fns: [],
+                diagnostics: diags,
+                lower,
+            }
+        }
+        .Ok((plan, glsl_es300)) => {
+            let lower = irb_finish(move l.irb, l.column_formats, l.proved_trap_count)
+            let wg_size: Vec<u32> = if !lower.entries.is_empty() {
+                lower.entries[0].workgroup_size.clone()
+            } else {
+                [SLICE_MAP_WORKGROUP_X, 1, 1]
+            }
+            let expected_guarded_ops = (plan.fields.len() * 2)
+            let bounds_proven = lower.ok
+                && lower.proved_trap_count >= expected_guarded_ops
+                && !lower.bento.is_empty()
+                && !wg_size.is_empty()
+                && wg_size[0] == SLICE_MAP_WORKGROUP_X
+
+            let lane_fns: Vec<str> = []
+            let field_labels: Vec<(str, str)> = []
+            for (fname, fty) in plan.fields {
+                lane_fns.push(lane_fn_name(plan.fn_name, fname))
+                field_labels.push((fname.clone(), fty.pod_label()))
+            }
+            let uniform_labels: Vec<(str, str)> = []
+            for (uname, uty) in plan.uniforms {
+                uniform_labels.push((uname.clone(), uty.pod_label()))
+            }
+
+            let ok = lower.ok && bounds_proven
+            let bento = lower.bento.clone()
+            let ir = lower.ir.clone()
+            let diags = lower.diagnostics.clone()
+            let pcount = lower.proved_trap_count
+            SliceMapResult {
+                ok,
+                fn_name: plan.fn_name,
+                struct_name: plan.struct_name,
+                fields: field_labels,
+                uniforms: uniform_labels,
+                workgroup_size: wg_size,
+                bounds_proven,
+                proved_trap_count: pcount,
+                bento,
+                wgsl: "",
+                glsl_es300,
+                ir,
+                spirv_bytes: 0,
+                air_bytes: 0,
+                dxil_bytes: 0,
+                lane_fns,
+                diagnostics: diags,
+                lower,
+            }
+        }
+    }
+}
+
+/// Lower a top-level slice-map Lina′ function `fn f(xs: [S], ...) -> [S] { xs.map(|x| ...) }`.
+pub fn lower_slice_map(source: str, name: str) -> SliceMapResult {
+    lower_slice_map_kernel(source, name)
+}
+
+/// Evaluate one output field lane (`<fn_name>__<field_name>`) of a slice-map kernel on the checked CPU VM.
+pub fn eval_slice_map_lane_vm(
+    source: str,
+    call: SliceMapLaneCall,
+) -> EvalResult {
+    let target = lane_fn_name(call.fn_name, call.field_name)
+    let l = lowerer_new()
+    match lower_slice_map_module(mut l, source, call.fn_name) {
+        .Ok(_) => eval_irb_vm_json(l.irb, target, call.args_json)
+        .Err(err) => EvalResult {
+            ok: false,
+            diagnostics: [Diagnostic {
+                severity: "error",
+                line: 1,
+                col: 1,
+                message: err,
+            }],
+        }
+    }
+}
