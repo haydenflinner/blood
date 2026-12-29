@@ -100,7 +100,10 @@ a pact bound.
 the evaluation's row arena. Appends grow a private row in place until
 a copy, call or store publishes its handle. Subsequent writes allocate
 new rows along the modified path. This preserves nested value semantics
-and iteration snapshots. Top-level checks reclaim their temporary rows after world restoration. Other rows live until evaluation ends. Repeatedly
+and iteration snapshots. After a scalar return, a function with no world writes or `inout`
+parameters releases its temporary rows. Top-level checks also reclaim
+their temporary rows after world restoration. Other rows live until
+evaluation ends. Repeatedly
 publishing a list between appends can still take quadratic space.
 The limits of 256 active calls, 65,536 registers,
 65,536 rows and a million instructions do not bound total allocation or
