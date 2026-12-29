@@ -206,39 +206,60 @@ priv fn inspect_driver_pkg(drv_ns: str, app_ns: str) -> str {
     "Package {\n    name: \"$drv_ns\"\n    src: \".\"\n    caps: [.Fs, .Env, .Stdio, .Clock]\n    deps: [Dep { name: \"$app_ns\" }, Dep { name: \"lina.explore\" }, Dep { name: \"lina.ui\" }, Dep { name: \"ui\", allow_ffi: true }, Dep { name: \"ui.tokens\" }]\n}\n"
 }
 
-priv fn compile_for_inspect(path: str, text: str) -> Option<(lina.syntax.Module, lina.check.Checked, lina.elab.Emitted, lina.elab.WindowOptions, str, str)> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
-    let parsed = try lina.syntax.parse(text)
-    match parsed {
-        .Err(e) => {
-            print_refusals([make_refusal(path, text, e.at, e.message, .None)], text, false)
-            .None
+priv fn compile_for_inspect(path: str, text: str) -> Option<(lina.syntax.Module, lina.check.Checked, lina.elab.Emitted, lina.elab.WindowOptions, str, str)> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process } {
+    let std_dir = find_std_dir()
+    let prog = load_program_from_disk(path, text, std_dir)
+    if prog.diags.len() > 0 {
+        let refusals: Vec<Refusal> = []
+        for d in prog.diags {
+            refusals.push(make_refusal(d.file, d.text, d.at, d.message.clone(), .None))
         }
-        .Ok(m) => {
-            let c = lina.check.check(m)
-            if c.diags.len() > 0 {
-                let refusals: Vec<Refusal> = []
-                for d in c.diags {
-                    refusals.push(make_refusal(path, text, d.at, d.message.clone(), d.help))
-                }
-                print_refusals(refusals, text, false)
-                return .None
-            }
-            let ns = resolved_namespace_of(path)
-            let .Some(inspect_code) = lina.elab.emit_inspect_helpers(m, c, ns) else {
-                std.sys.Stdio.eprintln("lina: $path has no UI model: add `impl ui::Face` and `ui::run(...)` or `ui::scenario(...)`")
-                return .None
-            }
-            let model_idx: u32 = if c.app is .Some(a) {
-                a.model
-            } else {
-                c.scenarios[0].model
-            }
-            let model_name = c.structs[model_idx].name.clone()
-            let emitted = lina.elab.emit(m, c, ns, path, text)
-            let win = lina.elab.app_window_options(m, c)
-            .Some((m, c, emitted, win, inspect_code, model_name))
-        }
+        print_refusals(refusals, text, false)
+        return .None
     }
+    let m = prog.module
+    let sm = prog.source_map
+    let sources: Vec<lina.check.SourceFileSpan> = []
+    for f in sm.files {
+        let abs = match (try std.sys.Fs.resolve(f.path)) {
+            .Ok(r) => lina.check.trim_dir_sep(r)
+            .Err(_) => f.path.clone()
+        }
+        sources.push(lina.check.SourceFileSpan { base: f.base, end: f.base + f.len, path: abs })
+    }
+    let c = lina.check.check_with_sources(m, sources)
+    if c.diags.len() > 0 {
+        let refusals: Vec<Refusal> = []
+        for d in c.diags {
+            let loc = sm.locate(d.at)
+            refusals.push(make_refusal(loc.file, loc.text, loc.span, d.message.clone(), d.help))
+        }
+        print_refusals(refusals, text, false)
+        return .None
+    }
+    let ns = resolved_namespace_of(path)
+    if c.has_std_ui {
+        let .Some(info) = lina.elab.collect_std_ui_inspect(m, c, ns) else {
+            std.sys.Stdio.eprintln("lina: $path has no UI model: add `impl ui::Face` and `ui::run(...)` or `ui::scenario(...)`")
+            return .None
+        }
+        let emitted = lina.elab.emit(m, c, ns, path, text)
+        let win = lina.elab.WindowOptions { height: info.height, theme: info.theme.clone() }
+        return .Some((m, c, emitted, win, info.inspect_code, info.model_name))
+    }
+    let .Some(inspect_code) = lina.elab.emit_inspect_helpers(m, c, ns) else {
+        std.sys.Stdio.eprintln("lina: $path has no UI model: add `impl ui::Face` and `ui::run(...)` or `ui::scenario(...)`")
+        return .None
+    }
+    let model_idx: u32 = if c.app is .Some(a) {
+        a.model
+    } else {
+        c.scenarios[0].model
+    }
+    let model_name = c.structs[model_idx].name.clone()
+    let emitted = lina.elab.emit(m, c, ns, path, text)
+    let win = lina.elab.app_window_options(m, c)
+    .Some((m, c, emitted, win, inspect_code, model_name))
 }
 
 priv struct InspectDriver {
@@ -290,12 +311,16 @@ priv fn run_inspect_driver(
 
 priv fn exec_sheet(path: str, output: Option<str>, font: SheetFont, scale: u32) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process } fails { std.sys.IoError, std.Malformed } {
     let text = std.sys.Fs.read_text(path)?
-    let .Some((_m, _c, out, win, inspect_code, model_name)) = compile_for_inspect(path, text) else { return 1u8 }
+    let .Some((_m, c, out, win, inspect_code, model_name)) = compile_for_inspect(path, text) else { return 1u8 }
     let ns = resolved_namespace_of(path)
     let raw_dir = if output is .Some(o) { o.clone() } else { "$ns-sheet" }
     let out_dir = resolve_user_path(raw_dir)?
     let sheet_h = if win.height > 600u64 { win.height } else { 600u64 }
-    let driver = lina.elab.emit_sheet_driver(ns, model_name, sheet_h)
+    let driver = if c.has_std_ui {
+        lina.elab.emit_std_ui_sheet_driver(ns, sheet_h)
+    } else {
+        lina.elab.emit_sheet_driver(ns, model_name, sheet_h)
+    }
     let extra: Vec<str> = [font.arg(), "$scale"]
     run_inspect_driver(path, InspectDriver { suffix: "sheet", driver_code: driver, out_dir_arg: out_dir, inspect_code }, extra.view_of(), out)?
 }
