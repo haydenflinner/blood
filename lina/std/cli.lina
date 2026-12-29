@@ -421,6 +421,347 @@ fn parse_or_exit(s: Spec, argv: [str]) -> Parsed {
     p
 }
 
+// ── typed struct schema parser (used by cli::parse<T> and cli::parse_or_exit<T>) ──
+
+enum FieldMode { Switch, One, Optional, Many, Positional }
+enum ValueKind { Str, Int, Float, Bool }
+
+struct FieldSpec {
+    field: str,
+    flag: str,
+    short: str,
+    help: str,
+    mode: FieldMode,
+    kind: ValueKind,
+    default_val: str?,
+    is_list: bool,
+    default_list: [str],
+}
+
+struct Schema {
+    prog: str,
+    about: str,
+    fields: [FieldSpec],
+}
+
+struct SchemaParsed {
+    ok: bool,
+    help: bool,
+    values: {str},
+    lists: {[str]},
+    seen: {bool},
+    error: str,
+    help_text: str,
+}
+
+impl SchemaParsed {
+    fn str(self, name: str) -> str { self.values.get(name) ?? "" }
+    fn int(self, name: str) -> int { (self.values.get(name) ?? "0").to_int() ?? 0 }
+    fn float(self, name: str) -> float { (self.values.get(name) ?? "0").to_float() ?? 0.0 }
+    fn bool(self, name: str) -> bool { (self.values.get(name) ?? "false") == "true" }
+
+    fn opt_str(self, name: str) -> str? {
+        if self.seen.get(name) ?? false { self.values.get(name) } else { null }
+    }
+
+    fn opt_int(self, name: str) -> int? {
+        if !(self.seen.get(name) ?? false) { return null }
+        let raw? = self.values.get(name) else { return null }
+        raw.to_int()
+    }
+
+    fn opt_float(self, name: str) -> float? {
+        if !(self.seen.get(name) ?? false) { return null }
+        let raw? = self.values.get(name) else { return null }
+        raw.to_float()
+    }
+
+    fn opt_bool(self, name: str) -> bool? {
+        if !(self.seen.get(name) ?? false) { return null }
+        let raw? = self.values.get(name) else { return null }
+        raw == "true"
+    }
+
+    fn list_str(self, name: str) -> [str] { self.lists.get(name) ?? [] }
+
+    fn list_int(self, name: str) -> [int] {
+        let out: [int] = []
+        for s in self.lists.get(name) ?? [] {
+            if let n? = s.to_int() { out.add(n) }
+        }
+        out
+    }
+
+    fn list_float(self, name: str) -> [float] {
+        let out: [float] = []
+        for s in self.lists.get(name) ?? [] {
+            if let x? = s.to_float() { out.add(x) }
+        }
+        out
+    }
+
+    fn list_bool(self, name: str) -> [bool] {
+        let out: [bool] = []
+        for s in self.lists.get(name) ?? [] {
+            out.add(s == "true")
+        }
+        out
+    }
+}
+
+fn schema_flag_kind(k: ValueKind) -> FlagKind {
+    match k {
+        ValueKind::Bool => FlagKind::Bool,
+        ValueKind::Int => FlagKind::Int,
+        ValueKind::Float => FlagKind::Float,
+        ValueKind::Str => FlagKind::Str,
+    }
+}
+
+fn schema_failed(msg: str) -> SchemaParsed {
+    SchemaParsed {
+        ok: false,
+        help: false,
+        values: dict::new(),
+        lists: dict::new(),
+        seen: dict::new(),
+        error: msg,
+        help_text: "",
+    }
+}
+
+/// Formats usage and options help text for `schema`.
+fn usage(schema: Schema) -> str {
+    let lines: [str] = [f"usage: {schema.prog} [options]"]
+    if schema.about != "" {
+        lines.add(schema.about)
+    }
+    if schema.fields.len() > 0 {
+        lines.add("")
+        lines.add("options:")
+        for f in schema.fields {
+            let lbl = if f.mode == FieldMode::Positional {
+                f"<{f.field}>"
+            } else if f.short != "" {
+                f"-{f.short}, --{f.flag}"
+            } else {
+                f"--{f.flag}"
+            }
+            if f.help != "" {
+                lines.add(f"  {lbl}  {f.help}")
+            } else {
+                lines.add(f"  {lbl}")
+            }
+        }
+    }
+    lines.join("\n")
+}
+
+/// Parses `argv` against `schema`. Never exits; read `ok`, `help`, `error`, and `help_text`.
+fn parse_schema(schema: Schema, argv: [str]) -> SchemaParsed {
+    let values: {str} = dict::new()
+    let lists: {[str]} = dict::new()
+    let seen: {bool} = dict::new()
+    let by_name: {FieldSpec} = dict::new()
+    let by_short: {FieldSpec} = dict::new()
+    let pos_fields: [FieldSpec] = []
+
+    for f in schema.fields {
+        if f.mode == FieldMode::Positional {
+            pos_fields.add(f)
+        }
+        if f.flag != "" {
+            by_name[f.flag] = f
+            if f.field != f.flag {
+                by_name[f.field] = f
+            }
+        }
+        if f.short != "" {
+            by_short[f.short] = f
+        }
+        if f.mode == FieldMode::Many || f.is_list {
+            let init_list: [str] = []
+            init_list.extend(f.default_list)
+            lists[f.field] = init_list
+        } else if let dv? = f.default_val {
+            values[f.field] = dv
+            if f.mode == FieldMode::Optional {
+                seen[f.field] = true
+            }
+        } else if f.mode == FieldMode::Switch {
+            values[f.field] = "false"
+        }
+    }
+
+    let i = 0
+    let pos_i = 0
+    let passthrough = false
+    let help_requested = false
+
+    while i < argv.len() {
+        let tok = argv[i]
+        if passthrough || tok == "-" || !tok.starts_with("-") {
+            if pos_fields.len() == 0 {
+                return schema_failed(f"unexpected argument `{tok}`")
+            }
+            let assigned = false
+            for pf in pos_fields {
+                if pf.is_list {
+                    let fk = schema_flag_kind(pf.kind)
+                    let v? = checked(fk, tok) else {
+                        return schema_failed(f"invalid {kind_word(fk)} for `{tok}`: `{tok}`")
+                    }
+                    let cur = lists.get(pf.field) ?? []
+                    cur.add(v)
+                    lists[pf.field] = cur
+                    seen[pf.field] = true
+                    assigned = true
+                    break
+                }
+            }
+            if !assigned {
+                let slot = 0
+                for pf in pos_fields {
+                    if !pf.is_list {
+                        if slot == pos_i {
+                            let fk = schema_flag_kind(pf.kind)
+                            let v? = checked(fk, tok) else {
+                                return schema_failed(f"invalid {kind_word(fk)} for `{tok}`: `{tok}`")
+                            }
+                            values[pf.field] = v
+                            seen[pf.field] = true
+                            pos_i += 1
+                            assigned = true
+                            break
+                        }
+                        slot += 1
+                    }
+                }
+            }
+            if !assigned {
+                return schema_failed(f"unexpected argument `{tok}`")
+            }
+            i += 1
+            continue
+        }
+        if tok == "--" {
+            passthrough = true
+            i += 1
+            continue
+        }
+        if tok == "-h" || tok == "--help" {
+            help_requested = true
+            break
+        }
+        if tok.starts_with("--no-") {
+            let neg_name = tok.slice(5, tok.len())
+            if let neg_f? = by_name.get(neg_name) {
+                if neg_f.mode != FieldMode::Switch {
+                    return schema_failed(f"`{tok}` negates a flag that takes a value")
+                }
+                values[neg_f.field] = "false"
+                seen[neg_f.field] = true
+                i += 1
+                continue
+            }
+        }
+        let is_long = tok.starts_with("--")
+        let body = if is_long { tok.slice(2, tok.len()) } else { tok.slice(1, tok.len()) }
+        let name = body
+        let inline_val: str? = null
+        if is_long {
+            if let pair? = body.split_once("=") {
+                let (k, v) = pair
+                name = k
+                inline_val = v
+            }
+        }
+        let found = if is_long { by_name.get(name) } else { by_short.get(name) }
+        let label = if is_long { f"--{name}" } else { f"-{name}" }
+        let f? = found else {
+            return schema_failed(f"unknown flag `{label}` (run `{schema.prog} --help`)")
+        }
+        let fk = schema_flag_kind(f.kind)
+        if f.mode == FieldMode::Switch {
+            let raw = inline_val ?? "true"
+            let v? = checked(FlagKind::Bool, raw) else {
+                return schema_failed(f"invalid bool for `{label}`: `{raw}`")
+            }
+            values[f.field] = v
+            seen[f.field] = true
+            i += 1
+            continue
+        }
+        let raw = if let iv? = inline_val {
+            i += 1
+            iv
+        } else {
+            if i + 1 >= argv.len() {
+                return schema_failed(f"missing value for `{label}`")
+            }
+            i += 2
+            argv[i - 1]
+        }
+        let v? = checked(fk, raw) else {
+            return schema_failed(f"invalid {kind_word(fk)} for `{label}`: `{raw}`")
+        }
+        if f.mode == FieldMode::Many || f.is_list {
+            let cur = lists.get(f.field) ?? []
+            cur.add(v)
+            lists[f.field] = cur
+        } else {
+            values[f.field] = v
+        }
+        seen[f.field] = true
+    }
+
+    if help_requested {
+        return SchemaParsed {
+            ok: true,
+            help: true,
+            values: values,
+            lists: lists,
+            seen: seen,
+            error: "",
+            help_text: usage(schema),
+        }
+    }
+
+    for f in schema.fields {
+        let needs_value = f.default_val == null && f.mode != FieldMode::Switch && f.mode != FieldMode::Optional && f.mode != FieldMode::Many && !f.is_list
+        if needs_value && !(seen.get(f.field) ?? false) {
+            if f.mode == FieldMode::Positional {
+                return schema_failed(f"missing required argument `<{f.field}>`")
+            }
+            return schema_failed(f"missing required flag `--{f.flag}`")
+        }
+    }
+
+    SchemaParsed {
+        ok: true,
+        help: false,
+        values: values,
+        lists: lists,
+        seen: seen,
+        error: "",
+        help_text: "",
+    }
+}
+
+/// `parse_schema`, then print usage and exit 0 on `--help`, or print error and exit 2.
+fn parse_schema_or_exit(schema: Schema, argv: [str]) -> SchemaParsed {
+    let p = parse_schema(schema, argv)
+    if !p.ok {
+        sys::eprint(f"{schema.prog}: {p.error}")
+        sys::exit(2)
+    }
+    if p.help {
+        print(p.help_text)
+        sys::exit(0)
+    }
+    p
+}
+
 // ── checks ────────────────────────────────────────────────────────────────
 
 let sample_spec = spec("market-model", "Run the population time-commerce market model", [
@@ -501,3 +842,34 @@ check !has_flag(["--", "--json"], "--json")
 check flag_value(["--out", "a.txt"], "--out") == "a.txt"
 check flag_value(["--out=b.txt"], "--out") == "b.txt"
 check flag_value(["--", "--out=b.txt"], "--out") == null
+
+let demo_schema = Schema {
+    prog: "demo",
+    about: "Demo schema parser",
+    fields: [
+        FieldSpec { field: "name", flag: "name", short: "", help: "Target name", mode: FieldMode::One, kind: ValueKind::Str, default_val: null, is_list: false, default_list: [] },
+        FieldSpec { field: "max_kb", flag: "max-kb", short: "", help: "Max KB", mode: FieldMode::One, kind: ValueKind::Int, default_val: "2048", is_list: false, default_list: [] },
+        FieldSpec { field: "verbose", flag: "verbose", short: "v", help: "Verbose", mode: FieldMode::Switch, kind: ValueKind::Bool, default_val: "false", is_list: false, default_list: [] },
+        FieldSpec { field: "redact", flag: "redact", short: "", help: "Redact", mode: FieldMode::Switch, kind: ValueKind::Bool, default_val: "true", is_list: false, default_list: [] },
+        FieldSpec { field: "label", flag: "label", short: "", help: "Label", mode: FieldMode::Optional, kind: ValueKind::Str, default_val: null, is_list: false, default_list: [] },
+        FieldSpec { field: "tags", flag: "tags", short: "", help: "Tags", mode: FieldMode::Many, kind: ValueKind::Str, default_val: null, is_list: true, default_list: [] },
+        FieldSpec { field: "paths", flag: "paths", short: "", help: "Paths", mode: FieldMode::Positional, kind: ValueKind::Str, default_val: null, is_list: true, default_list: [] },
+    ],
+}
+let sp1 = parse_schema(demo_schema, ["--name", "secrets", "--max-kb=512", "-v", "--no-redact", "--label", "prod", "--tags", "a", "--tags=b", "src/"])
+check sp1.ok
+check sp1.str("name") == "secrets"
+check sp1.int("max_kb") == 512
+check sp1.bool("verbose")
+check !sp1.bool("redact")
+check sp1.opt_str("label") == "prod"
+check sp1.list_str("tags") == ["a", "b"]
+check sp1.list_str("paths") == ["src/"]
+let sp2 = parse_schema(demo_schema, ["--name=x"])
+check sp2.ok
+check sp2.int("max_kb") == 2048
+check sp2.bool("redact")
+check sp2.opt_str("label") == null
+check !(parse_schema(demo_schema, []).ok)
+check usage(demo_schema).contains("usage: demo [options]")
+check usage(demo_schema).contains("--max-kb")
