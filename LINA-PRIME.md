@@ -337,6 +337,14 @@ Language:
   process, a socket, a database or a websocket takes its callback as a
   closure that holds copies, because Blood refuses the host handle being
   used by the function and by its callback in one call.
+- **Shared mutable capture across outliving closures is refused by design.**
+  Two outliving closures may not both change the same local, and a function
+  may not read or write a local after making an outliving closure that
+  changes it (8 sites across 1,293 `tools/` scripts, excluding
+  `memex-blood-port`). There are no hidden heap cells or shared slots, so
+  values of `ui::Face`, `machine`, and `std::explore` models stay pure.
+  Keep the shared state in a struct and pass that struct `inout` to the
+  functions that change it, or return the new value from the closure.
 - **A dict read `d[k]` is optional** unless a test in scope shows the key is
   there: `k in d`, an early exit on `!(k in d)`, or an early exit on an `||`
   chain of such tests. Lina raises at run time on a missing key.
