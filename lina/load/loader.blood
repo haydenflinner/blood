@@ -42,6 +42,8 @@ priv struct Frame {
     std_keys: Vec<(str, Vec<str>, bool)> = []
     /// `true` once we have tried reading candidate paths for `reqs[next_req]`.
     probing: bool = false
+    /// Original parse error when single-file parsing was deferred for cross-file macros.
+    deferred_err: Option<Diag> = .None
 }
 
 priv fn unit_key(path: str, alias: Option<str>) -> str {
@@ -82,6 +84,7 @@ pub struct Loader {
     unit_index: Map<str, u64> = Map.new()
     unit_alias_keys: Vec<Map<str, str>> = []
     unit_std_keys: Vec<Vec<(str, Vec<str>, bool)>> = []
+    unit_deferred_errs: Vec<Option<Diag>> = []
     /// Optional directory containing `lina/std/<mod>.lina` kits.
     std_dir: Option<str> = .None
     /// Names of kit files (without `.lina`) under `std_dir` for dynamic `use std::Type` lookup.
@@ -127,15 +130,33 @@ pub fn Loader.new_with_std_kits(root_path: str, root_src: str, std_dir: Option<s
     let parsed = try lina.syntax.parse(effective)
     match parsed {
         .Err(e) => {
-            loader.diags.push(Diag {
+            let diag = Diag {
                 file: norm_root.clone()
-                text: effective
+                text: effective.clone()
                 at: e.at
                 message: e.message
-            })
-            let _ = loader.parse_failed.insert(norm_root)
-            loader.all_uses_loaded = false
-            loader.done = true
+            }
+            let scan_reqs = scan_use_requests(effective)
+            if scan_reqs.len() > 0 {
+                for req in scan_reqs {
+                    if req.kind is .File { loader.has_quoted_use = true }
+                }
+                loader.stack.push(Frame {
+                    path: norm_root
+                    text: effective
+                    module: lina.syntax.Module {}
+                    alias: .None
+                    is_root: true
+                    reqs: scan_reqs
+                    deferred_err: .Some(diag)
+                })
+                advance(mut loader)
+            } else {
+                loader.diags.push(diag)
+                let _ = loader.parse_failed.insert(norm_root)
+                loader.all_uses_loaded = false
+                loader.done = true
+            }
         }
         .Ok(m) => {
             let reqs = module_use_requests(m)
@@ -241,14 +262,28 @@ priv fn push_loaded_file(mut loader: Loader, path: str, raw_text: str, alias: Op
             }
             match parsed {
                 .Err(e) => {
-                    loader.diags.push(Diag {
+                    let diag = Diag {
                         file: path.clone()
-                        text: effective
+                        text: effective.clone()
                         at: e.at
                         message: e.message
-                    })
-                    let _ = loader.parse_failed.insert(path.clone())
-                    loader.all_uses_loaded = false
+                    }
+                    let scan_reqs = scan_use_requests(effective)
+                    if !is_std && scan_reqs.len() > 0 {
+                        loader.stack.push(Frame {
+                            path: path.clone()
+                            text: effective
+                            module: lina.syntax.Module {}
+                            alias: alias.clone()
+                            is_root: false
+                            reqs: scan_reqs
+                            deferred_err: .Some(diag)
+                        })
+                    } else {
+                        loader.diags.push(diag)
+                        let _ = loader.parse_failed.insert(path.clone())
+                        loader.all_uses_loaded = false
+                    }
                 }
                 .Ok(m) => {
                     if is_std {
@@ -283,6 +318,7 @@ priv fn advance(mut loader: Loader) {
                     loader.unit_index.insert(key, uidx)
                     loader.unit_alias_keys.push(fr.alias_keys)
                     loader.unit_std_keys.push(fr.std_keys)
+                    loader.unit_deferred_errs.push(fr.deferred_err)
                     loader.units.push(LoadedUnit {
                         path: fr.path
                         text: fr.text
@@ -438,9 +474,51 @@ pub fn Loader.supply(mut loader: Loader, path: str, contents: Option<str>) {
     }
 }
 
-/// Finalizes loading, assigns unique alias prefixes, and merges all loaded modules into one.
+/// Finalizes loading, expands cross-file macros from one shared program table,
+/// assigns unique alias prefixes, and merges all loaded modules into one.
 pub fn Loader.finish(mut loader: Loader) -> LoadedProgram {
     let units = std.mem.take(mut loader.units)
+    // Build the program-wide macro & reflection declaration table once per load.
+    let shared_decls = lina.syntax.MacroDecls {}
+    let unit_calls: Vec<Vec<str>> = []
+    for u in units {
+        let lexed = try lina.syntax.lex(u.text)
+        if lexed is .Ok(toks) {
+            unit_calls.push(lina.syntax.macro_call_names(u.text, toks))
+            shared_decls = lina.syntax.collect_decls(u.text, toks, move shared_decls)
+        } else {
+            unit_calls.push([])
+        }
+    }
+    let user_macro_set: Set<str> = Set.new()
+    for mn in shared_decls.user_macro_names {
+        let _ = user_macro_set.insert(mn.clone())
+    }
+    for i in 0..units.len() {
+        let deferred = loader.unit_deferred_errs[i].is_some()
+        let calls_cross_macro = for cn in unit_calls[i] {
+            if user_macro_set.contains(cn) { break true }
+        } else {
+            false
+        }
+        if deferred || calls_cross_macro {
+            let reparsed = try lina.syntax.parse_with_decls(units[i].text, shared_decls.clone())
+            match reparsed {
+                .Ok(m) => {
+                    units[i].module = m
+                }
+                .Err(e) => {
+                    loader.diags.push(Diag {
+                        file: units[i].path.clone()
+                        text: units[i].text.clone()
+                        at: e.at
+                        message: e.message
+                    })
+                    loader.all_uses_loaded = false
+                }
+            }
+        }
+    }
     for i in 0..units.len() {
         let akeys = loader.unit_alias_keys[i]
         let targets: Map<str, u64> = Map.new()
