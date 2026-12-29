@@ -73,16 +73,16 @@ lina build lina/examples/columns.lina --target wasm32-unknown-unknown --emit cdy
 
 ## Programs with a window
 
-A program whose model implements `ui::Face` and ends with `ui::run(title, model)` is a desktop app and a web page from the same file (`lina/examples/ui/` has four):
+A program whose model implements `ui::Face` and ends with `ui::run(title, model)` is a desktop app and a web page from the same file (`lina/examples/ui/` has eight, including all 7GUIs):
 
 ```sh
-lina test app.lina                              # the checks click, type and drag without a window
+lina test app.lina                              # the checks click, type, choose, drag and hover without a window
 lina build app.lina -o app                      # native binary, about 1.5 MB
 lina build app.lina --target web -o site        # site/ holds surface.wasm, the host scripts and index.html
-lina build app.lina --target web -o site --watch  # rebuild on save (about 2 s); the open page reloads itself
+lina build app.lina --target web -o site --watch  # rebuild on save (about 2 s); reloads and keeps model state when its type is unchanged
 ```
 
-Serve `site/` with any static file server and open `index.html`. The first program with a window copies the UI toolkit (about 8 MB) into `~/.cache/lina/ws-ui`; set `LINA_OUT` to move both workspaces.
+Optional window arguments use the same named form as widgets: `ui::run(title, model, width = 640.0, height = 480.0, theme = "light")` (and `ui::run_ticking` takes the same options after `on_tick`; `theme` is `"dark"` or `"light"`). Widgets include `text`, `heading`, `button`, `item`, `input` (with optional `placeholder`, `disabled`, `invalid`), `checkbox`, `choice`, `slider`, `progress`, `canvas` + `circle`, `grid`, `row`, `vstack`, `spacer`, and `divider`. Serve `site/` with any static file server and open `index.html`. The first program with a window copies the UI toolkit (about 8 MB) into `~/.cache/lina/ws-ui`; set `LINA_OUT` to move both workspaces.
 
 ## In an editor
 
