@@ -1,0 +1,265 @@
+/// Blocking WebSocket client handle table backed by `pkg/http`'s `http.WsConn`.
+///
+/// Threaded through functions reaching `lina.sysx.http.ws_*` as `mut lina_ws: lina.sysx.http.WsHub`.
+namespace lina.sysx.http
+
+/// Per-program WebSocket connection table addressed by integer handle ids.
+pub struct WsHub {
+    priv conns: Vec<Option<http.WsConn>>
+}
+
+pub fn WsHub.new() -> WsHub {
+    WsHub { conns: [] }
+}
+
+/// Aborts every open WebSocket connection and consumes `hub`.
+pub fn WsHub.close(move hub: WsHub) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    for slot in move hub.conns {
+        match move slot {
+            .Some(conn) => http.WsConn.abort(move conn)
+            .None => ()
+        }
+    }
+}
+
+priv fn ws_take(mut hub: WsHub, idx: u64) -> Option<http.WsConn> {
+    std.mem.replace(mut hub.conns.items[idx], .None)
+}
+
+priv fn ws_put(mut hub: WsHub, idx: u64, move conn: http.WsConn) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let prev = std.mem.replace(mut hub.conns.items[idx], .Some(move conn))
+    match move prev {
+        .Some(old) => http.WsConn.abort(move old)
+        .None => ()
+    }
+}
+
+priv fn ws_slot(hub: WsHub, id: i64) -> Result<u64, str> {
+    if id < 1i64 { return .Err("ws: connection $id is closed or unknown") }
+    let idx = (id - 1i64).to_u64()
+    if idx >= hub.conns.len() || hub.conns[idx] is .None {
+        return .Err("ws: connection $id is closed or unknown")
+    }
+    .Ok(idx)
+}
+
+priv fn ws_b64_encode(bytes: [u8]) -> str {
+    let alpha = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    let out = ""
+    let i: u64 = 0
+    let n = bytes.len()
+    while i < n {
+        let b0 = bytes[i].to_u32()
+        let has1 = i + 1u64 < n
+        let has2 = i + 2u64 < n
+        let b1 = if has1 { bytes[i + 1u64].to_u32() } else { 0u32 }
+        let b2 = if has2 { bytes[i + 2u64].to_u32() } else { 0u32 }
+        let triple = (b0 << 16u32) | (b1 << 8u32) | b2
+        out.push(alpha[((triple >> 18u32) & 63u32).to_u64()..((triple >> 18u32) & 63u32).to_u64() + 1u64])
+        out.push(alpha[((triple >> 12u32) & 63u32).to_u64()..((triple >> 12u32) & 63u32).to_u64() + 1u64])
+        if has1 {
+            out.push(alpha[((triple >> 6u32) & 63u32).to_u64()..((triple >> 6u32) & 63u32).to_u64() + 1u64])
+        } else {
+            out.push("=")
+        }
+        if has2 {
+            out.push(alpha[(triple & 63u32).to_u64()..(triple & 63u32).to_u64() + 1u64])
+        } else {
+            out.push("=")
+        }
+        i += 3u64
+    }
+    out
+}
+
+priv fn ws_b64_val(b: u8) -> i64 {
+    if b >= 'A' && b <= 'Z' { return (b - 'A').to_i64() }
+    if b >= 'a' && b <= 'z' { return (b - 'a').to_i64() + 26i64 }
+    if b >= '0' && b <= '9' { return (b - '0').to_i64() + 52i64 }
+    if b == '+' { return 62i64 }
+    if b == '/' { return 63i64 }
+    -1i64
+}
+
+priv fn ws_b64_decode(s: str) -> Result<Vec<u8>, str> {
+    let clean: Vec<u8> = []
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == ' ' || b == '\n' || b == '\r' || b == '\t' { continue }
+        clean.push(b)
+    }
+    if clean.len() % 4u64 != 0u64 { return .Err("ws: invalid base64 length") }
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < clean.len() {
+        let v0 = ws_b64_val(clean[i])
+        let v1 = ws_b64_val(clean[i + 1u64])
+        if v0 < 0i64 || v1 < 0i64 { return .Err("ws: invalid base64 character") }
+        let p2 = clean[i + 2u64] == '='
+        let p3 = clean[i + 3u64] == '='
+        if p2 && !p3 { return .Err("ws: invalid base64 padding") }
+        let v2 = if p2 { 0i64 } else { ws_b64_val(clean[i + 2u64]) }
+        let v3 = if p3 { 0i64 } else { ws_b64_val(clean[i + 3u64]) }
+        if (!p2 && v2 < 0i64) || (!p3 && v3 < 0i64) { return .Err("ws: invalid base64 character") }
+        let triple = (v0 << 18i64) | (v1 << 12i64) | (v2 << 6i64) | v3
+        out.push(((triple >> 16i64) & 255i64).to_u8())
+        if !p2 { out.push(((triple >> 8i64) & 255i64).to_u8()) }
+        if !p3 { out.push((triple & 255i64).to_u8()) }
+        if (p2 || p3) && i + 4u64 < clean.len() { return .Err("ws: trailing data after base64 padding") }
+        i += 4u64
+    }
+    .Ok(move out)
+}
+
+/// Connects to a `ws://` or `wss://` URL within `timeout_ms` (default 5000 ms).
+pub fn ws_connect(mut hub: WsHub, url: str, timeout_ms: Option<i64>) -> Result<i64, str> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    if !url.starts_with("ws://") && !url.starts_with("wss://") {
+        return .Err("ws::connect '$url': the url must start with ws:// or wss://")
+    }
+    let ms: u64 = match timeout_ms {
+        .Some(v) if v > 0i64 => v.to_u64()
+        .Some(_) => 1u64
+        .None => 5_000u64
+    }
+    let cfg = http.WsDialConfig {
+        allow_insecure: true
+        allow_private_ips: true
+        connect_timeout_ms: ms
+    }
+    let res: Result<http.WsConn, str> = provide { http.DnsLookup } {
+        try {
+            .Ok(http.WsConn.connect(url, [], .None, cfg)?)
+        } catch {
+            e => .Err("ws::connect '$url': $e")
+        }
+    }
+    match move res {
+        .Ok(conn) => {
+            let id = (hub.conns.len() + 1u64).to_i64()
+            hub.conns.push(.Some(move conn))
+            .Ok(id)
+        }
+        .Err(e) => .Err(e)
+    }
+}
+
+/// Sends a UTF-8 text message on connection `id`.
+pub fn ws_send_text(mut hub: WsHub, id: i64, msg: str) -> Result<(), str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let idx = match ws_slot(hub, id) {
+        .Ok(i) => i
+        .Err(e) => return .Err(e)
+    }
+    let .Some(conn) = ws_take(mut hub, idx) else { return .Err("ws: connection $id is closed or unknown") }
+    let deadline = http.read_deadline(std.sys.Clock.now(), 30_000u64)
+    let res: Result<(), str> = try {
+        conn.send_text(msg, deadline)?
+        .Ok(())
+    } catch {
+        e => .Err("ws::send_text on connection $id: $e")
+    }
+    ws_put(mut hub, idx, move conn)
+    res
+}
+
+/// Sends a base64-encoded binary message on connection `id`.
+pub fn ws_send_binary(mut hub: WsHub, id: i64, b64: str) -> Result<(), str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let data = match ws_b64_decode(b64) {
+        .Ok(d) => move d
+        .Err(e) => return .Err(e)
+    }
+    let idx = match ws_slot(hub, id) {
+        .Ok(i) => i
+        .Err(e) => return .Err(e)
+    }
+    let .Some(conn) = ws_take(mut hub, idx) else { return .Err("ws: connection $id is closed or unknown") }
+    let deadline = http.read_deadline(std.sys.Clock.now(), 30_000u64)
+    let res: Result<(), str> = try {
+        conn.send_binary(data.view_of(), deadline)?
+        .Ok(())
+    } catch {
+        e => .Err("ws::send_binary on connection $id: $e")
+    }
+    ws_put(mut hub, idx, move conn)
+    res
+}
+
+/// Waits up to `timeout_ms` (default 30000 ms) for the next text or binary message (base64).
+/// Returns `Ok(None)` on timeout; returns `Err` when the peer closes or the stream fails.
+pub fn ws_recv(mut hub: WsHub, id: i64, timeout_ms: Option<i64>) -> Result<Option<str>, str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let idx = match ws_slot(hub, id) {
+        .Ok(i) => i
+        .Err(e) => return .Err(e)
+    }
+    let .Some(conn) = ws_take(mut hub, idx) else { return .Err("ws: connection $id is closed or unknown") }
+    let ms: u64 = match timeout_ms {
+        .Some(v) if v > 0i64 => v.to_u64()
+        .Some(_) => 0u64
+        .None => 30_000u64
+    }
+    let deadline = http.read_deadline(std.sys.Clock.now(), ms)
+    let closed = false
+    let result: Result<Option<str>, str> = .Ok(.None)
+    loop {
+        let ev_res: Result<Option<http.WsEvent>, http.WsConnError> = try {
+            .Ok(conn.next_event(deadline)?)
+        } catch {
+            e => .Err(e)
+        }
+        match move ev_res {
+            .Ok(.Some(.Message(.Text(t)))) => {
+                result = .Ok(.Some(t))
+                break
+            }
+            .Ok(.Some(.Message(.Binary(b)))) => {
+                result = .Ok(.Some(ws_b64_encode(b.view_of())))
+                break
+            }
+            .Ok(.Some(.Closed(_))) | .Ok(.None) => {
+                closed = true
+                result = .Err("ws: connection $id closed by peer")
+                break
+            }
+            .Ok(.Some(.Opened { .. })) | .Ok(.Some(.Ping(_))) | .Ok(.Some(.Pong(_))) => {
+                continue
+            }
+            .Err(err) => {
+                let msg = "$err"
+                if msg.contains("timeout") || msg.contains("TimedOut") {
+                    result = .Ok(.None)
+                } else {
+                    closed = true
+                    result = .Err("ws::recv on connection $id: $msg")
+                }
+                break
+            }
+        }
+    }
+    if closed {
+        http.WsConn.abort(move conn)
+    } else {
+        ws_put(mut hub, idx, move conn)
+    }
+    result
+}
+
+/// Closes connection `id` (best-effort close frame, then abort).
+pub fn ws_close(mut hub: WsHub, id: i64) -> Result<(), str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    if id < 1i64 { return .Ok(()) }
+    let idx = (id - 1i64).to_u64()
+    if idx >= hub.conns.len() { return .Ok(()) }
+    let slot = ws_take(mut hub, idx)
+    match move slot {
+        .Some(conn) => http.WsConn.close(move conn, http.WsClose.normal(), 1_000u64)
+        .None => ()
+    }
+    .Ok(())
+}
+
+/// Returns `true` when connection `id` is currently open.
+pub fn ws_is_open(mut hub: WsHub, id: i64) -> bool {
+    let .Ok(idx) = ws_slot(hub, id) else { return false }
+    match hub.conns[idx] {
+        .Some(c) => c.phase() is http.WsPhase.Open
+        .None => false
+    }
+}
