@@ -96,7 +96,7 @@ priv fn call(m: Source, callee: lina.syntax.ExprId, args: [lina.syntax.Arg]) -> 
     let target = m.tree.expr(callee)
     if target.kind is .Path { owner, name } {
         if name == "new" {
-            if owner == "dict" && args.is_empty() { return "({})" }
+            if owner == "dict" && args.is_empty() { return "new Map()" }
             return "new $owner($joined)"
         }
     }
@@ -197,7 +197,7 @@ priv fn expr(m: Source, id: lina.syntax.ExprId) -> str fails { Unsupported } {
         .Bool(b) => "$b"
         .Null => "null"
         .Await(x) => "(await ${expr(m, x)?})"
-        .Unwrap(x) => "((v) => { if (v == null) throw new Error('unwrapped null'); return v; })(${expr(m, x)?})"
+        .Unwrap(x) => "((v) => { if (v == null) throw Object.assign(new Error('unwrapped null'), { [Symbol.for('lina.fault')]: true }); return v; })(${expr(m, x)?})"
         .Str(s) => literal(m, e.span, s)?
         .Regex(s) => regex_literal(s)
         .Field { base, name } => {
@@ -206,7 +206,15 @@ priv fn expr(m: Source, id: lina.syntax.ExprId) -> str fails { Unsupported } {
             if index.is_some() { "$obj[$name]" } else { "$obj.$name" }
         }
         .OptionalField { base, name } => "${expr(m, base)?}?.$name"
-        .Index { base, index } => "${expr(m, base)?}[${expr(m, index)?}]"
+        .Index { base, index } => {
+            if shape(m, base) == "dict" {
+                if m.tree.expr(index).kind is .Str(key) && (key == "constructor" || key == "__proto__" || key == "prototype") {
+                    fail Unsupported { at, reason: "dict key `$key`" }
+                }
+                return "(${expr(m, base)?}.get(${expr(m, index)?}) ?? null)"
+            }
+            "${expr(m, base)?}[${expr(m, index)?}]"
+        }
         .OptionalIndex { base, index } => "${expr(m, base)?}?.[${expr(m, index)?}]"
         .Call { callee, args } => call(m, callee, args)?
         .OptionalCall { callee, args } => {
@@ -216,19 +224,18 @@ priv fn expr(m: Source, id: lina.syntax.ExprId) -> str fails { Unsupported } {
         .MethodCall { recv, name, args } => {
             let base = expr(m, recv)?
             let parts = arguments(m, args)?
+            if method_call(m, recv, name, base, parts)? is .Some(code) { return code }
             if name == "chars" && parts.is_empty() { return "Array.from($base)" }
             if name == "concat" && parts.len() == 1 && m.text[e.span.start..e.span.end].starts_with("[...") {
                 return "[...($base), ...(${parts[0]})]"
             }
             if name == "is_finite" && parts.is_empty() { return "Number.isFinite($base)" }
             if name == "wrap" && parts.len() == 1 {
-                return "((x, n) => { if (!n) throw new RangeError('zero modulus'); const r = x % n; return r && (r < 0) !== (n < 0) ? r + n : r || 0; })($base, ${parts[0]})"
+                return "((x, n) => { if (!n) throw Object.assign(new RangeError('zero modulus'), { [Symbol.for('lina.fault')]: true }); const r = x % n; return r && (r < 0) !== (n < 0) ? r + n : r || 0; })($base, ${parts[0]})"
             }
             if parts.is_empty() {
                 match name {
                     "abs" | "sqrt" | "round" | "floor" | "ceil" => return "Math.$name($base)"
-                    "to_int" => return "Math.trunc($base)"
-                    "to_float" => return "Number($base)"
                     _ => ()
                 }
             }
@@ -242,7 +249,7 @@ priv fn expr(m: Source, id: lina.syntax.ExprId) -> str fails { Unsupported } {
                 return "((s, pre) => s.startsWith(pre) ? s.slice(pre.length) : null)($base, ${parts[0]})"
             }
             if name == "find" && parts.len() == 1 { return "(($base).find(${parts[0]}) ?? null)" }
-            if (name == "len" || name == "utf16_len") && parts.is_empty() { return "($base).length" }
+            if name == "utf16_len" && parts.is_empty() { return "($base).length" }
             let method = match name {
                 "to_lower" => "toLowerCase"
                 "to_upper" => "toUpperCase"
@@ -267,11 +274,30 @@ priv fn expr(m: Source, id: lina.syntax.ExprId) -> str fails { Unsupported } {
             "($base).$method(${std.text.join(parts, ", ")})"
         }
         .Binary { op, lhs, rhs } => {
+            if op is .Eq || op is .Ne {
+                let kind = shape(m, lhs)
+                for item in m.tree.items {
+                    if (item is .Struct(s) && s.name == kind && !marked(s.attrs, "class"))
+                        || (item is .Enum(en) && en.name == kind && !marked(en.attrs, "string_union")) {
+                        fail Unsupported { at, reason: "cannot eject `==` for $kind" }
+                    }
+                }
+            }
             let left = expr(m, lhs)?
             let right = expr(m, rhs)?
+            if op is .Add && (shape(m, lhs) == "list" || shape(m, rhs) == "list") {
+                return "[...($left), ...($right)]"
+            }
+            if bit_op(op) { return wide_bit(operator(op, at)?, left, right) }
+            if op is .Rem {
+                return "((a, b) => { if (b === 0) throw Object.assign(new RangeError('modulo by zero'), { [Symbol.for('lina.fault')]: true }); return a % b || 0; })($left, $right)"
+            }
+            if (op is .Lt || op is .Gt || op is .Le || op is .Ge) && shape(m, lhs) == "str" {
+                return "((a,b) => { const x = Array.from(a), y = Array.from(b); for (let i=0; i<Math.min(x.length,y.length); i++) { const d = x[i].codePointAt(0) - y[i].codePointAt(0); if(d) return d; } return x.length-y.length; })($left,$right) ${operator(op, at)?} 0"
+            }
             // Both integer division spellings call lina.rt.int_div in Blood.
             if op is .FloorDiv || op is .IntDiv {
-                return "((a, b) => { if (b === 0) throw new RangeError('division by zero'); return Math.trunc(a / b) || 0; })($left, $right)"
+                return "((a, b) => { if (b === 0) throw Object.assign(new RangeError('division by zero'), { [Symbol.for('lina.fault')]: true }); return Math.trunc(a / b) || 0; })($left, $right)"
             }
             "($left ${operator(op, at)?} $right)"
         }
@@ -279,7 +305,7 @@ priv fn expr(m: Source, id: lina.syntax.ExprId) -> str fails { Unsupported } {
             let prefix = match op {
                 .Not => "!"
                 .Neg => "-"
-                .BitNot => "~"
+                .BitNot => return "Number(~BigInt(${expr(m, operand)?}))"
                 .Borrow => fail Unsupported { at, reason: "borrow" }
             }
             "($prefix${expr(m, operand)?})"
@@ -295,6 +321,11 @@ priv fn expr(m: Source, id: lina.syntax.ExprId) -> str fails { Unsupported } {
             "({${std.text.join(parts, ", ")}})"
         }
         .MapLit(items) => {
+            if !items.is_empty() && m.tree.expr(items[0].key).kind is .Str(_) {
+                let pairs: Vec<str> = []
+                for kv in items { pairs.push("[${expr(m, kv.key)?}, ${expr(m, kv.value)?}]") }
+                return "new Map([${std.text.join(pairs, ", ")}])"
+            }
             let parts: Vec<str> = []
             for item in items {
                 if item.spread {
@@ -319,8 +350,17 @@ priv fn expr(m: Source, id: lina.syntax.ExprId) -> str fails { Unsupported } {
             for p in parts {
                 match p {
                     .Text(s) => values.push(std.json.encode(s))
-                    .Hole(x) => values.push(expr(m, x)?)
-                    _ => fail Unsupported { at, reason: "format specifier" }
+                    .Hole(x) => {
+                        let code = expr(m, x)?
+                        values.push(if shape(m, x) == "float" { float_display(code) } else { code.clone() })
+                    }
+                    .HoleSpec { expr: x, spec } => {
+                        let digits = spec.strip_prefix(".") ?? fail Unsupported { at, reason: "format specifier" }
+                        let count: Option<u64> = try std.num.parse_u64(digits)
+                        let .Some(n) = count else { fail Unsupported { at, reason: "format digits" } }
+                        if n > 100 { fail Unsupported { at, reason: "format precision" } }
+                        values.push("(${expr(m, x)?}).toFixed($n)")
+                    }
                 }
             }
             "(${std.text.join(values, " + ")})"
