@@ -1,0 +1,157 @@
+namespace lina.tools.bench
+
+priv struct Config {
+    runs: u64 = 7
+    lina_bin: str = "lina"
+    bench_dir: str = "lina/bench"
+    out_dir: str = "/tmp/lina-perf/bench-bin"
+    only: Vec<str> = []
+}
+
+priv fn parse_args(args: [str]) -> Config fails { std.Malformed, std.Overflow } {
+    let cfg = Config {}
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--runs" && i + 1 < args.len() {
+            i += 1
+            cfg.runs = std.num.parse_u64(args[i])?
+        } else if a == "--lina" && i + 1 < args.len() {
+            i += 1
+            cfg.lina_bin = args[i].clone()
+        } else if a == "--bench-dir" && i + 1 < args.len() {
+            i += 1
+            cfg.bench_dir = args[i].clone()
+        } else if a == "--out-dir" && i + 1 < args.len() {
+            i += 1
+            cfg.out_dir = args[i].clone()
+        } else {
+            cfg.only.push(a.clone())
+        }
+        i += 1
+    }
+    cfg
+}
+
+priv fn has_name(items: [str], target: str) -> bool {
+    for item in items {
+        if item == target { return true }
+    }
+    false
+}
+
+priv fn discover_benchmarks(dir: str, only: [str]) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let entries = std.sys.Fs.list(dir)?
+    entries.sort_by { a, b => a.name.cmp(b.name) }
+    let names: Vec<str> = []
+    for entry in entries {
+        if entry.kind is .File && entry.name.ends_with(".lina") {
+            let base = entry.name[0..(entry.name.len() - 5)].clone()
+            let blood_path = std.path.join(dir, "$base.blood")
+            if std.sys.Fs.exists(blood_path)? {
+                if only.len() == 0 || has_name(only, base) {
+                    names.push(base)
+                }
+            }
+        }
+    }
+    names
+}
+
+priv fn run_cmd(program: str, args: [str]) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(program)
+    for a in args { std.sys.arg(mut cmd, a) }
+    std.sys.Process.run_status(cmd)?
+}
+
+priv fn file_size(path: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let st = std.sys.Fs.stat(path)?
+    st.len
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    let args = std.os.args()
+    let cfg = parse_args(args)?
+    std.sys.Fs.make_dir_all(cfg.out_dir)?
+    let names = discover_benchmarks(cfg.bench_dir, cfg.only)?
+    if names.len() == 0 {
+        std.sys.Stdio.eprintln("no benchmarks found in ${cfg.bench_dir}")
+        return 1u8
+    }
+    let rows: Vec<Row> = []
+    for name in names {
+        let lina_src_path = std.path.join(cfg.bench_dir, "$name.lina")
+        let lina_bin = std.path.join(cfg.out_dir, "$name-lina")
+        let blood_bin = std.path.join(cfg.out_dir, "$name-blood")
+        let src = std.sys.Fs.read_text(lina_src_path)?
+        let (clones, test_clones) = count_emitted_clones(src, name)
+
+        let b_lina = run_cmd(cfg.lina_bin, ["build", "-o", lina_bin.clone(), lina_src_path])?
+        if !(b_lina.status is .Code { code: 0u8 }) {
+            std.sys.Stdio.eprintln("failed to build $name (lina): ${b_lina.stderr}")
+            return 1u8
+        }
+        let b_blood = run_cmd("blood", ["build", "lina.bench.$name.main", "-o", blood_bin.clone()])?
+        if !(b_blood.status is .Code { code: 0u8 }) {
+            std.sys.Stdio.eprintln("failed to build $name (blood): ${b_blood.stderr}")
+            return 1u8
+        }
+
+        // Interleave runs in pairs to reduce drift between Lina′ and Blood timings.
+        let lina_warm = run_cmd(lina_bin, [])?
+        let blood_warm = run_cmd(blood_bin, [])?
+        let lina_out = lina_warm.stdout.trim()
+        let blood_out = blood_warm.stdout.trim()
+        if !(lina_warm.status is .Code { code: 0u8 }) || !(blood_warm.status is .Code { code: 0u8 }) {
+            std.sys.Stdio.eprintln("benchmark $name failed to run")
+            return 1u8
+        }
+        if lina_out != blood_out {
+            std.sys.Stdio.eprintln("output mismatch for $name: lina='$lina_out' blood='$blood_out'")
+            return 1u8
+        }
+        let lina_samples: Vec<u64> = Vec.with_capacity(cfg.runs)
+        let blood_samples: Vec<u64> = Vec.with_capacity(cfg.runs)
+        for r in 0..cfg.runs {
+            if r % 2 == 0 {
+                let t0 = std.sys.Clock.now()
+                let _ = run_cmd(lina_bin, [])?
+                let t1 = std.sys.Clock.now()
+                lina_samples.push(t1 - t0)
+
+                let t2 = std.sys.Clock.now()
+                let _ = run_cmd(blood_bin, [])?
+                let t3 = std.sys.Clock.now()
+                blood_samples.push(t3 - t2)
+            } else {
+                let t0 = std.sys.Clock.now()
+                let _ = run_cmd(blood_bin, [])?
+                let t1 = std.sys.Clock.now()
+                blood_samples.push(t1 - t0)
+
+                let t2 = std.sys.Clock.now()
+                let _ = run_cmd(lina_bin, [])?
+                let t3 = std.sys.Clock.now()
+                lina_samples.push(t3 - t2)
+            }
+        }
+        let (l_min, l_med, l_max) = sample_stats(mut lina_samples)
+        let (b_min, b_med, b_max) = sample_stats(mut blood_samples)
+        rows.push(Row {
+            name: name.clone()
+            lina_median_ns: l_med
+            lina_min_ns: l_min
+            lina_max_ns: l_max
+            blood_median_ns: b_med
+            blood_min_ns: b_min
+            blood_max_ns: b_max
+            lina_size_bytes: file_size(lina_bin)?
+            blood_size_bytes: file_size(blood_bin)?
+            clones
+            test_clones
+        })
+    }
+    let table = format_table(rows, cfg.runs)
+    std.sys.Stdio.write_out(table)?
+    0u8
+}
