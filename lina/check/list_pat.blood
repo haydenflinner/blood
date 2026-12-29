@@ -1,0 +1,169 @@
+namespace lina.check
+
+// List patterns (`[]`, `[only]`, `[head, ..tail]`, `[..init, last]`) and their exhaustiveness.
+//
+// A list pattern without `..` matches one length; with `..` it matches every length from
+// its element count up. For exhaustiveness the lengths split at `L`, the larger of (longest
+// fixed pattern + 1) and (most elements beside a `..`): each length below `L` is its own
+// case, and `L` stands for every list at least that long, since no fixed pattern reaches it
+// and every `..` pattern sees the same first and last elements there.
+
+/// The element type a list pattern destructures: `[T]` and `span<T>`.
+priv fn list_elem_ty(ty: Ty) -> Option<Ty> {
+    match ty {
+        .List(et) | .Span(et) => .Some(et.clone())
+        _ => .None
+    }
+}
+
+/// Checks `[p0, p1, ..rest, s0]` against `ty`, looking through `[T]?` the way a bare
+/// variant looks through `E?`.
+priv fn check_list_pat(mut c: Checker, m: lina.syntax.Module, elems: [lina.syntax.Pat], rest: Option<str>, rest_at: u64, span: lina.syntax.Span, ty: Ty, mut binds: Vec<PatBind>) -> NormPat {
+    if ty is .Nullable(inner) && list_elem_ty(inner) is .Some(_) {
+        let np = check_list_pat(mut c, m, elems, rest, rest_at, span, inner, mut binds)
+        if np is .Invalid { return .Invalid }
+        return .Some(Box.new(np))
+    }
+    let .Some(et) = list_elem_ty(ty) else {
+        if !(ty is .Error) {
+            let shown = c.out.show_ty(ty)
+            report(mut c, span, "a list pattern `[..]` matches a list, found `$shown`")
+        }
+        for el in elems {
+            let _ = check_pat(mut c, m, el, .Error, mut binds)
+        }
+        if rest is .Some(r) && r != "_" { binds.push(PatBind { name: r.clone(), ty: .Error }) }
+        return .Invalid
+    }
+    let prefix: Vec<NormPat> = []
+    let suffix: Vec<NormPat> = []
+    for i in 0..elems.len() {
+        let np = check_pat(mut c, m, elems[i], et, mut binds)
+        if i < rest_at { prefix.push(np) } else { suffix.push(np) }
+    }
+    if rest is .Some(r) && r != "_" {
+        if starts_upper(r) {
+            let lower = lower_first(r)
+            report(mut c, span, "`..$r` binds the rest of the list, and a capitalized name in a pattern is never a binding: write `..$lower`")
+        }
+        binds.push(PatBind { name: r.clone(), ty: .List(et.clone()) })
+    }
+    .List { prefix, suffix, var: rest is .Some(_) }
+}
+
+/// Refuses list patterns that sit inside the payload or fields of a variant or struct
+/// pattern: those are lowered as one Blood pattern, which has no list form. Stops at the next
+/// variant or struct pattern, which `check_pat` visits on its own.
+priv fn refuse_lists_in_ctor(mut c: Checker, pat: lina.syntax.Pat) {
+    match pat {
+        .Variant { owner, args, .. } => {
+            if owner is .Some(o) && o == "__lina_bitpat" { return }
+            for a in args { refuse_list_under_ctor(mut c, a) }
+        }
+        .Struct { fields, .. } => {
+            for f in fields {
+                if f.pat is .Some(sub) { refuse_list_under_ctor(mut c, sub) }
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn refuse_list_under_ctor(mut c: Checker, pat: lina.syntax.Pat) {
+    match pat {
+        .List { span, .. } => report(mut c, span, "a list pattern cannot sit inside a variant or struct pattern yet: bind the field to a name and `match` that name in the arm")
+        .Tuple { elems, .. } => {
+            for e in elems { refuse_list_under_ctor(mut c, e) }
+        }
+        .Or { alts, .. } => {
+            for a in alts { refuse_list_under_ctor(mut c, a) }
+        }
+        _ => {}
+    }
+}
+
+/// The length split a list pattern asks for (see the file comment).
+priv fn list_split_need(p: NormPat) -> u64 {
+    match p {
+        .List { prefix, suffix, var } => {
+            let n = prefix.len() + suffix.len()
+            if var { n } else { n + 1 }
+        }
+        .Some(inner) => list_split_need(inner.get())
+        .Or(alts) => {
+            let best: u64 = 0
+            for a in alts { let k = list_split_need(a); if k > best { best = k } }
+            best
+        }
+        _ => 0
+    }
+}
+
+priv fn list_split(rows: [Vec<NormPat>], extra: NormPat) -> u64 {
+    let best = list_split_need(extra)
+    for r in rows {
+        if r.len() > 0 { let k = list_split_need(norm_clone(r[0])); if k > best { best = k } }
+    }
+    best
+}
+
+/// Whether the list pattern `p` matches a list of length `n` (`n == split` meaning that long
+/// or longer).
+priv fn list_covers(p: NormPat, n: u64) -> bool {
+    match p {
+        .Wild => true
+        .List { prefix, suffix, var } => {
+            let k = prefix.len() + suffix.len()
+            if var { n >= k } else { n == k }
+        }
+        _ => false
+    }
+}
+
+/// Specializes a list pattern to one length case: `n` element columns, with wilds where a
+/// `..` stands. Pushes nothing when the pattern cannot match that length.
+priv fn push_list_row(mut acc: Vec<Vec<NormPat>>, n: u64, prefix: [NormPat], suffix: [NormPat], var: bool, rest: [NormPat]) {
+    let k = prefix.len() + suffix.len()
+    let fits = if var { n >= k } else { n == k }
+    if !fits { return }
+    let row: Vec<NormPat> = []
+    for p in prefix { row.push(norm_clone(p)) }
+    for _ in k..n { row.push(.Wild) }
+    for s in suffix { row.push(norm_clone(s)) }
+    for r in rest { row.push(norm_clone(r)) }
+    acc.push(row)
+}
+
+/// `is_useful` for a column of list type: tries each length case `first` covers.
+priv fn is_useful_list(out: Checked, rows: [Vec<NormPat>], first: NormPat, rest: [NormPat], ty: Ty, rest_tys: [Ty]) -> bool {
+    let split = list_split(rows, norm_clone(first))
+    for n in 0..(split + 1) {
+        if !list_covers(norm_clone(first), n) { continue }
+        let h: Head = .ListLen(n)
+        let spec_rows = specialize_matrix(out, rows, h, ty)
+        let spec_row_list: Vec<Vec<NormPat>> = []
+        push_head_row(out, mut spec_row_list, h, norm_clone(first), rest, ty)
+        if spec_row_list.len() == 0 { continue }
+        let spec_tys = prepend_tys(head_arg_tys(out, h, ty), rest_tys)
+        if is_useful(out, spec_rows, spec_row_list[0], spec_tys) { return true }
+    }
+    false
+}
+
+/// Names the list shapes `seen` leaves uncovered: `[]`, `[_]`, `[_, _, ..]`.
+priv fn list_missing_message(out: Checked, seen: [Vec<NormPat>], ty: Ty) -> str {
+    let split = list_split(seen, .Wild)
+    let missing: Vec<str> = []
+    for n in 0..(split + 1) {
+        let var = n == split
+        let probe: NormPat = .List { prefix: Vec.filled(n, .Wild), suffix: [], var }
+        if is_useful(out, seen, [probe], [ty.clone()]) {
+            let parts: Vec<str> = []
+            for _ in 0..n { parts.push("_") }
+            if var { parts.push("..") }
+            missing.push("`[${std.text.join(parts, ", ")}]`")
+        }
+    }
+    if missing.len() == 0 { return "this match does not cover every list length; add a `_` arm" }
+    "this match does not cover ${std.text.join(missing, ", ")}"
+}

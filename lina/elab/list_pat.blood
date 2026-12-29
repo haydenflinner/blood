@@ -1,0 +1,253 @@
+namespace lina.elab
+
+// Lowers a `match` whose arms hold list patterns (`[]`, `[head, ..tail]`, `[..init, last]`).
+// Blood has no slice patterns, so each arm becomes nested tests inside one `loop`: a length
+// test or literal comparison is an `if`, a lowercase name is a `let`, and any other leaf is
+// a one-arm Blood `match` on a clone of its element. The checker has already proved the
+// arms exhaustive; the closing panic is never reached.
+
+/// One test or binding of a lowered list-pattern arm, outermost first.
+priv enum ListStep {
+    Cond(str)
+    Let(str)
+    /// `refutable` says whether the leaf can fail, so it needs a `_ => {}` arm.
+    Match { scrut: str, pat: str, guards: Vec<str>, refutable: bool }
+}
+
+/// Whether `pat` holds a list pattern outside any variant or struct pattern.
+priv fn pat_has_list(pat: lina.syntax.Pat) -> bool {
+    match pat {
+        .List { .. } => true
+        .Tuple { elems, .. } => {
+            for e in elems {
+                if pat_has_list(e) { return true }
+            }
+            false
+        }
+        .Or { alts, .. } => {
+            for a in alts {
+                if pat_has_list(a) { return true }
+            }
+            false
+        }
+        _ => false
+    }
+}
+
+/// Every `|`-free alternative of a pattern that holds a list pattern, so each one lowers to
+/// its own nested tests with its own bindings.
+priv fn list_pat_alts(pat: lina.syntax.Pat) -> Vec<lina.syntax.Pat> {
+    if !pat_has_list(pat) { return [pat.clone()] }
+    match pat {
+        .Or { alts, .. } => {
+            let out: Vec<lina.syntax.Pat> = []
+            for a in alts {
+                for x in list_pat_alts(a) { out.push(x.clone()) }
+            }
+            out
+        }
+        .Tuple { elems, span } => {
+            let combos: Vec<Vec<lina.syntax.Pat>> = [[]]
+            for e in elems { combos = extend_combos(combos, list_pat_alts(e)) }
+            let out: Vec<lina.syntax.Pat> = []
+            for xs in move combos { out.push(.Tuple { elems: xs, span }) }
+            out
+        }
+        .List { elems, rest, rest_at, span } => {
+            let combos: Vec<Vec<lina.syntax.Pat>> = [[]]
+            for e in elems { combos = extend_combos(combos, list_pat_alts(e)) }
+            let out: Vec<lina.syntax.Pat> = []
+            for xs in move combos { out.push(.List { elems: xs, rest: rest.clone(), rest_at, span }) }
+            out
+        }
+        _ => [pat.clone()]
+    }
+}
+
+priv fn extend_combos(combos: [Vec<lina.syntax.Pat>], choices: [lina.syntax.Pat]) -> Vec<Vec<lina.syntax.Pat>> {
+    let out: Vec<Vec<lina.syntax.Pat>> = []
+    for prefix in combos {
+        for ch in choices {
+            let row = prefix.clone()
+            row.push(ch.clone())
+            out.push(row)
+        }
+    }
+    out
+}
+
+/// The steps that test `place` (a Blood place of type `ty`) against `pat` and bind its names.
+priv fn list_pat_steps(mut o: Out, m: lina.syntax.Module, c: lina.check.Checked, place: str, pat: lina.syntax.Pat, ty: lina.check.Ty, mut steps: Vec<ListStep>) {
+    match pat {
+        .Wild(_) => {}
+        .Bind { name, .. } if !(name.len() > 0 && name.byte(0) >= 'A' && name.byte(0) <= 'Z') => {
+            steps.push(.Let("let ${ident(name)} = $place.clone()"))
+        }
+        .Lit(eid) => steps.push(.Cond("$place == ${pat_lit_text(m, c, eid, false)}"))
+        .NegLit(eid) => steps.push(.Cond("$place == ${pat_lit_text(m, c, eid, true)}"))
+        .TypedBind { name, .. } => {
+            if name != "_" { steps.push(.Let("let ${ident(name)} = $place.clone()")) }
+        }
+        .IsType { .. } => {}
+        .Tuple { elems, .. } if ty is .Tuple(_) => {
+            let .Tuple(ts) = ty else { return }
+            for i in 0..(if elems.len() < ts.len() { elems.len() } else { ts.len() }) {
+                list_pat_steps(mut o, m, c, "$place.$i", elems[i], ts[i], mut steps)
+            }
+        }
+        .List { elems, rest, rest_at, .. } => {
+            if ty is .Nullable(inner) {
+                o.next += 1
+                let tmp = "lina_lo_${o.next}"
+                steps.push(.Match { scrut: "$place.clone()", pat: "Option.Some($tmp)", guards: [], refutable: true })
+                list_pat_steps(mut o, m, c, tmp, pat, inner, mut steps)
+                return
+            }
+            let et: lina.check.Ty = match ty {
+                .List(t) | .Span(t) => t.clone()
+                _ => .Error
+            }
+            let n = elems.len()
+            let op = if rest is .Some(_) { ">=" } else { "==" }
+            steps.push(.Cond("$place.len() $op ${n}u64"))
+            for i in 0..n {
+                let at = if i < rest_at { "$place[${i}u64]" } else { "$place[$place.len() - ${n - i}u64]" }
+                list_pat_steps(mut o, m, c, at, elems[i], et, mut steps)
+            }
+            if rest is .Some(r) && r != "_" {
+                steps.push(.Let("let ${ident(r)} = lina.rt.list_slice($place, ${rest_at}i64, ($place.len() - ${n - rest_at}u64).to_i64())"))
+            }
+        }
+        _ => {
+            let guards: Vec<str> = []
+            let pt = pat_text_guarded(mut o, m, c, pat, ty, true, mut guards)
+            let refutable = guards.len() > 0 || leaf_refutable(c, pat, ty)
+            steps.push(.Match { scrut: "$place.clone()", pat: pt, guards, refutable })
+        }
+    }
+}
+
+/// Whether a leaf pattern can fail on a value of type `ty`, so its one-arm `match` needs a
+/// `_ => {}` arm (Blood refuses that arm after an irrefutable pattern). Errs toward
+/// refutable when a nested type is unknown.
+priv fn leaf_refutable(c: lina.check.Checked, pat: lina.syntax.Pat, ty: lina.check.Ty) -> bool {
+    match pat {
+        .Wild(_) | .TypedBind { .. } | .IsType { .. } => false
+        .Bind { name, .. } => {
+            if !(name.len() > 0 && name.byte(0) >= 'A' && name.byte(0) <= 'Z') { return false }
+            !(lina.check.enum_of(ty) is .Some((e, _)) && c.enums[e].variants.len() == 1)
+        }
+        .Path { .. } => !(lina.check.enum_of(ty) is .Some((e, _)) && c.enums[e].variants.len() == 1)
+        .Variant { args, .. } => {
+            let .Some((e, _)) = lina.check.enum_of(ty) else { return true }
+            if c.enums[e].variants.len() != 1 { return true }
+            for a in args {
+                if leaf_refutable(c, a, .Error) { return true }
+            }
+            false
+        }
+        .Struct { fields, .. } => {
+            if !(ty is .Struct(_)) && !(lina.check.enum_of(ty) is .Some((e, _)) && c.enums[e].variants.len() == 1) { return true }
+            for f in fields {
+                if f.pat is .Some(sub) && leaf_refutable(c, sub, .Error) { return true }
+            }
+            false
+        }
+        .Tuple { elems, .. } => {
+            for i in 0..elems.len() {
+                let et: lina.check.Ty = if ty is .Tuple(ts) && i < ts.len() { ts[i].clone() } else { .Error }
+                if leaf_refutable(c, elems[i], et) { return true }
+            }
+            false
+        }
+        _ => true
+    }
+}
+
+/// Wraps `inner` (the arm's bindings, guard, and `break`) in its steps, innermost last.
+priv fn wrap_list_steps(steps: [ListStep], move inner: str, depth: u64) -> str {
+    let body = inner
+    let i = steps.len()
+    while i > 0 {
+        i -= 1
+        let d = depth + i
+        body = match steps[i] {
+            .Cond(cond) => "${pad(d)}if $cond {\n$body${pad(d)}}\n"
+            .Let(line) => "${pad(d)}$line\n$body"
+            .Match { scrut, pat, guards, refutable } => {
+                let g = if guards.len() > 0 { " if ${std.text.join(guards, " && ")}" } else { "" }
+                let other = if refutable { "${pad(d + 1)}_ => {}\n" } else { "" }
+                "${pad(d)}match $scrut {\n${pad(d + 1)}$pat$g => {\n$body${pad(d + 1)}}\n$other${pad(d)}}\n"
+            }
+        }
+    }
+    body
+}
+
+/// Whether any live arm of a `match` holds a list pattern.
+priv fn match_has_list_pat(c: lina.check.Checked, arms: [lina.syntax.MatchArm]) -> bool {
+    for arm in arms {
+        if c.dead_arms.lookup(arm.body.raw) is .None && pat_has_list(arm.pat) { return true }
+    }
+    false
+}
+
+priv fn list_match_text(
+    mut o: Out,
+    m: lina.syntax.Module,
+    c: lina.check.Checked,
+    id: lina.syntax.ExprId,
+    scrut: str,
+    scrut_ty: lina.check.Ty,
+    arms: [lina.syntax.MatchArm],
+    tail: Tail,
+    depth: u64,
+) -> str {
+    o.next += 1
+    let sv = "lina_lm_${o.next}"
+    let narrowed_arms: Vec<u32> = match c.narrow_match_arms.lookup(id.raw) {
+        .Some(xs) => xs
+        .None => []
+    }
+    let out = "{\n${pad(depth + 1)}let $sv = $scrut\n${pad(depth + 1)}loop {\n"
+    let covered = false
+    for arm_idx in 0..arms.len() {
+        if covered { break }
+        let arm = arms[arm_idx]
+        if c.dead_arms.lookup(arm.body.raw) is .Some(_) { continue }
+        for alt in list_pat_alts(arm.pat) {
+            let steps: Vec<ListStep> = []
+            if narrowed_arms.contains(arm_idx.to_u32()) && alt is .Bind { name, .. } {
+                steps.push(.Match { scrut: "$sv.clone()", pat: "Option.Some(${ident(name)})", guards: [], refutable: true })
+            } else {
+                list_pat_steps(mut o, m, c, sv, alt, scrut_ty, mut steps)
+            }
+            let d = depth + 2 + steps.len()
+            let body = arm_body_text(mut o, m, c, arm.body, tail, d + 1)
+            let inner = if arm.guard is .Some(g) {
+                let outer = std.mem.take(mut o.pre)
+                let gt = expr(mut o, m, c, g, false, d + 1)
+                o.pre = outer
+                "${pad(d)}if $gt {\n${pad(d + 1)}break $body\n${pad(d)}}\n"
+            } else {
+                "${pad(d)}break $body\n"
+            }
+            out.push(wrap_list_steps(steps, inner, depth + 2))
+            if steps.len() == 0 && arm.guard is .None {
+                covered = true
+                break
+            }
+        }
+    }
+    if !covered {
+        let ret_ty = c.expr_ty[id.raw].clone()
+        let panic_expr = if tail == .Discard || ret_ty is .Unit {
+            "lina.rt.lina_panic<()>(\"no list match arm matched\")"
+        } else {
+            "lina.rt.lina_panic<${ty_text(c, ret_ty)}>(\"no list match arm matched\")"
+        }
+        out.push("${pad(depth + 2)}break $panic_expr\n")
+    }
+    out.push("${pad(depth + 1)}}\n${pad(depth)}}")
+    out
+}
