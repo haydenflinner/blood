@@ -1,0 +1,326 @@
+// `std::cuckoo`: compact O(1) Cuckoo filter with 4-slot 8/16-bit non-zero
+// fingerprint buckets, partial-key XOR hashing, and atomic kick rollback on `Full`.
+//
+// Reference: `/Users/wow/code/lina/crates/library/src/cuckoo.lina` and `std_lib/cuckoo.rs`.
+// Pure Lina′ value-semantic implementation (no global handle table).
+
+use std::bits;
+use std::bytes::Bytes;
+
+/// Configuration options for `CuckooFilter::with_capacity`.
+struct CuckooOpts {
+    fp_bits: int = 16,
+    max_kicks: int = 500,
+    seed: int = 5871781006564002453,
+}
+
+/// Outcome of `CuckooFilter::insert`, `insert_bytes`, or `insert_hash`.
+enum InsertOutcome {
+    Inserted,
+    Full,
+}
+
+/// Outcome of `CuckooFilter::insert_unique` or `insert_unique_hash`.
+enum UniqueInsertOutcome {
+    Inserted,
+    AlreadyPresent,
+    Full,
+}
+
+/// Outcome of `CuckooFilter::delete`, `delete_bytes`, or `delete_hash`.
+enum DeleteOutcome {
+    Removed,
+    Absent,
+}
+
+/// Outcome of `CuckooFilter::insert_overwrite` or `insert_overwrite_hash`.
+enum OverwriteOutcome {
+    Inserted,
+    EvictedOne,
+}
+
+fn ck_mix64(x_in: int) -> int {
+    let x = bits::wrapping_add(x_in, -7046029254386353131)
+    x = bits::wrapping_mul(x xor bits::ushr(x, 30), -4658895280553007687)
+    x = bits::wrapping_mul(x xor bits::ushr(x, 27), -7723592293110705685)
+    x xor bits::ushr(x, 31)
+}
+
+fn ck_hash_bytes_raw(bytes: [int]) -> int {
+    let n = bytes.len()
+    let h1 = -3750763034362895579 xor bits::wrapping_mul(n, -7046029254386353131)
+    let i = 0
+    while i + 8 <= n {
+        let w = (bytes[i] & 255) |
+            bits::shl(bytes[i + 1] & 255, 8) |
+            bits::shl(bytes[i + 2] & 255, 16) |
+            bits::shl(bytes[i + 3] & 255, 24) |
+            bits::shl(bytes[i + 4] & 255, 32) |
+            bits::shl(bytes[i + 5] & 255, 40) |
+            bits::shl(bytes[i + 6] & 255, 48) |
+            bits::shl(bytes[i + 7] & 255, 56)
+        h1 = h1 xor ck_mix64(w)
+        h1 = bits::wrapping_mul(bits::rotl(h1, 27), -7046029254386353131)
+        i += 8
+    }
+    let rem = n - i
+    if rem > 0 {
+        let w = 0
+        let k = 0
+        while k < rem {
+            w = w | bits::shl(bytes[i + k] & 255, k * 8)
+            k += 1
+        }
+        h1 = h1 xor ck_mix64(w xor bits::shl(rem, 56))
+    }
+    ck_mix64(h1 xor n)
+}
+
+/// Compute the 64-bit hash used by `CuckooFilter` for a UTF-8 string.
+fn hash_str(item: str) -> int {
+    ck_hash_bytes_raw(item.bytes())
+}
+
+/// Compute the 64-bit hash used by `CuckooFilter` for raw bytes.
+fn hash_bytes(item: Bytes) -> int {
+    ck_hash_bytes_raw(item.data)
+}
+
+fn ck_fp_and_bucket(hash64: int, fp_bits: int, mask: int) -> (int, int) {
+    let fp_mask = if fp_bits == 8 { 255 } else { 65535 }
+    let fp = bits::ushr(hash64, 64 - fp_bits) & fp_mask
+    if fp == 0 { fp = 1 }
+    let b1 = hash64 & mask
+    (b1, fp)
+}
+
+fn ck_alt_bucket(bucket: int, fp: int, mask: int) -> int {
+    let h = ck_mix64(fp)
+    (bucket xor h) & mask
+}
+
+fn ck_next_rng(inout state: int) -> int {
+    let s = bits::wrapping_add(state, -7046029254386353131)
+    state = s
+    ck_mix64(s)
+}
+
+/// Compact O(1) probabilistic set supporting insertion, membership queries,
+/// and exact single-slot deletion.
+struct CuckooFilter {
+    fp_bits: int,
+    max_kicks: int,
+    num_buckets: int,
+    bucket_mask: int,
+    count: int,
+    rng_state: int,
+    slots: [int],
+}
+
+impl CuckooFilter {
+    /// Allocate a Cuckoo filter sized to hold at least `min_items` elements.
+    fn with_capacity(min_items: int, opts: CuckooOpts? = null) -> CuckooFilter! {
+        let o = opts ?? CuckooOpts {}
+        if min_items <= 0 {
+            raise f"std::cuckoo::with_capacity: min_items must be > 0, got {min_items}"
+        }
+        if o.fp_bits != 8 && o.fp_bits != 16 {
+            raise f"std::cuckoo::with_capacity: fp_bits must be 8 or 16, got {o.fp_bits}"
+        }
+        if o.max_kicks < 1 || o.max_kicks > 512 {
+            raise f"std::cuckoo::with_capacity: max_kicks must be in 1..=512, got {o.max_kicks}"
+        }
+        let raw_buckets = ((min_items.to_float()) / (4.0 * 0.95)).ceil().to_int()
+        let num_buckets = if raw_buckets < 2 { 2 } else { raw_buckets }
+        let p = 2
+        while p < num_buckets { p = p * 2 }
+        let total = p * 4
+        let slots: [int] = []
+        let i = 0
+        while i < total {
+            slots.push(0)
+            i += 1
+        }
+        let rng = if o.seed == 0 { 5871781006564002453 } else { o.seed }
+        CuckooFilter {
+            fp_bits: o.fp_bits,
+            max_kicks: o.max_kicks,
+            num_buckets: p,
+            bucket_mask: p - 1,
+            count: 0,
+            rng_state: rng,
+            slots,
+        }
+    }
+
+    fn has_in_bucket(self, bucket: int, fp: int) -> bool {
+        let base = bucket * 4
+        self.slots[base] == fp
+            || self.slots[base + 1] == fp
+            || self.slots[base + 2] == fp
+            || self.slots[base + 3] == fp
+    }
+
+    fn put_empty(inout self, bucket: int, fp: int) -> bool {
+        let base = bucket * 4
+        let s = 0
+        while s < 4 {
+            if self.slots[base + s] == 0 {
+                self.slots[base + s] = fp
+                return true
+            }
+            s += 1
+        }
+        false
+    }
+
+    fn remove_one(inout self, bucket: int, fp: int) -> bool {
+        let base = bucket * 4
+        let s = 0
+        while s < 4 {
+            if self.slots[base + s] == fp {
+                self.slots[base + s] = 0
+                return true
+            }
+            s += 1
+        }
+        false
+    }
+
+    fn insert_hash(inout self, hash64: int) -> InsertOutcome {
+        let (b1, fp) = ck_fp_and_bucket(hash64, self.fp_bits, self.bucket_mask)
+        let b2 = ck_alt_bucket(b1, fp, self.bucket_mask)
+        if self.put_empty(b1, fp) || self.put_empty(b2, fp) {
+            self.count += 1
+            return InsertOutcome::Inserted
+        }
+        let cur_b = if (ck_next_rng(&self.rng_state) & 1) == 0 { b1 } else { b2 }
+        let cur_fp = fp
+        let saved_buckets: [int] = []
+        let saved_slots: [int] = []
+        let saved_fps: [int] = []
+        let k = 0
+        while k < self.max_kicks {
+            let pick = ck_next_rng(&self.rng_state) & 3
+            let idx = cur_b * 4 + pick
+            let victim = self.slots[idx]
+            saved_buckets.push(cur_b)
+            saved_slots.push(pick)
+            saved_fps.push(victim)
+            self.slots[idx] = cur_fp
+            cur_fp = victim
+            cur_b = ck_alt_bucket(cur_b, cur_fp, self.bucket_mask)
+            if self.put_empty(cur_b, cur_fp) {
+                self.count += 1
+                return InsertOutcome::Inserted
+            }
+            k += 1
+        }
+        let r = saved_buckets.len()
+        while r > 0 {
+            r -= 1
+            let idx = saved_buckets[r] * 4 + saved_slots[r]
+            self.slots[idx] = saved_fps[r]
+        }
+        InsertOutcome::Full
+    }
+
+    fn insert(inout self, item: str) -> InsertOutcome {
+        self.insert_hash(hash_str(item))
+    }
+
+    fn insert_bytes(inout self, item: Bytes) -> InsertOutcome {
+        self.insert_hash(hash_bytes(item))
+    }
+
+    fn insert_unique_hash(inout self, hash64: int) -> UniqueInsertOutcome {
+        if self.contains_hash(hash64) {
+            return UniqueInsertOutcome::AlreadyPresent
+        }
+        match self.insert_hash(hash64) {
+            InsertOutcome::Inserted => UniqueInsertOutcome::Inserted,
+            InsertOutcome::Full => UniqueInsertOutcome::Full,
+        }
+    }
+
+    fn insert_unique(inout self, item: str) -> UniqueInsertOutcome {
+        self.insert_unique_hash(hash_str(item))
+    }
+
+    fn insert_overwrite_hash(inout self, hash64: int) -> OverwriteOutcome {
+        match self.insert_hash(hash64) {
+            InsertOutcome::Inserted => OverwriteOutcome::Inserted,
+            InsertOutcome::Full => {
+                let (b1, fp) = ck_fp_and_bucket(hash64, self.fp_bits, self.bucket_mask)
+                let pick = ck_next_rng(&self.rng_state) & 3
+                self.slots[b1 * 4 + pick] = fp
+                OverwriteOutcome::EvictedOne
+            }
+        }
+    }
+
+    fn insert_overwrite(inout self, item: str) -> OverwriteOutcome {
+        self.insert_overwrite_hash(hash_str(item))
+    }
+
+    fn contains_hash(self, hash64: int) -> bool {
+        let (b1, fp) = ck_fp_and_bucket(hash64, self.fp_bits, self.bucket_mask)
+        let b2 = ck_alt_bucket(b1, fp, self.bucket_mask)
+        self.has_in_bucket(b1, fp) || self.has_in_bucket(b2, fp)
+    }
+
+    fn contains(self, item: str) -> bool {
+        self.contains_hash(hash_str(item))
+    }
+
+    fn contains_bytes(self, item: Bytes) -> bool {
+        self.contains_hash(hash_bytes(item))
+    }
+
+    fn delete_hash(inout self, hash64: int) -> DeleteOutcome {
+        let (b1, fp) = ck_fp_and_bucket(hash64, self.fp_bits, self.bucket_mask)
+        let b2 = ck_alt_bucket(b1, fp, self.bucket_mask)
+        if self.remove_one(b1, fp) || self.remove_one(b2, fp) {
+            self.count -= 1
+            return DeleteOutcome::Removed
+        }
+        DeleteOutcome::Absent
+    }
+
+    fn delete(inout self, item: str) -> DeleteOutcome {
+        self.delete_hash(hash_str(item))
+    }
+
+    fn delete_bytes(inout self, item: Bytes) -> DeleteOutcome {
+        self.delete_hash(hash_bytes(item))
+    }
+
+    fn clear(inout self) -> () {
+        let i = 0
+        while i < self.slots.len() {
+            self.slots[i] = 0
+            i += 1
+        }
+        self.count = 0
+    }
+
+    fn len(self) -> int { self.count }
+
+    fn capacity(self) -> int { self.num_buckets * 4 }
+
+    fn bucket_count(self) -> int { self.num_buckets }
+
+    fn memory_bytes(self) -> int {
+        let bytes_per_slot = if self.fp_bits == 8 { 1 } else { 2 }
+        self.capacity() * bytes_per_slot
+    }
+
+    fn load_factor(self) -> float {
+        self.count.to_float() / self.capacity().to_float()
+    }
+
+    fn close(inout self) -> () {
+        self.slots = []
+        self.count = 0
+    }
+}
