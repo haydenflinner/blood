@@ -103,27 +103,57 @@ State on 2026-12-28 (run `lina test lina/examples` for the live answer):
   on_tick)` opens the window. `lina build FILE.lina` gives a native binary
   (about 1.5 MB); `lina build FILE.lina --target web -o DIR` gives a folder
   with `surface.wasm` (about 910 KB, no imports), the host scripts of
-  `pkg/ui/web` and a page, checked in Chrome. A warm rebuild takes 5 to 12 s
-  and is the next thing to shorten. Left: more widgets (`ui::list`,
-  disabled buttons, placeholders, sliders that carry a unit), window size
-  and theme on `ui::run`.
+  `pkg/ui/web` and a page, checked in Chrome. `lina build --target web --watch` rebuilds on save in about 2 s and the
+  open page reloads itself. Programs with a window are generated in their
+  own light workspace (`~/.cache/lina/ws-ui`, a mirror of the toolkit), so
+  a new file is checked in about 8 s instead of 19 s and an added check in
+  about 7 s instead of 12 s. Left: `ui::list`, window size and theme on
+  `ui::run`, keeping the model across a reload.
 - **M4 in progress.** `lina.tools.conformance` runs Lina's six conformance
   files for real: 126 cases, 110 agree, 2 disagree (both are checks the
   Rust implementation itself marks as drift), 1 refused (a constant changed
   with `push` is caught when compiling instead of when running), 13 need
   Lina's own VM (`std::vm::run_source`). `lina.tools.check_corpus` checks
-  the 217-file Lina corpus: 91% parse, 15 files check cleanly; most of the
+  the 217-file Lina corpus: 92% parse, 16 files check cleanly; most of the
   rest name library types such as `Tensor` that Lina′ does not have. The
   language now has enums with methods, `match` with exhaustiveness and
-  patterns, tuples, generics, `T!` with `raise`/`catch`, dicts, type
-  aliases, loops, f-strings, `print`, closures as values, `where` clauses,
-  `opaque` types, `Id<T>`, nullable narrowing, whole-number division and
-  `Percent`. A top-level `check` reads the world the whole top level left
+  patterns, tuples, generics, pacts with bounds and operator pacts, `T!`
+  with `raise`/`catch`, dicts, type aliases, loops, `for`-collect,
+  f-strings, `print`, closures as values, `where` and `ensures` clauses,
+  refined types, `opaque` types, `Id<T>`, nullable narrowing, optional
+  access (`?.`), chained comparisons, bitwise operators, whole-number
+  division and `Percent`. A top-level `check` reads the world the whole top level left
   (`check.world`).
 - **Edit-to-verdict.** Generated tests are named `check N`, so editing a
   check line re-runs in 0.1 to 1.6 s instead of 10 s; `--watch` re-checks
-  in about 0.4 s warm; `lina test DIR` runs a folder (42 example files in
-  about 21 s warm).
+  in about 0.4 s warm; `lina test DIR` runs a folder (49 example files in
+  about 12 s warm).
+- **M5 started.** `lina lsp` is a language server computed in-process from
+  `lina.syntax` and `lina.check` (diagnostics in under 1 ms, hover with
+  units, definition, symbols, completion). A run-time trap is reported at
+  its `.lina` line and column through the emitter's line table.
+
+Decisions the lead made where the Lina spec was silent or value semantics
+forced a choice (each has tests beside the code that implements it):
+
+- Refined types are `type Port = int where 1 <= it <= 65535`: their own
+  type, accepted wherever the base is wanted, built from a base value only
+  when the checker can prove the condition or through `Port::from(x) ->
+  Port?`, and erased to the base type in emitted Blood.
+- A window is opened by a top-level `ui::run(title, model)` or
+  `ui::run_ticking(title, model, on_tick)`, once per program; `--target
+  web` is the one name for the browser build.
+- `~/` is a spelling of `÷` (truncating), as the spec says; there is one
+  rule and one runtime call for both.
+- A top-level `let` that functions change is one value threaded through
+  the functions that touch it (a hidden `LinaWorld` parameter), because
+  Blood has no mutable globals and nothing in Lina′ is shared.
+- At the host boundary a borrowed run of elements is `span<T>`: readable,
+  cut without copying, writable element-wise as an `inout` parameter, never
+  stored or returned. Fixed-width numbers (`u8` to `u64`, `i8` to `i32`,
+  `f32`) never mix silently with `int` and `float`.
+- Value semantics stay exact; the emitter may move instead of clone only
+  at a last use, which Blood's own checker verifies.
 
 Where things live: `lina/syntax` (lexer, parser), `lina/check` (types,
 units, nullability, members, closures), `lina/elab` (Blood text),
