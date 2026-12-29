@@ -696,3 +696,169 @@ priv fn should_move_expr(o: Out, raw: u32) -> bool {
     }
     false
 }
+
+priv fn add_name(mut names: Vec<str>, name: str) {
+    for existing in names {
+        if existing == name { return }
+    }
+    names.push(name.clone())
+}
+
+priv fn has_name(names: [str], name: str) -> bool {
+    for existing in names {
+        if existing == name { return true }
+    }
+    false
+}
+
+priv fn collect_pat_bind_names(pat: lina.syntax.Pat, mut names: Vec<str>) {
+    match pat {
+        .Bind { name, .. } => add_name(mut names, name)
+        .Optional { name, .. } => add_name(mut names, name)
+        .Variant { args, .. } => {
+            for a in args { collect_pat_bind_names(a, mut names) }
+        }
+        .Tuple { elems, .. } => {
+            for el in elems { collect_pat_bind_names(el, mut names) }
+        }
+        .List { elems, rest, .. } => {
+            for el in elems { collect_pat_bind_names(el, mut names) }
+            if rest is .Some(r) { add_name(mut names, r) }
+        }
+        .Struct { fields, .. } => {
+            for f in fields {
+                if f.pat is .Some(fp) {
+                    collect_pat_bind_names(fp, mut names)
+                } else {
+                    add_name(mut names, f.name)
+                }
+            }
+        }
+        .Or { alts, .. } => {
+            for alt in alts { collect_pat_bind_names(alt, mut names) }
+        }
+        _ => {}
+    }
+}
+
+priv fn block_only_borrows_names(m: lina.syntax.Module, c: lina.check.Checked, id: lina.syntax.BlockId, names: [str], tail_kept: bool) -> bool {
+    let b = m.block(id)
+    for st in b.stmts {
+        if !stmt_only_borrows_names(m, c, st, names) { return false }
+    }
+    if b.tail is .Some(t) {
+        expr_only_borrows_names(m, c, t, names, tail_kept)
+    } else {
+        true
+    }
+}
+
+priv fn stmt_only_borrows_names(m: lina.syntax.Module, c: lina.check.Checked, id: lina.syntax.StmtId, names: [str]) -> bool {
+    let st = m.stmt(id)
+    match st.kind {
+        .Let { value, otherwise, .. } => {
+            if !expr_only_borrows_names(m, c, value, names, true) { return false }
+            if otherwise is .Some(b) { block_only_borrows_names(m, c, b, names, false) } else { true }
+        }
+        .Expr(e) | .Check(e) => expr_only_borrows_names(m, c, e, names, false)
+        .Return(v) => if v is .Some(e) { expr_only_borrows_names(m, c, e, names, true) } else { true }
+        .Assign { target, op, value } => {
+            if m.expr(target).kind is .Name(n) && has_name(names, n) { return false }
+            if !expr_only_borrows_names(m, c, target, names, false) { return false }
+            let _ = op
+            expr_only_borrows_names(m, c, value, names, true)
+        }
+        _ => false
+    }
+}
+
+/// Conservatively checks that none of `names` is ever moved, mutated, captured, or used in
+/// a keeping position inside `id`, so `match` may borrow a non-Copy scrutinee without cloning.
+priv fn expr_only_borrows_names(m: lina.syntax.Module, c: lina.check.Checked, id: lina.syntax.ExprId, names: [str], kept: bool) -> bool {
+    if names.len() == 0 { return true }
+    let how = c.coerce[id.raw]
+    let inner_kept = kept || how == .Wrap || how == .Select || how == .OkWrap
+    let e = m.expr(id)
+    match e.kind {
+        .Int(_) | .Float(_) | .Str(_) | .Bool(_) | .Null | .Quantity { .. } | .Path { .. } => true
+        .Name(n) => {
+            if has_name(names, n) {
+                !inner_kept || is_copy(c, c.expr_ty[id.raw], 0)
+            } else {
+                true
+            }
+        }
+        .Field { base, .. } => {
+            if inner_kept && !is_copy(c, c.expr_ty[id.raw], 0) {
+                // Reading a non-Copy field in a keeping context clones it, which is fine.
+            }
+            expr_only_borrows_names(m, c, base, names, false)
+        }
+        .Unary { operand, .. } => expr_only_borrows_names(m, c, operand, names, false)
+        .Binary { op, lhs, rhs } => {
+            let k_both = op == .Coalesce
+            expr_only_borrows_names(m, c, lhs, names, k_both) && expr_only_borrows_names(m, c, rhs, names, k_both)
+        }
+        .Call { args, .. } | .GenericCall { args, .. } => {
+            match c.target[id.raw] {
+                .Fn(f) => {
+                    for i in 0..args.len() {
+                        if !expr_only_borrows_names(m, c, args[i].value, names, fn_param_kept(c, f, i)) { return false }
+                    }
+                    true
+                }
+                _ => false
+            }
+        }
+        .MethodCall { recv, name, args } | .GenericMethodCall { recv, name, args, .. } => {
+            match c.target[id.raw] {
+                .Fn(f) => {
+                    if !expr_only_borrows_names(m, c, recv, names, fn_param_kept(c, f, 0)) { return false }
+                    for i in 0..args.len() {
+                        if !expr_only_borrows_names(m, c, args[i].value, names, fn_param_kept(c, f, i + 1)) { return false }
+                    }
+                    true
+                }
+                .Member => {
+                    let .Some(mem) = lina.check.member_of(c.unwrap_refined(c.expr_ty[recv.raw]), name) else { return false }
+                    if mem.recv == .Move || mem.recv == .Mut {
+                        if !expr_only_borrows_names(m, c, recv, names, true) { return false }
+                    } else if !expr_only_borrows_names(m, c, recv, names, false) {
+                        return false
+                    }
+                    for i in 0..args.len() {
+                        let k_arg = i < mem.passes.len() && (mem.passes[i] == .Move || mem.passes[i] == .Mut)
+                        if !expr_only_borrows_names(m, c, args[i].value, names, k_arg) { return false }
+                    }
+                    true
+                }
+                _ => false
+            }
+        }
+        .Try(inner) => expr_only_borrows_names(m, c, inner, names, true)
+        .Block(b) => block_only_borrows_names(m, c, b, names, inner_kept)
+        .If { cond, then, otherwise } => {
+            if !expr_only_borrows_names(m, c, cond, names, false) { return false }
+            if !block_only_borrows_names(m, c, then, names, inner_kept) { return false }
+            if otherwise is .Some(o) { expr_only_borrows_names(m, c, o, names, inner_kept) } else { true }
+        }
+        .Is { value, .. } => expr_only_borrows_names(m, c, value, names, false)
+        _ => false
+    }
+}
+
+/// Whether `match` on `scrutinee` can borrow it without `.clone()` or `move`.
+priv fn can_borrow_match(m: lina.syntax.Module, c: lina.check.Checked, scrutinee: lina.syntax.ExprId, arms: [lina.syntax.MatchArm], tail_kept: bool) -> bool {
+    let scrut_ty = c.expr_ty[scrutinee.raw]
+    if is_copy(c, scrut_ty, 0) { return false }
+    if !(m.expr(scrutinee).kind is .Name(_)) { return false }
+    let .Local(slot) = c.target[scrutinee.raw] else { return false }
+    for arm in arms {
+        if arm.guard is .Some(g) && expr_mutates_target(c, m, g, .Some(slot), "") { return false }
+        if expr_mutates_target(c, m, arm.body, .Some(slot), "") { return false }
+        let bound: Vec<str> = []
+        collect_pat_bind_names(arm.pat, mut bound)
+        if !expr_only_borrows_names(m, c, arm.body, bound, tail_kept) { return false }
+    }
+    true
+}
