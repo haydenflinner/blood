@@ -1,0 +1,632 @@
+namespace lina.sysx.http
+
+priv fn bind_host_of(host: Option<str>) -> str {
+    match host {
+        .Some(h) if h.trim().len() > 0 => h.trim().clone()
+        _ => "127.0.0.1"
+    }
+}
+
+priv fn local_url_of(host: str, port: i64) -> str {
+    let display = if host == "0.0.0.0" || host == "" {
+        "127.0.0.1"
+    } else if host == "::" {
+        "[::1]"
+    } else if host.contains(":") && !host.starts_with("[") {
+        "[$host]"
+    } else {
+        host.clone()
+    }
+    "http://$display:$port"
+}
+
+priv fn reason_phrase(status: i64) -> str {
+    match status {
+        200i64 => "OK"
+        201i64 => "Created"
+        202i64 => "Accepted"
+        204i64 => "No Content"
+        206i64 => "Partial Content"
+        301i64 => "Moved Permanently"
+        302i64 => "Found"
+        304i64 => "Not Modified"
+        400i64 => "Bad Request"
+        401i64 => "Unauthorized"
+        403i64 => "Forbidden"
+        404i64 => "Not Found"
+        405i64 => "Method Not Allowed"
+        409i64 => "Conflict"
+        413i64 => "Content Too Large"
+        415i64 => "Unsupported Media Type"
+        416i64 => "Range Not Satisfiable"
+        429i64 => "Too Many Requests"
+        500i64 => "Internal Server Error"
+        502i64 => "Bad Gateway"
+        503i64 => "Service Unavailable"
+        _ => ""
+    }
+}
+
+priv fn has_header_ci(extra: [(str, str)], name: str) -> bool {
+    let want = std.text.ascii_lower_str(name)
+    for pair in extra {
+        if std.text.ascii_lower_str(pair.0) == want { return true }
+    }
+    false
+}
+
+priv fn build_reply_head(status: i64, ctype: str, length: u64, extra: [(str, str)]) -> str {
+    let head = "HTTP/1.1 $status ${reason_phrase(status)}\r\n"
+    if !has_header_ci(extra, "content-type") {
+        head.push("Content-Type: $ctype\r\n")
+    }
+    if status != 204i64 && status != 304i64 {
+        head.push("Content-Length: $length\r\n")
+    }
+    if !has_header_ci(extra, "cache-control") {
+        head.push("Cache-Control: no-store\r\n")
+    }
+    for pair in extra {
+        let low = std.text.ascii_lower_str(pair.0)
+        if low != "content-length" && low != "connection" && low != "transfer-encoding" {
+            head.push("${pair.0}: ${pair.1}\r\n")
+        }
+    }
+    head.push("Connection: close\r\n\r\n")
+    head
+}
+
+priv fn find_header_end(buf: [u8]) -> Option<u64> {
+    if buf.len() < 4 { return .None }
+    for i in 0..(buf.len() - 3) {
+        if buf[i] == 13u8 && buf[i + 1] == 10u8 && buf[i + 2] == 13u8 && buf[i + 3] == 10u8 {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn hex_val(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { .Some(b - '0') }
+    else if b >= 'a' && b <= 'f' { .Some(b - 'a' + 10u8) }
+    else if b >= 'A' && b <= 'F' { .Some(b - 'A' + 10u8) }
+    else { .None }
+}
+
+priv fn percent_decode(s: str) -> str {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == '%' && i + 2 < s.len() {
+            if hex_val(s.byte(i + 1)) is .Some(hi) && hex_val(s.byte(i + 2)) is .Some(lo) {
+                out.push((hi << 4) | lo)
+                i += 3
+                continue
+            }
+        }
+        out.push(b)
+        i += 1
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn split_path_query(target: str) -> (str, str) {
+    for i in 0..target.len() {
+        if target.byte(i) == '?' {
+            return (percent_decode(target[0..i]), target[i + 1..target.len()].clone())
+        }
+    }
+    (percent_decode(target), "")
+}
+
+priv fn parse_raw_request_head(head_bytes: [u8]) -> Option<(str, str, std.OrderedMap<str, str>, u64)> {
+    let head = std.text.from_utf8_lossy(head_bytes)
+    let lines = head.split("\r\n")
+    if lines.len() == 0 { return .None }
+    let parts = lines[0].split(" ")
+    if parts.len() < 2 { return .None }
+    let method = parts[0].trim().clone()
+    let target = parts[1].trim().clone()
+    let headers: std.OrderedMap<str, str> = std.OrderedMap.new()
+    let content_len: u64 = 0
+    for i in 1..lines.len() {
+        let line = lines[i]
+        if line.len() == 0 { continue }
+        if parse_header_line(line, "http") is .Ok((k, v)) {
+            let low = std.text.ascii_lower_str(k)
+            if low == "content-length" {
+                let parsed: Option<u64> = try std.text.parse_u64(v.trim())
+                if parsed is .Some(n) { content_len = n }
+            }
+            headers.insert(low, v)
+        }
+    }
+    .Some((method, target, headers, content_len))
+}
+
+priv fn read_raw_request_fd(fd: std.os.Fd, timeout_ms: i64) -> Option<(str, str, std.OrderedMap<str, str>, Vec<u8>, i64)> needs { std.sys.Net, std.sys.Clock } {
+    let raw: Vec<u8> = []
+    let deadline_ms = (std.sys.Clock.wall().ns / 1_000_000i64) + timeout_ms
+    let head_end: Option<u64> = .None
+    let buf = std.bytes.Bytes.new()
+    while head_end is .None {
+        if raw.len() >= 65536 { return .None }
+        let res = try std.sys.Net.recv_upto(fd, mut buf, 4096u64)
+        match res {
+            .Ok(0u64) => return .None
+            .Ok(_) => {
+                raw.push_bytes(buf.view_of())
+                head_end = find_header_end(raw.view_of())
+            }
+            .Err(std.sys.IoError { kind: .WouldBlock, .. }) => {
+                let now_ms = std.sys.Clock.wall().ns / 1_000_000i64
+                if now_ms >= deadline_ms { return .None }
+                std.sys.Clock.sleep(std.time.millis(2i64))
+            }
+            .Err(_) => return .None
+        }
+    }
+    let .Some(hend) = head_end else { return .None }
+    let .Some((method, target, headers, content_len)) = parse_raw_request_head(raw[0..hend]) else {
+        return .None
+    }
+    let body_start = hend + 4
+    let body: Vec<u8> = []
+    if body_start < raw.len() {
+        body.push_bytes(raw[body_start..raw.len()])
+    }
+    let start_ms = std.sys.Clock.wall().ns / 1_000_000i64
+    while body.len() < content_len {
+        let want = content_len - body.len()
+        let chunk = if want < 8192u64 { want } else { 8192u64 }
+        let res = try std.sys.Net.recv_upto(fd, mut buf, chunk)
+        match res {
+            .Ok(0u64) => break
+            .Ok(_) => body.push_bytes(buf.view_of())
+            .Err(std.sys.IoError { kind: .WouldBlock, .. }) => {
+                let now_ms = std.sys.Clock.wall().ns / 1_000_000i64
+                if now_ms >= deadline_ms { break }
+                std.sys.Clock.sleep(std.time.millis(2i64))
+            }
+            .Err(_) => break
+        }
+    }
+    let read_ms = if content_len > 0 { (std.sys.Clock.wall().ns / 1_000_000i64) - start_ms } else { 0i64 }
+    .Some((method, target, headers, body, read_ms))
+}
+
+priv fn read_raw_request_hub(mut hub: lina.sys.Hub, conn_id: i64, timeout_ms: i64) -> Option<(str, str, std.OrderedMap<str, str>, Vec<u8>, i64)> needs { std.sys.Net, std.sys.Clock } {
+    let raw: Vec<u8> = []
+    let deadline_ms = (std.sys.Clock.wall().ns / 1_000_000i64) + timeout_ms
+    let head_end: Option<u64> = .None
+    while head_end is .None {
+        if raw.len() >= 65536 { return .None }
+        let rem = deadline_ms - (std.sys.Clock.wall().ns / 1_000_000i64)
+        if rem <= 0i64 { return .None }
+        match lina.sys.net_tcp_read(mut hub, conn_id, 4096i64, .Some(rem)) {
+            .Ok(chunk) if chunk.len() == 0 => return .None
+            .Ok(chunk) => {
+                for b in chunk { raw.push(b.to_u8()) }
+                head_end = find_header_end(raw.view_of())
+            }
+            .Err(_) => return .None
+        }
+    }
+    let .Some(hend) = head_end else { return .None }
+    let .Some((method, target, headers, content_len)) = parse_raw_request_head(raw[0..hend]) else {
+        return .None
+    }
+    let body_start = hend + 4
+    let body: Vec<u8> = []
+    if body_start < raw.len() {
+        body.push_bytes(raw[body_start..raw.len()])
+    }
+    let start_ms = std.sys.Clock.wall().ns / 1_000_000i64
+    while body.len() < content_len {
+        let rem = deadline_ms - (std.sys.Clock.wall().ns / 1_000_000i64)
+        if rem <= 0i64 { break }
+        let want = content_len - body.len()
+        let max_b = if want < 8192u64 { want.to_i64() } else { 8192i64 }
+        match lina.sys.net_tcp_read(mut hub, conn_id, max_b, .Some(rem)) {
+            .Ok(chunk) if chunk.len() == 0 => break
+            .Ok(chunk) => {
+                for b in chunk { body.push(b.to_u8()) }
+            }
+            .Err(_) => break
+        }
+    }
+    let read_ms = if content_len > 0 { (std.sys.Clock.wall().ns / 1_000_000i64) - start_ms } else { 0i64 }
+    .Some((method, target, headers, body, read_ms))
+}
+
+/// Starts a TCP-backed HTTP/1.1 listener on `host:port` (defaults `"127.0.0.1"`, ephemeral `0`).
+/// Returns `(id, port, url)`.
+pub fn http_listen(mut hub: lina.sys.Hub, port: Option<i64>, host: Option<str>) -> Result<(i64, i64, str), str> needs { std.sys.Net, std.sys.Dns } {
+    let bind = bind_host_of(host)
+    match lina.sys.net_tcp_listen(mut hub, port, .Some(bind.clone())) {
+        .Ok((id, local_port, _)) => .Ok((id, local_port, local_url_of(bind, local_port)))
+        .Err(e) => .Err("http::listen: $e")
+    }
+}
+
+/// Waits up to `timeout_ms` (default 1000 ms) for the next HTTP/1.1 request on `listener_id`.
+/// Returns `Some((req_id, server_id, method, path, query, headers, body, body_bytes, read_ms))`,
+/// or `None` on timeout or stopped server (matching Rust Lina's `http::accept`).
+pub fn http_accept(
+    mut hub: lina.sys.Hub,
+    listener_id: i64,
+    timeout_ms: Option<i64>,
+) -> Option<(i64, i64, str, str, str, std.OrderedMap<str, str>, str, Vec<i64>, i64)> needs { std.sys.Net, std.sys.Clock } {
+    let wait = match timeout_ms {
+        .Some(v) if v >= 0i64 => v
+        .Some(_) => 0i64
+        .None => 1000i64
+    }
+    let deadline_ms = (std.sys.Clock.wall().ns / 1_000_000i64) + wait
+    loop {
+        let now_ms = std.sys.Clock.wall().ns / 1_000_000i64
+        let rem = deadline_ms - now_ms
+        if rem < 0i64 { return .None }
+        let accepted = match lina.sys.net_tcp_accept(mut hub, listener_id, .Some(rem)) {
+            .Ok(.Some(cid)) => cid
+            .Ok(.None) => return .None
+            .Err(_) => return .None
+        }
+        let read_wait = if rem < 2000i64 { 2000i64 } else { rem }
+        if read_raw_request_hub(mut hub, accepted, read_wait) is .Some((method, target, headers, body, read_ms)) {
+            let (path, query) = split_path_query(target)
+            let body_str = std.text.from_utf8_lossy(body.view_of())
+            let body_i64 = vec_u8_to_i64(body.view_of())
+            return .Some((accepted, listener_id, method, path, query, headers, body_str, body_i64, read_ms))
+        }
+        lina.sys.net_tcp_close(mut hub, accepted)
+    }
+}
+
+/// Answers an accepted HTTP request with raw bytes and closes the connection.
+pub fn http_reply_bytes(
+    mut hub: lina.sys.Hub,
+    req_id: i64,
+    method: str,
+    status: i64,
+    body: Vec<i64>,
+    content_type: Option<str>,
+    headers: Option<Vec<str>>,
+) -> Result<(), str> needs { std.sys.Net } {
+    let extra: Vec<(str, str)> = []
+    if headers is .Some(lines) {
+        for line in lines {
+            match parse_header_line(line, "http::reply") {
+                .Ok(p) => extra.push(p)
+                .Err(e) => return .Err(e)
+            }
+        }
+    }
+    let body_u8 = match vec_i64_to_u8(body) {
+        .Ok(b) => b
+        .Err(e) => return .Err("http::reply: $e")
+    }
+    let ctype = match content_type {
+        .Some(c) if c.len() > 0 => c
+        _ => "application/json"
+    }
+    let head = build_reply_head(status, ctype, body_u8.len(), extra.view_of())
+    let payload: Vec<i64> = []
+    for i in 0..head.len() { payload.push(head.byte(i).to_i64()) }
+    if std.text.ascii_upper_str(method) != "HEAD" && status != 204i64 && status != 304i64 {
+        for b in body_u8 { payload.push(b.to_i64()) }
+    }
+    let res = lina.sys.net_tcp_write(mut hub, req_id, payload)
+    lina.sys.net_tcp_close(mut hub, req_id)
+    match res {
+        .Ok(_) => .Ok(())
+        .Err(e) => .Err("http::reply: $e")
+    }
+}
+
+/// Answers an accepted HTTP request with a UTF-8 text body and closes the connection.
+pub fn http_reply(
+    mut hub: lina.sys.Hub,
+    req_id: i64,
+    method: str,
+    status: i64,
+    body: str,
+    content_type: Option<str>,
+    headers: Option<Vec<str>>,
+) -> Result<(), str> needs { std.sys.Net } {
+    let bytes: Vec<i64> = Vec.with_capacity(body.len())
+    for i in 0..body.len() { bytes.push(body.byte(i).to_i64()) }
+    http_reply_bytes(mut hub, req_id, method, status, bytes, content_type, headers)
+}
+
+/// Stops a `listen` server and closes its listener socket.
+pub fn http_unlisten(mut hub: lina.sys.Hub, listener_id: i64) needs { std.sys.Net } {
+    lina.sys.net_tcp_unlisten(mut hub, listener_id)
+}
+
+// ── serve_dir: background static file server over std.sys.Thread ─────────────
+
+priv struct ServeDirConfig {
+    root: str
+    fallback: Option<str>
+    extra: Vec<(str, str)>
+    bind_host: str
+    want_port: u16
+    state: std.sync.Shared<std.sync.Mutex<lina.sys.HubServeState>>
+}
+
+priv fn content_type_of(path: str) -> str {
+    let low = std.text.ascii_lower_str(path)
+    if low.ends_with(".html") || low.ends_with(".htm") { "text/html; charset=utf-8" }
+    else if low.ends_with(".css") { "text/css; charset=utf-8" }
+    else if low.ends_with(".js") || low.ends_with(".mjs") { "text/javascript; charset=utf-8" }
+    else if low.ends_with(".json") { "application/json" }
+    else if low.ends_with(".svg") { "image/svg+xml" }
+    else if low.ends_with(".png") { "image/png" }
+    else if low.ends_with(".jpg") || low.ends_with(".jpeg") { "image/jpeg" }
+    else if low.ends_with(".wasm") { "application/wasm" }
+    else if low.ends_with(".txt") || low.ends_with(".md") || low.ends_with(".toml") { "text/plain; charset=utf-8" }
+    else { "application/octet-stream" }
+}
+
+priv fn resolve_static_target(root: str, target: str) -> Option<str> {
+    let clean = target.clone()
+    for i in 0..clean.len() {
+        if clean.byte(i) == '?' {
+            clean = clean[0..i].clone()
+            break
+        }
+    }
+    let decoded = percent_decode(clean)
+    let trimmed = if decoded.starts_with("/") { decoded[1..decoded.len()].clone() } else { decoded }
+    let rel = if trimmed.len() == 0 { "index.html" } else { trimmed }
+    for seg in rel.split("/") {
+        if seg == ".." || seg.contains("\\") || seg.contains("\0") { return .None }
+    }
+    if root.ends_with("/") { .Some("$root$rel") } else { .Some("$root/$rel") }
+}
+
+priv fn parse_byte_range(header: str, total: u64) -> Option<(u64, u64)> {
+    let h = header.trim()
+    if !h.starts_with("bytes=") { return .None }
+    let spec = h[6..h.len()].trim()
+    let dash: Option<u64> = .None
+    for i in 0..spec.len() {
+        if spec.byte(i) == '-' {
+            dash = .Some(i)
+            break
+        }
+    }
+    let .Some(d) = dash else { return .None }
+    let start_s = spec[0..d].trim()
+    let end_s = spec[d + 1..spec.len()].trim()
+    if total == 0 { return .None }
+    let start_opt: Option<u64> = if start_s.len() == 0 { .Some(0u64) } else { try std.text.parse_u64(start_s) }
+    let .Some(start) = start_opt else { return .None }
+    let end_opt: Option<u64> = if end_s.len() == 0 { .Some(total - 1u64) } else { try std.text.parse_u64(end_s) }
+    let .Some(end_raw) = end_opt else { return .None }
+    if start >= total || end_raw < start { return .None }
+    let end = if end_raw >= total { total - 1u64 } else { end_raw }
+    .Some((start, end))
+}
+
+priv fn send_http_response_fd(fd: std.os.Fd, status: i64, ctype: str, extra: [(str, str)], body: [u8], is_head: bool, range_hdr: Option<str>) needs { std.sys.Net } {
+    let full_extra: Vec<(str, str)> = []
+    for p in extra { full_extra.push((p.0.clone(), p.1.clone())) }
+    if range_hdr is .Some(cr) {
+        full_extra.push(("Content-Range", cr.clone()))
+    }
+    full_extra.push(("Accept-Ranges", "bytes"))
+    let head = build_reply_head(status, ctype, body.len(), full_extra.view_of())
+    let out: Vec<u8> = []
+    for i in 0..head.len() { out.push(head.byte(i)) }
+    if !is_head && status != 204i64 && status != 304i64 {
+        out.push_bytes(body)
+    }
+    let _ = try std.sys.Net.send(fd, out.view_of())
+}
+
+priv fn serve_dir_worker(move cfg: ServeDirConfig) needs { std.sys.Net, std.sys.Fs, std.sys.Clock } {
+    let addr_opt: Option<std.sys.SocketAddr> = try std.sys.SocketAddr.parse_ip(cfg.bind_host, cfg.want_port)
+    let .Some(bind_addr) = addr_opt else {
+        std.sync.Shared.with_mutex(cfg.state, { mut st =>
+            st.err = .Some("http::serve_dir: invalid bind IP `${cfg.bind_host}`")
+            st.ready = true
+        })
+        std.sync.Shared.release_mutex(move cfg.state)
+        return
+    }
+    let listener_res = try std.sys.Net.listen(bind_addr, std.sys.ListenOptions {})
+    let listener = match move listener_res {
+        .Ok(fd) => fd
+        .Err(e) => {
+            std.sync.Shared.with_mutex(cfg.state, { mut st =>
+                st.err = .Some("http::serve_dir: bind ${cfg.bind_host}:${cfg.want_port}: $e")
+                st.ready = true
+            })
+            std.sync.Shared.release_mutex(move cfg.state)
+            return
+        }
+    }
+    let local_port: u16 = match (try std.sys.Net.local_port(listener)) {
+        .Ok(p) => p
+        .Err(_) => cfg.want_port
+    }
+    std.sync.Shared.with_mutex(cfg.state, { mut st =>
+        st.port = local_port
+        st.ready = true
+    })
+    loop {
+        let should_stop = std.sync.Shared.with_mutex(cfg.state, { mut st => st.stop })
+        if should_stop { break }
+        let accepted = try std.sys.Net.accept(listener)
+        let conn = match move accepted {
+            .Ok(fd) => fd
+            .Err(_) => break
+        }
+        let stopped_now = std.sync.Shared.with_mutex(cfg.state, { mut st => st.stop })
+        if stopped_now {
+            std.sys.Net.close_quiet(move conn)
+            break
+        }
+        let _ = try std.sys.Net.set_nonblocking(conn, true)
+        if read_raw_request_fd(conn, 2000i64) is .Some((method, target, headers, _body, _read_ms)) {
+            let is_head = std.text.ascii_upper_str(method) == "HEAD"
+            let (path, _query) = split_path_query(target)
+            let candidate = resolve_static_target(cfg.root, target)
+            let has_file = false
+            let file_path = ""
+            if candidate is .Some(p) && lina.sys.fs_is_file(p) {
+                has_file = true
+                file_path = p
+            } else if cfg.fallback is .Some(fb) {
+                has_file = true
+                file_path = fb.clone()
+            }
+            let status: i64 = 404i64
+            let sent_bytes: i64 = 0i64
+            let logged_range: Option<str> = .None
+            if has_file {
+                let data_opt: Option<Vec<u8>> = try std.sys.Fs.read(file_path)
+                if data_opt is .Some(data) {
+                    let full = data.view_of()
+                    let ctype = content_type_of(file_path)
+                    let rh_opt: Option<str> = try headers.get("range")
+                    if rh_opt is .Some(rh) {
+                        if parse_byte_range(rh, full.len()) is .Some((start, end)) {
+                            let slice = full[start..end + 1]
+                            let cr = "bytes $start-$end/${full.len()}"
+                            send_http_response_fd(conn, 206i64, ctype, cfg.extra.view_of(), slice, is_head, .Some(cr))
+                            status = 206i64
+                            sent_bytes = if is_head { 0i64 } else { slice.len().to_i64() }
+                            logged_range = .Some("bytes=$start-$end")
+                        } else {
+                            send_http_response_fd(conn, 416i64, "text/plain; charset=utf-8", cfg.extra.view_of(), [], is_head, .Some("bytes */${full.len()}"))
+                            status = 416i64
+                        }
+                    } else {
+                        send_http_response_fd(conn, 200i64, ctype, cfg.extra.view_of(), full, is_head, .None)
+                        status = 200i64
+                        sent_bytes = if is_head { 0i64 } else { full.len().to_i64() }
+                    }
+                } else {
+                    send_http_response_fd(conn, 404i64, "text/plain; charset=utf-8", cfg.extra.view_of(), [], is_head, .None)
+                }
+            } else {
+                send_http_response_fd(conn, 404i64, "text/plain; charset=utf-8", cfg.extra.view_of(), [], is_head, .None)
+            }
+            std.sync.Shared.with_mutex(cfg.state, { mut st =>
+                st.log.push(lina.sys.HubServed {
+                    method
+                    path
+                    range: logged_range
+                    status
+                    bytes: sent_bytes
+                })
+            })
+        }
+        std.sys.Net.close_quiet(move conn)
+    }
+    std.sys.Net.close_quiet(move listener)
+    std.sync.Shared.release_mutex(move cfg.state)
+}
+
+/// Starts a background static file server for `dir` on `host:port` (defaults `"127.0.0.1"`, `0`).
+/// Returns `(id, port, url)`.
+pub fn http_serve_dir(
+    mut hub: lina.sys.Hub,
+    dir: str,
+    port: Option<i64>,
+    headers: Option<Vec<str>>,
+    fallback: Option<str>,
+    host: Option<str>,
+) -> Result<(i64, i64, str), str> needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Threads } {
+    let want_port = match port {
+        .Some(p) if p >= 0i64 && p <= 65535i64 => p.to_u16()
+        .Some(p) => return .Err("http::serve_dir: bad port $p")
+        .None => 0u16
+    }
+    if !lina.sys.fs_is_dir(dir) {
+        return .Err("http::serve_dir `$dir`: not a directory")
+    }
+    let extra: Vec<(str, str)> = []
+    if headers is .Some(lines) {
+        for line in lines {
+            match parse_header_line(line, "http::serve_dir") {
+                .Ok(p) => extra.push(p)
+                .Err(e) => return .Err(e)
+            }
+        }
+    }
+    let root = match lina.sys.fs_realpath(dir) {
+        .Ok(r) => r
+        .Err(_) => dir.clone()
+    }
+    let fb_path: Option<str> = match fallback {
+        .Some(f) if f.len() > 0 => resolve_static_target(root, f)
+        _ => .None
+    }
+    let bind = bind_host_of(host)
+    let wake_host = if bind == "0.0.0.0" || bind == "" { "127.0.0.1" } else if bind == "::" { "::1" } else { bind.clone() }
+    let (id, state) = lina.sys.hub_new_serve(mut hub, wake_host)
+    let worker_state = std.sync.Shared.share(state)
+    let cfg = ServeDirConfig {
+        root
+        fallback: fb_path
+        extra
+        bind_host: bind.clone()
+        want_port
+        state: move worker_state
+    }
+    let spawned = std.sys.Thread.spawn(move cfg, { move c => serve_dir_worker(move c) })
+    match move spawned {
+        .Ok(thread) => lina.sys.hub_attach_serve_thread(mut hub, id, move thread)
+        .Err(err) => {
+            let std.sys.Thread.SpawnError { arg: lost_cfg, error } = move err
+            std.sync.Shared.release_mutex(move lost_cfg.state)
+            std.sync.Shared.release_mutex(move state)
+            lina.sys.hub_stop_serve(mut hub, id)
+            return .Err("http::serve_dir: spawn failed: $error")
+        }
+    }
+    let tries: u64 = 0
+    while tries < 500 {
+        let snap = std.sync.Shared.with_mutex(state, { mut st =>
+            (st.ready, st.port, st.err.clone())
+        })
+        if snap.0 {
+            std.sync.Shared.release_mutex(move state)
+            if snap.2 is .Some(e) {
+                lina.sys.hub_stop_serve(mut hub, id)
+                return .Err(e)
+            }
+            let p = snap.1.to_i64()
+            return .Ok((id, p, local_url_of(bind, p)))
+        }
+        std.sys.Clock.sleep(std.time.millis(1i64))
+        tries += 1
+    }
+    std.sync.Shared.release_mutex(move state)
+    lina.sys.hub_stop_serve(mut hub, id)
+    .Err("http::serve_dir: server thread failed to start")
+}
+
+/// Returns requests answered by `serve_dir` server `server_id` as `(method, path, range, status, bytes)`.
+pub fn http_served(
+    mut hub: lina.sys.Hub,
+    server_id: i64,
+    clear: Option<bool>,
+) -> Vec<(str, str, Option<str>, i64, i64)> needs { std.sys.Net } {
+    let raw = lina.sys.hub_read_serve_log(mut hub, server_id, clear == .Some(true))
+    let out: Vec<(str, str, Option<str>, i64, i64)> = []
+    for r in raw {
+        out.push((r.method.clone(), r.path.clone(), r.range.clone(), r.status, r.bytes))
+    }
+    out
+}
+
+/// Stops a `serve_dir` server. Stopping twice is a no-op.
+pub fn http_stop(mut hub: lina.sys.Hub, server_id: i64) needs { std.sys.Net } {
+    lina.sys.hub_stop_serve(mut hub, server_id)
+}

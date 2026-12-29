@@ -6,6 +6,31 @@ priv struct HubChild {
     detached: bool
 }
 
+/// One recorded request answered by a `serve_dir` background server.
+pub struct HubServed {
+    pub method: str
+    pub path: str
+    pub range: Option<str>
+    pub status: i64
+    pub bytes: i64
+}
+
+/// Shared state between a `serve_dir` background thread and `Hub` (`served`, `stop`, `close`).
+pub struct HubServeState {
+    pub stop: bool
+    pub ready: bool
+    pub port: u16
+    pub err: Option<str>
+    pub log: Vec<HubServed>
+}
+
+/// Registered `serve_dir` handle owned by `Hub`.
+priv struct HubServeEntry {
+    pub state: std.sync.Shared<std.sync.Mutex<HubServeState>>
+    pub wake_host: str
+    pub thread: Option<std.sys.Thread<()>>
+}
+
 /// Per-program host resource table threaded through `@hub` bound functions as `mut hub: Hub`.
 ///
 /// Owns linear OS handles (`IoChild`s today; signal watchers, file locks, and sockets next)
@@ -28,6 +53,7 @@ pub struct Hub {
     priv locks: Vec<Option<std.os.Fd>>
     priv tcp_conns: Vec<Option<std.os.Fd>>
     priv tcp_listeners: Vec<Option<std.os.Fd>>
+    priv http_serves: Vec<Option<HubServeEntry>>
 }
 
 /// Creates an empty host handle table.
@@ -48,6 +74,7 @@ pub fn Hub.new() -> Hub {
         locks: Vec.new_linear<Option<std.os.Fd>>()
         tcp_conns: Vec.new_linear<Option<std.os.Fd>>()
         tcp_listeners: Vec.new_linear<Option<std.os.Fd>>()
+        http_serves: Vec.new_linear<Option<HubServeEntry>>()
     }
 }
 
@@ -71,7 +98,13 @@ priv fn dispose_hub_child(move entry: HubChild) needs { std.sys.Process } {
 /// (killed and reaped, matching Rust Lina's `ProcessHubInner::drop`); detached children are
 /// detached so they keep running.
 pub fn Hub.close(move hub: Hub) needs { std.sys.Process, std.sys.Signals, std.sys.Fs, std.sys.Net } {
-    let Hub { children, out_bufs: _, err_bufs: _, out_eof: _, err_eof: _, exited: _, pids: _, exit_codes: _, exit_signals: _, pending: _, signal_watcher, watched_signals: _, locks, tcp_conns, tcp_listeners } = move hub
+    let Hub { children, out_bufs: _, err_bufs: _, out_eof: _, err_eof: _, exited: _, pids: _, exit_codes: _, exit_signals: _, pending: _, signal_watcher, watched_signals: _, locks, tcp_conns, tcp_listeners, http_serves } = move hub
+    Vec.drain_with(move http_serves) { move slot =>
+        match move slot {
+            .Some(entry) => wake_and_stop_serve(move entry)
+            .None => {}
+        }
+    }
     match move signal_watcher {
         .Some(w) => {
             let _ = try std.sys.SignalWatcher.close(move w)
@@ -871,5 +904,126 @@ pub fn process_child_read_stderr_bytes(mut hub: Hub, id: i64) -> Result<Vec<i64>
         }
         .Err(std.sys.IoError { kind: .TimedOut, .. }) => .Ok([])
         .Err(e) => .Err("read_stderr_bytes: $e")
+    }
+}
+
+priv fn wake_and_stop_serve(move entry: HubServeEntry) needs { std.sys.Net } {
+    let HubServeEntry { state, wake_host, thread } = move entry
+    let port: u16 = std.sync.Shared.with_mutex(state, { mut st =>
+        st.stop = true
+        st.port
+    })
+    if port != 0u16 {
+        let addr_res: Option<std.sys.SocketAddr> = try std.sys.SocketAddr.parse_ip(wake_host, port)
+        if addr_res is .Some(addr) {
+            let ts = std.os.Timespec { sec: 0i64, nsec: 200_000_000i64 }
+            let fd_opt: Option<std.os.Fd> = try std.sys.Net.connect(addr, .Some(ts))
+            match move fd_opt {
+                .Some(fd) => std.sys.Net.close_quiet(move fd)
+                .None => {}
+            }
+        }
+    }
+    match move thread {
+        .Some(t) => { let _ = std.sys.Thread.join(move t) }
+        .None => {}
+    }
+    std.sync.Shared.release_mutex(move state)
+}
+
+/// Registers a new `serve_dir` background server slot on `hub` and returns `(id, shared_state)`.
+pub fn hub_new_serve(mut hub: Hub, wake_host: str) -> (i64, std.sync.Shared<std.sync.Mutex<HubServeState>>) {
+    let state = std.sync.Shared.new_mutex<HubServeState>(HubServeState {
+        stop: false
+        ready: false
+        port: 0u16
+        err: .None
+        log: []
+    })
+    let caller_copy = std.sync.Shared.share(state)
+    let id = hub.http_serves.len_linear().to_i64()
+    Vec.push_linear(mut hub.http_serves, .Some(HubServeEntry {
+        state: move state
+        wake_host: wake_host.clone()
+        thread: .None
+    }))
+    (id, caller_copy)
+}
+
+/// Attaches the worker thread handle for `serve_dir` slot `id` so `hub_stop_serve` and `Hub.close` join it.
+pub fn hub_attach_serve_thread(mut hub: Hub, id: i64, move thread: std.sys.Thread<()>) needs { std.sys.Net } {
+    if id < 0i64 || id.to_u64() >= hub.http_serves.len_linear() {
+        let _ = std.sys.Thread.join(move thread)
+        return
+    }
+    let idx = id.to_u64()
+    let prev = std.mem.replace(mut hub.http_serves.items[idx], .None)
+    match move prev {
+        .Some(entry) => {
+            let HubServeEntry { state, wake_host, thread: old_t } = move entry
+            match move old_t {
+                .Some(ot) => { let _ = std.sys.Thread.join(move ot) }
+                .None => {}
+            }
+            let replaced = std.mem.replace(mut hub.http_serves.items[idx], .Some(HubServeEntry {
+                state: move state
+                wake_host
+                thread: .Some(move thread)
+            }))
+            match move replaced {
+                .Some(other) => wake_and_stop_serve(move other)
+                .None => {}
+            }
+        }
+        .None => {
+            let _ = std.sys.Thread.join(move thread)
+        }
+    }
+}
+
+/// Reads and optionally clears the served request log for `serve_dir` slot `id`.
+pub fn hub_read_serve_log(mut hub: Hub, id: i64, clear: bool) -> Vec<HubServed> needs { std.sys.Net } {
+    if id < 0i64 || id.to_u64() >= hub.http_serves.len_linear() { return [] }
+    let idx = id.to_u64()
+    let prev = std.mem.replace(mut hub.http_serves.items[idx], .None)
+    match move prev {
+        .Some(entry) => {
+            let HubServeEntry { state, wake_host, thread } = move entry
+            let out: Vec<HubServed> = std.sync.Shared.with_mutex(state, { mut st =>
+                let copy: Vec<HubServed> = []
+                for r in st.log {
+                    copy.push(HubServed {
+                        method: r.method.clone()
+                        path: r.path.clone()
+                        range: r.range.clone()
+                        status: r.status
+                        bytes: r.bytes
+                    })
+                }
+                if clear { st.log = [] }
+                copy
+            })
+            let replaced = std.mem.replace(mut hub.http_serves.items[idx], .Some(HubServeEntry {
+                state: move state
+                wake_host
+                thread: move thread
+            }))
+            match move replaced {
+                .Some(other) => wake_and_stop_serve(move other)
+                .None => {}
+            }
+            out
+        }
+        .None => []
+    }
+}
+
+/// Stops and removes a `serve_dir` server registered on `hub`. Stopping twice is a no-op.
+pub fn hub_stop_serve(mut hub: Hub, id: i64) needs { std.sys.Net } {
+    if id < 0i64 || id.to_u64() >= hub.http_serves.len_linear() { return }
+    let prev = std.mem.replace(mut hub.http_serves.items[id.to_u64()], .None)
+    match move prev {
+        .Some(entry) => wake_and_stop_serve(move entry)
+        .None => {}
     }
 }

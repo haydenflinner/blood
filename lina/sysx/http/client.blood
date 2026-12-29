@@ -1,0 +1,241 @@
+namespace lina.sysx.http
+
+priv fn parse_http_method(raw: str) -> Result<http.Method, str> {
+    let up = std.text.ascii_upper_str(raw.trim())
+    match up {
+        "GET" => .Ok(.Get)
+        "HEAD" => .Ok(.Head)
+        "POST" => .Ok(.Post)
+        "PUT" => .Ok(.Put)
+        "DELETE" => .Ok(.Delete)
+        "PATCH" => .Ok(.Patch)
+        "OPTIONS" => .Ok(.Options)
+        "CONNECT" => .Ok(.Connect)
+        "TRACE" => .Ok(.Trace)
+        "QUERY" => .Ok(.Query)
+        _ => .Err("http: unsupported method `$raw`")
+    }
+}
+
+priv fn parse_header_line(line: str, who: str) -> Result<(str, str), str> {
+    let colon: Option<u64> = .None
+    for i in 0..line.len() {
+        if line.byte(i) == ':' {
+            colon = .Some(i)
+            break
+        }
+    }
+    let .Some(idx) = colon else {
+        return .Err("$who: malformed header `$line` (expected `Name: Value`)")
+    }
+    let name = line[0..idx].trim()
+    let value = line[idx + 1..line.len()].trim()
+    if name.len() == 0 {
+        return .Err("$who: empty header name in `$line`")
+    }
+    .Ok((name.clone(), value.clone()))
+}
+
+priv fn make_client_timeout(timeout_ms: Option<i64>) -> http.ClientTimeout {
+    let total: u64 = match timeout_ms {
+        .Some(ms) if ms > 0i64 => ms.to_u64()
+        .Some(_) => 0u64
+        .None => 30_000u64
+    }
+    let connect: u64 = if total > 0u64 && total < 10_000u64 { total } else { 10_000u64 }
+    let headers: u64 = if total > 0u64 && total < 30_000u64 { total } else { 30_000u64 }
+    let idle: u64 = if total > 0u64 && total < 30_000u64 { total } else { 30_000u64 }
+    http.ClientTimeout {
+        connect_ms: connect
+        headers_ms: headers
+        total_ms: total
+        idle_ms: idle
+    }
+}
+
+priv fn build_client_request(
+    method_str: str,
+    url: str,
+    text_body: Option<str>,
+    bytes_body: Option<Vec<u8>>,
+    headers: Vec<str>,
+    timeout_ms: Option<i64>,
+) -> Result<http.ClientRequest, str> {
+    let method = match parse_http_method(method_str) {
+        .Ok(m) => m
+        .Err(e) => return .Err(e)
+    }
+    let req = http.ClientRequest.new(method, url)
+        .with_timeout(make_client_timeout(timeout_ms))
+    for line in headers {
+        let (name, value) = match parse_header_line(line, "http") {
+            .Ok(pair) => pair
+            .Err(e) => return .Err(e)
+        }
+        let next: Result<http.ClientRequest, str> = try {
+            .Ok(req.with_header(name, value)?)
+        } catch {
+            e => .Err("http: invalid header `$line`: $e")
+        }
+        match next {
+            .Ok(updated) => req = updated
+            .Err(e) => return .Err(e)
+        }
+    }
+    if text_body is .Some(body) {
+        req = req.with_text_body(body)
+    } else if bytes_body is .Some(raw) {
+        req = req.with_bytes_body(raw.clone())
+    }
+    .Ok(req)
+}
+
+/// Executes an HTTP/1.1 or HTTPS (via unaudited `pkg/tls`) request using `pkg/http`'s `ClientFetch`.
+/// Allows cleartext `http://` and loopback/private addresses to match Rust Lina's `std::http`.
+priv fn exec_client(req: http.ClientRequest) -> Result<http.ClientResponse, str> needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots } {
+    let cfg = http.ClientFetchConfig {
+        allow_http: true
+        allow_private_ips: true
+    }
+    let res = provide { http.DnsLookup } {
+        provide { http.ClientFetch(cfg) } {
+            try {
+                .Ok(http.Client.execute(req)?)
+            } catch {
+                e => .Err(e.describe())
+            }
+        }
+    }
+    res
+}
+
+priv fn response_headers_map(h: http.ClientHeaders) -> std.OrderedMap<str, str> {
+    let out: std.OrderedMap<str, str> = std.OrderedMap.new()
+    for entry in h.entries() {
+        let key = std.text.ascii_lower_str(entry.name)
+        let val = std.text.from_utf8_lossy(entry.value.view_of())
+        let prev_opt: Option<str> = try out.get(key)
+        match prev_opt {
+            .Some(prev) => {
+                let joined = prev.clone()
+                joined.push(", ")
+                joined.push(val)
+                out.insert(key, joined)
+            }
+            .None => out.insert(key, val)
+        }
+    }
+    out
+}
+
+priv fn vec_i64_to_u8(src: Vec<i64>) -> Result<Vec<u8>, str> {
+    let out: Vec<u8> = Vec.with_capacity(src.len())
+    for b in src {
+        if b < 0i64 || b > 255i64 {
+            return .Err("http: byte value $b is out of range 0..=255")
+        }
+        out.push(b.to_u8())
+    }
+    .Ok(out)
+}
+
+priv fn vec_u8_to_i64(src: [u8]) -> Vec<i64> {
+    let out: Vec<i64> = Vec.with_capacity(src.len())
+    for b in src {
+        out.push(b.to_i64())
+    }
+    out
+}
+
+/// Performs an HTTP/HTTPS request with a text body, returning `(status, body)`.
+/// Non-2xx statuses are returned directly; transport and TLS errors fail.
+pub fn http_request(
+    method: str,
+    url: str,
+    body: Option<str>,
+    headers: Vec<str>,
+    timeout_ms: Option<i64>,
+) -> Result<(i64, str), str> needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots } {
+    let req = match build_client_request(method, url, body, .None, headers, timeout_ms) {
+        .Ok(r) => r
+        .Err(e) => return .Err(e)
+    }
+    let resp = match exec_client(req) {
+        .Ok(r) => r
+        .Err(e) => return .Err(e)
+    }
+    let text = std.text.from_utf8_lossy(resp.body.view_of())
+    .Ok((resp.status.to_i64(), text))
+}
+
+/// Performs an HTTP/HTTPS GET request, returning `(status, body)`.
+pub fn http_get(
+    url: str,
+    headers: Vec<str>,
+    timeout_ms: Option<i64>,
+) -> Result<(i64, str), str> needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots } {
+    http_request("GET", url, .None, headers, timeout_ms)
+}
+
+/// Performs an HTTP/HTTPS POST request with a text body, returning `(status, body)`.
+pub fn http_post(
+    url: str,
+    body: str,
+    headers: Vec<str>,
+    timeout_ms: Option<i64>,
+) -> Result<(i64, str), str> needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots } {
+    http_request("POST", url, .Some(body.clone()), headers, timeout_ms)
+}
+
+/// Performs an HTTP/HTTPS GET request and returns the body when status is 2xx; fails otherwise.
+pub fn http_get_text(
+    url: str,
+    headers: Vec<str>,
+    timeout_ms: Option<i64>,
+) -> Result<str, str> needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots } {
+    let (status, body) = match http_get(url, headers, timeout_ms) {
+        .Ok(pair) => pair
+        .Err(e) => return .Err(e)
+    }
+    if status < 200i64 || status >= 300i64 {
+        let preview = if body.len() > 160 { body[0..160].clone() } else { body }
+        return .Err("http GET $url returned status $status: $preview")
+    }
+    .Ok(body)
+}
+
+/// Performs an HTTP/HTTPS request with optional raw byte body (`0..=255`).
+/// Returns `(status, lowercased_headers, body_bytes)`.
+pub fn http_request_bytes(
+    method: str,
+    url: str,
+    body: Option<Vec<i64>>,
+    headers: Vec<str>,
+    timeout_ms: Option<i64>,
+) -> Result<(i64, std.OrderedMap<str, str>, Vec<i64>), str> needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots } {
+    let raw_body: Option<Vec<u8>> = match body {
+        .Some(b) => match vec_i64_to_u8(b) {
+            .Ok(u) => .Some(u)
+            .Err(e) => return .Err(e)
+        }
+        .None => .None
+    }
+    let req = match build_client_request(method, url, .None, raw_body, headers, timeout_ms) {
+        .Ok(r) => r
+        .Err(e) => return .Err(e)
+    }
+    let resp = match exec_client(req) {
+        .Ok(r) => r
+        .Err(e) => return .Err(e)
+    }
+    .Ok((resp.status.to_i64(), response_headers_map(resp.headers), vec_u8_to_i64(resp.body.view_of())))
+}
+
+/// Performs an HTTP/HTTPS GET request returning `(status, lowercased_headers, body_bytes)`.
+pub fn http_get_bytes(
+    url: str,
+    headers: Vec<str>,
+    timeout_ms: Option<i64>,
+) -> Result<(i64, std.OrderedMap<str, str>, Vec<i64>), str> needs { std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.TlsRoots } {
+    http_request_bytes("GET", url, .None, headers, timeout_ms)
+}
