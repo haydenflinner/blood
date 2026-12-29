@@ -23,6 +23,8 @@ pub struct Hub {
     /// Backlog of events for children not selected by an earlier `poll_events` call:
     /// `(kind, id, text, code, signal)` where `kind` is `0` Stdout, `1` Stderr, `2` Exited, `3` Signal.
     priv pending: Vec<(i64, i64, str, Option<i64>, Option<str>)>
+    priv signal_watcher: Option<std.sys.SignalWatcher>
+    priv watched_signals: Vec<std.sys.Signal>
 }
 
 /// Creates an empty host handle table.
@@ -38,6 +40,8 @@ pub fn Hub.new() -> Hub {
         exit_codes: []
         exit_signals: []
         pending: []
+        signal_watcher: .None
+        watched_signals: []
     }
 }
 
@@ -60,13 +64,110 @@ priv fn dispose_hub_child(move entry: HubChild) needs { std.sys.Process } {
 /// Releases all remaining handles owned by `hub`. Non-detached live children are aborted
 /// (killed and reaped, matching Rust Lina's `ProcessHubInner::drop`); detached children are
 /// detached so they keep running.
-pub fn Hub.close(move hub: Hub) needs { std.sys.Process } {
-    let Hub { children, out_bufs: _, err_bufs: _, out_eof: _, err_eof: _, exited: _, pids: _, exit_codes: _, exit_signals: _, pending: _ } = move hub
+pub fn Hub.close(move hub: Hub) needs { std.sys.Process, std.sys.Signals } {
+    let Hub { children, out_bufs: _, err_bufs: _, out_eof: _, err_eof: _, exited: _, pids: _, exit_codes: _, exit_signals: _, pending: _, signal_watcher, watched_signals: _ } = move hub
+    match move signal_watcher {
+        .Some(w) => {
+            let _ = try std.sys.SignalWatcher.close(move w)
+        }
+        .None => {}
+    }
     Vec.drain_with(move children) { move slot =>
         match move slot {
             .Some(entry) => dispose_hub_child(move entry)
             .None => {}
         }
+    }
+}
+
+priv fn signal_name_of(s: std.sys.Signal) -> str {
+    match s {
+        .Int => "SIGINT"
+        .Term => "SIGTERM"
+        .Hup => "SIGHUP"
+        .Quit => "SIGQUIT"
+        .Usr1 => "SIGUSR1"
+        .Usr2 => "SIGUSR2"
+    }
+}
+
+priv fn parse_watched_signal(name: str) -> Result<std.sys.Signal, str> {
+    let upper = std.text.ascii_upper_str(name)
+    match upper {
+        "SIGINT" | "INT" => .Ok(.Int)
+        "SIGTERM" | "TERM" => .Ok(.Term)
+        "SIGHUP" | "HUP" => .Ok(.Hup)
+        "SIGQUIT" | "QUIT" => .Ok(.Quit)
+        "SIGUSR1" | "USR1" => .Ok(.Usr1)
+        "SIGUSR2" | "USR2" => .Ok(.Usr2)
+        _ => .Err("unsupported signal `$name` for trap_signals")
+    }
+}
+
+/// Installs OS signal traps for the named POSIX signals (e.g. `["SIGINT", "SIGTERM"]`) so they
+/// arrive as `ProcEvent::Signal { name }` events from `process::poll_events`.
+pub fn sys_trap_signals(mut hub: Hub, names: Vec<str>) -> Result<(), str> needs { std.sys.Signals } {
+    let next = hub.watched_signals.clone()
+    for name in names {
+        let sig = match parse_watched_signal(name) {
+            .Ok(s) => s
+            .Err(e) => return .Err(e)
+        }
+        let seen = false
+        for existing in next {
+            if existing == sig {
+                seen = true
+                break
+            }
+        }
+        if !seen { next.push(sig) }
+    }
+    let old = std.mem.replace(mut hub.signal_watcher, .None)
+    match move old {
+        .Some(w) => {
+            let _ = try std.sys.SignalWatcher.close(move w)
+        }
+        .None => {}
+    }
+    if next.len() == 0 {
+        hub.watched_signals = []
+        return .Ok(())
+    }
+    match (try std.sys.Signals.open(next.clone())) {
+        .Ok(w) => {
+            let prev = std.mem.replace(mut hub.signal_watcher, .Some(move w))
+            match move prev {
+                .Some(pw) => {
+                    let _ = try std.sys.SignalWatcher.close(move pw)
+                }
+                .None => {}
+            }
+            hub.watched_signals = next
+            .Ok(())
+        }
+        .Err(e) => .Err("trap_signals: $e")
+    }
+}
+
+priv fn drain_hub_signals(mut hub: Hub, mut out: Vec<(i64, i64, str, Option<i64>, Option<str>)>) needs { std.sys.Signals } {
+    let held = std.mem.replace(mut hub.signal_watcher, .None)
+    match move held {
+        .Some(w) => {
+            while true {
+                match (try std.sys.Signals.try_recv(w)) {
+                    .Ok(.Some(sig)) => out.push((3i64, 0i64, signal_name_of(sig), .None, .None))
+                    _ => break
+                }
+            }
+            let prev = std.mem.replace(mut hub.signal_watcher, .Some(move w))
+            match move prev {
+                .Some(pw) => {
+                    let _ = try std.sys.SignalWatcher.close(move pw)
+                }
+                .None => {}
+            }
+        }
+        .None => {}
     }
 }
 
@@ -291,8 +392,9 @@ pub fn process_poll_events(
     mut hub: Hub,
     child_ids: Vec<i64>,
     timeout_ms: Option<i64>,
-) -> Vec<(i64, i64, str, Option<i64>, Option<str>)> needs { std.sys.Process, std.sys.Clock } {
+) -> Vec<(i64, i64, str, Option<i64>, Option<str>)> needs { std.sys.Process, std.sys.Clock, std.sys.Signals } {
     let out: Vec<(i64, i64, str, Option<i64>, Option<str>)> = []
+    drain_hub_signals(mut hub, mut out)
     let keep: Vec<(i64, i64, str, Option<i64>, Option<str>)> = []
     for ev in std.mem.take(mut hub.pending) {
         if event_wanted(ev.0, ev.1, child_ids.view_of()) {
@@ -311,6 +413,7 @@ pub fn process_poll_events(
     let start_ms = std.sys.Clock.wall().ns / 1_000_000i64
     let deadline_ms = start_ms + wait_ms
     loop {
+        drain_hub_signals(mut hub, mut out)
         for cid in child_ids.view_of() {
             poll_one_child(mut hub, cid, 0u64, mut out)
         }
