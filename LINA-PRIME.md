@@ -255,7 +255,18 @@ Language:
   it. A function that changes a parameter and does not return it is refused
   as a lost change; the fix is `inout` on the parameter and `&name` at the
   call (auto), and a temporary passed to such a parameter is first bound with
-  `let` (auto, for a call that is a statement or the value of a `let`).
+  `let` (auto, for statements, `let` values, `for` headers, `while`/`if`
+  conditions, `match` scrutinees, and `return` statements). `lina migrate`
+  accepts multiple files or directories and repeats dependency-filtered passes
+  until a run converges (including rewriting callers of already-`inout`
+  parameters). Remaining hand edits for value semantics and imports:
+  - `tools/memex-wasm/wasm-guard.lina:358` (`list!.push(name)` on a list
+    returned by `wanted.get(c[2])`; bind `let cur = wanted.get(c[2]) ?? []`,
+    push, and assign back `wanted[c[2]] = cur`).
+  - `tools/memex-wasm/wasm-guard.lina:419-420` (calls `regex::is_match` without
+    `use std::regex;`).
+  - `tools/lib/pyjson.lina:339` and `:424` (calls mutate a parameter across an
+    aliasing or non-place site that `lina migrate` notes and leaves unchanged).
 - **One level of null.** `T??` is `T?`. A variant pattern matches a `T?`
   value directly.
 - **Float `==` is refused.** Compare with a tolerance or an ordering.
@@ -268,7 +279,8 @@ Language:
 - **`machine` declarations are refused today**; a state machine is written
   as an enum and functions.
 - **Comments are `//`.** A leading `#` line (literate headings in some
-  lesson files) is not a comment. Planned as (auto).
+  lesson files) is not a comment. Rewritten automatically by `lina migrate`
+  (auto, before loading).
 - **A closure that escapes may not change a captured variable**; a local
   closure that is only called in place may.
 - **Unknown backslash escapes keep the backslash**, so a regular expression
