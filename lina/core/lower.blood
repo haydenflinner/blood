@@ -30,7 +30,7 @@ pub fn ty_has_surface(t: Ty) -> bool {
 
 /// Converts a checker `lina.check.Ty` into its `lina.core.Ty`, erasing refinements to
 /// their root type, carrying unit dimensions on `Int` and `Float`, and mapping
-/// checker-only UI surface types (`Selectable`, `Draft`, `View`, `UiTheme`) to `.Surface`.
+/// non-kernel surface types (`Selectable`, `Draft`, `AnyErr`, `Union`) to `.Surface`.
 pub fn lower_ty(c: lina.check.Checked, t: lina.check.Ty) -> Ty {
     match t {
         .Unit => .Unit
@@ -69,7 +69,8 @@ pub fn lower_ty(c: lina.check.Checked, t: lina.check.Ty) -> Ty {
             for a in args { out.push(lower_ty(c, a)) }
             .Enum { id: EnumId { raw: idx }, args: out }
         }
-        .Fn { params, ret } => {
+        .Fn { params, ret, inout } => {
+            if inout != 0 { return .Surface }
             let ps: Vec<Ty> = []
             for p in params { ps.push(lower_ty(c, p)) }
             .Fn { params: ps, ret: lower_ty(c, ret) }
@@ -80,7 +81,7 @@ pub fn lower_ty(c: lina.check.Checked, t: lina.check.Ty) -> Ty {
         .Simd(shape) => .Simd(shape)
         .Never => .Never
         .Refined(_) => lower_ty(c, c.unwrap_refined(t))
-        .Selectable(_) | .Draft(_) | .View(_) | .UiTheme | .Error => .Surface
+        .Selectable(_) | .Draft(_) | .AnyErr(_) | .Union(_) | .Error => .Surface
     }
 }
 
@@ -96,6 +97,7 @@ priv struct LowerState {
     fn_ret: Ty = .Unit
     fn_ret_check: lina.check.Ty = .Unit
     loops: Vec<LoopScope> = []
+    active_defaults: Vec<u32> = []
     temp_seq: u32 = 0
 }
 
@@ -213,13 +215,17 @@ priv fn is_refined_construction(c: lina.check.Checked, id: lina.syntax.ExprId, w
 }
 
 /// Returns the checker type of `id`, recovering `.Bool` for short-circuit `&&` / `||`
-/// condition nodes that `check_cond_narrowing` checks directly without writing `expr_ty`.
+/// condition nodes that `check_cond_narrowing` checks directly without writing `expr_ty`,
+/// and reading `InlineClosureInfo.ret` when generic callback inference promoted it to `Fallible`.
 priv fn effective_check_ty(m: lina.syntax.Module, c: lina.check.Checked, id: lina.syntax.ExprId) -> lina.check.Ty {
     let raw = c.expr_ty[id.raw].clone()
     if raw is .Error {
         if m.expr(id).kind is .Binary { op: .And | .Or, .. } {
             return .Bool
         }
+    }
+    if c.target[id.raw] is .InlineClosure(ic) && raw is .Fn { params, inout, .. } {
+        return .Fn { params: params.clone(), ret: c.inline_closures[ic].ret.clone(), inout }
     }
     raw
 }
@@ -297,11 +303,45 @@ priv fn post_coercion_ty(m: lina.syntax.Module, c: lina.check.Checked, id: lina.
                 .Fallible(.Nullable(base))
             }
         }
-        .PathToStr => .Str
-        .PathToStrWrap => .Nullable(.Str)
+        .PathToStr | .ErrToStr => .Str
+        .PathToStrWrap | .ErrToStrWrap => .Nullable(.Str)
+        .ErrToStrOkWrap => .Fallible(.Str)
         .IntListToBytes(s) => .Struct { id: StructId { raw: s }, args: [] }
         .IntListToBytesWrap(s) => .Nullable(.Struct { id: StructId { raw: s }, args: [] })
-        .Select => .Surface
+        .FnOkWrap(_) => {
+            if want_core is .Some(w) && (w is .Fn { .. }) {
+                w.clone()
+            } else if base is .Fn { params, ret } {
+                .Fn { params: params.clone(), ret: .Fallible(ret.clone()) }
+            } else {
+                .Surface
+            }
+        }
+        .Negate => {
+            if want_core is .Some(w) && ((w is .Float(_)) || (w is .Int(_))) {
+                w.clone()
+            } else {
+                base
+            }
+        }
+        .NegateWrap => {
+            if want_core is .Some(.Nullable(inner)) { .Nullable(inner.clone()) } else { .Nullable(base) }
+        }
+        .NegateOkWrap => {
+            if want_core is .Some(.Fallible(inner)) { .Fallible(inner.clone()) } else { .Fallible(base) }
+        }
+        .StepToFloat(_) | .PercentRatio => {
+            if want_core is .Some(.Float(d)) { .Float(d) } else { .Float(.None) }
+        }
+        .StepRescale(_) => {
+            if want_core is .Some(.Int(d)) { .Int(d) } else { base }
+        }
+        .Select
+        | .UnionInject { .. }
+        | .IntToFloatUnionInject { .. }
+        | .UnionInjectWrap { .. }
+        | .UnionInjectOkWrap { .. }
+        | .UnionWiden { .. } => .Surface
     }
 }
 
@@ -330,7 +370,7 @@ priv fn pre_coercion_want(co: lina.check.Coercion, want_core: Option<Ty>) -> Opt
         }
         .IntToFloat | .IntToFloatWrap | .IntToFloatOkWrap | .IntToFloatWrapOkWrap => .Some(.Int(.None))
         .IntListToBytes(_) | .IntListToBytesWrap(_) => .Some(.List(.Int(.None)))
-        .PathToStr | .PathToStrWrap | .Select => .None
+        _ => .None
     }
 }
 
@@ -408,7 +448,46 @@ priv fn apply_coercion(
             let n1 = p.add_node(.ListToBytes { expr: raw_node, bytes_struct: StructId { raw: s } }, bty.clone(), span)
             p.add_node(.Some(n1), .Nullable(bty), span)
         }
-        .Select => raw_node
+        .FnOkWrap(_) => {
+            let out_ty: Ty = if want_core is .Some(w) && (w is .Fn { .. }) {
+                w.clone()
+            } else if t0 is .Fn { params, ret } {
+                .Fn { params: params.clone(), ret: .Fallible(ret.clone()) }
+            } else {
+                t0
+            }
+            p.add_node(.FnOk(raw_node), out_ty, span)
+        }
+        .Negate => {
+            let out_ty: Ty = if want_core is .Some(w) && ((w is .Float(_)) || (w is .Int(_))) {
+                w.clone()
+            } else {
+                t0
+            }
+            p.add_node(.Prim { op: .Neg, args: [raw_node] }, out_ty, span)
+        }
+        .NegateWrap => {
+            let inner: Ty = if want_core is .Some(.Nullable(w)) { w.clone() } else { t0 }
+            let neg_n = p.add_node(.Prim { op: .Neg, args: [raw_node] }, inner.clone(), span)
+            p.add_node(.Some(neg_n), .Nullable(inner), span)
+        }
+        .NegateOkWrap => {
+            let inner: Ty = if want_core is .Some(.Fallible(w)) { w.clone() } else { t0 }
+            let neg_n = p.add_node(.Prim { op: .Neg, args: [raw_node] }, inner.clone(), span)
+            p.add_node(.Ok(neg_n), .Fallible(inner), span)
+        }
+        .StepToFloat(scale) => {
+            let d: Option<lina.check.Dim> = if want_core is .Some(.Float(wd)) { wd } else { .None }
+            let f_n = p.add_node(.IntToFloat(raw_node), .Float(d), span)
+            let s_n = p.add_node(.Float(scale), .Float(.None), span)
+            p.add_node(.Prim { op: .Mul, args: [f_n, s_n] }, .Float(d), span)
+        }
+        .StepRescale(factor) => {
+            let out_ty: Ty = if want_core is .Some(.Int(wd)) { .Int(wd) } else { t0 }
+            let k_n = p.add_node(.Int(factor), .Int(.None), span)
+            p.add_node(.Prim { op: .Mul, args: [raw_node, k_n] }, out_ty, span)
+        }
+        _ => raw_node
     }
 }
 
@@ -607,6 +686,48 @@ priv fn unop_to_prim(op: lina.syntax.UnOp) -> Option<PrimOp> {
     }
 }
 
+priv fn lower_is_numeric_ty(t: Ty) -> bool {
+    match t {
+        .Int(_) | .Float(_) | .Num(_) => true
+        _ => false
+    }
+}
+
+priv fn lower_is_int_ty(t: Ty) -> bool {
+    match t {
+        .Int(_) | .Num(.U8 | .U16 | .U32 | .U64 | .I8 | .I16 | .I32) => true
+        _ => false
+    }
+}
+
+priv fn prim_binary_tys_ok(pop: PrimOp, tl: Ty, tr: Ty, out_ty: Ty) -> bool {
+    if !(tl is .Never) && !(tr is .Never) && !tl.same_repr(tr) { return false }
+    let sample = if !(tl is .Never) { tl.clone() } else { tr.clone() }
+    match pop {
+        .Approx => {
+            let l_ok = (tl is .Never) || (tl is .Float(_)) || (tl is .Num(.F32))
+            let r_ok = (tr is .Never) || (tr is .Float(_)) || (tr is .Num(.F32))
+            l_ok && r_ok && (out_ty is .Bool)
+        }
+        .Pow => {
+            let l_ok = (tl is .Never) || (tl is .Int(_)) || (tl is .Float(_))
+            let r_ok = (tr is .Never) || (tr is .Int(_)) || (tr is .Float(_))
+            l_ok && r_ok && ((sample is .Never) || out_ty.same_repr(sample))
+        }
+        .IntDiv | .FloorDiv | .BitAnd | .BitOr | .BitXor | .Shl | .Shr => {
+            let l_ok = (tl is .Never) || lower_is_int_ty(tl)
+            let r_ok = (tr is .Never) || lower_is_int_ty(tr)
+            l_ok && r_ok && ((sample is .Never) || out_ty.same_repr(sample))
+        }
+        .Add | .Sub | .Mul | .Div | .Rem => {
+            let l_ok = (tl is .Never) || lower_is_numeric_ty(tl)
+            let r_ok = (tr is .Never) || lower_is_numeric_ty(tr)
+            l_ok && r_ok && ((sample is .Never) || out_ty.same_repr(sample))
+        }
+        _ => true
+    }
+}
+
 /// Lowers `target = value` or `target op= value`, returning the emitted statements or `.None`
 /// when the assignment uses a non-kernel surface feature.
 priv fn try_lower_assign(
@@ -619,7 +740,9 @@ priv fn try_lower_assign(
     value: lina.syntax.ExprId,
     span: lina.syntax.Span,
 ) -> Option<Vec<Stmt>> {
-    if c.narrow_compound_assigns.lookup(sid.raw) is .Some(_) {
+    if c.narrow_compound_assigns.lookup(sid.raw) is .Some(_)
+        || c.assign_op_methods.lookup(sid.raw) is .Some(_)
+        || c.assign_op_pacts.lookup(sid.raw) is .Some(_) {
         return .None
     }
     let nodes_mark = st.prog.nodes.len()
@@ -714,6 +837,11 @@ priv fn try_lower_assign(
         }
     } else {
         let .Some(prim_op) = binop_to_prim(bin_op) else {
+            st.prog.nodes.truncate(nodes_mark)
+            st.prog.locals.truncate(locals_mark)
+            return .None
+        }
+        if !prim_binary_tys_ok(prim_op, slot_ty, val_ty, slot_ty) {
             st.prog.nodes.truncate(nodes_mark)
             st.prog.locals.truncate(locals_mark)
             return .None
@@ -957,7 +1085,7 @@ priv fn ast_expr_has_direct_break(m: lina.syntax.Module, id: lina.syntax.ExprId)
             }
             false
         }
-        .MethodCall { recv, args, .. } => {
+        .MethodCall { recv, args, .. } | .GenericMethodCall { recv, args, .. } => {
             if ast_expr_has_direct_break(m, recv) { return true }
             for a in args {
                 if ast_expr_has_direct_break(m, a.value) { return true }
@@ -1073,12 +1201,43 @@ priv fn lower_expr(
     let sp = m.expr(id).span
     let co = c.coerce[id.raw]
     let final_ty = post_coercion_ty(m, c, id, want_core)
-    if ty_has_surface(final_ty) || is_refined_construction(c, id, want_check) {
+    let is_surface_co = co == .ErrToStr || co == .ErrToStrWrap || co == .ErrToStrOkWrap || co == .PercentRatio
+    if is_surface_co || ty_has_surface(final_ty) || is_refined_construction(c, id, want_check) {
         return st.prog.add_node(.Surface(id), final_ty, sp)
     }
     let inner_want = pre_coercion_want(co, want_core)
     let raw_node = lower_raw_expr(mut st, m, c, id, inner_want)
     apply_coercion(mut st.prog, co, raw_node, want_core, sp)
+}
+
+priv fn inout_place_fits(pl_ty: Ty, param_ty: Ty) -> bool {
+    if pl_ty.same_repr(param_ty) { return true }
+    match (param_ty, pl_ty) {
+        (.Span(se), .List(le)) => le.same_repr(se)
+        _ => false
+    }
+}
+
+priv fn lower_default_expr(
+    mut st: LowerState,
+    m: lina.syntax.Module,
+    c: lina.check.Checked,
+    def_raw: u32,
+    want_core: Ty,
+    want_check: lina.check.Ty,
+    core_targs: [Ty],
+) -> Option<NodeId> {
+    if st.active_defaults.contains(def_raw) { return .None }
+    let def_id = lina.syntax.ExprId { raw: def_raw }
+    if effective_check_ty(m, c, def_id) is .Error { return .None }
+    st.active_defaults.push(def_raw)
+    let n_mark = st.prog.nodes.len()
+    let l_mark = st.prog.locals.len()
+    let def_n = lower_expr(mut st, m, c, def_id, .Some(want_core.clone()), .Some(want_check.clone()))
+    subst_nodes_range(mut st.prog, n_mark, core_targs)
+    subst_locals_range(mut st.prog, l_mark, core_targs)
+    st.active_defaults.truncate(st.active_defaults.len() - 1)
+    .Some(def_n)
 }
 
 /// Lowers a direct function or inherent-method call (`Target.Fn(f)`), ordering named arguments
@@ -1098,6 +1257,7 @@ priv fn try_lower_fn_call(
         return .None
     }
     let fn_info = c.fns[f]
+    if fn_info.role != .Fn { return .None }
     let n_params = fn_info.params.len()
     let check_targs: Vec<lina.check.Ty> = if fn_info.type_params.len() > 0 {
         let .Some(ta) = c.resolved_type_args.lookup(id.raw) else { return .None }
@@ -1175,7 +1335,8 @@ priv fn try_lower_fn_call(
                     } else {
                         return .None
                     }
-                    let .Some((pl, _)) = try_lower_place(mut st, m, c, target_expr) else { return .None }
+                    let .Some((pl, pl_ty)) = try_lower_place(mut st, m, c, target_expr) else { return .None }
+                    if !inout_place_fits(pl_ty, p_core) { return .None }
                     call_args.push(.Inout(pl.clone()))
                 } else {
                     let val_n = lower_expr(mut st, m, c, arg_expr, .Some(p_core), .Some(p_check))
@@ -1183,13 +1344,7 @@ priv fn try_lower_fn_call(
                 }
             } else {
                 let .Some(def_raw) = p_info.default else { return .None }
-                let def_id = lina.syntax.ExprId { raw: def_raw }
-                if effective_check_ty(m, c, def_id) is .Error { return .None }
-                let n_mark = st.prog.nodes.len()
-                let l_mark = st.prog.locals.len()
-                let def_n = lower_expr(mut st, m, c, def_id, .Some(p_core), .Some(p_info.ty.clone()))
-                subst_nodes_range(mut st.prog, n_mark, core_targs)
-                subst_locals_range(mut st.prog, l_mark, core_targs)
+                let .Some(def_n) = lower_default_expr(mut st, m, c, def_raw, p_core, p_info.ty, core_targs) else { return .None }
                 call_args.push(.ByValue(def_n))
             }
         }
@@ -1209,7 +1364,8 @@ priv fn try_lower_fn_call(
         let p_check = subst_check_ty(p_info.ty, check_targs)
         let p_core = subst_ty(st.prog.fns[f].params[0].ty, core_targs)
         if p_info.inout {
-            let .Some((pl, _)) = try_lower_place(mut st, m, c, rv) else { return .None }
+            let .Some((pl, pl_ty)) = try_lower_place(mut st, m, c, rv) else { return .None }
+            if !inout_place_fits(pl_ty, p_core) { return .None }
             slot_arg[0] = .Some(.Inout(pl.clone()))
         } else {
             let rv_sp = m.expr(rv).span
@@ -1228,7 +1384,8 @@ priv fn try_lower_fn_call(
         let p_core = subst_ty(st.prog.fns[f].params[slot_idx].ty, core_targs)
         if p_info.inout {
             let .Unary { op: .Borrow, operand } = m.expr(arg_expr).kind else { return .None }
-            let .Some((pl, _)) = try_lower_place(mut st, m, c, operand) else { return .None }
+            let .Some((pl, pl_ty)) = try_lower_place(mut st, m, c, operand) else { return .None }
+            if !inout_place_fits(pl_ty, p_core) { return .None }
             slot_arg[slot_idx] = .Some(.Inout(pl.clone()))
         } else {
             let a_sp = m.expr(arg_expr).span
@@ -1247,13 +1404,7 @@ priv fn try_lower_fn_call(
             let p_info = fn_info.params[k]
             let p_core = subst_ty(st.prog.fns[f].params[k].ty, core_targs)
             let .Some(def_raw) = p_info.default else { return .None }
-            let def_id = lina.syntax.ExprId { raw: def_raw }
-            if effective_check_ty(m, c, def_id) is .Error { return .None }
-            let n_mark = st.prog.nodes.len()
-            let l_mark = st.prog.locals.len()
-            let def_n = lower_expr(mut st, m, c, def_id, .Some(p_core), .Some(p_info.ty.clone()))
-            subst_nodes_range(mut st.prog, n_mark, core_targs)
-            subst_locals_range(mut st.prog, l_mark, core_targs)
+            let .Some(def_n) = lower_default_expr(mut st, m, c, def_raw, p_core, p_info.ty, core_targs) else { return .None }
             call_args.push(.ByValue(def_n))
         }
     }
@@ -1314,13 +1465,7 @@ priv fn try_lower_struct_lit(
                 out_fields.push(lower_expr(mut st, m, c, val_id, .Some(f_core), .Some(f_check)))
             } else {
                 let .Some(def_raw) = f_info.default else { return .None }
-                let def_id = lina.syntax.ExprId { raw: def_raw }
-                if effective_check_ty(m, c, def_id) is .Error { return .None }
-                let n_mark = st.prog.nodes.len()
-                let l_mark = st.prog.locals.len()
-                let def_n = lower_expr(mut st, m, c, def_id, .Some(f_core), .Some(f_info.ty.clone()))
-                subst_nodes_range(mut st.prog, n_mark, core_targs)
-                subst_locals_range(mut st.prog, l_mark, core_targs)
+                let .Some(def_n) = lower_default_expr(mut st, m, c, def_raw, f_core, f_info.ty, core_targs) else { return .None }
                 out_fields.push(def_n)
             }
         }
@@ -1366,13 +1511,7 @@ priv fn try_lower_struct_lit(
             out_fields.push(proj)
         } else {
             let .Some(def_raw) = f_info.default else { return .None }
-            let def_id = lina.syntax.ExprId { raw: def_raw }
-            if effective_check_ty(m, c, def_id) is .Error { return .None }
-            let n_mark = st.prog.nodes.len()
-            let l_mark = st.prog.locals.len()
-            let def_n = lower_expr(mut st, m, c, def_id, .Some(f_core), .Some(f_info.ty.clone()))
-            subst_nodes_range(mut st.prog, n_mark, core_targs)
-            subst_locals_range(mut st.prog, l_mark, core_targs)
+            let .Some(def_n) = lower_default_expr(mut st, m, c, def_raw, f_core, f_info.ty, core_targs) else { return .None }
             out_fields.push(def_n)
         }
     }
@@ -1433,13 +1572,7 @@ priv fn try_lower_named_variant(
                 out_fields.push(lower_expr(mut st, m, c, val_id, .Some(f_core), .Some(f_check)))
             } else {
                 let .Some(def_raw) = f_info.default else { return .None }
-                let def_id = lina.syntax.ExprId { raw: def_raw }
-                if effective_check_ty(m, c, def_id) is .Error { return .None }
-                let n_mark = st.prog.nodes.len()
-                let l_mark = st.prog.locals.len()
-                let def_n = lower_expr(mut st, m, c, def_id, .Some(f_core), .Some(f_info.ty.clone()))
-                subst_nodes_range(mut st.prog, n_mark, core_targs)
-                subst_locals_range(mut st.prog, l_mark, core_targs)
+                let .Some(def_n) = lower_default_expr(mut st, m, c, def_raw, f_core, f_info.ty, core_targs) else { return .None }
                 out_fields.push(def_n)
             }
         }
@@ -1470,13 +1603,7 @@ priv fn try_lower_named_variant(
             out_fields.push(n)
         } else {
             let .Some(def_raw) = f_info.default else { return .None }
-            let def_id = lina.syntax.ExprId { raw: def_raw }
-            if effective_check_ty(m, c, def_id) is .Error { return .None }
-            let n_mark = st.prog.nodes.len()
-            let l_mark = st.prog.locals.len()
-            let def_n = lower_expr(mut st, m, c, def_id, .Some(f_core), .Some(f_info.ty.clone()))
-            subst_nodes_range(mut st.prog, n_mark, core_targs)
-            subst_locals_range(mut st.prog, l_mark, core_targs)
+            let .Some(def_n) = lower_default_expr(mut st, m, c, def_raw, f_core, f_info.ty, core_targs) else { return .None }
             out_fields.push(def_n)
         }
     }
@@ -1680,7 +1807,7 @@ priv fn lower_raw_expr(
                 _ => st.prog.add_node(.Surface(id), ty, sp)
             }
         }
-        .MethodCall { recv, args, .. } => {
+        .MethodCall { recv, args, .. } | .GenericMethodCall { recv, args, .. } => {
             if c.subscript_removes.lookup(id.raw) is .Some(_) {
                 return st.prog.add_node(.Surface(id), ty, sp)
             }
@@ -1696,7 +1823,15 @@ priv fn lower_raw_expr(
             st.prog.add_node(.Surface(id), ty, sp)
         }
         .Unary { op, operand } => {
-            if c.target[id.raw] is .PactMethod(_, _) || (ty is .Simd(_)) {
+            if c.op_methods.lookup(id.raw) is .Some(_)
+                || c.pact_calls.lookup(id.raw) is .Some(_)
+                || c.target[id.raw] is .PactMethod(_, _)
+                || (ty is .Simd(_)) {
+                return st.prog.add_node(.Surface(id), ty, sp)
+            }
+            if (op == .Not && !(ty is .Bool))
+                || (op == .Neg && !lower_is_numeric_ty(ty))
+                || (op == .BitNot && !lower_is_int_ty(ty)) {
                 return st.prog.add_node(.Surface(id), ty, sp)
             }
             if op == .Neg && ty is .Num(n) && c.coerce[operand.raw] == .None {
@@ -1719,14 +1854,28 @@ priv fn lower_raw_expr(
             let .Some(prim_op) = unop_to_prim(op) else {
                 return st.prog.add_node(.Surface(id), ty, sp)
             }
+            let n_mark = st.prog.nodes.len()
+            let l_mark = st.prog.locals.len()
             let op_node = lower_expr(mut st, m, c, operand, .Some(ty.clone()), .None)
-            if ty_has_surface(st.prog.node(op_node).ty) {
+            let op_ty = st.prog.node(op_node).ty.clone()
+            let unary_ok = if op_ty is .Never {
+                true
+            } else if op == .Not {
+                op_ty is .Bool
+            } else {
+                !ty_has_surface(op_ty) && ty.same_repr(op_ty)
+            }
+            if !unary_ok {
+                st.prog.nodes.truncate(n_mark)
+                st.prog.locals.truncate(l_mark)
                 return st.prog.add_node(.Surface(id), ty, sp)
             }
             st.prog.add_node(.Prim { op: prim_op, args: [op_node] }, ty, sp)
         }
         .Binary { op, lhs, rhs } => {
-            if c.pact_calls.lookup(id.raw) is .Some(_) || c.target[id.raw] is .PactMethod(_, _) {
+            if c.op_methods.lookup(id.raw) is .Some(_)
+                || c.pact_calls.lookup(id.raw) is .Some(_)
+                || c.target[id.raw] is .PactMethod(_, _) {
                 return st.prog.add_node(.Surface(id), ty, sp)
             }
             let l_check = c.unwrap_refined(c.expr_ty[lhs.raw])
@@ -1758,10 +1907,31 @@ priv fn lower_raw_expr(
                 }, ty, sp)
             }
             if op == .And || op == .Or {
-                let l_n = lower_expr(mut st, m, c, lhs, .Some(.Bool), .Some(.Bool))
-                let r_n = lower_expr(mut st, m, c, rhs, .Some(.Bool), .Some(.Bool))
                 let pop: PrimOp = if op == .And { .And } else { .Or }
-                return st.prog.add_node(.Prim { op: pop, args: [l_n, r_n] }, .Bool, sp)
+                let rhs_chain: Vec<lina.syntax.ExprId> = [rhs]
+                let span_chain: Vec<lina.syntax.Span> = [sp]
+                let cur = lhs
+                while c.coerce[cur.raw] == .None
+                    && !is_refined_construction(c, cur, .Some(.Bool))
+                    && c.op_methods.lookup(cur.raw) is .None
+                    && c.pact_calls.lookup(cur.raw) is .None
+                    && !(c.target[cur.raw] is .PactMethod(_, _)) {
+                    let .Binary { op: cop, lhs: cl, rhs: cr } = m.expr(cur).kind else { break }
+                    if cop != op { break }
+                    rhs_chain.push(cr)
+                    span_chain.push(m.expr(cur).span)
+                    cur = cl
+                }
+                let bool_want: Option<Ty> = .Some(.Bool)
+                let bool_check: Option<lina.check.Ty> = .Some(.Bool)
+                let acc = lower_expr(mut st, m, c, cur, bool_want, bool_check)
+                let k = rhs_chain.len()
+                while k > 0 {
+                    k -= 1
+                    let r_n = lower_expr(mut st, m, c, rhs_chain[k], bool_want, bool_check)
+                    acc = st.prog.add_node(.Prim { op: pop, args: [acc, r_n] }, .Bool, span_chain[k])
+                }
+                return acc
             }
             if op == .Eq || op == .Ne || op == .Lt || op == .Le || op == .Gt || op == .Ge {
                 let lhs_is_null = m.expr(lhs).kind is .Null
@@ -1806,6 +1976,13 @@ priv fn lower_raw_expr(
                 } else {
                     r_n
                 }
+                let l_ft = st.prog.node(l_final).ty.clone()
+                let r_ft = st.prog.node(r_final).ty.clone()
+                if !(l_ft is .Never) && !(r_ft is .Never) && !l_ft.same_repr(r_ft) {
+                    st.prog.nodes.truncate(n_mark)
+                    st.prog.locals.truncate(l_mark)
+                    return st.prog.add_node(.Surface(id), ty, sp)
+                }
                 let .Some(pop) = binop_to_prim(op) else {
                     st.prog.nodes.truncate(n_mark)
                     st.prog.locals.truncate(l_mark)
@@ -1814,9 +1991,27 @@ priv fn lower_raw_expr(
                 return st.prog.add_node(.Prim { op: pop, args: [l_final, r_final] }, .Bool, sp)
             }
             if op == .Add && ty is .Str {
-                let l_n = lower_expr(mut st, m, c, lhs, .Some(.Str), .Some(.Str))
-                let r_n = lower_expr(mut st, m, c, rhs, .Some(.Str), .Some(.Str))
-                return st.prog.add_node(.Concat([l_n, r_n]), .Str, sp)
+                let rhs_chain: Vec<lina.syntax.ExprId> = [rhs]
+                let cur = lhs
+                while c.coerce[cur.raw] == .None
+                    && !is_refined_construction(c, cur, .Some(.Str))
+                    && c.op_methods.lookup(cur.raw) is .None
+                    && c.pact_calls.lookup(cur.raw) is .None
+                    && !(c.target[cur.raw] is .PactMethod(_, _)) {
+                    let .Binary { op: cop, lhs: cl, rhs: cr } = m.expr(cur).kind else { break }
+                    if cop != .Add || !(effective_check_ty(m, c, cur) is .Str) { break }
+                    rhs_chain.push(cr)
+                    cur = cl
+                }
+                let str_want: Option<Ty> = .Some(.Str)
+                let str_check: Option<lina.check.Ty> = .Some(.Str)
+                let parts: Vec<NodeId> = [lower_expr(mut st, m, c, cur, str_want, str_check)]
+                let k = rhs_chain.len()
+                while k > 0 {
+                    k -= 1
+                    parts.push(lower_expr(mut st, m, c, rhs_chain[k], str_want, str_check))
+                }
+                return st.prog.add_node(.Concat(parts), .Str, sp)
             }
             if op == .Add && ty.clone() is .List(elem_view) {
                 let elem = elem_view.clone()
@@ -1841,7 +2036,9 @@ priv fn lower_raw_expr(
             let l_mark = st.prog.locals.len()
             let l_n = lower_expr(mut st, m, c, lhs, .None, .None)
             let r_n = lower_expr(mut st, m, c, rhs, .None, .None)
-            if ty_has_surface(st.prog.node(l_n).ty) || ty_has_surface(st.prog.node(r_n).ty) {
+            let tl = st.prog.node(l_n).ty.clone()
+            let tr = st.prog.node(r_n).ty.clone()
+            if ty_has_surface(tl) || ty_has_surface(tr) || !prim_binary_tys_ok(pop, tl, tr, ty) {
                 st.prog.nodes.truncate(n_mark)
                 st.prog.locals.truncate(l_mark)
                 return st.prog.add_node(.Surface(id), ty, sp)
@@ -1851,9 +2048,26 @@ priv fn lower_raw_expr(
         .If { cond, then, otherwise } => {
             let cond_node = lower_expr(mut st, m, c, cond, .Some(.Bool), .Some(.Bool))
             if otherwise is .Some(other) {
-                let is_unit = ty is .Unit
-                let b_want_core: Option<Ty> = if is_unit { .None } else { .Some(ty.clone()) }
-                let b_want_check: Option<lina.check.Ty> = if is_unit { .None } else { .Some(raw_check.clone()) }
+                let if_ty: Ty = if c.coerce[id.raw] != .None && !(ty is .Never) {
+                    if want_core is .Some(iw) { iw.clone() } else { ty.clone() }
+                } else {
+                    ty.clone()
+                }
+                let if_check: lina.check.Ty = if c.coerce[id.raw] != .None && !(raw_check is .Never) {
+                    match (c.coerce[id.raw], raw_check) {
+                        (.Wrap, .Nullable(inner)) => inner.clone()
+                        (.OkWrap, .Fallible(inner)) => inner.clone()
+                        (.WrapOkWrap, .Fallible(.Nullable(inner))) => inner.clone()
+                        (.OkMapWrap, .Fallible(.Nullable(inner))) => .Fallible(inner.clone())
+                        (.IntToFloat | .IntToFloatWrap | .IntToFloatOkWrap | .IntToFloatWrapOkWrap, _) => .Int
+                        _ => raw_check.clone()
+                    }
+                } else {
+                    raw_check.clone()
+                }
+                let is_unit = if_ty is .Unit
+                let b_want_core: Option<Ty> = if is_unit { .None } else { .Some(if_ty.clone()) }
+                let b_want_check: Option<lina.check.Ty> = if is_unit { .None } else { .Some(if_check) }
                 let then_blk = lower_block(mut st, m, c, then, b_want_core, b_want_check, is_unit)
                 let else_n: NodeId = if is_unit {
                     lower_discarded_else(mut st, m, c, other)
@@ -1873,7 +2087,7 @@ priv fn lower_raw_expr(
                     cond: cond_node
                     then_branch: then_blk
                     else_branch: .Some(else_n)
-                }, ty, sp)
+                }, if_ty, sp)
             }
             let then_blk = lower_block(mut st, m, c, then, .None, .None, true)
             st.prog.add_node(.If {
@@ -1883,8 +2097,12 @@ priv fn lower_raw_expr(
             }, .Unit, sp)
         }
         .Block(b) => {
-            let is_unit = ty is .Unit && m.block(b).tail is .None
-            let blk = lower_block(mut st, m, c, b, if is_unit { .None } else { .Some(ty.clone()) }, if is_unit { .None } else { .Some(raw_check) }, is_unit)
+            if m.block(b).tail is .None {
+                let blk = lower_block(mut st, m, c, b, .None, .None, true)
+                let bty: Ty = if (ty is .Never) || block_diverges(st.prog, blk) { .Never } else { .Unit }
+                return st.prog.add_node(.Block(blk), bty, sp)
+            }
+            let blk = lower_block(mut st, m, c, b, .Some(ty.clone()), .Some(raw_check), false)
             st.prog.add_node(.Block(blk), ty, sp)
         }
         .While { cond, body } => lower_while_node(mut st, m, c, cond, body, sp)
@@ -2161,16 +2379,23 @@ pub fn lower(m: lina.syntax.Module, c: lina.check.Checked) -> Program {
         let params: Vec<Param> = []
         for p in f_info.params {
             let conv: Convention = if p.inout { .Inout } else { .ByValue }
+            let p_core_ty = lower_ty(c, p.ty)
+            if p.slot.to_u64() < st.prog.locals.len() {
+                st.prog.locals[p.slot].ty = p_core_ty.clone()
+                st.prog.locals[p.slot].convention = conv
+            }
             params.push(Param {
                 name: p.name.clone()
                 local: LocalId { raw: p.slot }
-                ty: lower_ty(c, p.ty)
+                ty: p_core_ty
                 convention: conv
             })
         }
         let f_span = if fi < fn_defs.len() { fn_defs[fi].span } else { zero_span }
         let placeholder_body: FnBody = if f_info.blood_bind is .Some(b) {
             .Bound(lower_host_binding(b))
+        } else if fi < fn_defs.len() && !fn_defs[fi].has_body {
+            .Bound(HostBinding { path: "@host" })
         } else {
             .Block(Block { stmts: [], tail: .None, span: f_span })
         }
