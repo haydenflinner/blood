@@ -1,0 +1,129 @@
+namespace vm
+
+// Only schema construction and record projection belong to the backend.
+// The checked CLI kit owns parsing, diagnostics, help and process exits.
+priv fn cli_invoke(mut b: Builder, c: lina.check.Checked, owner: Option<u32>, name: str, inputs: [Place], at: lina.syntax.Span) -> Place fails { Refusal } {
+    for i in 0..c.fns.len() {
+        let f = c.fns[i]
+        if f.owner == owner && f.name == name && f.params.len() == inputs.len() {
+            let callee = function(mut b, i.to_u32(), [])?
+            return invoke(mut b, c, .Fn(i.to_u32()), callee, inputs)?
+        }
+    }
+    fail unsupported(at, "missing CLI kit function $name")
+}
+
+priv fn cli_variant(mut b: Builder, c: lina.check.Checked, owner: str, name: str, at: lina.syntax.Span) -> Place fails { Refusal } {
+    for def in c.enums {
+        if def.name == owner {
+            for i in 0..def.variants.len() {
+                if def.variants[i].name == name { return pack_values(mut b, [], 3, i.to_i64())? }
+            }
+        }
+    }
+    fail unsupported(at, "missing CLI kit variant $owner::$name")
+}
+
+priv fn cli_record(c: lina.check.Checked, name: str, at: lina.syntax.Span) -> u32 fails { Refusal } {
+    for i in 0..c.structs.len() {
+        if c.structs[i].name == name { return i.to_u32() }
+    }
+    fail unsupported(at, "missing CLI kit record $name")
+}
+
+priv fn cli_default(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, id: lina.syntax.ExprId) -> Place fails { Refusal } {
+    let value = expression(mut b, m, c, id)?
+    if m.expr(id).kind is .Null || m.expr(id).kind is .Str(_) { return value }
+    unary(mut b, .Show, value)?
+}
+
+priv fn typed_cli(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, site: lina.check.CliParseSite, args: [lina.syntax.Arg], at: lina.syntax.Span) -> Place fails { Refusal } {
+    let owner = site.struct_idx
+    let .Struct(def) = m.items[b.structs[owner]] else { fail unsupported(at, "CLI argument struct") }
+    let prefix = for info in c.structs {
+        if info.name == "cli::Schema" { break "cli::" }
+    } else { "" }
+    let spec = cli_record(c, "${prefix}FieldSpec", at)?
+    let schema = cli_record(c, "${prefix}Schema", at)?
+    let parsed = cli_record(c, "${prefix}SchemaParsed", at)?
+    let prog = if site.is_exit { expression(mut b, m, c, args[0].value)? } else { text_value(mut b, "")? }
+    let about = if site.is_exit { expression(mut b, m, c, args[1].value)? } else { text_value(mut b, "")? }
+    let argv = expression(mut b, m, c, args[args.len() - 1].value)?
+    let specs: Vec<Place> = []
+    let getters: Vec<str> = []
+    let names: Vec<Place> = []
+    for i in 0..def.fields.len() {
+        let f = def.fields[i]
+        let ty = c.unwrap_refined(c.structs[owner].fields[i].ty)
+        let many = ty is .List(_)
+        let optional = ty is .Nullable(_)
+        let base = match ty {
+            .List(t) | .Nullable(t) => c.unwrap_refined(t)
+            _ => ty.clone()
+        }
+        let kind = match base {
+            .Int => "Int"
+            .Str => "Str"
+            .Bool => "Bool"
+            .Float => "Float"
+            _ => fail unsupported(f.span, "CLI field type")
+        }
+        let short = ""
+        let help = ""
+        let positional = false
+        for attr in f.attrs {
+            if attr.name == "positional" { positional = true }
+            if attr.args.is_empty() { continue }
+            if attr.name == "short" { short = attr.args[0].clone() }
+            if attr.name == "help" { help = attr.args[0].clone() }
+        }
+        let mode = if positional { "Positional" } else if many { "Many" } else if optional { "Optional" }
+            else if base is .Bool { "Switch" } else { "One" }
+        let getter = if many { "list_" } else if optional { "opt_" } else { "" }
+        getter.push(std.text.lower(kind))
+        getters.push(move getter)
+        let name = text_value(mut b, f.name.clone())?
+        names.push(name)
+        let flag = text_value(mut b, lina.check.cli_flag_name(f.name))?
+        let abbr = text_value(mut b, move short)?
+        let desc = text_value(mut b, move help)?
+        let mode_tag = cli_variant(mut b, c, "${prefix}FieldMode", mode, at)?
+        let kind_tag = cli_variant(mut b, c, "${prefix}ValueKind", kind, at)?
+        let fallback = if !many && f.default is .Some(x) { cli_default(mut b, m, c, x)? }
+            else { literal(mut b, 0, 0.0, false, 0)? }
+        let defaults: Vec<Place> = []
+        if many && f.default is .Some(x) {
+            let .ListLit(items) = m.expr(x).kind else { fail unsupported(f.span, "CLI list default") }
+            for item in items { defaults.push(cli_default(mut b, m, c, item)?) }
+        }
+        let list = pack_values(mut b, defaults)?
+        let repeat = literal(mut b, if many { 1 } else { 0 }, 0.0, false, 2)?
+        specs.push(pack_values(mut b, [name, flag, abbr, desc, mode_tag, kind_tag, fallback, repeat, list], 0, spec.to_i64() + 1)?)
+    }
+    let fields = pack_values(mut b, specs)?
+    let input = pack_values(mut b, [prog, about, fields], 0, schema.to_i64() + 1)?
+    let parser = if site.is_exit { "${prefix}parse_schema_or_exit" } else { "${prefix}parse_schema" }
+    let p = cli_invoke(mut b, c, .None, parser, [input, argv], at)?
+    let result = reserve(mut b)?
+    let done: Vec<u64> = []
+    if !site.is_exit {
+        for key_name in ["ok", "help"] {
+            let cond = field(mut b, c, .Struct(parsed), p, key_name, at)?
+            let bad = if key_name == "ok" { unary(mut b, .Not, cond)? } else { cond }
+            let skip = branch(mut b, .Unless, bad.start)
+            let key = if key_name == "ok" { "error" } else { "help_text" }
+            let msg = field(mut b, c, .Struct(parsed), p, key, at)?
+            put(mut b, .Raise, result.start, msg.start)
+            done.push(branch(mut b, .Jump))
+            patch(mut b, skip)
+        }
+    }
+    let values: Vec<Place> = []
+    for i in 0..names.len() {
+        values.push(cli_invoke(mut b, c, .Some(parsed), getters[i], [p, names[i]], at)?)
+    }
+    let record = pack_values(mut b, values, 0, owner.to_i64() + 1)?
+    copy_into(mut b, result, record)?
+    for pc in done { patch(mut b, pc) }
+    result
+}
