@@ -306,8 +306,119 @@ pub fn serve(input: str) -> str {
     }
 }
 
+/// Converts a `file://` URI to a filesystem path (returns `.None` for other URI schemes).
+pub fn uri_to_path(uri: str) -> Option<str> {
+    if uri.starts_with("file://") {
+        let raw = uri[7..]
+        if raw.len() == 0 { return .None }
+        .Some(raw.clone())
+    } else {
+        .None
+    }
+}
+
+/// Checks an open document together with its `use "..."` and `use std::<mod>` kit includes
+/// read from open buffers first and then from disk.
+pub fn analyze_doc_with_includes(
+    uri: str,
+    text: str,
+    version: i64,
+    open_docs: Map<str, DocState>,
+    std_dir: Option<str>,
+) -> (DocState, Vec<Diagnostic>) needs { std.sys.Fs } {
+    let .Some(path) = uri_to_path(uri) else {
+        return analyze_doc(text, version)
+    }
+    let norm_root = lina.load.normalize_path(path)
+    let open_by_path: Map<str, str> = Map.new()
+    open_docs.for_each { k, st =>
+        if uri_to_path(k) is .Some(p) {
+            open_by_path.insert(lina.load.normalize_path(p), st.text.clone())
+        }
+    }
+    let loader = lina.load.Loader.new_with_std(path, text, std_dir)
+    while loader.next_request() is .Some(req_path) {
+        let found: Option<str> = if open_by_path.get_cloned(req_path) is .Some(buf) {
+            .Some(buf)
+        } else if (try std.sys.Fs.exists(req_path)) is .Ok(true) {
+            try std.sys.Fs.read_text(req_path)
+        } else {
+            .None
+        }
+        loader.supply(req_path, found)
+    }
+    let prog = loader.finish()
+    let diags: Vec<Diagnostic> = []
+    for ld in prog.diags {
+        if ld.file == norm_root {
+            diags.push(Diagnostic {
+                range: span_to_range(text, ld.at)
+                severity: DIAG_ERROR
+                source: DIAG_SOURCE_LINA
+                message: ld.message.clone()
+            })
+        } else {
+            let (ln, col) = lina.load.line_col_of(ld.text, ld.at.start)
+            diags.push(Diagnostic {
+                range: Range { start: Position { line: 0, character: 0 }, end: Position { line: 0, character: 0 } }
+                severity: DIAG_ERROR
+                source: DIAG_SOURCE_LINA
+                message: "${ld.file}:$ln:$col: ${ld.message}"
+            })
+        }
+    }
+    if prog.module.items.len() == 0 && prog.diags.len() > 0 {
+        return (DocState {
+            text: text.clone()
+            version
+            module: .None
+            checked: .None
+            parse_err: .None
+        }, diags)
+    }
+    let checked = lina.check.check(prog.module)
+    for d in checked.diags {
+        let loc = prog.source_map.locate(d.at)
+        let msg = d.message.clone()
+        if d.help is .Some(h) && h.len() > 0 {
+            msg.push("\nhelp: ")
+            msg.push(h)
+        }
+        if loc.file == norm_root {
+            diags.push(Diagnostic {
+                range: span_to_range(text, loc.span)
+                severity: DIAG_ERROR
+                source: DIAG_SOURCE_LINA
+                message: msg
+            })
+        } else {
+            let (ln, col) = lina.load.line_col_of(loc.text, loc.span.start)
+            diags.push(Diagnostic {
+                range: Range { start: Position { line: 0, character: 0 }, end: Position { line: 0, character: 0 } }
+                severity: DIAG_ERROR
+                source: DIAG_SOURCE_LINA
+                message: "${loc.file}:$ln:$col: $msg"
+            })
+        }
+    }
+    (DocState {
+        text: text.clone()
+        version
+        module: .Some(prog.module.clone())
+        checked: .Some(checked.clone())
+        parse_err: .None
+        last_module: .Some(prog.module)
+        last_checked: .Some(checked)
+    }, diags)
+}
+
 /// Runs the Lina′ LSP server over stdin/stdout until `exit` or EOF.
-pub fn run_stdio() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+pub fn run_stdio() -> u8 needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+    run_stdio_with_std(.None)?
+}
+
+/// Runs the Lina′ LSP server over stdin/stdout, resolving `use std::<mod>` kits from `std_dir`.
+pub fn run_stdio_with_std(std_dir: Option<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
     let reader = FrameReader.new()
     let srv = jsonrpc.Server.new<Handler>(Handler.new())
     loop {
@@ -319,7 +430,10 @@ pub fn run_stdio() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
             .Some(body) => {
                 let (next_srv, responses) = handle_message(move srv, body)
                 srv = move next_srv
-                for r in responses {
+                let refreshed = refresh_doc_with_includes(move srv, body, std_dir)
+                srv = move refreshed.0
+                let out_msgs = if refreshed.1.len() > 0 { refreshed.1 } else { responses }
+                for r in out_msgs {
                     write_stdio_frame(r)?
                 }
                 if srv.handler().exit_requested {
@@ -329,4 +443,66 @@ pub fn run_stdio() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
             .None => return srv.handler().exit_code
         }
     }
+}
+
+priv fn encode_publish_diagnostics(uri: str, version: i64, move diagnostics: Vec<Diagnostic>) -> Option<str> {
+    let params = PublishDiagnosticsParams { uri: uri.clone(), version: .Some(version), diagnostics }
+    let buf = std.bytes.Bytes.new()
+    let ok = try {
+        jsonrpc.encode_notification_typed_into<PublishDiagnosticsParams>("textDocument/publishDiagnostics", params, mut buf)?
+        true
+    }
+    if ok is .Ok(true) {
+        let converted = try buf.to_str()
+        if converted is .Ok(s) {
+            return .Some(s)
+        }
+    }
+    .None
+}
+
+/// Re-checks `textDocument/didOpen` and `textDocument/didChange` with disk includes so
+/// `lina lsp` resolves `use "..."` and `use std::<mod>` without giving `jsonrpc.Handler` host I/O.
+priv fn refresh_doc_with_includes(
+    move srv: jsonrpc.Server<Handler>,
+    body: str,
+    std_dir: Option<str>,
+) -> (jsonrpc.Server<Handler>, Vec<str>) needs { std.sys.Fs } {
+    let parsed = try std.json.Value.parse(body)
+    let .Ok(v) = parsed else { return (move srv, []) }
+    let method = match v.get_view("method") {
+        .Some(m) => if m.as_str() is .Some(s) { s.clone() } else { "" }
+        .None => ""
+    }
+    if method != "textDocument/didOpen" && method != "textDocument/didChange" {
+        return (move srv, [])
+    }
+    let .Some(params) = v.get_view("params") else { return (move srv, []) }
+    let .Some(td) = params.get_view("textDocument") else { return (move srv, []) }
+    let uri = match td.get_view("uri") {
+        .Some(u) => if u.as_str() is .Some(s) { s.clone() } else { return (move srv, []) }
+        .None => return (move srv, [])
+    }
+    let version: i64 = match td.get_view("version") {
+        .Some(vn) => if vn.as_i64() is .Some(n) { n } else { 0i64 }
+        .None => 0i64
+    }
+    let h = srv.into_handler()
+    let text = match h.docs.get_view(uri) {
+        .Some(d) => d.text.clone()
+        .None => return (jsonrpc.Server.new<Handler>(move h), [])
+    }
+    let (state, diags) = analyze_doc_with_includes(uri, text, version, h.docs, std_dir)
+    if state.module is .None {
+        if h.docs.get_view(uri) is .Some(prev) {
+            state.last_module = prev.last_module.clone()
+            state.last_checked = prev.last_checked.clone()
+        }
+    }
+    h.docs.insert(uri.clone(), move state)
+    let out: Vec<str> = []
+    if encode_publish_diagnostics(uri, version, move diags) is .Some(msg) {
+        out.push(msg)
+    }
+    (jsonrpc.Server.new<Handler>(move h), out)
 }

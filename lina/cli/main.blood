@@ -47,10 +47,33 @@ priv fn print_refusals(refusals: [Refusal], src: str, compact: bool) needs { std
     }
 }
 
-/// Result of parsing, checking, and elaborating one source text.
+/// Prints refusals where each refusal may come from a different file in `source_map`.
+priv fn print_mapped_refusals(refusals: [Refusal], texts: [str], compact: bool) needs { std.sys.Env, std.sys.Stdio } {
+    let style = diag_style_for(compact, 2)
+    for i in 0..refusals.len() {
+        let src = if i < texts.len() { texts[i] } else { "" }
+        write_err(format_refusal_diag(refusals[i], src, style))
+    }
+}
+
+/// Loads a root file and all its `use "..."` and `use std::<mod>` kit includes from disk.
+priv fn load_program_from_disk(path: str, text: str, std_dir: Option<str>) -> lina.load.LoadedProgram needs { std.sys.Fs } {
+    let loader = lina.load.Loader.new_with_std(path, text, std_dir)
+    while loader.next_request() is .Some(req_path) {
+        let found: Option<str> = if (try std.sys.Fs.exists(req_path)) is .Ok(true) {
+            try std.sys.Fs.read_text(req_path)
+        } else {
+            .None
+        }
+        loader.supply(req_path, found)
+    }
+    loader.finish()
+}
+
+/// Result of parsing, checking, and elaborating a program (one file or multi-file).
 priv enum CompileOutcome {
     Ok { emitted: lina.elab.Emitted, window: lina.elab.WindowOptions = lina.elab.WindowOptions {} }
-    Refused { refusals: Vec<Refusal> }
+    Refused { refusals: Vec<Refusal>, texts: Vec<str> = [] }
 }
 
 priv fn aot_refusal(path: str, text: str, c: lina.check.Checked) -> Option<Refusal> {
@@ -59,22 +82,31 @@ priv fn aot_refusal(path: str, text: str, c: lina.check.Checked) -> Option<Refus
     .Some(make_refusal(path, text, u.at, move msg, .None))
 }
 
-priv fn compile_collect(path: str, text: str, allow_vm_only: bool) -> CompileOutcome {
+priv fn aot_refusal_mapped(sm: lina.load.SourceMap, c: lina.check.Checked) -> Option<(Refusal, str)> {
+    let .Some(u) = c.vm_only else { return .None }
+    let loc = sm.locate(u.at)
+    let msg = "this program starts child programs (`${u.name}`), which only the VM engine can do"
+    .Some((make_refusal(loc.file, loc.text, loc.span, move msg, .None), loc.text))
+}
+
+priv fn compile_collect_single(path: str, text: str, allow_vm_only: bool) -> CompileOutcome {
     let parsed = try lina.syntax.parse(text)
     match parsed {
-        .Err(e) => .Refused { refusals: [make_refusal(path, text, e.at, e.message, .None)] }
+        .Err(e) => .Refused { refusals: [make_refusal(path, text, e.at, e.message, .None)], texts: [text.clone()] }
         .Ok(m) => {
             let c = lina.check.check(m)
             if c.diags.len() > 0 {
                 let refusals: Vec<Refusal> = []
+                let texts: Vec<str> = []
                 for d in c.diags {
                     refusals.push(make_refusal(path, text, d.at, d.message.clone(), d.help))
+                    texts.push(text.clone())
                 }
-                return .Refused { refusals }
+                return .Refused { refusals, texts }
             }
             if !allow_vm_only {
                 if aot_refusal(path, text, c) is .Some(r) {
-                    return .Refused { refusals: [r] }
+                    return .Refused { refusals: [r], texts: [text.clone()] }
                 }
             }
             let emitted = lina.elab.emit(m, c, namespace_of(path), path, text)
@@ -84,12 +116,52 @@ priv fn compile_collect(path: str, text: str, allow_vm_only: bool) -> CompileOut
     }
 }
 
+priv fn compile_collect(path: str, text: str, allow_vm_only: bool) -> CompileOutcome needs { std.sys.Env, std.sys.Fs } {
+    let std_dir = find_std_dir()
+    let prog = load_program_from_disk(path, text, std_dir)
+    if prog.diags.len() > 0 {
+        let refusals: Vec<Refusal> = []
+        let texts: Vec<str> = []
+        for d in prog.diags {
+            refusals.push(make_refusal(d.file, d.text, d.at, d.message.clone(), .None))
+            texts.push(d.text.clone())
+        }
+        return .Refused { refusals, texts }
+    }
+    let m = prog.module
+    let sm = prog.source_map
+    let c = lina.check.check(m)
+    if c.diags.len() > 0 {
+        let refusals: Vec<Refusal> = []
+        let texts: Vec<str> = []
+        for d in c.diags {
+            let loc = sm.locate(d.at)
+            refusals.push(make_refusal(loc.file, loc.text, loc.span, d.message.clone(), d.help))
+            texts.push(loc.text)
+        }
+        return .Refused { refusals, texts }
+    }
+    if !allow_vm_only {
+        if aot_refusal_mapped(sm, c) is .Some((r, src)) {
+            return .Refused { refusals: [r], texts: [src] }
+        }
+    }
+    let root_base: u32 = if sm.files.len() > 0 { sm.files[sm.files.len() - 1].base } else { 0u32 }
+    let emitted = lina.elab.emit_at(m, c, namespace_of(path), path, text, root_base)
+    let window = lina.elab.app_window_options(m, c)
+    .Ok { emitted, window }
+}
+
 /// Parses, checks and elaborates `text`, returning its window options as well.
-priv fn compile_with_opts(path: str, text: str, compact: bool) -> Option<(lina.elab.Emitted, lina.elab.WindowOptions)> needs { std.sys.Env, std.sys.Stdio } {
+priv fn compile_with_opts(path: str, text: str, compact: bool) -> Option<(lina.elab.Emitted, lina.elab.WindowOptions)> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     match compile_collect(path, text, false) {
         .Ok { emitted, window } => .Some((emitted, window))
-        .Refused { refusals } => {
-            print_refusals(refusals, text, compact)
+        .Refused { refusals, texts } => {
+            if texts.len() > 0 {
+                print_mapped_refusals(refusals, texts, compact)
+            } else {
+                print_refusals(refusals, text, compact)
+            }
             .None
         }
     }
@@ -97,11 +169,15 @@ priv fn compile_with_opts(path: str, text: str, compact: bool) -> Option<(lina.e
 
 /// Parses, checks and elaborates `text`. Prints each refusal and answers `None` when the
 /// file does not pass.
-priv fn compile(path: str, text: str, compact: bool) -> Option<lina.elab.Emitted> needs { std.sys.Env, std.sys.Stdio } {
+priv fn compile(path: str, text: str, compact: bool) -> Option<lina.elab.Emitted> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     match compile_collect(path, text, false) {
         .Ok { emitted, .. } => .Some(emitted)
-        .Refused { refusals } => {
-            print_refusals(refusals, text, compact)
+        .Refused { refusals, texts } => {
+            if texts.len() > 0 {
+                print_mapped_refusals(refusals, texts, compact)
+            } else {
+                print_refusals(refusals, text, compact)
+            }
             .None
         }
     }
@@ -138,8 +214,14 @@ priv fn test_one_file(path: str, root: str, rt_src: str, opts: RunOptions) -> Fi
     let text = std.sys.Fs.read_text(path)?
     let out = match compile_collect(path, text, false) {
         .Ok { emitted } => emitted
-        .Refused { refusals } => {
-            if !opts.json { print_refusals(refusals, text, opts.compact) }
+        .Refused { refusals, texts } => {
+            if !opts.json {
+                if texts.len() > 0 {
+                    print_mapped_refusals(refusals, texts, opts.compact)
+                } else {
+                    print_refusals(refusals, text, opts.compact)
+                }
+            }
             return FileTestOutcome { code: 1, refusals, checks: [], passed: 0, failed: 0 }
         }
     }
@@ -216,9 +298,13 @@ priv fn exec_check(paths: [str], opts: RunOptions) -> u8 needs { std.sys.Fs, std
                 if !opts.json { std.sys.Stdio.write_out("ok: $f\n")? }
                 passed += 1
             }
-            .Refused { refusals } => {
+            .Refused { refusals, texts } => {
                 if !opts.json {
-                    print_refusals(refusals, text, opts.compact)
+                    if texts.len() > 0 {
+                        print_mapped_refusals(refusals, texts, opts.compact)
+                    } else {
+                        print_refusals(refusals, text, opts.compact)
+                    }
                     if files.len() > 1 { std.sys.Stdio.write_out("fail: $f\n")? }
                 }
                 for r in move refusals { all_refusals.push(move r) }
@@ -508,7 +594,7 @@ priv fn dispatch(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Std
         .Migrate { path, write } => exec_migrate(path, write)?
         .Sheet { path, output } => exec_sheet(path, output)?
         .Explore { path, output, depth, budget, max_overlays } => exec_explore(path, output, depth, budget, max_overlays)?
-        .Lsp => lina.lsp.run_stdio()?
+        .Lsp => lina.lsp.run_stdio_with_std(find_std_dir())?
     }
 }
 
