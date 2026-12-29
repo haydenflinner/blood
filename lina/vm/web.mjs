@@ -101,7 +101,7 @@ assert.equal(visits, 1)
 
 // Vary the actual editor text. Include parsing, checking, lowering, model
 // updates, view construction and the host's UTF-8 decode in every sample.
-for (const [name, checks] of [["escapes",7], ["bitwise_and_floor_div",7], ["str_members",36], ["roster",10], ["collect",15], ["iteration",17], ["enum_methods",15], ["tuples",21], ["dict_members",26], ["expr_eval",8], ["closures",8], ["dicts",21], ["fallible",14], ["ui-counter",5], ["ui-timer",6], ["ui-crud",11], ["ui-todo",14], ["ui-temperature",12], ["ui-flight",22], ["ui-circles",19], ["ui-cells",23]]) {
+for (const [name, checks] of [["escapes",7], ["bitwise_and_floor_div",7], ["str_members",36], ["roster",10], ["collect",22], ["iteration",17], ["enum_methods",15], ["tuples",21], ["dict_members",26], ["expr_eval",8], ["closures",8], ["dicts",25], ["fallible",22], ["ui-counter",7], ["ui-timer",6], ["ui-crud",17], ["ui-todo",16], ["ui-temperature",15], ["ui-flight",24], ["ui-circles",23], ["ui-cells",23]]) {
     const text = example(name)
     let frame = ""
     let delivered = 0
