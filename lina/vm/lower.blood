@@ -268,12 +268,35 @@ priv fn call(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, targe
         if target is .CallValue { callee = snapshot(mut b, p)? } else { inputs.push(p) }
     }
     for arg in args {
-        if arg.name.is_some() { fail unsupported(at, "named argument") }
         if m.expr(arg.value).kind is .Unary { op: .Borrow, operand } {
             inputs.push(expression(mut b, m, c, operand)?)
         } else {
             let p = expression(mut b, m, c, arg.value)?
             inputs.push(snapshot(mut b, p)?)
+        }
+    }
+    // Evaluate explicit arguments once in source order, then arrange their
+    // registers in formal order so inout write-back uses the same slots.
+    let named = lina.check.has_named_arg(args)
+    if named && !(target is .Fn(_)) { fail unsupported(at, "named argument target") }
+    if target is .Fn(f) && (named || inputs.len() < c.fns[f].params.len()) {
+        let skip = inputs.len() - args.len()
+        let slots: Vec<Option<Place>> = Vec.filled(c.fns[f].params.len(), .None)
+        if skip == 1 { slots[0] = .Some(inputs[0]) }
+        for i in 0..args.len() {
+            let pos = if args[i].name is .Some(name) {
+                lina.check.find_param_slot(c.fns[f].params, skip, name) ?? fail unsupported(at, "named parameter")
+            } else { i + skip }
+            slots[pos] = .Some(inputs[i + skip])
+        }
+        inputs.clear()
+        for i in 0..slots.len() {
+            if slots[i] is .Some(value) { inputs.push(value) }
+            else {
+                let raw = c.fns[f].params[i].default ?? fail unsupported(at, "missing argument")
+                let value = expression(mut b, m, c, lina.syntax.ExprId { raw })?
+                inputs.push(snapshot(mut b, value)?)
+            }
         }
     }
     if target is .PactMethod(pact, method) {
@@ -308,11 +331,6 @@ priv fn call(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, targe
     }
     if target is .Fn(f) {
         let .Fn(def) = m.items[b.functions[f]] else { fail unsupported(at, "call target") }
-        for i in inputs.len()..c.fns[f].params.len() {
-            let raw = c.fns[f].params[i].default ?? fail unsupported(at, "missing argument")
-            let value = expression(mut b, m, c, lina.syntax.ExprId { raw })?
-            inputs.push(snapshot(mut b, value)?)
-        }
         if inputs.len() != c.fns[f].params.len() || !c.fn_wheres[f].is_empty() || !def.ensures_clauses.is_empty() || !def.needs.is_empty() {
             fail unsupported(at, "arity, effects or contracts")
         }
@@ -520,7 +538,7 @@ priv fn pattern(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, sc
                     return
                 }
             }
-            if !(pat is .Bind { .. }) { fail unsupported(scope, "variant pattern") }
+            if !(pat is .Bind { .. }) { fail unsupported(scope, "variant pattern `$name` on `${c.show_ty(ty)}`") }
             let local = snapshot(mut b, value)?
             bind_body(mut b, m, c, scope, name, local)
             return
@@ -830,6 +848,14 @@ priv fn raw_expr(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, i
     let at = e.span
     let unit = Place { start: 0 }
     let target = c.target[id.raw]
+    if c.call_source_files.lookup(id.raw) is .Some(path) {
+        if target is .Fn(f) && lina.check.is_path_here_fn(c, f) {
+            let .Struct(owner) = c.expr_ty[id.raw] else { fail unsupported(at, "Path::here return type") }
+            let raw = text_value(mut b, lina.check.parent_dir_of(path))?
+            return pack_values(mut b, [raw], 0, owner.to_i64() + 1)?
+        }
+        return text_value(mut b, path.clone())?
+    }
     if c.cli_parse_tys.lookup(id.raw) is .Some(site) {
         match e.kind {
             .Call { args, .. } | .GenericCall { args, .. } => return typed_cli(mut b, m, c, site, args, at)?
@@ -984,6 +1010,29 @@ priv fn raw_expr(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, i
                 }
                 _ => fail unsupported(at, "unary operator")
             }
+            d
+        }
+        .ChainCmp { first, steps } => {
+            // Each comparison can widen a different operand. Keep the original
+            // middle value for the next comparison, even across a world write.
+            let flags = c.chain_coercions.lookup(id.raw) ?? fail unsupported(at, "unchecked comparison chain")
+            let d = reserve(mut b)?
+            let done: Vec<u64> = []
+            let lhs = first
+            let previous = expression(mut b, m, c, first)?
+            for i in 0..steps.len() {
+                let x = if c.world.has_world { snapshot(mut b, previous)? } else { previous }
+                let rhs = steps[i].rhs
+                let next = expression(mut b, m, c, rhs)?
+                let left = if (flags[i] & lina.check.CHAIN_WIDEN_LHS) != 0 { unary(mut b, .Widen, x)? } else { x }
+                let right = if (flags[i] & lina.check.CHAIN_WIDEN_RHS) != 0 { unary(mut b, .Widen, next)? } else { next }
+                let pair = binary(mut b, steps[i].op, left, right, flags[i] != 0 || floating(c, lhs), at)?
+                copy_into(mut b, d, pair)?
+                if i + 1 < steps.len() { done.push(branch(mut b, .Unless, d.start)) }
+                lhs = rhs
+                previous = next
+            }
+            for pc in done { patch(mut b, pc) }
             d
         }
         .Binary { op, lhs, rhs } => {
@@ -1186,6 +1235,10 @@ priv fn raw_expr(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, i
                     put(mut b, .Copy, params.start + i.to_i64(), arg.start)
                 }
                 host_call(mut b, path, params)?
+            }
+            .Builtin(.SysEnv) => {
+                let key = expression(mut b, m, c, args[0].value)?
+                host_call(mut b, "lina.sys.sys_env", key)?
             }
             .Builtin(.SysFile) => host_call(mut b, "lina.sys.sys_file", unit)?
             .Builtin(.SysArgs) | .Builtin(.SysStdin) => {
