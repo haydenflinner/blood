@@ -29,6 +29,206 @@ priv fn is_flat_binop(m: lina.syntax.Module, op: lina.syntax.BinOp, lhs: lina.sy
     true
 }
 
+/// Operator method names `(direct, reflected)` from `r[lina.op.method]`.
+priv fn op_method_names(op: lina.syntax.BinOp) -> Option<(str, str)> {
+    match op {
+        .Add => .Some(("add", "radd"))
+        .Sub => .Some(("sub", "rsub"))
+        .Mul => .Some(("mul", "rmul"))
+        .Div => .Some(("div", "rdiv"))
+        .IntDiv | .FloorDiv => .Some(("idiv", "ridiv"))
+        .Rem => .Some(("rem", "rrem"))
+        .BitAnd => .Some(("band", "rband"))
+        .BitOr => .Some(("bor", "rbor"))
+        .BitXor => .Some(("bxor", "rbxor"))
+        .Nand => .Some(("nand", "rnand"))
+        .Nor => .Some(("nor", "rnor"))
+        .Shl => .Some(("shl", "rshl"))
+        .Shr => .Some(("shr", "rshr"))
+        .Lt => .Some(("lt", "rlt"))
+        .Le => .Some(("le", "rle"))
+        .Gt => .Some(("gt", "rgt"))
+        .Ge => .Some(("ge", "rge"))
+        _ => .None
+    }
+}
+
+/// Extracts `(struct_owner, enum_owner, type_args)` when `t` is a user struct or enum.
+priv fn owner_and_args_of_adt(t: Ty) -> Option<(Option<u32>, Option<u32>, Vec<Ty>)> {
+    match t {
+        .Struct(s) => .Some((.Some(s), .None, []))
+        .GenericStruct { idx, args } => .Some((.Some(idx), .None, args.clone()))
+        .Enum(e) | .EnumVariant(e, _) => .Some((.None, .Some(e), []))
+        .GenericEnum { idx, args } => .Some((.None, .Some(idx), args.clone()))
+        _ => .None
+    }
+}
+
+/// Finds an inherent operator-shaped method (`self` plus `arity - 1` value parameters,
+/// with no extra method-level type parameters beyond the owner's `rargs_len`).
+priv fn find_inherent_op_fn(
+    c: Checker,
+    name: str,
+    s_opt: Option<u32>,
+    e_opt: Option<u32>,
+    rargs_len: u64,
+    arity: u64,
+) -> Option<u32> {
+    let f_opt: Option<u32> = if s_opt is .Some(s) {
+        find_inherent_fn(c, name, .Some(s))
+    } else if e_opt is .Some(e) {
+        find_inherent_enum_fn(c, name, e)
+    } else {
+        .None
+    }
+    let .Some(f) = f_opt else { return .None }
+    let finfo = c.out.fns[f]
+    if finfo.pact_impl is .Some(_) { return .None }
+    if finfo.params.len() != arity { return .None }
+    if finfo.params[0].name != "self" { return .None }
+    for p in finfo.params {
+        if p.inout { return .None }
+    }
+    if finfo.type_params.len() != rargs_len { return .None }
+    .Some(f)
+}
+
+/// Records generic bound propagation edges and deferred bound checks for an inherent
+/// operator method call on a generic owner.
+priv fn record_inherent_op_bounds(mut c: Checker, at: lina.syntax.Span, expr_raw: Option<u32>, f: u32, rargs: [Ty]) {
+    if rargs.len() == 0 { return }
+    if c.fn_idx is .Some(caller) {
+        let mapping: Vec<Vec<u32>> = []
+        let direct_params: Vec<Option<u32>> = []
+        for k in 0..rargs.len() {
+            let ids: Vec<u32> = []
+            collect_params(rargs[k], mut ids)
+            mapping.push(ids)
+            if rargs[k] is .Param { id, .. } {
+                direct_params.push(.Some(id))
+            } else {
+                direct_params.push(.None)
+            }
+        }
+        c.out.bound_edges.push(BoundEdge { caller, callee: f, mapping, direct_params })
+    }
+    let rargs_vec: Vec<Ty> = []
+    for a in rargs { rargs_vec.push(a.clone()) }
+    c.bound_checks.push(BoundCheck { at, callee: f, args: rargs_vec.clone() })
+    if expr_raw is .Some(eraw) {
+        c.generic_fn_calls.push(GenericFnCall {
+            expr_raw: eraw
+            callee: f
+            caller: c.fn_idx
+            args: rargs_vec
+            at
+        })
+    }
+}
+
+/// Tries to resolve one side (`a.op(b)` when `!swapped`, `b.rop(a)` when `swapped`)
+/// through an inherent operator method (`r[lina.op.method]`).
+priv fn try_inherent_binary_side(
+    mut c: Checker,
+    m: lina.syntax.Module,
+    at: lina.syntax.Span,
+    id: Option<lina.syntax.ExprId>,
+    mname: str,
+    recv_expr: lina.syntax.ExprId,
+    recv_ty: Ty,
+    arg_expr: lina.syntax.ExprId,
+    arg_ty_raw: Ty,
+    swapped: bool,
+) -> Option<(u32, Ty)> {
+    let .Some((s_opt, e_opt, rargs)) = owner_and_args_of_adt(c.out.unwrap_refined(recv_ty)) else { return .None }
+    let .Some(f) = find_inherent_op_fn(c, mname, s_opt, e_opt, rargs.len(), 2) else { return .None }
+    let want_arg = subst_ty(c.out.fns[f].params[1].ty, rargs)
+    if m.expr(arg_expr).kind is .ListLit(items) && items.len() == 0 && arg_ty_raw is .List(.Error) && want_arg is .List(_) {
+        c.out.expr_ty[arg_expr.raw] = want_arg.clone()
+    } else if fits_out(c.out, arg_ty_raw, want_arg) is .Some(co) {
+        c.out.coerce[arg_expr.raw] = co
+    } else if fits_out(c.out, c.out.unwrap_refined(arg_ty_raw), want_arg) is .Some(co) {
+        c.out.coerce[arg_expr.raw] = co
+    } else {
+        return .None
+    }
+    if want_arg is .Refined(rf) {
+        let _ = check_refined_slot(mut c, m, arg_expr, arg_ty_raw, rf, false)
+    }
+    let eraw_opt: Option<u32> = if id is .Some(eid) { .Some(eid.raw) } else { .None }
+    record_inherent_op_bounds(mut c, at, eraw_opt, f, rargs)
+    if rargs.len() == 0 {
+        check_call_wheres(mut c, m, at, f, .Some(recv_expr), [lina.syntax.Arg { name: .None, value: arg_expr }], 1)
+    }
+    if id is .Some(eid) {
+        check_call_effects(mut c, at, eid, f)
+        c.out.target[eid.raw] = .Fn(f)
+        c.out.op_methods.insert(eid.raw, OpMethodInfo { fn_idx: f, swapped })
+        record_def_fn(mut c, eid, f)
+    }
+    .Some((f, subst_ty(c.out.fns[f].ret, rargs)))
+}
+
+/// Tries to resolve unary `<op> recv` through an inherent method (`neg`, `pos`, `bnot`, `inv`).
+priv fn try_inherent_unary_op(
+    mut c: Checker,
+    m: lina.syntax.Module,
+    at: lina.syntax.Span,
+    id: lina.syntax.ExprId,
+    recv_expr: lina.syntax.ExprId,
+    recv_ty: Ty,
+    mname: str,
+) -> Option<Ty> {
+    let .Some((s_opt, e_opt, rargs)) = owner_and_args_of_adt(c.out.unwrap_refined(recv_ty)) else { return .None }
+    let .Some(f) = find_inherent_op_fn(c, mname, s_opt, e_opt, rargs.len(), 1) else { return .None }
+    record_inherent_op_bounds(mut c, at, .Some(id.raw), f, rargs)
+    if rargs.len() == 0 {
+        check_call_wheres(mut c, m, at, f, .Some(recv_expr), [], 1)
+    }
+    check_call_effects(mut c, at, id, f)
+    c.out.target[id.raw] = .Fn(f)
+    c.out.op_methods.insert(id.raw, OpMethodInfo { fn_idx: f, swapped: false })
+    record_def_fn(mut c, id, f)
+    .Some(subst_ty(c.out.fns[f].ret, rargs))
+}
+
+/// Tries to resolve compound assignment `target <op>= value` via left inherent operator
+/// method, left operator pact impl, or right reflected inherent operator method.
+priv fn try_compound_assign_op(
+    mut c: Checker,
+    m: lina.syntax.Module,
+    at: lina.syntax.Span,
+    stmt_id: lina.syntax.StmtId,
+    op: lina.syntax.BinOp,
+    target: lina.syntax.ExprId,
+    t_eff: Ty,
+    value: lina.syntax.ExprId,
+    v: Ty,
+) -> bool {
+    let .Some((mname, rname)) = op_method_names(op) else { return false }
+    let t_base = c.out.unwrap_refined(t_eff)
+    let v_base = c.out.unwrap_refined(v)
+    if try_inherent_binary_side(mut c, m, at, .None, mname, target, t_base, value, v, false) is .Some((f, ret_ty)) {
+        if fits_out(c.out, ret_ty, t_eff) is .Some(_) {
+            c.out.assign_op_methods.insert(stmt_id.raw, OpMethodInfo { fn_idx: f, swapped: false })
+            return true
+        }
+    }
+    if probe_pact_assign_op(mut c, op, t_base, value, v_base) is .Some((p_idx, m_idx, ret_ty)) {
+        if fits_out(c.out, ret_ty, t_eff) is .Some(_) {
+            c.out.assign_op_pacts.insert(stmt_id.raw, (p_idx, m_idx))
+            return true
+        }
+    }
+    if try_inherent_binary_side(mut c, m, at, .None, rname, value, v_base, target, t_eff, true) is .Some((f, ret_ty)) {
+        if fits_out(c.out, ret_ty, t_eff) is .Some(_) {
+            c.out.assign_op_methods.insert(stmt_id.raw, OpMethodInfo { fn_idx: f, swapped: true })
+            return true
+        }
+    }
+    false
+}
+
 /// The type hint for the right side of `left + right` and `left += right`
 /// (`r[lina.list.concat.unify]`). The left type is the hint, except when the left is a list of
 /// lists and the right is a list literal whose first item is not itself a list literal: that
@@ -37,8 +237,22 @@ priv fn add_rhs_hint(c: Checker, m: lina.syntax.Module, op: lina.syntax.BinOp, l
     if op == .Div && is_path_struct(c.out, c.out.unwrap_refined(left)) is .Some(_) {
         return .None
     }
-    if op == .Add && c.out.unwrap_refined(left) is .List(inner) && inner is .List(_) && m.expr(rhs).kind is .ListLit(items) {
-        if items.len() > 0 && !(m.expr(items[0]).kind is .ListLit(_)) { return .None }
+    let lbase = c.out.unwrap_refined(left)
+    if lbase is .List(inner) {
+        if op == .Add && inner is .List(_) && m.expr(rhs).kind is .ListLit(items) {
+            if items.len() > 0 && !(m.expr(items[0]).kind is .ListLit(_)) { return .None }
+        }
+        if op != .Eq && op != .Ne && !is_comparison(op) && !(m.expr(rhs).kind is .ListLit(_)) {
+            return .None
+        }
+    }
+    if op_method_names(op) is .Some((mname, _)) {
+        if owner_and_args_of_adt(lbase) is .Some((s_opt, e_opt, rargs)) {
+            if find_inherent_op_fn(c, mname, s_opt, e_opt, rargs.len(), 2) is .Some(f) {
+                let want = subst_ty(c.out.fns[f].params[1].ty, rargs)
+                if !has_param(want) { return .Some(want) }
+            }
+        }
     }
     .Some(left.clone())
 }
@@ -188,12 +402,15 @@ priv fn finish_binary(mut c: Checker, m: lina.syntax.Module, id: lina.syntax.Exp
     l = step_l
     r = step_r
     if percent_binary(mut c, at, op, lhs, l, rhs, r) is .Some(t) { return t }
+    if (op == .Nand || op == .Nor) && l is .Bool && r is .Bool {
+        return .Bool
+    }
     if number_dim(l) is .Some(dl) && number_dim(r) is .Some(dr) {
         if op == .Pow {
             return infer_pow(mut c, m, at, lhs, l, dl, rhs, r, dr)
         }
         let ints = l.is_int_like() && r.is_int_like()
-        if op == .BitAnd || op == .BitOr || op == .BitXor || op == .Shl || op == .Shr {
+        if op == .BitAnd || op == .BitOr || op == .BitXor || op == .Nand || op == .Nor || op == .Shl || op == .Shr {
             if !(l is .Int && r is .Int) {
                 let a = c.out.show_ty(l)
                 let b = c.out.show_ty(r)
@@ -340,8 +557,19 @@ priv fn finish_binary(mut c: Checker, m: lina.syntax.Module, id: lina.syntax.Exp
             return .List(la.clone())
         }
     }
+    let op_names = op_method_names(op)
+    if op_names is .Some((mname, _)) {
+        if try_inherent_binary_side(mut c, m, at, .Some(id), mname, lhs, l, rhs, r_raw, false) is .Some((_, ret_ty)) {
+            return ret_ty
+        }
+    }
     if try_pact_binary_op(mut c, m, at, id, op, lhs, l, rhs, r) is .Some(pt) {
         return pt
+    }
+    if op_names is .Some((_, rname)) {
+        if try_inherent_binary_side(mut c, m, at, .Some(id), rname, rhs, r, lhs, l_raw, true) is .Some((_, ret_ty)) {
+            return ret_ty
+        }
     }
     if (op == .Lt || op == .Le || op == .Gt || op == .Ge) && !(has_param(l) || has_param(r)) {
         if fits_out(c.out, r_raw, l_raw) is .Some(co) {
@@ -440,7 +668,7 @@ priv fn unsupported_op_name(op: lina.syntax.BinOp) -> str {
 priv fn is_supported(op: lina.syntax.BinOp) -> bool {
     match op {
         .Add | .Sub | .Mul | .Div | .IntDiv | .FloorDiv | .Rem | .Pow | .And | .Or | .Coalesce | .In | .NotIn
-        | .BitAnd | .BitOr | .BitXor | .Shl | .Shr => true
+        | .BitAnd | .BitOr | .BitXor | .Nand | .Nor | .Shl | .Shr => true
         _ => is_comparison(op)
     }
 }
