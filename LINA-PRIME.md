@@ -414,7 +414,14 @@ Running:
 - **`x.test.lina` and `x.lina` are separate generated packages.**
 - **`lina test` runs a file whose checks touch files, processes or the
   environment from the caller's folder**, as Lina does; other files run in
-  one batched Blood test run.
+  one batched Blood test run. Because Blood's `build.lock` serializes
+  concurrent `blood build` and `blood test` invocations, `lina test` batches
+  host-test packages into one `blood build --dev` and runs each file as its
+  own child process in parallel via `std.sys.run_batch`, printing results in
+  file order. Pass `-j N` or set `LINA_JOBS` to override the worker count;
+  without either, `lina test` picks a RAM-aware default from online cores
+  and free memory with 25% headroom (no arbitrary ceiling). `-j 1` keeps the
+  sequential per-file path.
 
 ## 8. Evidence (measured on this machine)
 

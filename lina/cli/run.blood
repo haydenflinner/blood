@@ -298,14 +298,188 @@ pub fn test_file_to_runner(tests: str, ns: str) -> (str, str) {
     (lib, entry)
 }
 
-/// Builds the `package.blood` manifest for the temporary `<ns>_run` host-test runner package.
-pub fn host_test_runner_package(base_pkg: str, ns: str) -> str {
-    let caps = "[]"
-    for line in base_pkg.lines() {
-        if line.starts_with("    caps: ") {
-            caps = line[10..].trim()
+/// Measured conservative per-child peak memory budget for one compiled host-test runner binary
+/// (64 MiB), used by the default RAM-aware job count.
+pub const HOST_TEST_CHILD_PEAK_BYTES: u64 = 64 * 1024 * 1024
+
+/// Measured cold peak RSS of one `blood build` / `blood test` child process (2 GiB, from
+/// 1,945,370,624 B measured on `lina test lina/examples`).
+pub const BLOOD_BUILD_CHILD_PEAK_BYTES: u64 = 2 * 1024 * 1024 * 1024
+
+/// Darwin `sysctlbyname` binding for core count and free page counts (no shell-out).
+@target(os: "macos")
+priv shareable extern service DarwinSysctl {
+    fn sysctl_u32(name: std.ffi.CStr, mut out: u32, mut len: u64, newp: u64, newlen: u64) -> i32 = "sysctlbyname"
+}
+
+/// Host CPU/free-memory probe layer so pure tests run without `DarwinSysctl` while `main` wires it.
+priv service DarwinHostInfo default FallbackDarwinHostInfo {
+    fn cpu_and_free() -> (u64, Option<u64>)
+}
+
+priv layer FallbackDarwinHostInfo: DarwinHostInfo {
+    fn cpu_and_free() -> (u64, Option<u64>) { (1u64, .None) }
+}
+
+priv layer SystemDarwinHostInfo: DarwinHostInfo needs { DarwinSysctl } {
+    fn cpu_and_free() -> (u64, Option<u64>) {
+        let cores = sysctl_read_u32(c"hw.logicalcpu") ?? 1u64
+        let page_size = sysctl_read_u32(c"hw.pagesize")
+        let free_pages = sysctl_read_u32(c"vm.page_free_count")
+        let spec_pages = sysctl_read_u32(c"vm.page_speculative_count") ?? 0u64
+        let free_bytes: Option<u64> = match (page_size, free_pages) {
+            (.Some(ps), .Some(fp)) => {
+                let pages = fp.saturating_add(spec_pages)
+                if ps == 0u64 || pages > std.u64.MAX / ps { .None } else { .Some(pages * ps) }
+            }
+            _ => .None
+        }
+        (if cores < 1u64 { 1u64 } else { cores }, free_bytes)
+    }
+}
+
+priv fn sysctl_read_u32(name: std.ffi.CStr) -> Option<u64> needs { DarwinSysctl } {
+    if !(std.os.target() is .MacOs) { return .None }
+    let v: u32 = 0u32
+    let len: u64 = 4
+    let rc = DarwinSysctl.sysctl_u32(name, mut v, mut len, 0, 0)
+    if rc == 0i32 && len == 4 { .Some(v.to_u64()) } else { .None }
+}
+
+/// Parses a `Key: <kib> kB` line from Linux `/proc/meminfo`, returning bytes (including `.Some(0)`).
+pub fn parse_meminfo_bytes(text: str, key: str) -> Option<u64> {
+    for line in text.lines() {
+        if !line.starts_with(key) { continue }
+        let rest = line[key.len()..].trim()
+        let end: u64 = 0
+        while end < rest.len() && rest.byte(end) >= '0' && rest.byte(end) <= '9' { end += 1 }
+        if end == 0 { return .None }
+        let parsed: Option<u64> = try {
+            .Some(std.num.parse_u64(rest[0..end])?)
+        } catch {
+            std.Malformed { .. } => .None
+            std.Overflow {} => .None
+        }
+        if parsed is .Some(kib) && kib <= std.u64.MAX / 1024 {
+            return .Some(kib * 1024)
+        }
+        return .None
+    }
+    .None
+}
+
+/// Counts online `cpuN` lines in Linux `/proc/stat`.
+pub fn parse_proc_stat_cpus(text: str) -> Option<u64> {
+    let count: u64 = 0
+    for line in text.lines() {
+        if line.len() >= 4 && line.starts_with("cpu") && line.byte(3) >= '0' && line.byte(3) <= '9' {
+            count += 1
         }
     }
+    if count > 0 { .Some(count) } else { .None }
+}
+
+/// Parses a positive decimal job override (matching Blood's `parse_jobs_override`); empty, zero,
+/// signed, overflow, and malformed values return `.None`.
+pub fn parse_jobs_override(raw: Option<str>) -> Option<u64> {
+    let .Some(text) = raw else { return .None }
+    let s = text.trim()
+    if s.len() == 0 || s.starts_with("+") { return .None }
+    let parsed: Option<u64> = try {
+        .Some(std.num.parse_u64(s)?)
+    } catch {
+        std.Malformed { .. } => .None
+        std.Overflow {} => .None
+    }
+    if parsed is .Some(n) && n > 0u64 { .Some(n) } else { .None }
+}
+
+/// Chooses the parallel job count from `-j N` (`flag`), `LINA_JOBS` (`env_raw`), `cores`,
+/// optional `free_bytes`, and `per_child_bytes`. Reserves 25% headroom from `free_bytes` before
+/// dividing by `per_child_bytes`, with no arbitrary ceiling; always returns at least `1`.
+pub fn choose_test_jobs(
+    flag: Option<u64>,
+    env_raw: Option<str>,
+    cores: u64,
+    free_bytes: Option<u64>,
+    per_child_bytes: u64,
+) -> u64 {
+    if flag is .Some(n) && n > 0u64 { return n }
+    if parse_jobs_override(env_raw) is .Some(n) { return n }
+    let c = if cores < 1u64 { 1u64 } else { cores }
+    let .Some(free) = free_bytes else { return c }
+    if per_child_bytes == 0u64 { return c }
+    let budget = free - (free / 4u64)
+    let by_ram = budget / per_child_bytes
+    let ram_cap = if by_ram < 1u64 { 1u64 } else { by_ram }
+    if c < ram_cap { c } else { ram_cap }
+}
+
+/// Reads online CPU count and free/reclaimable memory bytes without shelling out.
+priv fn host_cpu_and_free_bytes() -> (u64, Option<u64>) needs { std.sys.Fs, DarwinHostInfo } {
+    if std.os.target() is .MacOs {
+        return DarwinHostInfo.cpu_and_free()
+    }
+    if std.os.target() is .Linux {
+        let stat_text: Option<str> = try std.sys.Fs.read_text("/proc/stat")
+        let cores = match stat_text {
+            .Some(t) => parse_proc_stat_cpus(t) ?? 1u64
+            .None => 1u64
+        }
+        let mem_text: Option<str> = try std.sys.Fs.read_text("/proc/meminfo")
+        let free_bytes: Option<u64> = match mem_text {
+            .Some(t) => match parse_meminfo_bytes(t, "MemAvailable:") {
+                .Some(b) => .Some(b)
+                .None => parse_meminfo_bytes(t, "MemFree:")
+            }
+            .None => .None
+        }
+        return (cores, free_bytes)
+    }
+    (1u64, .None)
+}
+
+/// Resolves the `lina test` job count from `-j`, `LINA_JOBS`, and host CPU/free memory.
+pub fn resolve_test_jobs(flag: Option<u64>, per_child_bytes: u64) -> u64 needs { std.sys.Env, std.sys.Fs, DarwinHostInfo } {
+    if flag is .Some(n) && n > 0u64 { return n }
+    let env_raw = std.sys.Env.var("LINA_JOBS")
+    if parse_jobs_override(env_raw) is .Some(n) { return n }
+    let (cores, free_bytes) = host_cpu_and_free_bytes()
+    choose_test_jobs(.None, .None, cores, free_bytes, per_child_bytes)
+}
+
+/// Removes a temporary generated runner package directory (`gen/<runner_ns>`) so later
+/// `blood build --dev <ns>.main` calls still see `<ns>` as a root package instead of a
+/// non-root dependency.
+pub fn remove_runner_dir(root: str, runner_ns: str) needs { std.sys.Fs } {
+    let dir = std.path.join(std.path.join(root, "gen"), runner_ns)
+    if (std.sys.Fs.exists(dir) ?? false) {
+        std.sys.Fs.remove_tree(dir) ?? ()
+    }
+}
+
+/// Converts a `std.sys.Exit` status into the exit code byte reported by `lina`.
+pub fn exit_to_u8(status: std.sys.Exit) -> u8 {
+    match status {
+        .Code { code } => code
+        .Signal { number } => if number <= 127u8 { 128u8 + number } else { 1u8 }
+        .Unknown => 1u8
+    }
+}
+
+/// Extracts the `caps: [...]` value from a generated `package.blood` file.
+pub fn package_caps_field(base_pkg: str) -> str {
+    for line in base_pkg.lines() {
+        if line.starts_with("    caps: ") {
+            return line[10..].trim()
+        }
+    }
+    "[]"
+}
+
+/// Builds the `package.blood` manifest for the temporary `<ns>_run` host-test runner package.
+pub fn host_test_runner_package(base_pkg: str, ns: str) -> str {
+    let caps = package_caps_field(base_pkg)
     let out = ""
     for line in base_pkg.lines() {
         if line.starts_with("    name: \"") {
@@ -321,6 +495,122 @@ pub fn host_test_runner_package(base_pkg: str, ns: str) -> str {
         }
     }
     out
+}
+
+/// One host-test package included in a batched `lina__host_batch_run` binary.
+@derive(Eq, Show)
+pub struct HostBatchSpec {
+    pub ns: str
+    pub caps: str
+    pub run_count: u64
+    pub services: Vec<str>
+}
+
+/// Picks a batch runner package name that does not collide with any package in `taken`.
+pub fn batch_host_ns(taken: [str]) -> str {
+    let candidate = "lina__host_batch_run"
+    let suffix: u64 = 2
+    while true {
+        let clash = for existing in taken {
+            if existing == candidate { break true }
+        } else {
+            false
+        }
+        if !clash { break }
+        candidate = "lina__host_batch_run_$suffix"
+        suffix += 1
+    }
+    candidate
+}
+
+/// Extracts the unioned services list and runner function count from `test_file_to_runner`'s
+/// generated entry file.
+pub fn host_runner_services_and_count(entry_src: str) -> (Vec<str>, u64) {
+    let services: Vec<str> = []
+    let count: u64 = 0
+    for line in entry_src.lines() {
+        if line.starts_with("pub fn main() needs { ") {
+            if (try line.find(" } {")) is .Ok(end_at) {
+                let inner = line[22..end_at].clone()
+                for part in inner.split(",") {
+                    let svc = part.trim()
+                    if svc.len() > 0 { add_unique_str(mut services, svc) }
+                }
+            }
+        } else if line.contains(".lina_test_run_") && line.ends_with("()") {
+            count += 1
+        }
+    }
+    (services, count)
+}
+
+/// Builds `package.blood` for a batched host-test runner package depending on all `specs`.
+pub fn host_batch_package_file(batch_ns: str, specs: [HostBatchSpec]) -> str {
+    let caps: Vec<str> = [".Env"]
+    let deps: Vec<str> = []
+    for spec in specs {
+        let c = spec.caps.trim()
+        if c.len() >= 2 && c.starts_with("[") && c.ends_with("]") {
+            let inner = c[1..c.len() - 1].clone()
+            for part in inner.split(",") {
+                let tok = part.trim()
+                if tok.len() > 0 { add_unique_str(mut caps, tok) }
+            }
+        }
+        if c == "[]" {
+            deps.push("Dep { name: \"${spec.ns}\" }")
+        } else {
+            deps.push("Dep { name: \"${spec.ns}\", caps: $c }")
+        }
+    }
+    "Package {\n    name: \"$batch_ns\"\n    src: \".\"\n    caps: [${std.text.join(caps, ", ")}]\n    deps: [${std.text.join(deps, ", ")}]\n}\n"
+}
+
+/// Builds `main.blood` for a batched host-test runner binary that runs package `i` when invoked
+/// with argument `i` (`std.os.args()[0]`).
+pub fn host_batch_main_file(batch_ns: str, specs: [HostBatchSpec]) -> str {
+    let services: Vec<str> = ["std.sys.Env"]
+    for spec in specs {
+        for svc in spec.services {
+            add_unique_str(mut services, svc)
+        }
+    }
+    let out = "namespace $batch_ns\n\npub fn main() -> u8 needs { ${std.text.join(services, ", ")} } {\n"
+    out.push("    let args = std.os.args()\n")
+    out.push("    if args.len() == 0 { return 2u8 }\n")
+    out.push("    match args[0] {\n")
+    for i in 0..specs.len() {
+        let spec = specs[i]
+        out.push("        \"$i\" => {\n")
+        for k in 1..(spec.run_count + 1) {
+            out.push("            ${spec.ns}.lina_test_run_$k()\n")
+        }
+        out.push("            0u8\n")
+        out.push("        }\n")
+    }
+    out.push("        _ => 2u8\n")
+    out.push("    }\n")
+    out.push("}\n")
+    out
+}
+
+/// Runs `bin_path 0`, `bin_path 1`, ... `bin_path (count-1)` in `cwd` with at most `jobs`
+/// concurrent processes, returning each child's result in input index order.
+pub fn run_host_batch_commands(bin_path: str, cwd: str, count: u64, jobs: u64) -> Vec<RunResult> needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmds: Vec<std.sys.Command> = []
+    for i in 0..count {
+        let cmd = std.sys.command(bin_path)
+        std.sys.arg(mut cmd, "$i")
+        std.sys.in_dir(mut cmd, cwd)
+        cmds.push(cmd)
+    }
+    let width = if jobs < 1u64 { 1u64 } else { jobs }
+    let outputs = std.sys.run_batch(cmds, width)?
+    let results: Vec<RunResult> = []
+    for out in move outputs {
+        results.push(RunResult { exit_code: exit_to_u8(out.status), stdout: out.stdout, stderr: out.stderr })
+    }
+    results
 }
 
 /// Formats a failing host-test runner result (`lina_test.bin`) into a test failure report.
@@ -829,11 +1119,7 @@ pub fn run_command(program: str, cwd: str, args: [str]) -> RunResult needs { std
     for a in args { std.sys.arg(mut cmd, a) }
     std.sys.in_dir(mut cmd, cwd)
     let out = std.sys.Process.run_status(cmd)?
-    let exit_code: u8 = match out.status {
-        .Code { code } => code
-        .Signal { number } => if number <= 127u8 { 128u8 + number } else { 1u8 }
-        .Unknown => 1u8
-    }
+    let exit_code = exit_to_u8(out.status)
     RunResult { exit_code, stdout: out.stdout, stderr: out.stderr }
 }
 

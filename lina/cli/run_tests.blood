@@ -427,3 +427,90 @@ test "sync_workspace mirrors lina.sysx.sqlite and pkg/bsqlite only when uses_sql
         assert pkg.contains("Dep { name: \"lina.sysx.sqlite\", caps: [.Clock, .Fs, .Stdio] }")
     }
 }
+
+test "choose_test_jobs honors flag, LINA_JOBS, cores, and free memory with headroom" {
+    let gib: u64 = 1024 * 1024 * 1024
+    // Explicit -j flag overrides env, cores, and free memory.
+    assert choose_test_jobs(.Some(5u64), .Some("2"), 12, .Some(512 * 1024 * 1024), gib) == 5
+    // LINA_JOBS overrides automatic RAM/core sizing.
+    assert choose_test_jobs(.None, .Some("3"), 12, .Some(512 * 1024 * 1024), gib) == 3
+    // Invalid, empty, signed, or zero LINA_JOBS falls back to RAM-aware default.
+    assert choose_test_jobs(.None, .Some("0"), 8, .Some(8 * gib), gib) == 6
+    assert choose_test_jobs(.None, .Some("+4"), 8, .Some(8 * gib), gib) == 6
+    assert choose_test_jobs(.None, .Some("bad"), 8, .Some(8 * gib), gib) == 6
+    assert choose_test_jobs(.None, .Some(""), 8, .Some(8 * gib), gib) == 6
+    // 25% headroom: 8 GiB free -> 6 GiB budget -> 6 children at 1 GiB/child (capped by 8 cores).
+    assert choose_test_jobs(.None, .None, 8, .Some(8 * gib), gib) == 6
+    // Core-limited when memory allows more, with no arbitrary ceiling.
+    assert choose_test_jobs(.None, .None, 128, .Some(512 * gib), gib) == 128
+    // Clamps to 1 when free memory is below one child's budget.
+    assert choose_test_jobs(.None, .None, 14, .Some(100 * 1024 * 1024), gib) == 1
+    // Unknown memory falls back to cores (at least 1).
+    assert choose_test_jobs(.None, .None, 12, .None, gib) == 12
+    assert choose_test_jobs(.None, .None, 0, .None, gib) == 1
+    assert parse_jobs_override(.Some("99999999999999999999999999")) is .None
+}
+
+test "parse_meminfo_bytes and parse_proc_stat_cpus read Linux proc formats" {
+    let mem = "MemTotal:       36700160 kB\nMemFree:        1048576 kB\nMemAvailable:   4194304 kB\n"
+    assert parse_meminfo_bytes(mem, "MemAvailable:") == .Some(4_194_304 * 1024)
+    assert parse_meminfo_bytes(mem, "MemFree:") == .Some(1_048_576 * 1024)
+    assert parse_meminfo_bytes("MemAvailable: 0 kB\n", "MemAvailable:") == .Some(0)
+    assert parse_meminfo_bytes("MemTotal: 100 kB\n", "MemAvailable:") is .None
+    let stat = "cpu  1 2 3 4\ncpu0 1 2 3 4\ncpu1 1 2 3 4\ncpu2 1 2 3 4\nintr 0\n"
+    assert parse_proc_stat_cpus(stat) == .Some(3)
+    assert parse_proc_stat_cpus("cpu  1 2 3 4\n") is .None
+}
+
+test "host batch builders emit unique package names, union caps, and indexed main" {
+    assert batch_host_ns(["lina_a"]) == "lina__host_batch_run"
+    assert batch_host_ns(["lina__host_batch_run"]) == "lina__host_batch_run_2"
+    let (svcs, count) = host_runner_services_and_count(
+        "namespace a_run\n\npub fn main() needs { std.sys.Fs, std.sys.Clock } {\n    a.lina_test_run_1()\n    a.lina_test_run_2()\n}\n",
+    )
+    assert count == 2
+    assert svcs == ["std.sys.Fs", "std.sys.Clock"]
+    let specs: Vec<HostBatchSpec> = [
+        HostBatchSpec { ns: "lina_a", caps: "[.Fs]", run_count: 2, services: ["std.sys.Fs"] }
+        HostBatchSpec { ns: "lina_b", caps: "[]", run_count: 1, services: ["std.sys.Stdio"] }
+    ]
+    let pkg = host_batch_package_file("lina__host_batch_run", specs)
+    assert pkg.contains("name: \"lina__host_batch_run\"")
+    assert pkg.contains("caps: [.Env, .Fs]")
+    assert pkg.contains("Dep { name: \"lina_a\", caps: [.Fs] }")
+    assert pkg.contains("Dep { name: \"lina_b\" }")
+    let main_src = host_batch_main_file("lina__host_batch_run", specs)
+    assert main_src.contains("needs { std.sys.Env, std.sys.Fs, std.sys.Stdio }")
+    assert main_src.contains("\"0\" => {\n            lina_a.lina_test_run_1()\n            lina_a.lina_test_run_2()\n            0u8\n        }")
+    assert main_src.contains("\"1\" => {\n            lina_b.lina_test_run_1()\n            0u8\n        }")
+}
+
+test "run_host_batch_commands preserves input order when children finish out of order" {
+    if std.os.target() is .Windows { return }
+    provide { std.sys.Host } {
+        let tdir = std.r#test.TempDir.with_prefix("lina-batch-order-")?
+        defer { std.r#test.TempDir.close(move tdir) ?? () }
+        let script = std.path.join(tdir.path(), "echo_idx.sh")
+        std.sys.write_text(script, "#!/bin/sh\ncase \"$1\" in 0) sleep 0.15;; 1) sleep 0.05;; 2) sleep 0.01;; esac\nprintf 'idx=%s\\n' \"$1\"\n")?
+        let empty = run_host_batch_commands("/bin/sh", tdir.path(), 0, 3)?
+        assert empty.len() == 0
+        let echoed = run_host_batch_commands("/bin/echo", tdir.path(), 3, 3)?
+        assert echoed.len() == 3
+        assert echoed[0].exit_code == 0u8 && echoed[0].stdout == "0\n"
+        assert echoed[1].exit_code == 0u8 && echoed[1].stdout == "1\n"
+        assert echoed[2].exit_code == 0u8 && echoed[2].stdout == "2\n"
+        let cmds: Vec<std.sys.Command> = []
+        for i in 0..3 {
+            let cmd = std.sys.command("/bin/sh")
+            std.sys.arg(mut cmd, script)
+            std.sys.arg(mut cmd, "$i")
+            std.sys.in_dir(mut cmd, tdir.path())
+            cmds.push(cmd)
+        }
+        let outs = std.sys.run_batch(cmds, 3)?
+        assert outs.len() == 3
+        assert outs[0].stdout == "idx=0\n"
+        assert outs[1].stdout == "idx=1\n"
+        assert outs[2].stdout == "idx=2\n"
+    }
+}
