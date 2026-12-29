@@ -43,6 +43,18 @@ for (const bad of ["let =", "check 2", "check false", "print(1 ~/ 0)", "print([1
 }
 assert.deepEqual(source(counter), first)
 
+const checked = source.check(counter)
+assert.equal(checked.ok, true)
+assert.equal(dispatched, 102)
+assert.equal(source.check("check 2").ok, false)
+const reported = source.report('print(42)\ncheck 1 == 2\ncheck 2 == 2')
+assert.equal(reported.ok, false)
+assert.equal(reported.checks_passed, 1)
+assert.equal(reported.checks_failed, 1)
+assert.deepEqual(reported.events[0], {kind: "print", text: "42", value: 42})
+assert.equal(reported.events[1].name, "1 == 2")
+assert.equal(reported.events[2].ok, true)
+
 // Vary the actual editor text. Include parsing, checking, lowering, model
 // updates, view construction and the host's UTF-8 decode in every sample.
 for (const [name, checks] of [["roster",10], ["collect",15], ["iteration",17], ["enum_methods",15], ["tuples",21], ["dict_members",26], ["expr_eval",8], ["closures",8], ["dicts",21], ["fallible",14], ["ui-counter",5], ["ui-timer",6], ["ui-crud",11], ["ui-todo",14], ["ui-temperature",12], ["ui-flight",22], ["ui-circles",19], ["ui-cells",23]]) {
@@ -79,6 +91,25 @@ for (const [name, checks] of [["roster",10], ["collect",15], ["iteration",17], [
     }
     if (name === "ui-counter") assert.match(frame, /heading Presses/)
     console.log(`${name} first ${first.toFixed(3)} ms, warm ${((performance.now() - warm) * 10).toFixed(3)} us`)
+}
+
+// Pass standalone host modules after vm.wasm to include them in the proof.
+for (const path of process.argv.slice(3)) {
+    const input = readFileSync(path, "utf8")
+    const cold = performance.now()
+    const run = load(bytes)
+    const first = run.report(input)
+    const elapsed = performance.now() - cold
+    assert(first.ok && first.checks_passed > 0, path + JSON.stringify(first.diagnostics))
+    const samples = []
+    for (let i = 0; i < 100; i++) {
+        const start = performance.now()
+        const result = run.report(input + (i%2 ? "\n" : ""))
+        samples.push((performance.now()-start)*1000)
+        assert(result.ok && result.checks_passed === first.checks_passed)
+    }
+    samples.sort((a,b) => a-b)
+    console.log(`${path} ${first.checks_passed} checks, first ${elapsed.toFixed(3)} ms, warm p50 ${samples[49].toFixed(2)} us, p95 ${samples[94].toFixed(2)} us`)
 }
 
 // Measure the raw column interface separately on an already compiled module.
