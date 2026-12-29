@@ -831,6 +831,7 @@ priv enum NormPat {
     Bool(bool)
     Null
     Some(Box<NormPat>)
+    ErrMember { idx: u32, inner: Box<NormPat> }
     Variant { idx: u32, args: Vec<NormPat> }
     Struct { idx: u32, args: Vec<NormPat> }
     Tuple(Vec<NormPat>)
@@ -848,6 +849,7 @@ priv fn norm_clone(p: NormPat) -> NormPat {
         .Bool(b) => .Bool(b)
         .Null => .Null
         .Some(inner) => .Some(Box.new(norm_clone(inner.get())))
+        .ErrMember { idx, inner } => .ErrMember { idx, inner: Box.new(norm_clone(inner.get())) }
         .Variant { idx, args } => {
             let out: Vec<NormPat> = []
             for a in args { out.push(norm_clone(a)) }
@@ -1015,6 +1017,9 @@ priv fn wrap_nullable_pat(is_opt: bool, move np: NormPat) -> NormPat {
 }
 
 priv fn check_pat(mut c: Checker, m: lina.syntax.Module, pat: lina.syntax.Pat, ty: Ty, mut binds: Vec<PatBind>) -> NormPat {
+    if ty is .AnyErr(set_id) {
+        return check_any_err_pat(mut c, m, pat, set_id, .None, mut binds)
+    }
     match pat {
         .Wild(_) => .Wild
         .Null(span) => {
@@ -1365,6 +1370,37 @@ priv fn check_pat(mut c: Checker, m: lina.syntax.Module, pat: lina.syntax.Pat, t
             check_range_bound(mut c, m, hi, ty)
             .Range
         }
+        .TypedBind { name, ty: pat_ty, span } => {
+            let resolved = resolve_type(mut c, m, pat_ty)
+            if resolved is .Error {
+                if name != "_" { binds.push(PatBind { name: name.clone(), ty: .Error }) }
+                return .Invalid
+            }
+            let norm_t = c.out.unwrap_refined(resolved)
+            c.out.pat_resolved_ty.insert(pat_ty.raw, norm_t.clone())
+            if !(ty is .Error) && c.out.unwrap_refined(ty) != norm_t {
+                let shown_scrut = c.out.show_ty(ty)
+                let shown_pat = c.out.show_ty(resolved)
+                report(mut c, span, "this pattern can never match: `$shown_scrut` cannot be `$shown_pat`")
+                if name != "_" { binds.push(PatBind { name: name.clone(), ty: norm_t }) }
+                return .Invalid
+            }
+            if name != "_" { binds.push(PatBind { name: name.clone(), ty: ty.clone() }) }
+            .Wild
+        }
+        .IsType { ty: pat_ty, span } => {
+            let resolved = resolve_type(mut c, m, pat_ty)
+            if resolved is .Error { return .Invalid }
+            let norm_t = c.out.unwrap_refined(resolved)
+            c.out.pat_resolved_ty.insert(pat_ty.raw, norm_t.clone())
+            if !(ty is .Error) && c.out.unwrap_refined(ty) != norm_t {
+                let shown_scrut = c.out.show_ty(ty)
+                let shown_pat = c.out.show_ty(resolved)
+                report(mut c, span, "this pattern can never match: `$shown_scrut` cannot be `$shown_pat`")
+                return .Invalid
+            }
+            .Wild
+        }
         _ => {
             report(mut c, pat_span_of(pat), "this kind of pattern is not supported yet")
             .Wild
@@ -1377,7 +1413,7 @@ priv fn pat_span_of(pat: lina.syntax.Pat) -> lina.syntax.Span {
         .Wild(s) | .Null(s) => s
         .Bind { span, .. } | .Atom { span, .. } | .Path { span, .. } | .Variant { span, .. } => span
         .Tuple { span, .. } | .List { span, .. } | .Struct { span, .. } | .Or { span, .. } => span
-        .Range { span, .. } | .IsType { span, .. } | .Optional { span, .. } => span
+        .Range { span, .. } | .IsType { span, .. } | .TypedBind { span, .. } | .Optional { span, .. } => span
         _ => lina.syntax.Span { start: 0, end: 0 }
     }
 }
@@ -1388,6 +1424,7 @@ priv enum Head {
     Bool(bool)
     Null
     Some
+    ErrMember(u32)
     Variant(u32)
     Struct(u32)
     Tuple(u64)
@@ -1401,6 +1438,7 @@ priv fn head_eq(a: Head, b: Head) -> bool {
         .Bool(x) => if b is .Bool(y) { x == y } else { false }
         .Null => b is .Null
         .Some => b is .Some
+        .ErrMember(x) => if b is .ErrMember(y) { x == y } else { false }
         .Variant(x) => if b is .Variant(y) { x == y } else { false }
         .Struct(x) => if b is .Struct(y) { x == y } else { false }
         .Tuple(x) => if b is .Tuple(y) { x == y } else { false }
@@ -1413,6 +1451,7 @@ priv fn head_eq(a: Head, b: Head) -> bool {
 priv fn head_arity(out: Checked, h: Head, ty: Ty) -> u64 {
     match h {
         .Some => 1
+        .ErrMember(_) => 1
         .Variant(v) => {
             if enum_of(ty) is .Some((e, _)) {
                 let np = out.enums[e].variants[v].payload.len()
@@ -1433,6 +1472,11 @@ priv fn head_arg_tys(out: Checked, h: Head, ty: Ty) -> Vec<Ty> {
     match h {
         .Some => {
             if ty is .Nullable(inner) { args.push(inner.clone()) }
+        }
+        .ErrMember(k) => {
+            if ty is .AnyErr(sid) && sid.to_u64() < out.err_sets.len() && k.to_u64() < out.err_sets[sid.to_u64()].len() {
+                args.push(out.err_sets[sid.to_u64()][k.to_u64()].clone())
+            }
         }
         .Variant(v) => {
             if enum_of(ty) is .Some((e, eargs)) {
@@ -1483,6 +1527,13 @@ priv fn push_head_row(out: Checked, mut acc: Vec<Vec<NormPat>>, h: Head, p: Norm
         }
         .Some(inner) => {
             if head_eq(h, .Some) {
+                let row: Vec<NormPat> = [norm_clone(inner.get())]
+                for r in rest { row.push(norm_clone(r)) }
+                acc.push(row)
+            }
+        }
+        .ErrMember { idx, inner } => {
+            if head_eq(h, .ErrMember(idx)) {
                 let row: Vec<NormPat> = [norm_clone(inner.get())]
                 for r in rest { row.push(norm_clone(r)) }
                 acc.push(row)
@@ -1565,6 +1616,7 @@ priv fn collect_heads(p: NormPat, mut heads: Vec<Head>) {
         .Bool(b) => heads.push(.Bool(b))
         .Null => heads.push(.Null)
         .Some(_) => heads.push(.Some)
+        .ErrMember { idx, .. } => heads.push(.ErrMember(idx))
         .Variant { idx, .. } => heads.push(.Variant(idx))
         .Struct { idx, .. } => heads.push(.Struct(idx))
         .Range => {}
@@ -1587,6 +1639,17 @@ priv fn all_heads(out: Checked, ty: Ty) -> Option<Vec<Head>> {
     match ty {
         .Bool => .Some([.Bool(true), .Bool(false)])
         .Nullable(_) => .Some([.Null, .Some])
+        .AnyErr(sid) => {
+            if sid.to_u64() < out.err_sets.len() {
+                let hs: Vec<Head> = []
+                for i in 0..out.err_sets[sid.to_u64()].len() {
+                    hs.push(.ErrMember(i.to_u32()))
+                }
+                .Some(hs)
+            } else {
+                .None
+            }
+        }
         .Enum(e) => {
             let hs: Vec<Head> = []
             for i in 0..out.enums[e].variants.len() {
@@ -1723,6 +1786,48 @@ priv fn missing_message(out: Checked, seen: [Vec<NormPat>], ty: Ty) -> Option<st
                 s.push(missing[i])
             }
             .Some(s)
+        }
+        .AnyErr(sid) => {
+            let missing: Vec<str> = []
+            if sid.to_u64() < out.err_sets.len() {
+                let members = out.err_sets[sid.to_u64()]
+                for i in 0..members.len() {
+                    let midx = i.to_u32()
+                    let mty = members[i].clone()
+                    if is_useful(out, seen, [.ErrMember { idx: midx, inner: Box.new(.Wild) }], [ty.clone()]) {
+                        if enum_of(mty) is .Some((e, _)) {
+                            let en = out.enums[e].name.clone()
+                            let missed_vars: Vec<str> = []
+                            for vi in 0..out.enums[e].variants.len() {
+                                let v = vi.to_u32()
+                                let np = out.enums[e].variants[v].payload.len()
+                                let nf = out.enums[e].variants[v].fields.len()
+                                let probe_args: Vec<NormPat> = Vec.filled(np + nf, .Wild)
+                                let vprobe: NormPat = .ErrMember { idx: midx, inner: Box.new(.Variant { idx: v, args: probe_args }) }
+                                if is_useful(out, seen, [vprobe], [ty.clone()]) {
+                                    missed_vars.push("`$en::${out.enums[e].variants[v].name}`")
+                                }
+                            }
+                            if missed_vars.len() > 0 && missed_vars.len() < out.enums[e].variants.len() {
+                                for mv in missed_vars { missing.push(mv.clone()) }
+                            } else {
+                                missing.push("`$en`")
+                            }
+                        } else {
+                            missing.push("`${out.show_ty(mty)}`")
+                        }
+                    }
+                }
+            }
+            if missing.len() > 0 {
+                let s = "this match does not cover "
+                for i in 0..missing.len() {
+                    if i > 0 { s.push(", ") }
+                    s.push(missing[i])
+                }
+                return .Some(s)
+            }
+            .Some("this match does not cover every raised error type")
         }
         .Bool => {
             let missing: Vec<str> = []
@@ -1871,13 +1976,19 @@ priv fn check_match(mut c: Checker, m: lina.syntax.Module, id: lina.syntax.ExprI
     let guide: Option<Ty> = .None
     let entry_snap = snapshot_narrow(c)
     let merged_snap: Option<NarrowSnap> = .None
+    let scrut_name_opt: Option<str> = match m.expr(scrutinee).kind {
+        .Name(sn) => .Some(sn.clone())
+        _ => .None
+    }
     for arm_idx in 0..arms.len() {
         let arm = arms[arm_idx]
         let mark = c.locals.len()
         let binds: Vec<PatBind> = []
         let guarded = arm.guard is .Some(_)
         let norm_narrowed = scrut_ty is .Nullable(inner) && null_covered && arm.pat is .Bind { .. }
-        let norm: NormPat = if scrut_ty is .Nullable(inner) && null_covered && arm.pat is .Bind { name, .. } {
+        let norm: NormPat = if scrut_ty is .AnyErr(set_id) {
+            check_any_err_pat(mut c, m, arm.pat, set_id, scrut_name_opt, mut binds)
+        } else if scrut_ty is .Nullable(inner) && null_covered && arm.pat is .Bind { name, .. } {
             binds.push(PatBind { name: name.clone(), ty: inner.clone() })
             narrowed_arms.push(arm_idx.to_u32())
             .Wild
@@ -1987,7 +2098,7 @@ priv fn check_match(mut c: Checker, m: lina.syntax.Module, id: lina.syntax.ExprI
     }
     for i in 0..arms.len() {
         refine_open_expr(mut c, m, arms[i].body, common)
-        if fits_out(c.out, arm_tys[i], common) is .Some(co) {
+        if fits_expr(c.out, arms[i].body, arm_tys[i], common) is .Some(co) {
             c.out.coerce[arms[i].body.raw] = co
         }
     }
@@ -2105,12 +2216,19 @@ priv fn eq_refusal(out: Checked, l: Ty, r: Ty) -> Option<str> {
 
 priv const TEMPLATE_ON_STR_MSG: str = "an error in Lina′ is its message text (`str`), so a raised template's holes are not kept; drop the `Template` test and use the text"
 
-/// Checks `value is Type` as an enum variant test (e.g. `shape is Circle`).
+/// Checks `value is Type` as an enum variant or caught-error type test.
 priv fn check_is(mut c: Checker, m: lina.syntax.Module, id: lina.syntax.ExprId, value: lina.syntax.ExprId, ty: lina.syntax.TypeId) -> Ty {
     let at = m.expr(id).span
     let vt = infer(mut c, m, value, .None)
+    if vt is .AnyErr(set_id) {
+        return check_any_err_is(mut c, m, id, at, set_id, ty)
+    }
     let tk = m.type_expr(ty).kind
     if enum_of(vt) is .Some((e, _)) && tk is .Name(name) {
+        if c.out.enums[e].name == name {
+            c.out.taut_is_exprs.push(id.raw)
+            return .Bool
+        }
         if find_variant(c, e, name) is .Some(v) {
             check_opaque_enum_access(mut c, at, e, name, "test")
             c.out.target[id.raw] = .Variant(e, v)
@@ -2157,7 +2275,11 @@ priv fn check_is(mut c: Checker, m: lina.syntax.Module, id: lina.syntax.ExprId, 
                     }
                 }
             }
-            if target_ty is .Some(tt) && tt != vt {
+            if target_ty is .Some(tt) {
+                if tt == c.out.unwrap_refined(vt) {
+                    c.out.taut_is_exprs.push(id.raw)
+                    return .Bool
+                }
                 let shown = c.out.show_ty(vt)
                 report(mut c, at, "`$shown` can never be `$name`")
                 return .Bool

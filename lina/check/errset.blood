@@ -1,0 +1,610 @@
+namespace lina.check
+
+/// Canonical error-set member type for a raised value (`str`, concrete enum, or concrete struct),
+/// or `.None` when `raw` cannot be raised directly as a single leaf error type.
+pub fn normalize_err_ty(out: Checked, raw: Ty) -> Option<Ty> {
+    let t = out.unwrap_refined(raw)
+    if t is .Error { return .None }
+    if t is .Str || is_template_ty(out, t) { return .Some(.Str) }
+    match t {
+        .EnumVariant(e, _) | .Enum(e) => {
+            if out.enums[e].linear { return .None }
+            .Some(.Enum(e))
+        }
+        .GenericEnum { idx, .. } => {
+            if out.enums[idx].linear || has_param(t) || ty_has_error(t) { return .None }
+            .Some(t)
+        }
+        .Struct(s) => {
+            if out.structs[s].linear { return .None }
+            .Some(t)
+        }
+        .GenericStruct { idx, .. } => {
+            if out.structs[idx].linear || has_param(t) || ty_has_error(t) { return .None }
+            .Some(t)
+        }
+        _ => .None
+    }
+}
+
+/// Deterministic sort key for ordering raised error types across runs.
+pub fn err_ty_sort_key(out: Checked, t: Ty) -> str {
+    match t {
+        .Str => "0_str"
+        .Enum(e) => "1_e_${out.enums[e].name}"
+        .GenericEnum { idx, args } => {
+            let s = "1_ge_${out.enums[idx].name}<"
+            for i in 0..args.len() {
+                if i > 0 { s.push(",") }
+                s.push(out.show_ty(args[i]))
+            }
+            s.push(">")
+            s
+        }
+        .Struct(i) => "2_s_${out.structs[i].name}"
+        .GenericStruct { idx, args } => {
+            let s = "2_gs_${out.structs[idx].name}<"
+            for i in 0..args.len() {
+                if i > 0 { s.push(",") }
+                s.push(out.show_ty(args[i]))
+            }
+            s.push(">")
+            s
+        }
+        _ => "9_${out.show_ty(t)}"
+    }
+}
+
+/// Inserts normalized error type `t` into sorted, deduplicated `set`. Returns `true` when added.
+pub fn add_err_ty(out: Checked, mut set: Vec<Ty>, move t: Ty) -> bool {
+    for existing in set {
+        if existing == t { return false }
+    }
+    let key = err_ty_sort_key(out, t)
+    let pos = set.len()
+    for i in 0..set.len() {
+        if key < err_ty_sort_key(out, set[i]) {
+            pos = i
+            break
+        }
+    }
+    set.push(t)
+    let j = set.len() - 1
+    while j > pos {
+        let tmp = set[j].clone()
+        set[j] = set[j - 1].clone()
+        set[j - 1] = tmp
+        j -= 1
+    }
+    true
+}
+
+/// Merges every entry of `src` into sorted, deduplicated `dst`. Returns `true` when `dst` grew.
+pub fn merge_err_set(out: Checked, mut dst: Vec<Ty>, src: [Ty]) -> bool {
+    let changed = false
+    for item in src {
+        if add_err_ty(out, mut dst, item.clone()) { changed = true }
+    }
+    changed
+}
+
+/// Interns a non-empty sorted error set into `Checked.err_sets` and returns its index.
+pub fn intern_err_set(mut out: Checked, move set: Vec<Ty>) -> u32 {
+    for i in 0..out.err_sets.len() {
+        if out.err_sets[i] == set { return i.to_u32() }
+    }
+    let id = out.err_sets.len().to_u32()
+    out.err_sets.push(set)
+    id
+}
+
+/// Applies Rule 1 to map a caught error set to the `catch |e|` binder type.
+pub fn err_set_binder_ty(mut out: Checked, move set: Vec<Ty>) -> Ty {
+    if set.len() == 0 { return .Str }
+    if set.len() == 1 { return set[0].clone() }
+    .AnyErr(intern_err_set(mut out, move set))
+}
+
+/// Formats an interned error set for diagnostics (e.g. `` `str` | `NetErr` ``).
+pub fn describe_err_set(out: Checked, set_id: u32) -> str {
+    if set_id.to_u64() >= out.err_sets.len() { return "error" }
+    let items = out.err_sets[set_id.to_u64()]
+    let s = ""
+    for i in 0..items.len() {
+        if i > 0 { s.push(" | ") }
+        s.push(out.show_ty(items[i]))
+    }
+    s
+}
+
+/// Records a non-`str` normalized error type into `Checked.raised_types` without aliasing `out`.
+priv fn note_program_raised_ty(mut out: Checked, move rt: Ty) {
+    if rt is .Str { return }
+    let raised = std.mem.take(mut out.raised_types)
+    let _ = add_err_ty(out, mut raised, move rt)
+    out.raised_types = raised
+}
+
+/// Records normalized error type `norm` into `Checked.raised_types` (when non-`str`) and into
+/// the innermost active `try` frame or enclosing function raise set.
+priv fn record_raised_ty(mut c: Checker, norm: Ty) {
+    note_program_raised_ty(mut c.out, norm.clone())
+    if c.try_err_stack.len() > 0 {
+        let top = c.try_err_stack.len() - 1
+        let frame = std.mem.take(mut c.try_err_stack[top])
+        let _ = add_err_ty(c.out, mut frame, norm.clone())
+        c.try_err_stack[top] = frame
+    } else if c.in_fn {
+        let cur = std.mem.take(mut c.cur_fn_raises)
+        let _ = add_err_ty(c.out, mut cur, norm.clone())
+        c.cur_fn_raises = cur
+    }
+}
+
+priv fn is_ok_wrap_coercion(co: Coercion) -> bool {
+    match co {
+        .OkWrap | .IntToFloatOkWrap | .WrapOkWrap | .IntToFloatWrapOkWrap => true
+        _ => false
+    }
+}
+
+/// Collects direct concrete error types and unannotated callee function indices that a fallible
+/// expression `id` (whose type is `T!`) can fail with.
+priv fn fallible_expr_sources(
+    c: Checker,
+    m: lina.syntax.Module,
+    id: lina.syntax.ExprId,
+    mut tys: Vec<Ty>,
+    mut callees: Vec<u32>,
+    depth: u64,
+) {
+    if depth > 24 { return }
+    if is_ok_wrap_coercion(c.out.coerce[id.raw]) { return }
+    if !(c.out.expr_ty[id.raw] is .Fallible(_)) { return }
+    match m.expr(id).kind {
+        .Block(bid) => {
+            if m.block(bid).tail is .Some(t) {
+                fallible_expr_sources(c, m, t, mut tys, mut callees, depth + 1)
+            }
+            return
+        }
+        .If { then, otherwise, .. } | .IfLet { then, otherwise, .. } => {
+            if m.block(then).tail is .Some(t) {
+                fallible_expr_sources(c, m, t, mut tys, mut callees, depth + 1)
+            }
+            if otherwise is .Some(o) {
+                fallible_expr_sources(c, m, o, mut tys, mut callees, depth + 1)
+            }
+            return
+        }
+        .Match { arms, .. } => {
+            for arm in arms {
+                fallible_expr_sources(c, m, arm.body, mut tys, mut callees, depth + 1)
+            }
+            return
+        }
+        _ => {}
+    }
+    match c.out.target[id.raw] {
+        .Fn(f) => {
+            if c.out.fns[f].blood_bind is .Some(_) {
+                let _ = add_err_ty(c.out, mut tys, .Str)
+            } else {
+                add_u32_unique(mut callees, f)
+                if f.to_u64() < c.pre_fn_err_sets.len() {
+                    let _ = merge_err_set(c.out, mut tys, c.pre_fn_err_sets[f.to_u64()])
+                }
+            }
+        }
+        .Closure(k) => {
+            if k.to_u64() < c.closure_err_sets.len() {
+                let _ = merge_err_set(c.out, mut tys, c.closure_err_sets[k.to_u64()])
+            } else {
+                let _ = add_err_ty(c.out, mut tys, .Str)
+            }
+        }
+        .CallValue => {
+            if c.out.local_calls.lookup(id.raw) is .Some(k) && k.to_u64() < c.closure_err_sets.len() {
+                let _ = merge_err_set(c.out, mut tys, c.closure_err_sets[k.to_u64()])
+            } else if m.expr(id).kind is .Call { callee, .. } && c.out.target[callee.raw] is .Local(slot) {
+                if c.closure_of_local.lookup(slot) is .Some(k) && k.to_u64() < c.closure_err_sets.len() {
+                    let _ = merge_err_set(c.out, mut tys, c.closure_err_sets[k.to_u64()])
+                } else {
+                    let _ = add_err_ty(c.out, mut tys, .Str)
+                }
+            } else {
+                let _ = add_err_ty(c.out, mut tys, .Str)
+            }
+        }
+        .Local(slot) => {
+            if c.local_fallible_errs.lookup(slot) is .Some(saved) {
+                let _ = merge_err_set(c.out, mut tys, saved)
+            } else {
+                let _ = add_err_ty(c.out, mut tys, .Str)
+            }
+        }
+        .Builtin(_) | .ServiceCall(_, _) | .LibCall(_, _) | .PactMethod(_, _) => {
+            let _ = add_err_ty(c.out, mut tys, .Str)
+        }
+        _ => {
+            let _ = add_err_ty(c.out, mut tys, .Str)
+        }
+    }
+}
+
+/// Returns the resolved closed error set that `expr_id` (of type `T!`) can fail with.
+priv fn caught_err_set_of_expr(c: Checker, m: lina.syntax.Module, expr_id: lina.syntax.ExprId) -> Vec<Ty> {
+    let tys: Vec<Ty> = []
+    let callees: Vec<u32> = []
+    fallible_expr_sources(c, m, expr_id, mut tys, mut callees, 0)
+    for f in callees {
+        if f.to_u64() < c.pre_fn_err_sets.len() {
+            let _ = merge_err_set(c.out, mut tys, c.pre_fn_err_sets[f.to_u64()])
+        } else if f.to_u64() < c.fn_direct_raises.len() {
+            let _ = merge_err_set(c.out, mut tys, c.fn_direct_raises[f.to_u64()])
+        }
+    }
+    tys
+}
+
+/// Propagates the failure sources of `expr_id` (`T!`) into either the enclosing `try` frame
+/// (when `!to_fn_only` and `try_err_stack` is non-empty) or the enclosing function.
+priv fn record_propagated_expr(mut c: Checker, m: lina.syntax.Module, expr_id: lina.syntax.ExprId, to_fn_only: bool) {
+    let tys: Vec<Ty> = []
+    let callees: Vec<u32> = []
+    fallible_expr_sources(c, m, expr_id, mut tys, mut callees, 0)
+    for rt in tys {
+        note_program_raised_ty(mut c.out, rt.clone())
+    }
+    if !to_fn_only && c.try_err_stack.len() > 0 {
+        let top = c.try_err_stack.len() - 1
+        let frame = std.mem.take(mut c.try_err_stack[top])
+        let _ = merge_err_set(c.out, mut frame, tys)
+        for f in callees {
+            if f.to_u64() < c.pre_fn_err_sets.len() {
+                let _ = merge_err_set(c.out, mut frame, c.pre_fn_err_sets[f.to_u64()])
+            } else if f.to_u64() < c.fn_direct_raises.len() {
+                let _ = merge_err_set(c.out, mut frame, c.fn_direct_raises[f.to_u64()])
+            }
+        }
+        c.try_err_stack[top] = frame
+    } else if c.in_fn {
+        let cur = std.mem.take(mut c.cur_fn_raises)
+        let _ = merge_err_set(c.out, mut cur, tys)
+        for f in callees {
+            add_u32_unique(mut c.cur_fn_callees, f)
+            if f.to_u64() < c.pre_fn_err_sets.len() {
+                let _ = merge_err_set(c.out, mut cur, c.pre_fn_err_sets[f.to_u64()])
+            }
+        }
+        c.cur_fn_raises = cur
+    }
+}
+
+/// Solves `sets[f] = direct[f] ∪ ⋃_{g ∈ edges[f]} sets[g]` to a least fixed point.
+priv fn solve_err_set_fixpoint(out: Checked, direct: [Vec<Ty>], edges: [Vec<u32>]) -> Vec<Vec<Ty>> {
+    let n = direct.len()
+    let sets: Vec<Vec<Ty>> = []
+    for i in 0..n {
+        sets.push(direct[i].clone())
+    }
+    let changed = true
+    while changed {
+        changed = false
+        for f in 0..n {
+            for g in edges[f] {
+                let gi = g.to_u64()
+                if gi < n {
+                    let src = sets[gi].clone()
+                    if merge_err_set(out, mut sets[f], src) {
+                        changed = true
+                    }
+                }
+            }
+        }
+    }
+    sets
+}
+
+/// True when `m` contains at least one `raise` whose operand is not a literal string or template,
+/// so functions in `m` may raise non-`str` types and benefit from pre-solved fixed-point error sets.
+priv fn module_needs_err_prepass(m: lina.syntax.Module) -> bool {
+    for ex in m.exprs {
+        if ex.kind is .Raise(val) {
+            let vk = m.expr(val).kind
+            if !(vk is .Str(_) || vk is .FStr(_) || vk is .TStr { .. }) {
+                return true
+            }
+        }
+    }
+    for st in m.stmts {
+        if st.kind is .Raise(val) {
+            let vk = m.expr(val).kind
+            if !(vk is .Str(_) || vk is .FStr(_) || vk is .TStr { .. }) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// True when `m` contains both `catch`/`absolve` and `raise` (so a caught error could be re-raised).
+priv fn module_may_reraise_catch(m: lina.syntax.Module) -> bool {
+    for ex in m.exprs {
+        if ex.kind is .Catch { .. } || ex.kind is .Absolve { .. } {
+            return true
+        }
+    }
+    false
+}
+
+/// Checks whether `from` fits `to` at expression `id`, including `catch |e|` binder-to-`str` coercion.
+priv fn fits_expr(out: Checked, id: lina.syntax.ExprId, from: Ty, to: Ty) -> Option<Coercion> {
+    if fits_out(out, from, to) is .Some(co) { return .Some(co) }
+    if out.target[id.raw] is .Local(slot) && out.catch_binder_slots.contains(slot) {
+        let base_to = out.unwrap_refined(to)
+        if base_to is .Str { return .Some(.ErrToStr) }
+        if base_to is .Nullable(inner) && out.unwrap_refined(inner) is .Str { return .Some(.ErrToStrWrap) }
+        if base_to is .Fallible(inner) && out.unwrap_refined(inner) is .Str { return .Some(.ErrToStrOkWrap) }
+    }
+    .None
+}
+
+priv fn find_err_set_member(out: Checked, set_id: u32, want: Ty) -> Option<u32> {
+    if set_id.to_u64() >= out.err_sets.len() { return .None }
+    let members = out.err_sets[set_id.to_u64()]
+    for i in 0..members.len() {
+        if members[i] == want { return .Some(i.to_u32()) }
+    }
+    .None
+}
+
+priv fn find_err_set_named_member(out: Checked, set_id: u32, name: str) -> Option<(u32, Ty)> {
+    if set_id.to_u64() >= out.err_sets.len() { return .None }
+    let members = out.err_sets[set_id.to_u64()]
+    for i in 0..members.len() {
+        let mty = members[i]
+        match mty {
+            .Str if name == "str" => return .Some((i.to_u32(), .Str))
+            .Struct(s) if out.structs[s].name == name => return .Some((i.to_u32(), mty.clone()))
+            .GenericStruct { idx, .. } if out.structs[idx].name == name => return .Some((i.to_u32(), mty.clone()))
+            .Enum(e) if out.enums[e].name == name => return .Some((i.to_u32(), mty.clone()))
+            .GenericEnum { idx, .. } if out.enums[idx].name == name => return .Some((i.to_u32(), mty.clone()))
+            _ => {}
+        }
+    }
+    .None
+}
+
+priv fn find_err_set_enum_with_variant(c: Checker, set_id: u32, owner: Option<str>, vname: str) -> Option<(u32, Ty, u32, u32)> {
+    if set_id.to_u64() >= c.out.err_sets.len() { return .None }
+    let members = c.out.err_sets[set_id.to_u64()]
+    let found: Option<(u32, Ty, u32, u32)> = .None
+    for i in 0..members.len() {
+        if enum_of(members[i]) is .Some((e, _)) {
+            if owner is .Some(own) && c.out.enums[e].name != own { continue }
+            if find_variant(c, e, vname) is .Some(v) {
+                if found is .Some(_) && owner is .None {
+                    // Ambiguous bare variant name across two enums in the caught set.
+                    return .None
+                }
+                found = .Some((i.to_u32(), members[i].clone(), e, v))
+            }
+        }
+    }
+    found
+}
+
+/// Checks `value is Type` when `value` has mixed caught error type `Ty.AnyErr(set_id)`.
+priv fn check_any_err_is(
+    mut c: Checker,
+    m: lina.syntax.Module,
+    id: lina.syntax.ExprId,
+    at: lina.syntax.Span,
+    set_id: u32,
+    ty: lina.syntax.TypeId,
+) -> Ty {
+    let tk = m.type_expr(ty).kind
+    if tk is .Name(name) {
+        if name == "Template" {
+            report(mut c, at, TEMPLATE_ON_STR_MSG.clone())
+            return .Bool
+        }
+        if find_err_set_named_member(c.out, set_id, name) is .Some((_, mty)) {
+            c.out.any_err_is_tys.insert(id.raw, mty)
+            return .Bool
+        }
+        if starts_upper(name) && find_struct(c, name) is .None && find_enum(c, name) is .None {
+            if find_err_set_enum_with_variant(c, set_id, .None, name) is .Some((_, mty, e, v)) {
+                check_opaque_enum_access(mut c, at, e, name, "test")
+                c.out.any_err_is_variants.insert(id.raw, (mty, e, v))
+                return .Bool
+            }
+        }
+    }
+    if tk is .Generic { owner: .Some(owner), name, args } && args.len() == 0 {
+        if find_err_set_enum_with_variant(c, set_id, .Some(owner.clone()), name) is .Some((_, mty, e, v)) {
+            check_opaque_enum_access(mut c, at, e, name, "test")
+            c.out.any_err_is_variants.insert(id.raw, (mty, e, v))
+            return .Bool
+        }
+        if find_enum(c, owner) is .Some(e) && find_variant(c, e, name) is .Some(_) {
+            let set_desc = describe_err_set(c.out, set_id)
+            report(mut c, at, "`$owner` is not in this caught error set (`$set_desc`)")
+            return .Bool
+        }
+    }
+    let resolved = resolve_type(mut c, m, ty)
+    if resolved is .Error { return .Bool }
+    let norm = c.out.unwrap_refined(resolved)
+    if find_err_set_member(c.out, set_id, norm) is .Some(_) {
+        c.out.any_err_is_tys.insert(id.raw, norm)
+        return .Bool
+    }
+    let shown = c.out.show_ty(resolved)
+    let set_desc = describe_err_set(c.out, set_id)
+    report(mut c, at, "this error can only be `$set_desc`, never `$shown`")
+    .Bool
+}
+
+/// Checks one `match` pattern against a mixed caught error value `Ty.AnyErr(set_id)`.
+priv fn check_any_err_pat(
+    mut c: Checker,
+    m: lina.syntax.Module,
+    pat: lina.syntax.Pat,
+    set_id: u32,
+    scrut_name: Option<str>,
+    mut binds: Vec<PatBind>,
+) -> NormPat {
+    let set_desc = describe_err_set(c.out, set_id)
+    match pat {
+        .Wild(_) => .Wild
+        .TypedBind { name, ty, span } => {
+            let resolved = resolve_type(mut c, m, ty)
+            if resolved is .Error {
+                if name != "_" { binds.push(PatBind { name: name.clone(), ty: .Error }) }
+                return .Invalid
+            }
+            let norm = c.out.unwrap_refined(resolved)
+            c.out.pat_resolved_ty.insert(ty.raw, norm.clone())
+            let .Some(midx) = find_err_set_member(c.out, set_id, norm) else {
+                let shown = c.out.show_ty(resolved)
+                report(mut c, span, "this pattern can never match: caught error is `$set_desc`, not `$shown`")
+                if name != "_" { binds.push(PatBind { name: name.clone(), ty: norm }) }
+                return .Invalid
+            }
+            if name != "_" {
+                binds.push(PatBind { name: name.clone(), ty: norm })
+            }
+            .ErrMember { idx: midx, inner: Box.new(.Wild) }
+        }
+        .IsType { ty, span } => {
+            let resolved = resolve_type(mut c, m, ty)
+            if resolved is .Error { return .Invalid }
+            let norm = c.out.unwrap_refined(resolved)
+            c.out.pat_resolved_ty.insert(ty.raw, norm.clone())
+            let .Some(midx) = find_err_set_member(c.out, set_id, norm) else {
+                let shown = c.out.show_ty(resolved)
+                report(mut c, span, "this pattern can never match: caught error is `$set_desc`, not `$shown`")
+                return .Invalid
+            }
+            if scrut_name is .Some(sn) {
+                binds.push(PatBind { name: sn.clone(), ty: norm })
+            }
+            .ErrMember { idx: midx, inner: Box.new(.Wild) }
+        }
+        .Bind { name, span } => {
+            if find_err_set_named_member(c.out, set_id, name) is .Some((midx, mty)) {
+                if scrut_name is .Some(sn) {
+                    binds.push(PatBind { name: sn.clone(), ty: mty })
+                }
+                return .ErrMember { idx: midx, inner: Box.new(.Wild) }
+            }
+            if starts_upper(name) {
+                if find_struct(c, name) is .Some(_) || find_enum(c, name) is .Some(_) {
+                    report(mut c, span, "this pattern can never match: caught error is `$set_desc`, not `$name`")
+                    return .Invalid
+                }
+                if find_err_set_enum_with_variant(c, set_id, .None, name) is .Some((midx, mty, _, _)) {
+                    let sub = check_pat(mut c, m, pat, mty, mut binds)
+                    return .ErrMember { idx: midx, inner: Box.new(sub) }
+                }
+                report(mut c, span, "`$name` does not match any type or variant in `$set_desc`")
+                return .Invalid
+            }
+            binds.push(PatBind { name: name.clone(), ty: .AnyErr(set_id) })
+            .Wild
+        }
+        .Path { owner, span, .. } => {
+            if find_err_set_named_member(c.out, set_id, owner) is .Some((midx, mty)) && enum_of(mty) is .Some(_) {
+                let sub = check_pat(mut c, m, pat, mty, mut binds)
+                return .ErrMember { idx: midx, inner: Box.new(sub) }
+            }
+            report(mut c, span, "this pattern can never match: `$owner` is not in `$set_desc`")
+            .Invalid
+        }
+        .Variant { owner, name, args, span } => {
+            if find_err_set_enum_with_variant(c, set_id, owner, name) is .Some((midx, mty, _, _)) {
+                let sub = check_pat(mut c, m, pat, mty, mut binds)
+                return .ErrMember { idx: midx, inner: Box.new(sub) }
+            }
+            let bad_name = match owner {
+                .Some(o) => "$o::$name"
+                .None => name.clone()
+            }
+            report(mut c, span, "this pattern can never match: `$bad_name` is not in `$set_desc`")
+            for a in args { let _ = check_pat(mut c, m, a, .Error, mut binds) }
+            .Invalid
+        }
+        .Struct { owner, name, fields, span, .. } => {
+            if owner is .None {
+                if find_err_set_named_member(c.out, set_id, name) is .Some((midx, mty)) && (mty is .Struct(_) || mty is .GenericStruct { .. }) {
+                    let sub = check_pat(mut c, m, pat, mty, mut binds)
+                    return .ErrMember { idx: midx, inner: Box.new(sub) }
+                }
+            }
+            if find_err_set_enum_with_variant(c, set_id, owner, name) is .Some((midx, mty, _, _)) {
+                let sub = check_pat(mut c, m, pat, mty, mut binds)
+                return .ErrMember { idx: midx, inner: Box.new(sub) }
+            }
+            let bad_name = match owner {
+                .Some(o) => "$o::$name"
+                .None => name.clone()
+            }
+            report(mut c, span, "this pattern can never match: `$bad_name` is not in `$set_desc`")
+            for fp in fields {
+                if fp.pat is .Some(sub) {
+                    let _ = check_pat(mut c, m, sub, .Error, mut binds)
+                } else {
+                    binds.push(PatBind { name: fp.name.clone(), ty: .Error })
+                }
+            }
+            .Invalid
+        }
+        .Lit(eid) => {
+            if m.expr(eid).kind is .Str(s) {
+                let .Some(midx) = find_err_set_member(c.out, set_id, .Str) else {
+                    report(mut c, m.expr(eid).span, "this pattern can never match: caught error is `$set_desc`, not `str`")
+                    return .Invalid
+                }
+                let _ = infer(mut c, m, eid, .Some(.Str))
+                return .ErrMember { idx: midx, inner: Box.new(.Str(s.clone())) }
+            }
+            let _ = infer(mut c, m, eid, .None)
+            report(mut c, m.expr(eid).span, "this literal pattern cannot match `$set_desc`")
+            .Invalid
+        }
+        .Or { alts, span } => {
+            let norm_alts: Vec<NormPat> = []
+            let first_binds: Vec<PatBind> = []
+            for i in 0..alts.len() {
+                let alt_binds: Vec<PatBind> = []
+                let np = check_any_err_pat(mut c, m, alts[i], set_id, scrut_name, mut alt_binds)
+                norm_alts.push(np)
+                if i == 0 {
+                    first_binds = alt_binds
+                } else {
+                    let same = alt_binds.len() == first_binds.len()
+                    if same {
+                        for b1 in first_binds {
+                            let matched = false
+                            for b2 in alt_binds {
+                                if b1.name == b2.name && b1.ty == b2.ty { matched = true }
+                            }
+                            if !matched { same = false }
+                        }
+                    }
+                    if !same {
+                        report(mut c, span, "each alternative of `|` must bind the same names with the same types")
+                    }
+                }
+            }
+            for b in first_binds { binds.push(PatBind { name: b.name.clone(), ty: b.ty.clone() }) }
+            .Or(norm_alts)
+        }
+        _ => {
+            report(mut c, pat_span_of(pat), "this pattern cannot match `$set_desc`")
+            .Invalid
+        }
+    }
+}

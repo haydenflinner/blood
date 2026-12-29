@@ -3,12 +3,32 @@ namespace lina.check
 /// Checks `raise expr`. Inside a `try { .. } catch` block it jumps to the enclosing `catch`;
 /// otherwise it returns `Result.Err(expr)` from a function returning `T!`.
 priv fn check_raise(mut c: Checker, m: lina.syntax.Module, at: lina.syntax.Span, val: lina.syntax.ExprId) -> Ty {
-    let vt = infer(mut c, m, val, .Some(.Str))
-    if !is_template_ty(c.out, vt) {
-        if fits_out(c.out, vt, .Str) is .Some(co) {
-            c.out.coerce[val.raw] = co
-        } else if !(vt is .Error) {
-            report_mismatch(mut c, m.expr(val).span, vt, .Str)
+    let vt = infer(mut c, m, val, .None)
+    let base_vt = c.out.unwrap_refined(vt)
+    if base_vt is .AnyErr(set_id) {
+        if set_id.to_u64() < c.out.err_sets.len() {
+            let members = c.out.err_sets[set_id.to_u64()].clone()
+            for mty in members {
+                record_raised_ty(mut c, mty)
+            }
+        }
+    } else if normalize_err_ty(c.out, base_vt) is .Some(norm) {
+        record_raised_ty(mut c, norm)
+    } else if !(base_vt is .Error) {
+        let shown = c.out.show_ty(vt)
+        let is_lin = match base_vt {
+            .Struct(s) => c.out.structs[s].linear
+            .GenericStruct { idx: s, .. } => c.out.structs[s].linear
+            .Enum(e) | .EnumVariant(e, _) => c.out.enums[e].linear
+            .GenericEnum { idx: e, .. } => c.out.enums[e].linear
+            _ => false
+        }
+        if is_lin {
+            report(mut c, m.expr(val).span, "cannot raise linear type `$shown`")
+        } else if (base_vt is .GenericStruct { .. } || base_vt is .GenericEnum { .. }) && has_param(base_vt) {
+            report(mut c, m.expr(val).span, "cannot raise `$shown` containing an uninstantiated type parameter")
+        } else {
+            report(mut c, m.expr(val).span, "`raise` expects text (`str` or `t\"...\"`), an enum, or a struct, found `$shown`")
         }
     }
     if !c.in_fn && c.try_depth == 0 && c.frames.len() == 0 {
@@ -190,10 +210,13 @@ priv fn check_catch(
 ) -> Ty {
     let at = m.expr(id).span
     let ok_ty: Ty = .Error
+    let caught_set: Vec<Ty> = []
     if is_try {
         let body_hint = if hint is .Some(_) { hint } else { try_catch_enum_hint(c, m, body, binder, handler) }
         c.try_depth += 1
+        c.try_err_stack.push([])
         ok_ty = infer(mut c, m, body, body_hint)
+        caught_set = c.try_err_stack.pop() ?? []
         c.try_depth -= 1
     } else {
         let body_hint: Option<Ty> = if hint is .Some(h) {
@@ -207,7 +230,10 @@ priv fn check_catch(
         }
         let body_ty = infer(mut c, m, body, body_hint)
         match body_ty {
-            .Fallible(inner) => ok_ty = inner.clone()
+            .Fallible(inner) => {
+                ok_ty = inner.clone()
+                caught_set = caught_err_set_of_expr(c, m, body)
+            }
             .Error => ok_ty = .Error
             _ => {
                 let shown = c.out.show_ty(body_ty)
@@ -216,9 +242,14 @@ priv fn check_catch(
             }
         }
     }
+    let binder_ty = err_set_binder_ty(mut c.out, move caught_set)
+    c.out.catch_binder_ty.insert(id.raw, binder_ty.clone())
     let mark = c.locals.len()
     if binder is .Some(name) {
-        let _ = bind(mut c, name.clone(), .Str, false)
+        let bslot = bind(mut c, name.clone(), binder_ty.clone(), false)
+        if !(binder_ty is .Str || binder_ty is .AnyErr(_)) {
+            c.out.catch_binder_slots.push(bslot)
+        }
     }
     // The handler is read against what the body produces, so `catch []`, `catch None` and a
     // block ending in a generic variant know their type. A block handler is held to its
@@ -238,15 +269,15 @@ priv fn check_catch(
 
         return if ok_ty is .Nullable(_) { ok_ty } else { .Nullable(ok_ty) }
     }
-    if fits_out(c.out, h_ty, ok_ty) is .Some(co) {
+    if fits_expr(c.out, handler, h_ty, ok_ty) is .Some(co) {
         c.out.coerce[handler.raw] = co
         return ok_ty
     }
     if ok_ty is .Refined(r) && const_meets_refined(c, m, handler, r) {
-        if fits_out(c.out, h_ty, c.out.refined[r].root) is .Some(co) { c.out.coerce[handler.raw] = co }
+        if fits_expr(c.out, handler, h_ty, c.out.refined[r].root) is .Some(co) { c.out.coerce[handler.raw] = co }
         return ok_ty
     }
-    if fits_out(c.out, ok_ty, h_ty) is .Some(co) {
+    if fits_expr(c.out, body, ok_ty, h_ty) is .Some(co) {
         c.out.coerce[body.raw] = co
         return h_ty
     }
@@ -260,13 +291,16 @@ priv fn check_catch(
 /// Returns `Some(result_ty)` when handled, or `None` to fall back to the existing nullable logic.
 priv fn try_check_fallible_q(
     mut c: Checker,
+    m: lina.syntax.Module,
     at: lina.syntax.Span,
     id: lina.syntax.ExprId,
+    inner: lina.syntax.ExprId,
     t: Ty,
 ) -> Option<Ty> {
     if t is .Fallible(v) {
         if c.try_depth > 0 || c.ret is .Fallible(_) {
             c.out.target[id.raw] = .BailErr
+            record_propagated_expr(mut c, m, inner, false)
         } else if c.ret is .Nullable(_) {
             c.out.target[id.raw] = .BailNull
         } else {
@@ -276,6 +310,7 @@ priv fn try_check_fallible_q(
     }
     if t is .Nullable(v) && (c.try_depth > 0 || c.ret is .Fallible(_)) {
         c.out.target[id.raw] = .BailErr
+        record_raised_ty(mut c, .Str)
         return .Some(v.clone())
     }
     if c.ret is .Error || (t is .Error && c.ret is .Fallible(_)) {

@@ -2,7 +2,7 @@ namespace lina.elab
 
 priv fn ty_uses_lina_error(t: lina.check.Ty) -> bool {
     match t {
-        .Fallible(_) => true
+        .Fallible(_) | .AnyErr(_) => true
         .Nullable(inner) | .List(inner) | .Selectable(inner) | .Span(inner) | .Id(inner) | .View(inner) => ty_uses_lina_error(inner)
         .Dict(k, v) => ty_uses_lina_error(k) || ty_uses_lina_error(v)
         .Tuple(elems) => {
@@ -96,13 +96,55 @@ priv fn module_uses_lina_error(m: lina.syntax.Module, c: lina.check.Checked) -> 
     false
 }
 
+/// Variant identifier on `LinaError` for a raised non-`str` error type `ty`.
+priv fn lina_error_variant_name(c: lina.check.Checked, ty: lina.check.Ty) -> str {
+    "Err_${show_ty_key(c, c.unwrap_refined(ty))}"
+}
+
+/// Formats an expression `text` of caught error type `ty` into a Blood `str`.
+priv fn err_to_str_expr(mut o: Out, c: lina.check.Checked, ty: lina.check.Ty, move text: str) -> str {
+    if ty is .AnyErr(_) {
+        "lina.rt.ErrorText.error_text($text)"
+    } else {
+        format_ty_text(mut o, c, ty, text)
+    }
+}
+
 /// Emits the per-program closed `LinaError` enum, `LinaRaise` try-carrier, and `ErrorText` impl
 /// whenever the module uses fallible types, `raise`, or `catch`.
 priv fn emit_lina_error_decl(m: lina.syntax.Module, c: lina.check.Checked) -> str {
     if !module_uses_lina_error(m, c) { return "" }
-    let s = "@derive(Eq)\npub enum LinaError {\n    Text(str)\n}\n\n"
+    let all_eq = true
+    for rt in c.raised_types {
+        if !lina.check.can_derive_eq(c, rt) { all_eq = false }
+    }
+    let s = ""
+    if all_eq {
+        s.push("@derive(Eq)\n")
+    }
+    s.push("pub enum LinaError {\n    Text(str)\n")
+    for rt in c.raised_types {
+        s.push("    ${lina_error_variant_name(c, rt)}(${ty_text(c, rt)})\n")
+    }
+    s.push("}\n\n")
+    if !all_eq {
+        s.push("impl std.Eq for LinaError {\n    fn eq(a: LinaError, b: LinaError) -> bool {\n        match (a, b) {\n            (.Text(x), .Text(y)) => (x == y)\n")
+        for rt in c.raised_types {
+            if lina.check.can_derive_eq(c, rt) {
+                let vn = lina_error_variant_name(c, rt)
+                s.push("            (.$vn(x), .$vn(y)) => (x == y)\n")
+            }
+        }
+        s.push("            _ => false\n        }\n    }\n}\n\n")
+    }
     s.push("pub struct LinaRaise {\n    pub err: LinaError\n}\n\n")
-    s.push("impl lina.rt.ErrorText for LinaError {\n    fn error_text(err: LinaError) -> str {\n        match err {\n            .Text(t) => t.clone()\n        }\n    }\n}\n\n")
+    s.push("impl lina.rt.ErrorText for LinaError {\n    fn error_text(err: LinaError) -> str {\n        match err {\n            .Text(t) => t.clone()\n")
+    for rt in c.raised_types {
+        let vn = lina_error_variant_name(c, rt)
+        let helper = show_helper_name(c, rt, false, .None)
+        s.push("            .$vn(v) => $helper(v)\n")
+    }
+    s.push("        }\n    }\n}\n\n")
     s
 }
 
@@ -118,15 +160,36 @@ priv fn prepend_err_bind(bind_stmt: str, move h_text: str, block_depth: u64) -> 
     "{\n$pad_stmt$bind_stmt\n$pad_stmt$h_text\n$pad_close}"
 }
 
+/// Emits the `let <name> = ...` statement binding a caught `raw_err: LinaError` according to Rule 1.
+priv fn catch_binder_stmt(c: lina.check.Checked, catch_raw: u32, name: str, raw_err: str) -> str {
+    let bty = c.catch_binder_ty.lookup(catch_raw) ?? .Str
+    let bname = ident(name)
+    if bty is .Str {
+        return "let $bname = lina.rt.ErrorText.error_text($raw_err)"
+    }
+    if bty is .AnyErr(_) {
+        return "let $bname: LinaError = $raw_err"
+    }
+    let vn = lina_error_variant_name(c, bty)
+    let ety_t = ty_text(c, bty)
+    "let $bname: $ety_t = match $raw_err { .$vn(lina_ev) => lina_ev, _ => lina.rt.lina_panic<$ety_t>(\"unreachable error variant\") }"
+}
+
 /// Emits a `raise expr` statement or expression.
 priv fn raise_text(mut o: Out, m: lina.syntax.Module, c: lina.check.Checked, val: lina.syntax.ExprId, depth: u64) -> str {
     let raw = expr(mut o, m, c, val, true, depth)
-    let msg = if lina.check.is_template_ty(c, c.expr_ty[val.raw]) {
-        "lina_template_render($raw)"
-    } else {
+    let vt = c.unwrap_refined(c.expr_ty[val.raw])
+    let err_val = if lina.check.is_template_ty(c, vt) {
+        "LinaError.Text(lina_template_render($raw))"
+    } else if vt is .Str {
+        "LinaError.Text($raw)"
+    } else if vt is .AnyErr(_) {
         raw
+    } else if lina.check.normalize_err_ty(c, vt) is .Some(norm) {
+        "LinaError.${lina_error_variant_name(c, norm)}($raw)"
+    } else {
+        "LinaError.Text($raw)"
     }
-    let err_val = "LinaError.Text($msg)"
     if o.try_depth > 0 {
         "fail LinaRaise { err: $err_val }"
     } else {
@@ -243,7 +306,7 @@ priv fn catch_text(
         if binder is .Some(name) && !wrap_some {
             o.next += 1
             let raw_err = "lina_${o.next}"
-            let bound_h = prepend_err_bind("let ${ident(name)} = lina.rt.ErrorText.error_text($raw_err)", move h_text, depth + 1)
+            let bound_h = prepend_err_bind(catch_binder_stmt(c, id.raw, name, raw_err), move h_text, depth + 1)
             return "try {\n$pad_in$ok_expr\n$pad_out} catch {\n${pad_in}LinaRaise { err: $raw_err } => $bound_h\n$pad_out}"
         }
         return "try {\n$pad_in$ok_expr\n$pad_out} catch {\n${pad_in}LinaRaise { .. } => $h_text\n$pad_out}"
@@ -306,13 +369,16 @@ priv fn catch_text(
             .Negate => "(-($ok_name))"
             .NegateWrap => "Option.Some(-($ok_name))"
             .NegateOkWrap => "Result.Ok(-($ok_name))"
+            .ErrToStr => err_to_str_expr(mut o, c, ok_ty, ok_name.clone())
+            .ErrToStrWrap => "Option.Some(${err_to_str_expr(mut o, c, ok_ty, ok_name.clone())})"
+            .ErrToStrOkWrap => "Result.Ok(${err_to_str_expr(mut o, c, ok_ty, ok_name.clone())})"
             _ => ok_name.clone()
         }
     }
     if binder is .Some(name) && !wrap_some {
         o.next += 1
         let raw_err = "lina_${o.next}"
-        let bound_h = prepend_err_bind("let ${ident(name)} = lina.rt.ErrorText.error_text($raw_err)", move h_text, depth + 1)
+        let bound_h = prepend_err_bind(catch_binder_stmt(c, id.raw, name, raw_err), move h_text, depth + 1)
         return "(match $body_text { .Ok($ok_name) => $ok_expr, .Err($raw_err) => $bound_h })"
     }
     "(match $body_text { .Ok($ok_name) => $ok_expr, .Err(_) => $h_text })"

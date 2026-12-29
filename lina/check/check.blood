@@ -441,6 +441,26 @@ pub struct Checked {
     pub user_axes: Vec<AxisDeclInfo> = []
     /// Renamed builtin axes (`(slot, neg, pos)`).
     pub renamed_axes: Vec<(u64, str, str)> = []
+    /// Interned closed error sets for mixed `Ty.AnyErr(id)` caught error values.
+    pub err_sets: Vec<Vec<Ty>> = []
+    /// All distinct non-`str` types raised anywhere in the module, in canonical sorted order.
+    pub raised_types: Vec<Ty> = []
+    /// Inferred closed error set per function in `fns`.
+    pub fn_err_sets: Vec<Vec<Ty>> = []
+    /// Resolved binder type (`str`, single `E`, or `AnyErr`) per `Catch`/`Absolve` `ExprId.raw`.
+    pub catch_binder_ty: Map<u32, Ty> = Map.new()
+    /// Local slots bound by `catch |e|` / `absolve |e|` with a single non-`str` error type.
+    pub catch_binder_slots: Vec<u32> = []
+    /// Resolved target type for `TypedBind` and `IsType` pattern `TypeId.raw` nodes.
+    pub pat_resolved_ty: Map<u32, Ty> = Map.new()
+    /// Target member `Ty` for `e is Type` on `Ty.AnyErr(_)` (`Is` `ExprId.raw -> Ty`).
+    pub any_err_is_tys: Map<u32, Ty> = Map.new()
+    /// Target `(member_ty, enum_idx, var_idx)` for `e is Enum::Variant` on `Ty.AnyErr(_)`.
+    pub any_err_is_variants: Map<u32, (Ty, u32, u32)> = Map.new()
+    /// Narrowed reads `(blood_local_name, member_ty)` of `AnyErr` locals inside `if e is T`.
+    pub narrow_any_err_reads: Map<u32, (str, Ty)> = Map.new()
+    /// `x is SameType` expressions proven statically true (`Is` `ExprId.raw`).
+    pub taut_is_exprs: Vec<u32> = []
     pub diags: Vec<Diag> = []
     /// Non-fatal advice lint warnings (`warning[NAME]: ...`). Never fail `lina check`.
     pub warnings: Vec<Diag> = []
@@ -599,6 +619,24 @@ priv struct Checker {
     active_random: Vec<u32> = []
     /// Call edges for propagating built-in `Clock` and `Random` effects.
     builtin_fx_edges: Vec<BuiltinFxEdge> = []
+    /// Active `try { .. } catch` raised-type accumulators, innermost last.
+    try_err_stack: Vec<Vec<Ty>> = []
+    /// Direct uncaught raised types of the function or closure currently being checked.
+    cur_fn_raises: Vec<Ty> = []
+    /// Uncaught fallible callee indices propagated out of the function currently being checked.
+    cur_fn_callees: Vec<u32> = []
+    /// Per-function direct uncaught raised types (`fns` index).
+    fn_direct_raises: Vec<Vec<Ty>> = []
+    /// Per-function propagated fallible callee indices (`fns` index).
+    fn_prop_edges: Vec<Vec<u32>> = []
+    /// Pre-solved fixed-point error sets from the raise-set pre-pass, indexed by `fns`.
+    pre_fn_err_sets: Vec<Vec<Ty>> = []
+    /// Closed raised error sets of checked closures, indexed by `Checked.closures`.
+    closure_err_sets: Vec<Vec<Ty>> = []
+    /// Known error sets of `let`-bound local slots holding `T!` values (`slot -> Vec<Ty>`).
+    local_fallible_errs: Map<u32, Vec<Ty>> = Map.new()
+    /// Narrowed local slots bound by `if e is T` on `e: AnyErr` (`slot -> (orig_name, member_ty)`).
+    narrow_any_err_slots: Map<u32, (str, Ty)> = Map.new()
 }
 
 priv fn report(mut c: Checker, at: lina.syntax.Span, move message: str) {
@@ -721,9 +759,8 @@ pub fn check(m: lina.syntax.Module) -> Checked {
     check_with_sources(m, [])
 }
 
-/// Type-checks `m`, recording the resolved source file path owning each `Path::here()`
-/// and `sys::file()` call in `Checked.call_source_files`.
-pub fn check_with_sources(m: lina.syntax.Module, sources: [SourceFileSpan]) -> Checked {
+/// Registers declarations, pacts, aliases, and function signatures before checking bodies.
+priv fn build_decl_checker(m: lina.syntax.Module) -> Checker {
     let n = m.exprs.len()
     let c = Checker {
         out: Checked {
@@ -929,6 +966,13 @@ pub fn check_with_sources(m: lina.syntax.Module, sources: [SourceFileSpan]) -> C
     // Prove which function-typed parameters are only called directly (never stored or returned)
     // before checking top-level `const`/`check`/statement items or function bodies.
     c.call_only_params = compute_call_only_params(c.out, m)
+    c.fn_direct_raises = Vec.filled(c.out.fns.len(), [])
+    c.fn_prop_edges = Vec.filled(c.out.fns.len(), [])
+    c
+}
+
+/// Checks top-level constants, statements, struct defaults, and function bodies on `c`.
+priv fn check_bodies_pass(mut c: Checker, m: lina.syntax.Module) {
     // Top-level bindings and statements, in source order.
     for item in m.items {
         match item {
@@ -1101,12 +1145,19 @@ pub fn check_with_sources(m: lina.syntax.Module, sources: [SourceFileSpan]) -> C
             check_fn_ensures(mut c, m, next_fn.to_u32())
             let saved_effects = push_fn_effects(mut c, next_fn.to_u32(), def.span)
             c.in_fn = true
+            c.cur_fn_raises.clear()
+            c.cur_fn_callees.clear()
             c.ret_hint_stmts = find_returned_let_stmts(m, def.body)
             let got: Ty = if c.ret is .Unit {
                 if infer_block_discarded(mut c, m, def.body) { .Never } else { .Unit }
             } else {
                 infer_block(mut c, m, def.body, hint)
             }
+            if c.ret is .Fallible(_) && body.tail is .Some(tail_id) && c.out.expr_ty[tail_id.raw] is .Fallible(_) {
+                record_propagated_expr(mut c, m, tail_id, true)
+            }
+            c.fn_direct_raises[next_fn] = std.mem.take(mut c.cur_fn_raises)
+            c.fn_prop_edges[next_fn] = std.mem.take(mut c.cur_fn_callees)
             c.in_fn = false
             c.active_effects.truncate(saved_effects)
             c.where_facts.clear()
@@ -1122,6 +1173,36 @@ pub fn check_with_sources(m: lina.syntax.Module, sources: [SourceFileSpan]) -> C
             c.self_ty = .None
             c.fn_idx = .None
             next_fn += 1
+        }
+    }
+}
+
+/// Type-checks `m`, recording the resolved source file path owning each `Path::here()`
+/// and `sys::file()` call in `Checked.call_source_files`.
+pub fn check_with_sources(m: lina.syntax.Module, sources: [SourceFileSpan]) -> Checked {
+    let pre_sets: Vec<Vec<Ty>> = if module_needs_err_prepass(m) {
+        let probe = build_decl_checker(m)
+        check_bodies_pass(mut probe, m)
+        let s1 = solve_err_set_fixpoint(probe.out, probe.fn_direct_raises, probe.fn_prop_edges)
+        if module_may_reraise_catch(m) {
+            let probe2 = build_decl_checker(m)
+            probe2.pre_fn_err_sets = s1
+            check_bodies_pass(mut probe2, m)
+            solve_err_set_fixpoint(probe2.out, probe2.fn_direct_raises, probe2.fn_prop_edges)
+        } else {
+            s1
+        }
+    } else {
+        []
+    }
+    let c = build_decl_checker(m)
+    c.pre_fn_err_sets = pre_sets
+    check_bodies_pass(mut c, m)
+    c.out.fn_err_sets = solve_err_set_fixpoint(c.out, c.fn_direct_raises, c.fn_prop_edges)
+    let all_fn_sets = c.out.fn_err_sets.clone()
+    for f_set in all_fn_sets {
+        for rt in f_set {
+            note_program_raised_ty(mut c.out, rt.clone())
         }
     }
     check_pact_default_bodies(mut c, m)
