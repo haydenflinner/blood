@@ -298,9 +298,21 @@ Language:
 - **Comments are `//`.** A leading `#` line (literate headings in some
   lesson files) is not a comment. Rewritten automatically by `lina migrate`
   (auto, before loading).
-- **A closure that escapes may not change a captured variable**; a local
-  closure that is only called in place may. Lina captures by reference
-  everywhere; 44 files under `tools/` are refused for this today.
+- **A closure that can outlive its call holds its own copy of what it
+  captures**, so it may not change a captured variable or capture an `inout`
+  parameter. A closure that cannot outlive the call may do both: a lambda
+  written in the call of a higher-order method, a lambda passed to a function
+  parameter that is only ever called (or passed on to another such
+  parameter), and a local closure that is only called by name. Lina captures
+  by reference everywhere.
+- **An f-string format spec is checked against the value's type.** The
+  grammar is Lina's (`[[fill]align][+][0][width][,][.precision][kind]`,
+  kinds `x X b o f %`); a part that means nothing for the type (a sign on a
+  string, hex on a float) is refused at check time where Lina ignores it.
+  The exponent kind `e` is not supported.
+- **`==` and `!=` on an enum that holds a float are refused**, except against
+  a variant written out whose own payload holds no float
+  (`v == Value::Null`, `v != Value::Bool(true)`).
 - **An enum variant is a type** (`E::V`), as in Lina.
 - **`Path.remove` removes a directory and what is in it**, as in Lina; a
   symbolic link to a directory is removed as a link.
@@ -341,6 +353,9 @@ Running:
   set: a folder that holds `lina` next to `rt/`, `sys/`, `sysx/`, `std/` and
   `pkg/` is complete. `<cwd>/lina` is the last choice.
 - **`x.test.lina` and `x.lina` are separate generated packages.**
+- **`lina test` runs a file whose checks touch files, processes or the
+  environment from the caller's folder**, as Lina does; other files run in
+  one batched Blood test run.
 
 ## 8. Evidence (measured on this machine)
 
