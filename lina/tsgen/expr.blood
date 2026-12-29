@@ -4,6 +4,9 @@ priv struct Source {
     priv ts: bool = false
     priv svelte: bool = false
     priv imports: str = ""
+    priv imported_shapes: Map<str, str> = Map.new()
+    priv imported_methods: Set<str> = Set.new()
+    priv imported_enums: Map<str, lina.syntax.EnumDef> = Map.new()
     priv companion: bool = false
     priv module_dir: str = "."
     priv text: str
@@ -31,7 +34,9 @@ priv fn literal(m: Source, span: lina.syntax.Span, s: str) -> str fails { Unsupp
     if prefix.ends_with("b") || prefix.ends_with("pat") {
         fail Unsupported { at: span.start, reason: "prefixed literal" }
     }
-    std.json.encode(s)
+    let encoded = std.json.encode(s)
+    if s.contains("'") { return encoded }
+    "'${encoded[1..encoded.len() - 1]}'"
 }
 
 priv struct Unsupported {
@@ -92,10 +97,45 @@ priv fn arguments(m: Source, args: [lina.syntax.Arg]) -> Vec<str> fails { Unsupp
     out
 }
 
+// Argument lists already delimit arrows and object expressions. Keep grouping
+// for receivers, spreads and all operations using a different precedence.
+priv fn call_arguments(m: Source, args: [lina.syntax.Arg], parts: [str]) -> str {
+    let out: Vec<str> = []
+    for i in 0..parts.len() {
+        let code = parts[i]
+        let k = m.tree.expr(args[i].value).kind
+        if !args[i].spread && (k is .MapLit(_) || k is .Lambda { .. } || k is .TypedLambda { .. })
+            && code.starts_with("(") && code.ends_with(")") {
+            out.push(code[1..code.len() - 1].clone())
+        } else { out.push(code.clone()) }
+    }
+    std.text.join(out, ", ")
+}
+
 priv fn type_arguments(m: Source, arg: lina.syntax.Arg) -> str fails { Unsupported } {
     let e = m.tree.expr(arg.value)
     let .Str(ty) = e.kind else { fail Unsupported { at: e.span.start, reason: "type argument" } }
     if !m.ts || ty.is_empty() { "" } else { "<$ty>" }
+}
+
+// Grouping breaks JS optional chaining. Preserve the receiver spine even
+// across explicit JS interop calls such as js_at(x?.items(), i).
+priv fn chained(m: Source, id: lina.syntax.ExprId) -> bool {
+    match m.tree.expr(id).kind {
+        .OptionalField { .. } | .OptionalIndex { .. } | .OptionalCall { .. } => true
+        .Field { base, .. } | .Index { base, .. } => chained(m, base)
+        .MethodCall { recv, .. } => chained(m, recv)
+        .Call { callee, args } => {
+            if !args.is_empty() && m.tree.expr(callee).kind is .Name(n) {
+                match n {
+                    "js_at" | "js_get" | "js_find" | "js_slice" | "js_split" | "js_trim" | "js_method" | "js_prop" => return chained(m, args[0].value)
+                    _ => ()
+                }
+            }
+            chained(m, callee)
+        }
+        _ => false
+    }
 }
 
 priv fn call(m: Source, callee: lina.syntax.ExprId, args: [lina.syntax.Arg]) -> str fails { Unsupported } {
@@ -108,9 +148,12 @@ priv fn call(m: Source, callee: lina.syntax.ExprId, args: [lina.syntax.Arg]) -> 
         if name == "starts_with" { return "$receiver?.startsWith($joined)" }
     }
     if target.kind is .Path { owner, name } {
+        if owner == "str" && name == "from_bytes" && args.len() == 1 {
+            return "((xs) => { if (xs.some((v) => v < 0 || v > 255)) return null; try { return new TextDecoder('utf-8',{fatal:true,ignoreBOM:true}).decode(Uint8Array.from(xs)); } catch { return null; } })($joined)"
+        }
         if name == "parse" && args.len() == 1 {
             let obj = owner.clone().replace("::", ".")
-            return "(Object.values($obj).find(v => v === $joined) ?? null)"
+            return "(Object.values($obj).find(v => typeof v === 'string' ? v === $joined : typeof v === 'object' && v != null && Reflect.get(v,'tag') === $joined) ?? null)"
         }
         if name == "new" {
             if owner == "dict" && args.is_empty() { return "Object.create(null)" }
@@ -121,6 +164,8 @@ priv fn call(m: Source, callee: lina.syntax.ExprId, args: [lina.syntax.Arg]) -> 
         for it in m.tree.items {
             if it is .Fn(f) && f.name == name && lifted(m, f, args) { return "__linaLift(${ident(name)}, $joined)" }
         }
+        let receiver = if !args.is_empty() && chained(m, args[0].value) { parts[0].clone() }
+            else if !args.is_empty() { "(${parts[0]})" } else { "" }
         match name {
             "import_meta_env" if parts.is_empty() => return "import.meta.env"
             "super_val" => return "super($joined)"
@@ -164,23 +209,47 @@ priv fn call(m: Source, callee: lina.syntax.ExprId, args: [lina.syntax.Arg]) -> 
             "js_method_typed" if parts.len() >= 3 && m.tree.expr(args[2].value).kind is .Str(_) => return "(${parts[0]})[${parts[1]}]${type_arguments(m, args[2])?}(${std.text.join(parts.slice(3, parts.len()), ", ")})"
             "js_shift" if parts.len() == 1 => return "($joined).shift()"
             "js_match" if parts.len() == 2 => return "(${parts[0]}).match(${parts[1]})"
-            "js_prop" if parts.len() == 2 => return "(${parts[0]})[${parts[1]}]"
+            "js_prop" if parts.len() == 2 => return "$receiver[${parts[1]}]"
             "js_call_typed" if parts.len() >= 2 && m.tree.expr(args[1].value).kind is .Str(_) => return "(${parts[0]})${type_arguments(m, args[1])?}(${std.text.join(parts.slice(2, parts.len()), ", ")})"
-            "js_pred" if parts.len() == 2 && m.tree.expr(args[1].value).kind is .Str(_) => return parts[0].clone()
-            "js_omit" if parts.len() == 2 => return "((o, keys) => Object.fromEntries(Object.entries(o).filter(([k]) => !keys.includes(k))))(${parts[0]}, ${parts[1]})"
+            "js_pred" if parts.len() == 2 => {
+                let .Str(pred) = m.tree.expr(args[1].value).kind else { fail Unsupported { at: target.span.start, reason: "predicate" } }
+                if m.ts && m.tree.expr(args[0].value).kind is .TypedLambda { params, body: inner, .. } {
+                    return arrow(m, parameters(m, params)?, inner, false, ": $pred")?
+                }
+                if m.ts && m.tree.expr(args[0].value).kind is .Lambda { params, body: inner, .. } {
+                    let names: Vec<str> = []
+                    for p in params { names.push(ident(p)) }
+                    return arrow(m, std.text.join(names, ", "), inner, false, ": $pred")?
+                }
+                return parts[0].clone()
+            }
+            "js_omit" if parts.len() == 2 => {
+                let .ListLit(keys) = m.tree.expr(args[1].value).kind else { fail Unsupported { at: target.span.start, reason: "omit keys" } }
+                let drops: Vec<str> = []
+                for i in 0..keys.len() {
+                    drops.push("[${expr(m, keys[i])?}]: _o$i")
+                }
+                drops.push("...rest")
+                return "(({${std.text.join(drops, ", ")}}) => rest)(${parts[0]})"
+            }
             "js_exec" if parts.len() == 2 => return "(${parts[0]}).exec(${parts[1]})"
             "js_in" if parts.len() == 2 => return "(${parts[0]} in ${parts[1]})"
-            "js_find_index" if parts.len() == 2 => return "(${parts[0]}).findIndex(${parts[1]})"
+            "js_find_index" if parts.len() == 2 => return "$receiver.findIndex(${parts[1]})"
             "js_not_nullish" if parts.len() == 1 => return "(${parts[0]} != null)"
-            "js_trim" if parts.len() == 1 => return "(${parts[0]}).trim()"
-            "js_method" if parts.len() >= 2 => return "(${parts[0]})[${parts[1]}](${std.text.join(parts.slice(2, parts.len()), ", ")})"
-            "js_match_all" if parts.len() == 2 => return "Array.from((${parts[0]}).matchAll(${parts[1]}))"
+            "js_trim" if parts.len() == 1 => return "$receiver.trim()"
+            "js_method" if parts.len() >= 2 && m.tree.expr(args[1].value).kind is .Str(method) && method == "is" => {
+                // A predicate method invoked with bracket syntax loses its
+                // control-flow narrowing in TypeScript.
+                return "$receiver.is(${std.text.join(parts.slice(2, parts.len()), ", ")})"
+            }
+            "js_method" if parts.len() >= 2 => return "$receiver[${parts[1]}](${std.text.join(parts.slice(2, parts.len()), ", ")})"
+            "js_match_all" if parts.len() == 2 => return "Array.from(String(${parts[0]}).matchAll(${parts[1]}))"
             "js_pop" if parts.len() == 1 => return "(${parts[0]}).pop()"
-            "js_find" if parts.len() == 2 => return "(${parts[0]}).find(${parts[1]})"
-            "js_split" if !parts.is_empty() => return "(${parts[0]}).split(${std.text.join(parts.slice(1, parts.len()), ", ")})"
+            "js_find" if parts.len() == 2 => return "$receiver.find(${parts[1]})"
+            "js_split" if !parts.is_empty() => return "$receiver.split(${std.text.join(parts.slice(1, parts.len()), ", ")})"
             "js_at" if parts.len() == 2 && m.tree.expr(args[1].value).kind is .MethodCall { recv, name: prop, .. }
                 && prop == "for" && m.tree.expr(recv).kind is .Name(n) && n == "Symbol" => return "Reflect.get($joined)"
-            "js_at" if parts.len() == 2 => return "(${parts[0]})[${parts[1]}]"
+            "js_at" if parts.len() == 2 => return "$receiver[${parts[1]}]"
             "js_typeof" if parts.len() == 1 => return "(typeof ${parts[0]})"
             "sv_state" | "sv_state_raw" | "sv_derived" | "sv_derived_by" | "sv_effect" if parts.len() == 1 || parts.len() == 2 => {
                 let rune = match name {
@@ -193,7 +262,14 @@ priv fn call(m: Source, callee: lina.syntax.ExprId, args: [lina.syntax.Arg]) -> 
                 if parts.len() == 2 && !(m.tree.expr(args[0].value).kind is .Str(_)) {
                     fail Unsupported { at: target.span.start, reason: "rune type argument" }
                 }
+                // A derived literal table keeps its discriminant keys (e.g.
+                // an icon name) when consumed by a typed template.
+                if m.ts && name == "sv_derived" && parts.len() == 1 && m.tree.expr(args[0].value).kind is .ListLit(rows)
+                    && !rows.is_empty() && m.tree.expr(rows[0]).kind is .MapLit(_) {
+                    return "$$derived(${parts[0]} as const)"
+                }
                 if m.ts && parts.len() == 2 && m.tree.expr(args[0].value).kind is .Str(t) {
+                    if parts[1] == "undefined" && (name == "sv_state" || name == "sv_state_raw") { return "$$${rune}<$t>()" }
                     return "$$${rune}<$t>(${parts[1]})"
                 }
                 return "$$${rune}(${parts[parts.len() - 1]})"
@@ -217,13 +293,13 @@ priv fn call(m: Source, callee: lina.syntax.ExprId, args: [lina.syntax.Arg]) -> 
                 }
             }
             "js_set_prop" if parts.len() == 3 => return "((${parts[0]})[${parts[1]}] = ${parts[2]})"
-            "js_last_index_of" if parts.len() == 2 || parts.len() == 3 => return "(${parts[0]}).lastIndexOf(${std.text.join(parts.slice(1, parts.len()), ", ")})"
+            "js_last_index_of" if parts.len() == 2 || parts.len() == 3 => return "$receiver.lastIndexOf(${std.text.join(parts.slice(1, parts.len()), ", ")})"
             "js_i32" if parts.len() == 1 => return "($joined | 0)"
             "js_uninit" if parts.is_empty() => return "undefined"
             "js_void" if parts.len() == 1 => return "void ($joined)"
             "js_delete" if parts.len() == 2 => return "(delete (${parts[0]})[${parts[1]}])"
             "js_undef" if parts.is_empty() => return "undefined"
-            "js_get" if parts.len() == 2 => return "(${parts[0]}).get(${parts[1]})"
+            "js_get" if parts.len() == 2 => return "$receiver.get(${parts[1]})"
             "js_index_of" | "js_slice" if !parts.is_empty() => {
                 let method = if name == "js_slice" { "slice" } else { "indexOf" }
                 return "${parts[0]}.$method(${std.text.join(parts.slice(1, parts.len()), ", ")})"
@@ -246,7 +322,7 @@ priv fn call(m: Source, callee: lina.syntax.ExprId, args: [lina.syntax.Arg]) -> 
             "num_of" => return "Number($joined)"
             "str_of" => return "String($joined)"
             "json_parse" => return "JSON.parse($joined)"
-            "json_stringify" => return "JSON.stringify($joined)"
+            "json_stringify" => return "JSON.stringify(${call_arguments(m, args, parts)})"
             "json_is_arr" => return "Array.isArray($joined)"
             "min" | "max" | "abs" => return "Math.$name($joined)"
             _ if name.starts_with("js_") || name.starts_with("sv_") => {
@@ -261,7 +337,15 @@ priv fn call(m: Source, callee: lina.syntax.ExprId, args: [lina.syntax.Arg]) -> 
             _ => ()
         }
     }
-    "${expr(m, callee)?}($joined)"
+    "${expr(m, callee)?}(${call_arguments(m, args, parts)})"
+}
+
+// The parser represents literal spreads as concat chains. Keep inline
+// elements in the same tuple so TypeScript retains their exact positions.
+priv fn spread_items(m: Source, id: lina.syntax.ExprId, code: str) -> str {
+    let k = m.tree.expr(id).kind
+    if (k is .ListLit(_) || (k is .MethodCall { name: method, .. } && method == "concat")) && code.starts_with("[") && code.ends_with("]") { return code[1..code.len() - 1].clone() }
+    "...($code)"
 }
 
 priv fn block_expr(m: Source, id: lina.syntax.BlockId) -> str fails { Unsupported } {
@@ -283,10 +367,57 @@ priv fn block_expr(m: Source, id: lina.syntax.BlockId) -> str fails { Unsupporte
     "(() => $code)()"
 }
 
-priv fn arrow(m: Source, params: str, inner: lina.syntax.ExprId, is_async: bool) -> str fails { Unsupported } {
+// In a condition, feature checks ask for JS truthiness even for browser
+// methods declared unconditionally by the TypeScript DOM library.
+priv fn condition(m: Source, id: lina.syntax.ExprId) -> str fails { Unsupported } {
+    if m.ts {
+        match m.tree.expr(id).kind {
+            .Field { .. } | .OptionalField { .. } => return "!!(${expr(m, id)?})"
+            .Binary { op, lhs, rhs } if op is .And || op is .Or => {
+                let op_text = operator(op, m.tree.expr(id).span.start)?
+                return "(${condition(m, lhs)?} $op_text ${condition(m, rhs)?})"
+            }
+            _ => ()
+        }
+    }
+    expr(m, id)?
+}
+
+priv fn typed_empty_dict(ts: bool, init: str) -> str {
+    if ts && init == "Object.create(null)" { "(Object.create(null) as Record<string, never>)" } else { init.clone() }
+}
+
+priv fn statement_tail(m: Source, id: lina.syntax.BlockId) -> bool {
+    let b = m.tree.block(id)
+    let text = m.text[b.span.start..b.span.end].trim()
+    if text.ends_with("}") && text[0..text.len() - 1].trim().ends_with(";") { return true }
+    if b.tail is .Some(x) && m.tree.expr(x).kind is .If { then, otherwise, .. } {
+        if !statement_tail(m, then) { return false }
+        let next = otherwise
+        while next is .Some(other) {
+            if m.tree.expr(other).kind is .Block(branch) { return statement_tail(m, branch) }
+            if m.tree.expr(other).kind is .If { then: branch, otherwise: rest, .. } {
+                if !statement_tail(m, branch) { return false }
+                next = rest
+            } else { return false }
+        }
+        return true
+    }
+    b.tail.is_none()
+}
+
+priv fn nullish(m: Source, id: lina.syntax.ExprId) -> bool {
+    if m.tree.expr(id).kind is .Name(n) && n == "undefined" { return true }
+    m.tree.expr(id).kind is .Null
+}
+
+priv fn arrow(m: Source, params: str, inner: lina.syntax.ExprId, is_async: bool, ret: str = "") -> str fails { Unsupported } {
     let modifier = if is_async { "async " } else { "" }
-    let code = if m.tree.expr(inner).kind is .Block(b) { body(m, b, true)? } else { expr(m, inner)? }
-    "($modifier($params) => $code)"
+    let code = if m.tree.expr(inner).kind is .Block(b) {
+        body(m, b, !statement_tail(m, b) && ret != ": void")?
+    } else { expr(m, inner)? }
+    let result = if is_async && !ret.is_empty() && !ret.starts_with(": Promise<") { ": Promise<${ret[2..ret.len()]}>" } else { ret.clone() }
+    "($modifier($params)$result => $code)"
 }
 
 priv fn expr(m: Source, id: lina.syntax.ExprId, record: bool = false) -> str fails { Unsupported } {
@@ -312,13 +443,27 @@ priv fn expr(m: Source, id: lina.syntax.ExprId, record: bool = false) -> str fai
             "(() => { try { return ${expr(m, inner)?}; } catch (err) { if (err instanceof Error && Symbol.for('lina.fault') in err) throw err; $binding return ${expr(m, handler)?}; } })()"
         }
         .Await(x) => "(await ${expr(m, x)?})"
-        .Unwrap(x) => "((v) => { if (v == null) throw Object.assign(new Error('unwrapped null'), { [Symbol.for('lina.fault')]: true }); return v; })(${expr(m, x)?})"
+        // A JS map can contain null as its value. Its lookup sentinel is
+        // undefined, whereas a Lina optional uses null.
+        .Unwrap(x) if m.tree.expr(x).kind is .Call { callee, .. } && m.tree.expr(callee).kind is .Name(n) && n == "js_get" => {
+            "__linaUnwrap(${expr(m, x)?}, true)"
+        }
+        .Unwrap(x) => "__linaUnwrap(${expr(m, x)?})"
         .Str(s) => literal(m, e.span, s)?
         .Regex(s) => regex_literal(s)
         .Field { base, name } => {
             let obj = expr(m, base)?
             let index: Option<u64> = try std.num.parse_u64(name)
-            if index.is_some() { "$obj[$name]" } else { "$obj.$name" }
+            if index.is_some() { return "$obj[$name]" }
+            for item in m.tree.items {
+                if item is .Struct(def) && marked(def.attrs, "rename") {
+                    let key = field_name(def, name.clone())
+                    if key != name && (def.name == shape(m, base) || (name.ends_with("_val") && shape(m, base).is_empty())) {
+                        return "$obj.$key"
+                    }
+                }
+            }
+            "$obj.$name"
         }
         .OptionalField { base, name } => {
             let field = if !name.is_empty() && std.text.is_ascii_digit(name.byte(0)) { "[$name]" } else { name.clone() }
@@ -354,16 +499,25 @@ priv fn expr(m: Source, id: lina.syntax.ExprId, record: bool = false) -> str fai
                 return "($base).push(${expr(m, args[0].value, true)?})"
             }
             let parts = arguments(m, args)?
+            if name == "code_point_at" && parts.len() == 1 { return "(($base).codePointAt(${parts[0]}) ?? 0)" }
+            if base == "superVal" { return "super.$name(${std.text.join(parts, ", ")})" }
+            if base == "AbortSignal" && name == "any" { return "AbortSignal.any(${std.text.join(parts, ", ")})" }
             if base == "Math" { return "Math.$name(${std.text.join(parts, ", ")})" }
             if method_call(m, recv, name, base, parts, args)? is .Some(code) { return code }
-            if name == "all" && base == "Promise" { return "Promise.all(${std.text.join(parts, ", ")})" }
-            if name == "extend" && parts.len() == 1 && shape(m, recv) == "list" { return "($base).push(...(${parts[0]}))" }
-            if name == "name" && parts.is_empty() {
+            if name == "all" && (base == "Promise" || parts.len() != 1) { return "$base.all(${std.text.join(parts, ", ")})" }
+            if name == "extend" && parts.len() == 1 { return "($base).push(...(${parts[0]}))" }
+            if name == "name" && parts.is_empty() && base != "this" {
                 return "((v) => typeof v === 'string' ? v : 'name' in v && typeof v.name === 'function' ? v.name() : Reflect.get(v, 'tag'))($base)"
             }
+            if name == "size" && parts.is_empty() { return "($base).size" }
             if name == "chars" && parts.is_empty() { return "Array.from($base)" }
-            if name == "concat" && parts.len() == 1 && m.text[e.span.start..e.span.end].starts_with("[...") {
-                return "[...($base), ...(${parts[0]})]"
+            if name == "concat" && parts.len() == 1 && m.text[e.span.start..e.span.end].starts_with("[")
+                && m.text[e.span.start..e.span.end].trim().ends_with("]") {
+                let left = spread_items(m, recv, base)
+                let right = spread_items(m, args[0].value, parts[0])
+                if right.is_empty() { return "[$left]" }
+                if left.is_empty() { return "[$right]" }
+                return "[$left, $right]"
             }
             if name == "is_finite" && parts.is_empty() { return "Number.isFinite($base)" }
             if name == "wrap" && parts.len() == 1 {
@@ -384,16 +538,21 @@ priv fn expr(m: Source, id: lina.syntax.ExprId, record: bool = false) -> str fai
             if name == "strip_prefix" && parts.len() == 1 {
                 return "((s, pre) => s.startsWith(pre) ? s.slice(pre.length) : null)($base, ${parts[0]})"
             }
-            if name == "find" && parts.len() == 1 { return "(($base).find(${parts[0]}) ?? null)" }
+            if name == "find" && parts.len() == 1 {
+                // Lina lists return T?. JS receivers preserve undefined and
+                // optional chaining, like other host property calls.
+                if shape(m, recv) == "list" && !chained(m, recv) { return "(($base).find(${parts[0]}) ?? null)" }
+                return "$base.find(${parts[0]})"
+            }
             if name == "utf16_len" && parts.is_empty() { return "($base).length" }
             let method = match name {
                 "pad_start" => "padStart"
                 "pad_end" => "padEnd"
-                "code_point_at" => "codePointAt"
                 "index_of" => "indexOf"
                 "char_code_at" => "charCodeAt"
                 "to_radix" => "toString"
-                "to_fixed" | "format" if parts.len() == 1 => "toFixed"
+                "to_fixed" => "toFixed"
+                "format" if parts.len() == 1 && !base.contains("Intl.") => "toFixed"
                 "sort_by" => "toSorted"
                 "for_each" => "forEach"
                 "to_lower" => "toLowerCase"
@@ -417,6 +576,7 @@ priv fn expr(m: Source, id: lina.syntax.ExprId, record: bool = false) -> str fai
                 _ => name.clone()
             }
             if name.contains("_") {
+                if m.imported_methods.contains(name) { method = ident(name) }
                 for it in m.tree.items {
                     if it is .Fn(f) && f.owner.is_some() && f.name == name { method = ident(name); break }
                     if it is .Struct(def) && marked(def.attrs, "class") {
@@ -424,10 +584,11 @@ priv fn expr(m: Source, id: lina.syntax.ExprId, record: bool = false) -> str fai
                     }
                 }
             }
-            let obj = if m.tree.expr(recv).kind is .OptionalField { .. } || m.tree.expr(recv).kind is .OptionalIndex { .. } {
+            let receiver_kind = m.tree.expr(recv).kind
+            let obj = if chained(m, recv) || receiver_kind is .Name(_) || receiver_kind is .Await(_) || receiver_kind is .Field { .. } {
                 base.clone()
             } else { "($base)" }
-            "$obj.$method(${std.text.join(parts, ", ")})"
+            "$obj.$method(${call_arguments(m, args, parts)})"
         }
         .Binary { op, lhs, rhs } => {
             if op is .Pipe {
@@ -437,6 +598,11 @@ priv fn expr(m: Source, id: lina.syntax.ExprId, record: bool = false) -> str fai
                     return "${expr(m, callee)?}($first, ${std.text.join(more, ", ")})"
                 }
                 return "${expr(m, rhs)?}($first)"
+            }
+            if (op is .Eq || op is .Ne) && !nullish(m, rhs) && !nullish(m, lhs)
+                && (shape(m, lhs) == "list" || shape(m, rhs) == "list") {
+                let prefix = if op is .Ne { "!" } else { "" }
+                return "${prefix}__linaEqual(${expr(m, lhs)?},${expr(m, rhs)?})"
             }
             if (op is .Eq || op is .Ne) && !(m.tree.expr(rhs).kind is .Null) {
                 let kind = shape(m, lhs)
@@ -448,14 +614,22 @@ priv fn expr(m: Source, id: lina.syntax.ExprId, record: bool = false) -> str fai
                 }
             }
             let left = expr(m, lhs)?
+            if (op is .Eq || op is .Ne) && (m.tree.expr(rhs).kind is .Null || m.tree.expr(lhs).kind is .Null) {
+                let cmp = if op is .Eq { "==" } else { "!=" }
+                return "($left $cmp ${expr(m, rhs)?})"
+            }
             if op is .Coalesce && left.ends_with(" ?? null)") && left.starts_with("(") {
                 left = left[1..left.len() - 9].clone()
             }
             let right = expr(m, rhs)?
+            if op is .Coalesce { right = typed_empty_dict(m.ts, right) }
             if op is .Add && (shape(m, lhs) == "list" || shape(m, rhs) == "list") {
                 return "[...($left), ...($right)]"
             }
-            if bit_op(op) && (left.starts_with("BigInt(") || right.starts_with("BigInt(")) {
+            if bit_op(op) && (shape(m, lhs) == "float" || shape(m, rhs) == "float") {
+                return "($left ${operator(op, at)?} $right)"
+            }
+            if (bit_op(op) || op is .Rem) && (shape(m, lhs) == "bigint" || shape(m, rhs) == "bigint") {
                 return "($left ${operator(op, at)?} $right)"
             }
             if bit_op(op) { return wide_bit(operator(op, at)?, left, right) }
@@ -463,7 +637,7 @@ priv fn expr(m: Source, id: lina.syntax.ExprId, record: bool = false) -> str fai
                 return "((a, b) => { if (b === 0) throw Object.assign(new RangeError('modulo by zero'), { [Symbol.for('lina.fault')]: true }); return a % b || 0; })($left, $right)"
             }
             if (op is .Lt || op is .Gt || op is .Le || op is .Ge) && shape(m, lhs) == "str" {
-                return "((a,b) => { const x = Array.from(a), y = Array.from(b); for (let i=0; i<Math.min(x.length,y.length); i++) { const d = x[i].codePointAt(0) - y[i].codePointAt(0); if(d) return d; } return x.length-y.length; })($left,$right) ${operator(op, at)?} 0"
+                return "((a,b) => { const x = Array.from(a), y = Array.from(b); for (let i=0; i<Math.min(x.length,y.length); i++) { const d = (x[i].codePointAt(0) ?? 0) - (y[i].codePointAt(0) ?? 0); if(d) return d; } return x.length-y.length; })($left,$right) ${operator(op, at)?} 0"
             }
             // Both integer division spellings call lina.rt.int_div in Blood.
             if op is .FloorDiv || op is .IntDiv {
@@ -499,12 +673,10 @@ priv fn expr(m: Source, id: lina.syntax.ExprId, record: bool = false) -> str fai
         .StructLit { fields, base, .. } | .PathStructLit { fields, base, .. } => {
             let parts: Vec<str> = []
             if e.kind is .PathStructLit { owner, name, .. } {
-                for item in m.tree.items {
-                    if item is .Enum(def) && def.name == owner {
-                        let (key, tag) = discriminant(def, name)
-                        let suffix = if m.ts { " as const" } else { "" }
-                        parts.push("$key: $tag$suffix")
-                    }
+                if enum_info(m, owner) is .Some(def) {
+                    let (key, tag) = discriminant(def, name)
+                    let suffix = if m.ts { " as const" } else { "" }
+                    parts.push("$key: $tag$suffix")
                 }
             }
             if base is .Some(previous) { parts.push("...(${expr(m, previous)?})") }
@@ -555,7 +727,11 @@ priv fn expr(m: Source, id: lina.syntax.ExprId, record: bool = false) -> str fai
                     parts.push("[${expr(m, args[0].value)?}]: ${expr(m, args[1].value)?}")
                     continue
                 }
-                let key = if m.tree.expr(item.key).kind is .Name(n) { std.json.encode(n) } else { expr(m, item.key)? }
+                let key = match m.tree.expr(item.key).kind {
+                    .Name(n) => std.json.encode(n)
+                    .Bool(_) | .Null => std.json.encode(expr(m, item.key)?)
+                    _ => expr(m, item.key)?
+                }
                 if m.tree.expr(item.value).kind is .Call { callee, args } && args.len() == 1
                     && m.tree.expr(callee).kind is .Name(n) && (n == "js_getter" || n == "js_setter") {
                     let method = if n == "js_getter" { "get" } else { "set" }
@@ -566,21 +742,24 @@ priv fn expr(m: Source, id: lina.syntax.ExprId, record: bool = false) -> str fai
                     }
                     let code = if m.tree.expr(inner).kind is .Block(b) { body(m, b, method == "get")? }
                         else if method == "get" { "{ return ${expr(m, inner)?}; }" } else { "{ ${expr(m, inner)?}; }" }
-                    parts.push("$method [$key]($params) $code")
+                    if m.tree.expr(item.key).kind is .Name(prop) { parts.push("$method $prop($params) $code") }
+                    else { parts.push("$method [$key]($params) $code") }
                     continue
                 }
-                parts.push("[$key]: ${expr(m, item.value)?}")
+                if m.tree.expr(item.key).kind is .Name(n) && n != "__proto__" {
+                    parts.push("$n: ${expr(m, item.value)?}")
+                } else { parts.push("[$key]: ${expr(m, item.value)?}") }
             }
             "({${std.text.join(parts, ", ")}})"
         }
         .Block(block) => block_expr(m, block)?
-        .If { cond, then, otherwise: .Some(other) } => "(${expr(m, cond)?} ? ${block_expr(m, then)?} : ${expr(m, other)?})"
+        .If { cond, then, otherwise: .Some(other) } => "(${condition(m, cond)?} ? ${block_expr(m, then)?} : ${expr(m, other)?})"
         .Lambda { params, body: inner, is_async } => {
             let names: Vec<str> = []
             for p in params { names.push(ident(p)) }
             arrow(m, std.text.join(names, ", "), inner, is_async)?
         }
-        .TypedLambda { params, body: inner, is_async, .. } => arrow(m, parameters(m, params)?, inner, is_async)?
+        .TypedLambda { params, body: inner, is_async, ret } => arrow(m, parameters(m, params)?, inner, is_async, annotation(m, ret)?)?
         .FStr(parts) => {
             let values: Vec<str> = ["\"\""]
             for p in parts {

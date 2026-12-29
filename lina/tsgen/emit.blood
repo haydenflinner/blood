@@ -58,7 +58,22 @@ priv fn fallible_call(m: Source, id: lina.syntax.ExprId) -> bool {
     false
 }
 
-priv fn body(m: Source, id: lina.syntax.BlockId, returns: bool) -> str fails { Unsupported } {
+// A return in a conditional initializer exits the containing function.
+// Keep those branches in the same JS frame, assigning only their tails.
+priv fn exits_function(m: Source, id: lina.syntax.ExprId) -> bool {
+    let span = m.tree.expr(id).span
+    for st in m.tree.stmts {
+        if st.span.start < span.start || st.span.end > span.end || !(st.kind is .Return(_)) { continue }
+        let nested = for e in m.tree.exprs {
+            if e.span.start >= span.start && e.span.end <= span.end && e.span.start <= st.span.start && e.span.end >= st.span.end
+                && (e.kind is .Lambda { .. } || e.kind is .TypedLambda { .. }) { break true }
+        } else { false }
+        if !nested { return true }
+    }
+    false
+}
+
+priv fn body(m: Source, id: lina.syntax.BlockId, returns: bool, assign: str = "") -> str fails { Unsupported } {
     let block = m.tree.block(id)
     let out = "{\n"
     let closers = ""
@@ -72,12 +87,6 @@ priv fn body(m: Source, id: lina.syntax.BlockId, returns: bool) -> str fails { U
         }
         if st.kind is .Let { name, ty, value, unwrap: false, otherwise: .None } && name != "_" {
             let init = m.tree.expr(value)
-            if init.kind is .If { cond, then, otherwise: .Some(other) }
-                && m.tree.expr(other).kind is .Block(b) && !m.tree.block(b).stmts.is_empty() && m.tree.block(b).tail.is_none() {
-                let local = ident(name)
-                out.push("let $local${annotation(m, ty)?};\nif (${expr(m, cond)?}) { $local = ${block_expr(m, then)?}; } else ${body(m, b, false)?}\n")
-                continue
-            }
             // The initializer of a shadow sees the old binding in Lina.
             let shadows = for e in m.tree.exprs {
                 if e.span.start >= init.span.start && e.span.end <= init.span.end && e.kind is .Name(n) && n == name {
@@ -91,6 +100,15 @@ priv fn body(m: Source, id: lina.syntax.BlockId, returns: bool) -> str fails { U
                     if !delayed { break true }
                 }
             } else { false }
+            if init.kind is .If { otherwise: .Some(_), .. } && exits_function(m, value) {
+                let local = if shadows { "__init${st.span.start}" } else { ident(name) }
+                out.push("let $local${annotation(m, ty)?};\n${conditional(m, value, false, local)?}\n")
+                if shadows {
+                    out.push("{ let ${ident(name)} = $local;\n")
+                    closers.push("}")
+                }
+                continue
+            }
             if shadows {
                 let tmp = "__init${st.span.start}"
                 out.push("const $tmp = ${expr(m, value)?};\n{ let ${ident(name)}${annotation(m, ty)?} = $tmp;\n")
@@ -101,7 +119,10 @@ priv fn body(m: Source, id: lina.syntax.BlockId, returns: bool) -> str fails { U
         out.push("${statement(m, s)?}\n")
     }
     if block.tail is .Some(x) {
-        if finally_stmt(m, x)? is .Some(code) { out.push(code) }
+        if !assign.is_empty() {
+            if m.tree.expr(x).kind is .If { otherwise: .Some(_), .. } { out.push(conditional(m, x, false, assign)?) }
+            else { out.push("$assign = ${expr(m, x)?};\n") }
+        } else if finally_stmt(m, x)? is .Some(code) { out.push(code) }
         else if m.tree.expr(x).kind is .Match { scrutinee, arms, .. } {
             out.push(match_expr(m, scrutinee, arms, true, returns)?)
         } else if !returns && m.tree.expr(x).kind is .Block(nested) {
@@ -110,11 +131,11 @@ priv fn body(m: Source, id: lina.syntax.BlockId, returns: bool) -> str fails { U
             out.push(absolve(m, inner, handler, returns)?)
         } else if m.tree.expr(x).kind is .For { binders, iter, body: inner, guard: .None, skip_null: false, is_collect: false }
             && m.tree.expr(inner).kind is .Block(b) {
-            out.push(for_loop(m, binders, iter, b)?)
+            out.push(for_loop(m, binders, iter, b, m.tree.expr(x).span.start)?)
         } else if m.tree.expr(x).kind is .Loop(b) {
             out.push("while (true) ${body(m, b, false)?}")
-        } else if m.tree.expr(x).kind is .If { otherwise, .. } && (!returns || otherwise.is_none() || no_else(m, x)) {
-            out.push("${conditional(m, x)?}\n")
+        } else if m.tree.expr(x).kind is .If { otherwise, .. } {
+            out.push("${conditional(m, x, returns && otherwise.is_some() && !no_else(m, x))?}\n")
         } else {
             if returns { out.push("return ") }
             out.push("${expr(m, x)?};\n")
@@ -125,13 +146,14 @@ priv fn body(m: Source, id: lina.syntax.BlockId, returns: bool) -> str fails { U
     out
 }
 
-priv fn for_loop(m: Source, binders: [str], iter: lina.syntax.ExprId, b: lina.syntax.BlockId) -> str fails { Unsupported } {
+priv fn for_loop(m: Source, binders: [str], iter: lina.syntax.ExprId, b: lina.syntax.BlockId, at: u32) -> str fails { Unsupported } {
     if binders.is_empty() { fail Unsupported { at: m.tree.expr(iter).span.start, reason: "empty for pattern" } }
-    if binders.len() > 1 {
+    let prefix = m.text[at..m.tree.expr(iter).span.start]
+    if binders.len() > 1 || (prefix.starts_with("for") && prefix[3..prefix.len()].trim().starts_with("(")) {
         let names: Vec<str> = []
         for n in binders { names.push(if n == "_" { "" } else { ident(n) }) }
         let entries = expr(m, iter)?
-        if shape(m, iter) == "dict" { entries = "Object.entries($entries)" }
+        if shape(m, iter) == "dict" || m.tree.expr(iter).kind is .MapLit(_) || entries.starts_with("({") { entries = "Object.entries($entries)" }
         return "for (const [${std.text.join(names, ", ")}] of $entries) ${body(m, b, false)?}"
     }
     let name = ident(binders[0])
@@ -143,15 +165,15 @@ priv fn for_loop(m: Source, binders: [str], iter: lina.syntax.ExprId, b: lina.sy
     "for (const $name of ${expr(m, iter)?}) ${body(m, b, false)?}"
 }
 
-priv fn conditional(m: Source, id: lina.syntax.ExprId) -> str fails { Unsupported } {
+priv fn conditional(m: Source, id: lina.syntax.ExprId, returns: bool = false, assign: str = "") -> str fails { Unsupported } {
     let e = m.tree.expr(id)
     match e.kind {
         .If { cond, then, otherwise } => {
-            let out = "if (${expr(m, cond)?}) ${body(m, then, false)?}"
-            if otherwise is .Some(other) { out.push(" else ${conditional(m, other)?}") }
+            let out = "if (${condition(m, cond)?}) ${body(m, then, returns, assign)?}"
+            if otherwise is .Some(other) { out.push(" else ${conditional(m, other, returns, assign)?}") }
             out
         }
-        .Block(b) => body(m, b, false)?
+        .Block(b) => body(m, b, returns, assign)?
         _ => fail Unsupported { at: e.span.start, reason: "else branch" }
     }
 }
@@ -159,7 +181,9 @@ priv fn conditional(m: Source, id: lina.syntax.ExprId) -> str fails { Unsupporte
 priv fn exception(m: Source, id: lina.syntax.ExprId) -> str fails { Unsupported } {
     let value = expr(m, id)?
     if m.tree.expr(id).kind is .Call { callee, .. } && m.tree.expr(callee).kind is .Name(n) && n == "error_new" { return value }
-    "new Error($value)"
+    if m.tree.expr(id).kind is .Str(_) || m.tree.expr(id).kind is .FStr(_) { return "new Error($value)" }
+    let param = if m.ts { "e: unknown" } else { "e" }
+    "(($param) => e instanceof Error ? e : new Error(String(e)))($value)"
 }
 
 priv fn statement(m: Source, id: lina.syntax.StmtId) -> str fails { Unsupported } {
@@ -169,6 +193,7 @@ priv fn statement(m: Source, id: lina.syntax.StmtId) -> str fails { Unsupported 
         .Let { name, ty, value, unwrap: false, otherwise: .None, .. } => {
             let init = expr(m, value)?
             let ann = annotation(m, ty)?
+            if !ann.is_empty() && init == "Object.create(null)" { init = typed_empty_dict(m.ts, init) }
             if m.ts && ty.is_none() && m.tree.expr(value).kind is .StructLit { name: type_name, .. } {
                 for it in m.tree.items {
                     if it is .Struct(def) && def.name == type_name && def.type_params.is_empty() { ann = ": $type_name" }
@@ -176,13 +201,12 @@ priv fn statement(m: Source, id: lina.syntax.StmtId) -> str fails { Unsupported 
             }
             if m.tree.expr(value).kind is .Name(_) && shape(m, value) == "list" { init = "$init.slice()" }
             // TypeScript preserves discriminant narrowing through immutable aliases.
-            let binding = "let"
-            if m.tree.expr(value).kind is .Field { .. } {
-                binding = "const"
-                for st in m.tree.stmts {
-                    if st.kind is .Assign { target, .. } && m.tree.expr(target).kind is .Name(n) && n == name { binding = "let"; break }
-                }
+            let binding = "const"
+            for st in m.tree.stmts {
+                if st.kind is .Assign { target, .. } && m.tree.expr(target).kind is .Name(n) && n == name { binding = "let"; break }
             }
+            if m.ts && binding == "let" && ann.is_empty() && m.tree.expr(value).kind is .Path { owner, .. }
+                && enum_info(m, owner).is_some() { ann = ": $owner" }
             if name == "_" { "$init;" } else { "$binding ${ident(name)}$ann = $init;" }
         }
         .LetPat { pat: .Bind { name, .. }, value, otherwise: .None, .. } => {
@@ -240,7 +264,7 @@ priv fn statement(m: Source, id: lina.syntax.StmtId) -> str fails { Unsupported 
                 return "$lhs = ${wide_bit(operator(bit, at)?, lhs, expr(m, value)?)};"
             }
             let prefix = if op is .Some(o) { operator(o, at)? } else { "" }
-            "${expr(m, target)?} $prefix= ${expr(m, value)?};"
+            "${expr(m, target)?} $prefix= ${typed_empty_dict(m.ts, expr(m, value)?)};"
         }
         .Expr(x) => {
             if finally_stmt(m, x)? is .Some(code) { return code.clone() }
@@ -258,7 +282,7 @@ priv fn statement(m: Source, id: lina.syntax.StmtId) -> str fails { Unsupported 
         .Break(.None) => "break;"
         .While { cond, body: b } => "while (${expr(m, cond)?}) ${body(m, b, false)?}"
         .Loop(b) => "while (true) ${body(m, b, false)?}"
-        .For { binders, iter, body: b, guard: .None, skip_null: false } => for_loop(m, binders, iter, b)?
+        .For { binders, iter, body: b, guard: .None, skip_null: false } => for_loop(m, binders, iter, b, at)?
         _ => fail Unsupported { at, reason: "statement" }
     }
 }
@@ -280,7 +304,7 @@ priv fn declaration(m: Source, attrs: [lina.syntax.Attr], name: str, type_only: 
             "tag" | "browser" | "ret_raw" | "mutable" | "optional" | "string_union" | "class" | "extends" | "raw_type" => ()
             "global" if a.len() == 1 => return .None
             "global" if a.len() == 2 => {
-                if local != a[1] { out.push("const $local = globalThis[${std.json.encode(a[1])}];\n") }
+                if local != a[1] { out.push("const $local = Reflect.get(globalThis, ${std.json.encode(a[1])});\n") }
                 return .None
             }
             "reexport" if a.len() == 3 => {
@@ -301,6 +325,7 @@ priv fn declaration(m: Source, attrs: [lina.syntax.Attr], name: str, type_only: 
                     let spec = if m.companion && (a[1].starts_with("./") || a[1].starts_with("../")) {
                         relative_import(".", std.path.normalize(std.path.join(m.module_dir, a[1])))
                     } else { std.json.encode(a[1]) }
+                    if a[0] == "default_import" && !spec.contains("'") { spec = "'${spec[1..spec.len() - 1]}'" }
                     let line = "import $kind$clause from $spec$attributes;\n"
                     if !out.contains(line) { out.push(line) }
                 }
@@ -317,7 +342,7 @@ priv fn declaration(m: Source, attrs: [lina.syntax.Attr], name: str, type_only: 
 priv fn used_in_tests(m: Source, attrs: [lina.syntax.Attr], name: str) -> bool {
     if !marked(attrs, "import") && !marked(attrs, "default_import") && !marked(attrs, "ns_import") { return false }
     for e in m.tree.exprs {
-        if e.kind is .Name(n) && n == name {
+        if (e.kind is .Name(n) && n == name) || (e.kind is .Path { owner, .. } && owner == name) {
             for item in m.tree.items {
                 if item is .Stmt(id) {
                     let span = m.tree.stmt(id).span
@@ -325,6 +350,22 @@ priv fn used_in_tests(m: Source, attrs: [lina.syntax.Attr], name: str) -> bool {
                 }
             }
         }
+    }
+    false
+}
+
+priv fn used_as_value(m: Source, name: str) -> bool {
+    for it in m.tree.items {
+        if it is .Struct(s) && marked(s.attrs, "class") {
+            for a in s.attrs {
+                if a.args.len() == 2 && a.args[0] == "extends" && a.args[1] == name { return true }
+            }
+        }
+    }
+    for e in m.tree.exprs {
+        if e.kind is .Call { callee, args } && !args.is_empty() && m.tree.expr(callee).kind is .Name(n) && n == "js_new_typed"
+            && m.tree.expr(args[0].value).kind is .Str(ctor) && ctor == name { return true }
+        if (e.kind is .Name(n) && n == name) || (e.kind is .Path { owner, .. } && owner == name) { return true }
     }
     false
 }
@@ -338,17 +379,14 @@ priv fn generate(m: Source, tests: bool) -> str fails { Unsupported } {
             break
         }
     }
-    for e in m.tree.exprs {
-        if e.kind is .MethodCall { name, .. } && (name == "key" || name == "unique" || name == "membership" || name == "index_of") {
-            out.push(collections(m.ts))
-            break
-        }
-    }
+
     let checks = ""
     for item in m.tree.items {
         if m.companion && !(item is .Stmt(_)) {
             let needed = match item {
                 .Fn(f) => used_in_tests(m, f.attrs, f.name)
+                .Enum(e) => used_in_tests(m, e.attrs, e.name)
+                .Struct(s) => marked(s.attrs, "class") && used_in_tests(m, s.attrs, s.name)
                 .Const(c) => used_in_tests(m, c.attrs, c.name)
                 _ => false
             }
@@ -395,7 +433,7 @@ priv fn generate(m: Source, tests: bool) -> str fails { Unsupported } {
                 out.push("${prefix}$binding ${ident(c.name)}${annotation(m, c.ty)?} = ${expr(m, c.value)?};\n")
             }
             .Struct(s) => {
-                let .Some(prefix) = declaration(m, s.attrs, s.name, !marked(s.attrs, "class"), tests || m.svelte, mut out)? else { continue }
+                let .Some(prefix) = declaration(m, s.attrs, s.name, !marked(s.attrs, "class") || !used_as_value(m, s.name), tests || m.svelte, mut out)? else { continue }
                 out.push(record_decl(m, s, prefix)?)
             }
             .Enum(e) => {
@@ -431,7 +469,11 @@ priv fn generate(m: Source, tests: bool) -> str fails { Unsupported } {
                         }
                         let label = std.json.encode("check at byte $at")
                         checks.push("__test($label, async () => {\n")
-                        if m.tree.expr(x).kind is .Binary { op: .Eq, lhs, rhs } {
+                        if m.tree.expr(x).kind is .Binary { op, lhs, rhs } && (op is .Eq || op is .Ne)
+                            && (dict_result(m, lhs) || dict_result(m, rhs)) {
+                            let prefix = if op is .Ne { "!" } else { "" }
+                            checks.push("__assert.ok(${prefix}__linaEqual(${expr(m, lhs)?}, ${expr(m, rhs)?}), $label);\n")
+                        } else if m.tree.expr(x).kind is .Binary { op: .Eq, lhs, rhs } {
                             checks.push("__assert.deepEqual(${expr(m, lhs)?}, ${expr(m, rhs)?}, $label);\n")
                         } else if m.tree.expr(x).kind is .Binary { op: .Ne, lhs, rhs } {
                             checks.push("__assert.notDeepEqual(${expr(m, lhs)?}, ${expr(m, rhs)?}, $label);\n")
@@ -448,15 +490,8 @@ priv fn generate(m: Source, tests: bool) -> str fails { Unsupported } {
             _ => fail Unsupported { at: 0, reason: "module item" }
         }
     }
-    for op in ["__linaLift(", "__linaGather(", "__linaScatter("] {
-        if out.contains(op) || checks.contains(op) { out.push(column_runtime(m.ts)); break }
-    }
-    for name in ["__linaInt", "__linaFloat"] {
-        if out.contains("$name(") || checks.contains("$name(") { out.push(conversion(m.ts, name)) }
-    }
-    if out.contains("__linaGet(") || checks.contains("__linaGet(") { out.push(lookup(m.ts)) }
-    if out.contains("__linaDict(") || checks.contains("__linaDict(") { out.push(ordered_record(m.ts)) }
     if m.svelte { return component(m, out)? }
+    helpers(mut out, checks, m.ts)
     if m.ts && !tests && !out.contains("\nexport ") && !out.contains("\nimport ") { out.push("export {};\n") }
     if tests {
         if checks.is_empty() { fail Unsupported { at: 0, reason: "no checks" } }
@@ -484,6 +519,7 @@ priv fn handles_object(m: Source, handler: lina.syntax.ExprId, name: str) -> boo
     let span = m.tree.expr(handler).span
     for e in m.tree.exprs {
         if e.span.start < span.start || e.span.end > span.end { continue }
+        if e.kind is .Field { base, .. } && m.tree.expr(base).kind is .Name(n) && n == name { return true }
         if e.kind is .Call { callee, args } && !args.is_empty()
             && m.tree.expr(callee).kind is .Name(n) && (n == "is_error" || n == "js_as" || n == "js_instanceof")
             && m.tree.expr(args[0].value).kind is .Name(arg) && arg == name { return true }
@@ -510,4 +546,21 @@ priv fn no_else(m: Source, id: lina.syntax.ExprId) -> bool {
         return no_else(m, next)
     }
     false
+}
+
+// Markup and test-only expressions can require helpers absent from the script.
+priv fn helpers(mut out: str, extra: str, ts: bool) {
+    if out.contains("__linaEqual(") || out.contains("__linaGroups(") || extra.contains("__linaEqual(") || extra.contains("__linaGroups(") {
+        out.push(collections(ts))
+    }
+    for op in ["__linaLift(", "__linaGather(", "__linaScatter("] {
+        if out.contains(op) || extra.contains(op) { out.push(column_runtime(ts)); break }
+    }
+    for name in ["__linaInt", "__linaFloat"] {
+        if out.contains("$name(") || extra.contains("$name(") { out.push(conversion(ts, name)) }
+    }
+    if out.contains("__linaUnwrap(") || extra.contains("__linaUnwrap(") { out.push(unwrap_helper(ts)) }
+    if out.contains("__linaLen(") || extra.contains("__linaLen(") { out.push(length_helper(ts)) }
+    if out.contains("__linaGet(") || extra.contains("__linaGet(") { out.push(lookup(ts)) }
+    if out.contains("__linaDict(") || extra.contains("__linaDict(") { out.push(ordered_record(ts)) }
 }
