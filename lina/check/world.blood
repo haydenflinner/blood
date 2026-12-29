@@ -1,0 +1,792 @@
+namespace lina.check
+
+/// How a function, closure, or function type accesses the world (top-level `let`s
+/// that are ever reassigned, shadowed, or initialized from the world).
+@derive(Copy, Eq, Show)
+pub enum WorldAccess {
+    /// Does not read or assign any world `let`, directly or indirectly.
+    None
+    /// Reads at least one world `let`, never assigns any.
+    Read
+    /// Assigns at least one world `let`, directly or indirectly.
+    Write
+}
+
+/// Joins two access levels (`None < Read < Write`).
+pub fn WorldAccess.join(a: WorldAccess, b: WorldAccess) -> WorldAccess {
+    match (a, b) {
+        (.Write, _) | (_, .Write) => .Write
+        (.Read, _) | (_, .Read) => .Read
+        _ => .None
+    }
+}
+
+/// True when the access level requires passing `LinaWorld`.
+pub fn WorldAccess.needs_world(a: WorldAccess) -> bool {
+    !(a is .None)
+}
+
+/// True when the access level requires passing `mut LinaWorld`.
+pub fn WorldAccess.is_write(a: WorldAccess) -> bool {
+    a is .Write
+}
+
+/// World-state analysis for one module, indexed by `Checked.globals`, `Checked.fns`,
+/// `Checked.closures`, `Checked.inline_closures`, and `Checked.fn_types`.
+pub struct WorldInfo {
+    /// Per global: true if it lives in `LinaWorld`.
+    pub is_world: Vec<bool> = []
+    /// True when at least one global lives in `LinaWorld`.
+    pub has_world: bool = false
+    /// Per global: true if it is directly reassigned somewhere (top level or in a function).
+    pub mutated_global: Vec<bool> = []
+    /// Per global: true if another non-const top-level `let` shares its name.
+    pub shadowed_global: Vec<bool> = []
+    /// Per function (`Checked.fns`): transitive world access level.
+    pub fn_access: Vec<WorldAccess> = []
+    /// Per function: sorted indices of world globals it touches directly or transitively.
+    pub fn_globals: Vec<Vec<u32>> = []
+    /// Per closure (`Checked.closures`): transitive world access level.
+    pub closure_access: Vec<WorldAccess> = []
+    /// Per closure: sorted indices of world globals it touches directly or transitively.
+    pub closure_globals: Vec<Vec<u32>> = []
+    /// Per inline closure (`Checked.inline_closures`): transitive world access level.
+    pub inline_access: Vec<WorldAccess> = []
+    /// Per function type (`Checked.fn_types`): joined access across all variants.
+    pub fn_type_access: Vec<WorldAccess> = []
+    /// Per function type: sorted indices of world globals touched by any variant.
+    pub fn_type_globals: Vec<Vec<u32>> = []
+}
+
+/// Access level for function `f`.
+pub fn WorldInfo.fn_world(w: WorldInfo, f: u32) -> WorldAccess {
+    let i = f.to_u64()
+    if i < w.fn_access.len() { w.fn_access[i] } else { .None }
+}
+
+/// Access level for closure `k`.
+pub fn WorldInfo.closure_world(w: WorldInfo, k: u32) -> WorldAccess {
+    let i = k.to_u64()
+    if i < w.closure_access.len() { w.closure_access[i] } else { .None }
+}
+
+/// Access level for function type `t`.
+pub fn WorldInfo.fn_type_world(w: WorldInfo, t: u32) -> WorldAccess {
+    let i = t.to_u64()
+    if i < w.fn_type_access.len() { w.fn_type_access[i] } else { .None }
+}
+
+/// True when global `g` lives in `LinaWorld`.
+pub fn WorldInfo.is_world_global(w: WorldInfo, g: u32) -> bool {
+    let i = g.to_u64()
+    if i < w.is_world.len() { w.is_world[i] } else { false }
+}
+
+/// Index in `Checked.fn_types` matching `ty`, if present.
+priv fn lookup_fn_type_idx(c: Checked, ty: Ty) -> Option<u32> {
+    for i in 0..c.fn_types.len() {
+        if c.fn_types[i] == ty { return .Some(i.to_u32()) }
+    }
+    .None
+}
+
+/// Follows field and index projections to find the root global binding, if any.
+pub fn root_global(c: Checked, m: lina.syntax.Module, place: lina.syntax.ExprId) -> Option<u32> {
+    let at = place
+    loop {
+        match m.expr(at).kind {
+            .Field { base, .. } => at = base
+            .Index { base, .. } => at = base
+            _ => break
+        }
+    }
+    if c.target[at.raw] is .Global(g) { .Some(g) } else { .None }
+}
+
+/// Accumulates world access and touched globals during one AST scan.
+priv struct WorldScan {
+    access: WorldAccess = .None
+    globals: Vec<u32> = []
+}
+
+priv fn add_global_id(mut list: Vec<u32>, g: u32) -> bool {
+    if list.contains(g) { return false }
+    list.push(g)
+    true
+}
+
+priv fn merge_globals(mut dst: Vec<u32>, src: [u32]) -> bool {
+    let changed = false
+    for g in src {
+        if add_global_id(mut dst, g) { changed = true }
+    }
+    changed
+}
+
+priv fn scan_note_global(mut s: WorldScan, w: WorldInfo, g: u32, acc: WorldAccess) {
+    if !w.is_world_global(g) { return }
+    s.access = WorldAccess.join(s.access, acc)
+    let _ = add_global_id(mut s.globals, g)
+}
+
+priv fn scan_merge_access(mut s: WorldScan, acc: WorldAccess, gs: [u32]) {
+    s.access = WorldAccess.join(s.access, acc)
+    let _ = merge_globals(mut s.globals, gs)
+}
+
+/// Marks every top-level `let` that is directly reassigned (by `=`, `op=`, or a mutating
+/// member call like `.add`/`.push`/`.sort_by`) anywhere in the module.
+priv fn mark_mut_expr(c: Checked, m: lina.syntax.Module, id: lina.syntax.ExprId, mut mutated: Vec<bool>) {
+    let e = m.expr(id)
+    match e.kind {
+        .Field { base, .. } => mark_mut_expr(c, m, base, mut mutated)
+        .Index { base, index } => {
+            mark_mut_expr(c, m, base, mut mutated)
+            mark_mut_expr(c, m, index, mut mutated)
+        }
+        .OptionalField { base, .. } => mark_mut_expr(c, m, base, mut mutated)
+        .OptionalIndex { base, index } => {
+            mark_mut_expr(c, m, base, mut mutated)
+            mark_mut_expr(c, m, index, mut mutated)
+        }
+        .Call { callee, args } => {
+            mark_mut_expr(c, m, callee, mut mutated)
+            for a in args { mark_mut_expr(c, m, a.value, mut mutated) }
+        }
+        .GenericCall { callee, args, .. } => {
+            mark_mut_expr(c, m, callee, mut mutated)
+            for a in args { mark_mut_expr(c, m, a.value, mut mutated) }
+        }
+        .MethodCall { recv, name, args } => {
+            if c.target[id.raw] is .Member {
+                let rbase = c.unwrap_refined(c.expr_ty[recv.raw])
+                if member_of(rbase, name) is .Some(mem) && mem.recv == .Mut {
+                    if root_global(c, m, recv) is .Some(g) && !c.globals[g].is_const {
+                        mutated[g.to_u64()] = true
+                    }
+                }
+            } else if c.target[id.raw] is .Hof && name == "sort_by" {
+                if root_global(c, m, recv) is .Some(g) && !c.globals[g].is_const {
+                    mutated[g.to_u64()] = true
+                }
+            }
+            mark_mut_expr(c, m, recv, mut mutated)
+            for a in args { mark_mut_expr(c, m, a.value, mut mutated) }
+        }
+        .GenericMethodCall { recv, args, .. } => {
+            mark_mut_expr(c, m, recv, mut mutated)
+            for a in args { mark_mut_expr(c, m, a.value, mut mutated) }
+        }
+        .Unary { operand, .. } => mark_mut_expr(c, m, operand, mut mutated)
+        .Binary { lhs, rhs, .. } => {
+            mark_mut_expr(c, m, lhs, mut mutated)
+            mark_mut_expr(c, m, rhs, mut mutated)
+        }
+        .NamedOp { lhs, rhs, .. } => {
+            mark_mut_expr(c, m, lhs, mut mutated)
+            mark_mut_expr(c, m, rhs, mut mutated)
+        }
+        .PrefixGlyph { operand, .. } | .PostfixGlyph { operand, .. } | .Norm(operand) => {
+            mark_mut_expr(c, m, operand, mut mutated)
+        }
+        .ChainCmp { first, steps } => {
+            mark_mut_expr(c, m, first, mut mutated)
+            for st in steps { mark_mut_expr(c, m, st.rhs, mut mutated) }
+        }
+        .If { cond, then, otherwise } => {
+            mark_mut_expr(c, m, cond, mut mutated)
+            mark_mut_block(c, m, then, mut mutated)
+            if otherwise is .Some(o) { mark_mut_expr(c, m, o, mut mutated) }
+        }
+        .IfLet { value, then, otherwise, .. } => {
+            mark_mut_expr(c, m, value, mut mutated)
+            mark_mut_block(c, m, then, mut mutated)
+            if otherwise is .Some(o) { mark_mut_expr(c, m, o, mut mutated) }
+        }
+        .Block(b) => mark_mut_block(c, m, b, mut mutated)
+        .StructLit { fields, base, .. } | .PathStructLit { fields, base, .. } => {
+            for f in fields { mark_mut_expr(c, m, f.value, mut mutated) }
+            if base is .Some(b) { mark_mut_expr(c, m, b, mut mutated) }
+        }
+        .ListLit(items) | .SetLit(items) | .Tuple(items) => {
+            for item in items { mark_mut_expr(c, m, item, mut mutated) }
+        }
+        .MapLit(entries) => {
+            for entry in entries {
+                mark_mut_expr(c, m, entry.key, mut mutated)
+                mark_mut_expr(c, m, entry.value, mut mutated)
+            }
+        }
+        .FStr(parts) => {
+            for p in parts {
+                match p {
+                    .Hole(h) => mark_mut_expr(c, m, h, mut mutated)
+                    .HoleSpec { expr: h, .. } => mark_mut_expr(c, m, h, mut mutated)
+                    _ => {}
+                }
+            }
+        }
+        .Lambda { body, .. } | .TypedLambda { body, .. } => mark_mut_expr(c, m, body, mut mutated)
+        .Match { scrutinee, arms, .. } => {
+            mark_mut_expr(c, m, scrutinee, mut mutated)
+            for arm in arms {
+                if arm.guard is .Some(g) { mark_mut_expr(c, m, g, mut mutated) }
+                mark_mut_expr(c, m, arm.body, mut mutated)
+            }
+        }
+        .Range { start, end, .. } => {
+            if start is .Some(lo) { mark_mut_expr(c, m, lo, mut mutated) }
+            if end is .Some(hi) { mark_mut_expr(c, m, hi, mut mutated) }
+        }
+        .Try(inner) | .Raise(inner) | .Unwrap(inner) | .Collect(inner) | .Is { value: inner, .. } => {
+            mark_mut_expr(c, m, inner, mut mutated)
+        }
+        .Catch { body, handler, .. } | .Absolve { body, handler } => {
+            mark_mut_expr(c, m, body, mut mutated)
+            mark_mut_expr(c, m, handler, mut mutated)
+        }
+        .With { bindings, body } => {
+            for b in bindings { mark_mut_expr(c, m, b.value, mut mutated) }
+            mark_mut_block(c, m, body, mut mutated)
+        }
+        .While { cond, body } => {
+            mark_mut_expr(c, m, cond, mut mutated)
+            mark_mut_block(c, m, body, mut mutated)
+        }
+        .WhileLet { value, body, .. } => {
+            mark_mut_expr(c, m, value, mut mutated)
+            mark_mut_block(c, m, body, mut mutated)
+        }
+        .Loop(b) => mark_mut_block(c, m, b, mut mutated)
+        .For { iter, body, guard, .. } => {
+            mark_mut_expr(c, m, iter, mut mutated)
+            if guard is .Some(g) { mark_mut_expr(c, m, g, mut mutated) }
+            mark_mut_expr(c, m, body, mut mutated)
+        }
+        .Return(v) | .Break(v) => {
+            if v is .Some(inner) { mark_mut_expr(c, m, inner, mut mutated) }
+        }
+        _ => {}
+    }
+}
+
+priv fn mark_mut_stmt(c: Checked, m: lina.syntax.Module, id: lina.syntax.StmtId, mut mutated: Vec<bool>) {
+    let s = m.stmt(id)
+    match s.kind {
+        .Let { value, otherwise, .. } | .LetPat { value, otherwise, .. } => {
+            mark_mut_expr(c, m, value, mut mutated)
+            if otherwise is .Some(b) { mark_mut_block(c, m, b, mut mutated) }
+        }
+        .Assign { target, value, .. } => {
+            if root_global(c, m, target) is .Some(g) && !c.globals[g].is_const {
+                mutated[g.to_u64()] = true
+            }
+            mark_mut_expr(c, m, target, mut mutated)
+            mark_mut_expr(c, m, value, mut mutated)
+        }
+        .Expr(e) | .Check(e) | .Raise(e) | .Collect(e) => mark_mut_expr(c, m, e, mut mutated)
+        .Return(v) | .Break(v) => {
+            if v is .Some(e) { mark_mut_expr(c, m, e, mut mutated) }
+        }
+        .While { cond, body } => {
+            mark_mut_expr(c, m, cond, mut mutated)
+            mark_mut_block(c, m, body, mut mutated)
+        }
+        .WhileLet { value, body, .. } => {
+            mark_mut_expr(c, m, value, mut mutated)
+            mark_mut_block(c, m, body, mut mutated)
+        }
+        .Loop(b) => mark_mut_block(c, m, b, mut mutated)
+        .For { iter, body, guard, .. } => {
+            mark_mut_expr(c, m, iter, mut mutated)
+            if guard is .Some(g) { mark_mut_expr(c, m, g, mut mutated) }
+            mark_mut_block(c, m, body, mut mutated)
+        }
+        .ForCollect { iter, body, guard, .. } => {
+            mark_mut_expr(c, m, iter, mut mutated)
+            if guard is .Some(g) { mark_mut_expr(c, m, g, mut mutated) }
+            mark_mut_expr(c, m, body, mut mutated)
+        }
+        _ => {}
+    }
+}
+
+priv fn mark_mut_block(c: Checked, m: lina.syntax.Module, id: lina.syntax.BlockId, mut mutated: Vec<bool>) {
+    let b = m.block(id)
+    for s in b.stmts { mark_mut_stmt(c, m, s, mut mutated) }
+    if b.tail is .Some(t) { mark_mut_expr(c, m, t, mut mutated) }
+}
+
+/// Scans an expression's world reads, writes, and transitive calls into `s`.
+/// `in_assign_place` is true on the base chain of an assignment target so the target
+/// itself is recorded as `.Write` instead of `.Read`, while any index expressions are
+/// still scanned as normal reads.
+priv fn scan_world_expr(c: Checked, m: lina.syntax.Module, id: lina.syntax.ExprId, in_assign_place: bool, mut s: WorldScan) {
+    let w = c.world
+    let e = m.expr(id)
+    match c.target[id.raw] {
+        .Global(g) => {
+            if !in_assign_place { scan_note_global(mut s, w, g, .Read) }
+            return
+        }
+        .Fn(f) => {
+            let fi = f.to_u64()
+            if fi < w.fn_access.len() { scan_merge_access(mut s, w.fn_access[fi], w.fn_globals[fi]) }
+        }
+        .Closure(k) => {
+            let ki = k.to_u64()
+            if ki < w.closure_access.len() {
+                scan_merge_access(mut s, w.closure_access[ki], w.closure_globals[ki])
+            }
+        }
+        .InlineClosure(ic) => {
+            let ici = ic.to_u64()
+            if ici < w.inline_access.len() {
+                let body = lina.syntax.ExprId { raw: c.inline_closures[ici].body }
+                scan_world_expr(c, m, body, false, mut s)
+            }
+            return
+        }
+        .CallValue => {
+            match e.kind {
+                .Call { callee, .. } => {
+                    if !(c.target[callee.raw] is .Local(slot) && is_callback_param(c, slot)) {
+                        if lookup_fn_type_idx(c, c.expr_ty[callee.raw]) is .Some(t) {
+                            let ti = t.to_u64()
+                            scan_merge_access(mut s, w.fn_type_access[ti], w.fn_type_globals[ti])
+                        }
+                    }
+                }
+                .MethodCall { recv, name, .. } => {
+                    if lookup_field_fn_ty(c, c.expr_ty[recv.raw], name) is .Some(ft) {
+                        if lookup_fn_type_idx(c, ft) is .Some(t) {
+                            let ti = t.to_u64()
+                            scan_merge_access(mut s, w.fn_type_access[ti], w.fn_type_globals[ti])
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+    match e.kind {
+        .Field { base, .. } => scan_world_expr(c, m, base, in_assign_place, mut s)
+        .Index { base, index } => {
+            scan_world_expr(c, m, base, in_assign_place, mut s)
+            scan_world_expr(c, m, index, false, mut s)
+        }
+        .OptionalField { base, .. } => scan_world_expr(c, m, base, false, mut s)
+        .OptionalIndex { base, index } => {
+            scan_world_expr(c, m, base, false, mut s)
+            scan_world_expr(c, m, index, false, mut s)
+        }
+        .Call { callee, args } => {
+            scan_world_expr(c, m, callee, false, mut s)
+            for i in 0..args.len() {
+                let a = args[i].value
+                if c.target[id.raw] is .Fn(f) {
+                    let fi = f.to_u64()
+                    if fi < c.fns.len() && i < c.fns[fi].params.len() && is_callback_param(c, c.fns[fi].params[i].slot) {
+                        scan_callback_arg(c, m, a, mut s)
+                        continue
+                    }
+                }
+                scan_world_expr(c, m, a, false, mut s)
+            }
+        }
+        .GenericCall { callee, args, .. } => {
+            scan_world_expr(c, m, callee, false, mut s)
+            for i in 0..args.len() {
+                let a = args[i].value
+                if c.target[id.raw] is .Fn(f) {
+                    let fi = f.to_u64()
+                    if fi < c.fns.len() && i < c.fns[fi].params.len() && is_callback_param(c, c.fns[fi].params[i].slot) {
+                        scan_callback_arg(c, m, a, mut s)
+                        continue
+                    }
+                }
+                scan_world_expr(c, m, a, false, mut s)
+            }
+        }
+        .MethodCall { recv, name, args } => {
+            if c.target[id.raw] is .Member {
+                let rbase = c.unwrap_refined(c.expr_ty[recv.raw])
+                if member_of(rbase, name) is .Some(mem) && mem.recv == .Mut {
+                    if root_global(c, m, recv) is .Some(g) {
+                        scan_note_global(mut s, w, g, .Write)
+                    }
+                }
+            } else if c.target[id.raw] is .Hof && name == "sort_by" {
+                if root_global(c, m, recv) is .Some(g) {
+                    scan_note_global(mut s, w, g, .Write)
+                }
+            }
+            scan_world_expr(c, m, recv, false, mut s)
+            for i in 0..args.len() {
+                let a = args[i].value
+                if c.target[id.raw] is .Hof && !(c.target[a.raw] is .InlineClosure(_)) {
+                    scan_callback_arg(c, m, a, mut s)
+                    continue
+                }
+                scan_world_expr(c, m, a, false, mut s)
+            }
+        }
+        .GenericMethodCall { recv, args, .. } => {
+            scan_world_expr(c, m, recv, false, mut s)
+            for a in args { scan_world_expr(c, m, a.value, false, mut s) }
+        }
+        .Unary { operand, .. } => scan_world_expr(c, m, operand, false, mut s)
+        .Binary { lhs, rhs, .. } | .NamedOp { lhs, rhs, .. } => {
+            scan_world_expr(c, m, lhs, false, mut s)
+            scan_world_expr(c, m, rhs, false, mut s)
+        }
+        .PrefixGlyph { operand, .. } | .PostfixGlyph { operand, .. } | .Norm(operand) => {
+            scan_world_expr(c, m, operand, false, mut s)
+        }
+        .ChainCmp { first, steps } => {
+            scan_world_expr(c, m, first, false, mut s)
+            for st in steps { scan_world_expr(c, m, st.rhs, false, mut s) }
+        }
+        .If { cond, then, otherwise } => {
+            scan_world_expr(c, m, cond, false, mut s)
+            scan_world_block(c, m, then, mut s)
+            if otherwise is .Some(o) { scan_world_expr(c, m, o, false, mut s) }
+        }
+        .IfLet { value, then, otherwise, .. } => {
+            scan_world_expr(c, m, value, false, mut s)
+            scan_world_block(c, m, then, mut s)
+            if otherwise is .Some(o) { scan_world_expr(c, m, o, false, mut s) }
+        }
+        .Block(b) => scan_world_block(c, m, b, mut s)
+        .StructLit { name, fields, base } => {
+            for f in fields { scan_world_expr(c, m, f.value, false, mut s) }
+            if base is .Some(b) {
+                scan_world_expr(c, m, b, false, mut s)
+            } else {
+                // Omitted fields evaluate their default expressions at the literal site.
+                for item in m.items {
+                    if item is .Struct(def) && def.name == name {
+                        for fd in def.fields {
+                            if fd.default is .Some(d) {
+                                let given = false
+                                for fi in fields {
+                                    if fi.name == fd.name { given = true }
+                                }
+                                if !given { scan_world_expr(c, m, d, false, mut s) }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        .PathStructLit { fields, base, .. } => {
+            for f in fields { scan_world_expr(c, m, f.value, false, mut s) }
+            if base is .Some(b) { scan_world_expr(c, m, b, false, mut s) }
+        }
+        .ListLit(items) | .SetLit(items) | .Tuple(items) => {
+            for item in items { scan_world_expr(c, m, item, false, mut s) }
+        }
+        .MapLit(entries) => {
+            for entry in entries {
+                scan_world_expr(c, m, entry.key, false, mut s)
+                scan_world_expr(c, m, entry.value, false, mut s)
+            }
+        }
+        .FStr(parts) => {
+            for p in parts {
+                match p {
+                    .Hole(h) => scan_world_expr(c, m, h, false, mut s)
+                    .HoleSpec { expr: h, .. } => scan_world_expr(c, m, h, false, mut s)
+                    _ => {}
+                }
+            }
+        }
+        .Match { scrutinee, arms, .. } => {
+            scan_world_expr(c, m, scrutinee, false, mut s)
+            for arm in arms {
+                if arm.guard is .Some(g) { scan_world_expr(c, m, g, false, mut s) }
+                scan_world_expr(c, m, arm.body, false, mut s)
+            }
+        }
+        .Range { start, end, .. } => {
+            if start is .Some(lo) { scan_world_expr(c, m, lo, false, mut s) }
+            if end is .Some(hi) { scan_world_expr(c, m, hi, false, mut s) }
+        }
+        .Try(inner) | .Raise(inner) | .Unwrap(inner) | .Collect(inner) | .Is { value: inner, .. } => {
+            scan_world_expr(c, m, inner, false, mut s)
+        }
+        .Catch { body, handler, .. } | .Absolve { body, handler } => {
+            scan_world_expr(c, m, body, false, mut s)
+            scan_world_expr(c, m, handler, false, mut s)
+        }
+        .With { bindings, body } => {
+            for b in bindings { scan_world_expr(c, m, b.value, false, mut s) }
+            scan_world_block(c, m, body, mut s)
+        }
+        .While { cond, body } => {
+            scan_world_expr(c, m, cond, false, mut s)
+            scan_world_block(c, m, body, mut s)
+        }
+        .WhileLet { value, body, .. } => {
+            scan_world_expr(c, m, value, false, mut s)
+            scan_world_block(c, m, body, mut s)
+        }
+        .Loop(b) => scan_world_block(c, m, b, mut s)
+        .For { iter, body, guard, .. } => {
+            scan_world_expr(c, m, iter, false, mut s)
+            if guard is .Some(g) { scan_world_expr(c, m, g, false, mut s) }
+            scan_world_expr(c, m, body, false, mut s)
+        }
+        .Return(v) | .Break(v) => {
+            if v is .Some(inner) { scan_world_expr(c, m, inner, false, mut s) }
+        }
+        // Non-inline lambdas are tracked separately in `closure_access`.
+        .Lambda { .. } | .TypedLambda { .. } => {}
+        _ => {}
+    }
+}
+
+/// Scans a non-inline callable passed to a `Target.Hof` or generic callback parameter.
+/// Because emitting it wraps the call through `FnN.call`, the caller needs the joined
+/// access of the whole function type `FnN`.
+priv fn scan_callback_arg(c: Checked, m: lina.syntax.Module, arg: lina.syntax.ExprId, mut s: WorldScan) {
+    scan_world_expr(c, m, arg, false, mut s)
+    if c.target[arg.raw] is .Local(slot) && is_callback_param(c, slot) { return }
+    if lookup_fn_type_idx(c, c.expr_ty[arg.raw]) is .Some(t) {
+        let ti = t.to_u64()
+        scan_merge_access(mut s, c.world.fn_type_access[ti], c.world.fn_type_globals[ti])
+    }
+}
+
+priv fn lookup_field_fn_ty(c: Checked, rty: Ty, name: str) -> Option<Ty> {
+    match rty {
+        .Struct(s) => {
+            for f in c.structs[s].fields {
+                if f.name == name { return .Some(f.ty.clone()) }
+            }
+            .None
+        }
+        .GenericStruct { idx: s, args } => {
+            for f in c.structs[s].fields {
+                if f.name == name { return .Some(subst_ty(f.ty, args)) }
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+priv fn scan_world_stmt(c: Checked, m: lina.syntax.Module, id: lina.syntax.StmtId, mut s: WorldScan) {
+    let st = m.stmt(id)
+    match st.kind {
+        .Let { value, otherwise, .. } | .LetPat { value, otherwise, .. } => {
+            scan_world_expr(c, m, value, false, mut s)
+            if otherwise is .Some(b) { scan_world_block(c, m, b, mut s) }
+        }
+        .Assign { target, value, .. } => {
+            if root_global(c, m, target) is .Some(g) {
+                scan_note_global(mut s, c.world, g, .Write)
+            }
+            scan_world_expr(c, m, target, true, mut s)
+            scan_world_expr(c, m, value, false, mut s)
+        }
+        .Expr(e) | .Check(e) | .Raise(e) | .Collect(e) => scan_world_expr(c, m, e, false, mut s)
+        .Return(v) | .Break(v) => {
+            if v is .Some(e) { scan_world_expr(c, m, e, false, mut s) }
+        }
+        .While { cond, body } => {
+            scan_world_expr(c, m, cond, false, mut s)
+            scan_world_block(c, m, body, mut s)
+        }
+        .WhileLet { value, body, .. } => {
+            scan_world_expr(c, m, value, false, mut s)
+            scan_world_block(c, m, body, mut s)
+        }
+        .Loop(b) => scan_world_block(c, m, b, mut s)
+        .For { iter, body, guard, .. } => {
+            scan_world_expr(c, m, iter, false, mut s)
+            if guard is .Some(g) { scan_world_expr(c, m, g, false, mut s) }
+            scan_world_block(c, m, body, mut s)
+        }
+        .ForCollect { iter, body, guard, .. } => {
+            scan_world_expr(c, m, iter, false, mut s)
+            if guard is .Some(g) { scan_world_expr(c, m, g, false, mut s) }
+            scan_world_expr(c, m, body, false, mut s)
+        }
+        _ => {}
+    }
+}
+
+priv fn scan_world_block(c: Checked, m: lina.syntax.Module, id: lina.syntax.BlockId, mut s: WorldScan) {
+    let b = m.block(id)
+    for st in b.stmts { scan_world_stmt(c, m, st, mut s) }
+    if b.tail is .Some(t) { scan_world_expr(c, m, t, false, mut s) }
+}
+
+/// Computes `Checked.world` after all types, targets, closures, and function types are settled.
+pub fn compute_world(mut c: Checked, m: lina.syntax.Module) {
+    let ng = c.globals.len()
+    let nf = c.fns.len()
+    let nc = c.closures.len()
+    let nic = c.inline_closures.len()
+    let nt = c.fn_types.len()
+
+    let mutated = Vec.filled(ng, false)
+    for item in m.items {
+        match item {
+            .Fn(def) => mark_mut_block(c, m, def.body, mut mutated)
+            .Const(def) => mark_mut_expr(c, m, def.value, mut mutated)
+            .Stmt(st) => mark_mut_stmt(c, m, st, mut mutated)
+            _ => {}
+        }
+    }
+
+    let shadowed = Vec.filled(ng, false)
+    for i in 0..ng {
+        if c.globals[i].is_const { continue }
+        for j in (i + 1)..ng {
+            if !c.globals[j].is_const && c.globals[j].name == c.globals[i].name {
+                shadowed[i] = true
+                shadowed[j] = true
+            }
+        }
+    }
+
+    let is_world = Vec.filled(ng, false)
+    let has_world = false
+    for i in 0..ng {
+        if !c.globals[i].is_const && (mutated[i] || shadowed[i]) {
+            is_world[i] = true
+            has_world = true
+        }
+    }
+
+    let fn_globals: Vec<Vec<u32>> = []
+    for _ in 0..nf { fn_globals.push([]) }
+    let closure_globals: Vec<Vec<u32>> = []
+    for _ in 0..nc { closure_globals.push([]) }
+    let fn_type_globals: Vec<Vec<u32>> = []
+    for _ in 0..nt { fn_type_globals.push([]) }
+
+    c.world = WorldInfo {
+        is_world,
+        has_world,
+        mutated_global: mutated,
+        shadowed_global: shadowed,
+        fn_access: Vec.filled(nf, WorldAccess.None),
+        fn_globals,
+        closure_access: Vec.filled(nc, WorldAccess.None),
+        closure_globals,
+        inline_access: Vec.filled(nic, WorldAccess.None),
+        fn_type_access: Vec.filled(nt, WorldAccess.None),
+        fn_type_globals,
+    }
+
+    if !has_world { return }
+
+    let changed = true
+    while changed {
+        changed = false
+
+        // 1. Functions: scan each body (including its ensures clauses).
+        let fi: u64 = 0
+        for item in m.items {
+            if item is .Fn(def) {
+                let s = WorldScan {
+                    access: c.world.fn_access[fi],
+                    globals: c.world.fn_globals[fi].clone(),
+                }
+                scan_world_block(c, m, def.body, mut s)
+                if fi < c.fn_ensures.len() {
+                    for en in c.fn_ensures[fi] { scan_world_expr(c, m, en, false, mut s) }
+                }
+                if s.access != c.world.fn_access[fi] {
+                    c.world.fn_access[fi] = s.access
+                    changed = true
+                }
+                if merge_globals(mut c.world.fn_globals[fi], s.globals) {
+                    changed = true
+                }
+                fi += 1
+            }
+        }
+
+        // 2. Inline closures.
+        for ici in 0..nic {
+            let s = WorldScan { access: c.world.inline_access[ici] }
+            let body = lina.syntax.ExprId { raw: c.inline_closures[ici].body }
+            scan_world_expr(c, m, body, false, mut s)
+            if s.access != c.world.inline_access[ici] {
+                c.world.inline_access[ici] = s.access
+                changed = true
+            }
+        }
+
+        // 3. Closures and named function values.
+        for ki in 0..nc {
+            let s = WorldScan {
+                access: c.world.closure_access[ki],
+                globals: c.world.closure_globals[ki].clone(),
+            }
+            if c.closures[ki].named is .Some(f) {
+                let fidx = f.to_u64()
+                if fidx < c.world.fn_access.len() {
+                    scan_merge_access(mut s, c.world.fn_access[fidx], c.world.fn_globals[fidx])
+                }
+            } else {
+                let body = lina.syntax.ExprId { raw: c.closures[ki].body }
+                scan_world_expr(c, m, body, false, mut s)
+            }
+            if s.access != c.world.closure_access[ki] {
+                c.world.closure_access[ki] = s.access
+                changed = true
+            }
+            if merge_globals(mut c.world.closure_globals[ki], s.globals) {
+                changed = true
+            }
+        }
+
+        // 4. Function types: join access across all members of each generated enum.
+        for ki in 0..nc {
+            let ti = c.closures[ki].ty.to_u64()
+            if ti >= nt { continue }
+            let joined = WorldAccess.join(c.world.fn_type_access[ti], c.world.closure_access[ki])
+            if joined != c.world.fn_type_access[ti] {
+                c.world.fn_type_access[ti] = joined
+                changed = true
+            }
+            if merge_globals(mut c.world.fn_type_globals[ti], c.world.closure_globals[ki]) {
+                changed = true
+            }
+        }
+
+        // 5. Top-level `let`s whose initializer reads or calls the world also live in `LinaWorld`
+        //    so their snapshot is taken at the right point in source order.
+        let gi: u64 = 0
+        for item in m.items {
+            match item {
+                .Const(_) => gi += 1
+                .Stmt(st) => {
+                    if m.stmt(st).kind is .Let { value, otherwise, .. } {
+                        if gi < ng && !c.world.is_world[gi] {
+                            let s = WorldScan {}
+                            scan_world_expr(c, m, value, false, mut s)
+                            if otherwise is .Some(b) { scan_world_block(c, m, b, mut s) }
+                            if s.access.needs_world() {
+                                c.world.is_world[gi] = true
+                                changed = true
+                            }
+                        }
+                        gi += 1
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    for i in 0..nf { c.world.fn_globals[i].sort() }
+    for i in 0..nc { c.world.closure_globals[i].sort() }
+    for i in 0..nt { c.world.fn_type_globals[i].sort() }
+}
