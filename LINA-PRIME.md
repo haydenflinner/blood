@@ -353,9 +353,8 @@ Language:
   refused; Lina accepts those too.
 - **An f-string format spec is checked against the value's type.** The
   grammar is Lina's (`[[fill]align][+][0][width][,][.precision][kind]`,
-  kinds `x X b o f %`); a part that means nothing for the type (a sign on a
+  kinds `x X b o e f %`); a part that means nothing for the type (a sign on a
   string, hex on a float) is refused at check time where Lina ignores it.
-  The exponent kind `e` is not supported.
 - **`==` and `!=` on an enum that holds a float are refused**, except against
   a variant written out whose own payload holds no float
   (`v == Value::Null`, `v != Value::Bool(true)`).
