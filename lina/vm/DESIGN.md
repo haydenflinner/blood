@@ -83,7 +83,7 @@ operation counts and spans can differ from Rust Lina. A failed check,
 compile refusal, fault, nonzero exit or clipped CLI output fails the run.
 For a longer run, `run --budget OPS` sets an explicit positive instruction
 limit for that evaluation, including any child evaluations. The native
-CLI defaults to one billion operations. The embedded APIs default to
+CLI defaults to two billion operations. The embedded APIs default to
 one million. Capture, row and frame limits still apply.
 
 Native `check` and `run` use `lina.load` to resolve quoted imports and
