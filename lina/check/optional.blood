@@ -122,3 +122,149 @@ priv fn check_optional_index(
         }
     }
 }
+
+/// True when `id` is rooted in an optional-chaining expression (`?.`, `?[]`, or `?.m()`).
+priv fn is_optional_chain(m: lina.syntax.Module, id: lina.syntax.ExprId) -> bool {
+    match m.expr(id).kind {
+        .OptionalField { .. } | .OptionalIndex { .. } => true
+        .Call { callee, .. } => m.expr(callee).kind is .OptionalField { .. }
+        .Field { base, .. } => is_optional_chain(m, base)
+        .MethodCall { recv, .. } => is_optional_chain(m, recv)
+        .Index { base, .. } => is_optional_chain(m, base)
+        _ => false
+    }
+}
+
+/// Wraps `t` in `Nullable` unless it is already `Nullable` or `Error` (keeps one level of `?`).
+priv fn wrap_nullable_once(move t: Ty) -> Ty {
+    if t is .Nullable(_) || t is .Error { t } else { .Nullable(t) }
+}
+
+/// True when calling `name` on `inner` would mutate the receiver (`inout self` or `.Mut` built-in).
+priv fn is_mut_optional_method(c: Checker, inner: Ty, name: str) -> bool {
+    if inner is .Struct(s) && find_inherent_fn(c, name, .Some(s)) is .Some(f) {
+        if c.out.fns[f].params.len() > 0 && c.out.fns[f].params[0].inout { return true }
+    }
+    if inner is .Enum(e) && find_inherent_enum_fn(c, name, e) is .Some(f) {
+        if c.out.fns[f].params.len() > 0 && c.out.fns[f].params[0].inout { return true }
+    }
+    if inner is .GenericStruct { idx: s, .. } && find_fn(c, name, .Some(s)) is .Some(f) {
+        if c.out.fns[f].params.len() > 0 && c.out.fns[f].params[0].inout { return true }
+    }
+    if member_of(c.out.unwrap_refined(inner), name) is .Some(mem) && !mem.property && mem.recv == .Mut {
+        return true
+    }
+    false
+}
+
+/// Checks an optional method call `base?.name(args...)` on `T?` or `T!`.
+priv fn check_optional_call(
+    mut c: Checker,
+    m: lina.syntax.Module,
+    at: lina.syntax.Span,
+    id: lina.syntax.ExprId,
+    callee: lina.syntax.ExprId,
+    base: lina.syntax.ExprId,
+    name: str,
+    args: [lina.syntax.Arg],
+    hint: Option<Ty>,
+) -> Ty {
+    let b = infer(mut c, m, base, .None)
+    let inner_hint: Option<Ty> = match hint {
+        .Some(.Nullable(t)) => .Some(t.clone())
+        .Some(.Fallible(t)) => .Some(t.clone())
+        _ => hint
+    }
+    match b {
+        .Fallible(inner) => {
+            let _ = try_check_fallible_q(mut c, at, callee, b)
+            c.out.expr_ty[callee.raw] = inner.clone()
+            let ret = check_method_on_ty(mut c, m, at, id, callee, inner, name, args, inner_hint)
+            ret
+        }
+        .Nullable(inner) => {
+            if is_mut_optional_method(c, inner, name) {
+                for a in args { let _ = infer(mut c, m, a.value, .None) }
+                report(mut c, at, "cannot call mutating method `$name` through `?.`; narrow the value with `if x != null { ... }` first")
+                return .Error
+            }
+            c.out.expr_ty[callee.raw] = inner.clone()
+            let ret = check_method_on_ty(mut c, m, at, id, callee, inner, name, args, inner_hint)
+            wrap_nullable_once(ret)
+        }
+        .Error => {
+            for a in args { let _ = infer(mut c, m, a.value, .None) }
+            .Error
+        }
+        _ => {
+            for a in args { let _ = infer(mut c, m, a.value, .None) }
+            let shown = c.out.show_ty(b)
+            report(mut c, at, "`?.` needs a value that can be null (`T?`) or fallible (`T!`), found `$shown`")
+            .Error
+        }
+    }
+}
+
+/// Checks a `.method(args...)` call chained after `?.` (e.g. `r?.name.len()`).
+priv fn check_optional_chain_method(
+    mut c: Checker,
+    m: lina.syntax.Module,
+    at: lina.syntax.Span,
+    id: lina.syntax.ExprId,
+    recv: lina.syntax.ExprId,
+    inner: Ty,
+    name: str,
+    args: [lina.syntax.Arg],
+    hint: Option<Ty>,
+) -> Ty {
+    if is_mut_optional_method(c, inner, name) {
+        for a in args { let _ = infer(mut c, m, a.value, .None) }
+        report(mut c, at, "cannot call mutating method `$name` through `?.`; narrow the value with `if x != null { ... }` first")
+        return .Error
+    }
+    let inner_hint: Option<Ty> = match hint {
+        .Some(.Nullable(t)) => .Some(t.clone())
+        _ => hint
+    }
+    c.out.opt_chain_calls.insert(id.raw, true)
+    let ret = check_method_on_ty(mut c, m, at, id, recv, inner, name, args, inner_hint)
+    wrap_nullable_once(ret)
+}
+
+/// Checks a `.field` read chained after `?.` (e.g. `r?.a.b`).
+priv fn check_optional_chain_field(
+    mut c: Checker,
+    at: lina.syntax.Span,
+    id: lina.syntax.ExprId,
+    inner: Ty,
+    name: str,
+) -> Ty {
+    c.out.opt_chain_fields.insert(id.raw, true)
+    let ft = optional_field_of(mut c, at, inner, name, id.raw)
+    wrap_nullable_once(ft)
+}
+
+/// Checks an `[index]` read chained after `?.` (e.g. `r?.items[0]`).
+priv fn check_optional_chain_index(
+    mut c: Checker,
+    m: lina.syntax.Module,
+    at: lina.syntax.Span,
+    id: lina.syntax.ExprId,
+    inner: Ty,
+    index: lina.syntax.ExprId,
+) -> Ty {
+    c.out.opt_chain_fields.insert(id.raw, true)
+    if inner is .Dict(k, v) {
+        expect(mut c, m, index, k)
+        return wrap_nullable_once(v.clone())
+    }
+    expect(mut c, m, index, .Int)
+    if inner is .List(elem) {
+        return wrap_nullable_once(elem.clone())
+    }
+    if !(inner is .Error) {
+        let shown = c.out.show_ty(inner)
+        report(mut c, at, "`$shown` cannot be indexed")
+    }
+    .Error
+}
