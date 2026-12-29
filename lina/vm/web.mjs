@@ -139,6 +139,35 @@ for (const [tag, result] of [[9,[9,9,9]], [10,[2,2,2]], [11,[4,4,4]], [12,[10,10
 data.set([4,3,2,2,0,1.5])
 assert.equal(vm.lina_execute(pc, 1, 2, frame, 6), -4)
 assert.equal(data[0], 4)
+for (const [execute, ArrayType] of [[vm.lina_execute_f32, Float32Array], [vm.lina_execute_u8, Uint8Array]]) {
+    for (const n of [0,1,3,4,5,15,16,17,33]) {
+        const lanes = new ArrayType(vm.memory.buffer, frame, 3*n+1)
+        for (const tag of [1,2,4,5,6,7,8,9,10,11,12,13,14]) {
+            code[0] = tag | (2 << 8) | (1 << 24)
+            lanes.fill(99)
+            for (let i=0; i<n; i++) {
+                lanes[i] = tag === 4 ? i+2 : i+1
+                lanes[n+i] = tag === 14 ? n-1-i : 2
+            }
+            const expected = lanes.slice()
+            for (let i=0; i<n; i++) {
+                const x = lanes[i], sum = n*(n+1)/2
+                expected[2*n+i] = [0,x+2,x*2,0,x-2,x/2,Math.min(x,2),Math.max(x,2),Number(x<2),sum,1,n,2*sum,x,n-i][tag]
+            }
+            assert.equal(execute(pc,1,3,frame,3*n), 0)
+            assert.deepEqual(lanes,expected, `${ArrayType.name} tag ${tag} length ${n}`)
+        }
+    }
+}
+const bytesView = new Uint8Array(vm.memory.buffer, frame, 51)
+for (const tag of [1,2,4,5]) {
+    code[0] = tag | (2 << 8) | (1 << 24)
+    bytesView.fill(2)
+    bytesView[16] = tag === 4 ? 1 : 255
+    if (tag === 5) bytesView[33] = 0
+    assert.equal(vm.lina_execute_u8(pc,1,3,frame,51), -4)
+    assert(bytesView.slice(34).every(x => x === 2))
+}
 vm.blood_free(frame, 24 * rows)
 vm.blood_free(pc, 12)
 console.log(`column setup ${(done - start).toFixed(3)} ms, first ${((done - ready) * 1000).toFixed(3)} us, warm ${mean.toFixed(3)} us`)
