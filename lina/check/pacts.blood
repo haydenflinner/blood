@@ -13,6 +13,7 @@ pub enum PactTarget {
     Bool
     List(str)
     Dict { key: str, value: str }
+    Shape { ty: Ty, param_names: Vec<str> }
     Unit(Dim)
 }
 
@@ -471,6 +472,7 @@ pub fn pact_target_ty(target: PactTarget, params: [TypeParamInfo]) -> Ty {
                 .Dict(.Str, .Error)
             }
         }
+        .Shape { ty, .. } => ty.clone()
         .Unit(d) => if d.is_integer() { Ty.int_number(d) } else { Ty.number(d) }
     }
 }
@@ -687,7 +689,12 @@ priv fn register_pact_impl_header(mut c: Checker, m: lina.syntax.Module, def: li
         return .None
     }
     mark_std_op_used_if_builtin(mut c, p_idx)
-    let .Some(tgt) = resolve_pact_target(mut c, def.span, def.target) else {
+    let tgt_opt: Option<PactTarget> = if def.target_type is .Some(tt) {
+        resolve_pact_target_from_type(mut c, m, def.span, tt, def.type_params)
+    } else {
+        resolve_pact_target(mut c, def.span, def.target)
+    }
+    let .Some(tgt) = tgt_opt else {
         return .None
     }
     let owner: Option<u32> = match tgt {
@@ -712,6 +719,14 @@ priv fn register_pact_impl_header(mut c: Checker, m: lina.syntax.Module, def: li
             let pnames: Vec<str> = []
             for tp in tp_infos { pnames.push(tp.name.clone()) }
             tgt = .GenericEnum { idx, param_names: pnames }
+        }
+        .Shape { param_names, .. } => {
+            for pn in param_names {
+                let has = for tp in tp_infos {
+                    if tp.name == pn { break true }
+                } else { false }
+                if !has { tp_infos.push(TypeParamInfo { name: pn.clone() }) }
+            }
         }
         _ => {}
     }
@@ -755,11 +770,12 @@ priv fn register_pact_impl_header(mut c: Checker, m: lina.syntax.Module, def: li
         assoc_bindings.push((ab.0.clone(), ty))
     }
     c.type_params = saved_tp
-    // Check for duplicate impls with the same (pact, type_args, target).
+    // Check for duplicate or overlapping impls with the same (pact, type_args).
     // A user-written impl of a built-in operator pact replaces the synthetic stub.
     for i in 0..c.out.pact_impls.len() {
         let prev = c.out.pact_impls[i]
-        if prev.pact == p_idx && prev.target == tgt && prev.type_args == type_args {
+        if prev.pact != p_idx || prev.type_args != type_args { continue }
+        if prev.target == tgt {
             if prev.is_builtin {
                 c.out.pact_impls[i].is_builtin = false
                 c.out.pact_impls[i].assoc_bindings = assoc_bindings
@@ -769,6 +785,14 @@ priv fn register_pact_impl_header(mut c: Checker, m: lina.syntax.Module, def: li
             }
             let shown = c.out.show_ty(self_ty)
             report(mut c, def.span, "duplicate implementation of `${def.pact}` for `$shown`")
+            c.current_pact_dup = true
+            return .Some(i.to_u32())
+        }
+        if !prev.is_builtin && pact_targets_overlap(prev.target, prev.impl_params, tgt, tp_infos) {
+            let prev_ty = pact_target_ty(prev.target, prev.impl_params)
+            let prev_shown = c.out.show_ty(prev_ty)
+            let shown = c.out.show_ty(self_ty)
+            report(mut c, def.span, "overlapping implementations of `${def.pact}` for `$prev_shown` and `$shown`")
             c.current_pact_dup = true
             return .Some(i.to_u32())
         }
@@ -842,6 +866,175 @@ priv fn is_builtin_type_name(name: str) -> bool {
     }
 }
 
+priv fn resolve_shape_type(
+    mut c: Checker,
+    m: lina.syntax.Module,
+    tid: lina.syntax.TypeId,
+    mut params: Vec<TypeParamInfo>,
+    mut pnames: Vec<str>,
+) -> Ty {
+    let te = m.type_expr(tid)
+    match te.kind {
+        .List(inner) => .List(resolve_shape_type(mut c, m, inner, mut params, mut pnames))
+        .Set(inner) => .Set(resolve_shape_type(mut c, m, inner, mut params, mut pnames))
+        .Nullable(inner) => .Nullable(resolve_shape_type(mut c, m, inner, mut params, mut pnames))
+        .Map { key, value } => {
+            let kt = resolve_shape_type(mut c, m, key, mut params, mut pnames)
+            let vt = resolve_shape_type(mut c, m, value, mut params, mut pnames)
+            .Dict(kt, vt)
+        }
+        .Tuple(elems) => {
+            if elems.len() == 0 { return .Unit }
+            if elems.len() == 1 { return resolve_shape_type(mut c, m, elems[0], mut params, mut pnames) }
+            let ts: Vec<Ty> = []
+            for el in elems { ts.push(resolve_shape_type(mut c, m, el, mut params, mut pnames)) }
+            .Tuple(ts)
+        }
+        .Name(n) => {
+            if n == "int" { return .Int }
+            if n == "float" { return .Float }
+            if n == "str" { return .Str }
+            if n == "bool" { return .Bool }
+            if n == "Percent" { return .Percent }
+            for i in 0..params.len() {
+                if params[i].name == n {
+                    return .Param { id: i.to_u32(), name: n.clone() }
+                }
+            }
+            if find_struct(c, n) is .Some(s) && c.out.structs[s].type_params.len() == 0 {
+                return .Struct(s)
+            }
+            if find_enum(c, n) is .Some(e) && c.out.enums[e].type_params.len() == 0 {
+                return .Enum(e)
+            }
+            if find_refined(c, n) is .Some(r) {
+                return .Refined(r)
+            }
+            if find_alias(c, n) is .Some(ai) {
+                if c.aliases[ai].resolved is .Some(rt) { return rt.clone() }
+                if c.aliases[ai].refined_idx is .Some(ri) { return .Refined(ri) }
+                return resolve_type(mut c, m, c.aliases[ai].ty)
+            }
+            let id = params.len().to_u32()
+            params.push(TypeParamInfo { name: n.clone() })
+            pnames.push(n.clone())
+            .Param { id, name: n.clone() }
+        }
+        _ => resolve_type(mut c, m, tid)
+    }
+}
+
+priv fn resolve_pact_target_from_type(
+    mut c: Checker,
+    m: lina.syntax.Module,
+    span: lina.syntax.Span,
+    tid: lina.syntax.TypeId,
+    explicit_params: [lina.syntax.TypeParam],
+) -> Option<PactTarget> {
+    let saved_tp = std.mem.take(mut c.type_params)
+    let params = fn_type_params_for_impl(mut c, m, .None, .None, explicit_params)
+    let pnames: Vec<str> = []
+    let ty = resolve_shape_type(mut c, m, tid, mut params, mut pnames)
+    c.type_params = saved_tp
+    match ty {
+        .Error => .None
+        .List(.Param { name, .. }) if explicit_params.len() == 0 && pnames.len() == 1 && pnames[0] == name => {
+            .Some(.List(name.clone()))
+        }
+        .Dict(.Param { name: kn, .. }, .Param { name: vn, .. }) if explicit_params.len() == 0 && kn != vn && pnames.len() == 2 => {
+            .Some(.Dict { key: kn.clone(), value: vn.clone() })
+        }
+        .List(_) | .Dict(_, _) | .Set(_) | .Nullable(_) | .Tuple(_) => {
+            .Some(.Shape { ty: ty.clone(), param_names: pnames.clone() })
+        }
+        .Int => .Some(.Int)
+        .Float => .Some(.Float)
+        .Str => .Some(.Str)
+        .Bool => .Some(.Bool)
+        .Struct(s) => .Some(.Struct(s))
+        .Enum(e) => .Some(.Enum(e))
+        _ => {
+            report(mut c, span, "this type cannot be used as a pact impl target here")
+            .None
+        }
+    }
+}
+
+/// Checks whether a concrete type matches a `.Shape` pattern, recording parameter bindings.
+priv fn match_shape_ty(pat: Ty, concrete: Ty, mut bindings: Vec<(u32, Ty)>) -> bool {
+    match pat {
+        .Param { id, .. } => {
+            for b in bindings {
+                if b.0 == id { return b.1 == concrete }
+            }
+            bindings.push((id, concrete.clone()))
+            true
+        }
+        .List(p) => concrete is .List(c) && match_shape_ty(p, c, mut bindings)
+        .Set(p) => concrete is .Set(c) && match_shape_ty(p, c, mut bindings)
+        .Nullable(p) => concrete is .Nullable(c) && match_shape_ty(p, c, mut bindings)
+        .Dict(pk, pv) => concrete is .Dict(ck, cv) && match_shape_ty(pk, ck, mut bindings) && match_shape_ty(pv, cv, mut bindings)
+        .Tuple(ps) => {
+            let .Tuple(cs) = concrete else { return false }
+            if ps.len() != cs.len() { return false }
+            for i in 0..ps.len() {
+                if !match_shape_ty(ps[i], cs[i], mut bindings) { return false }
+            }
+            true
+        }
+        _ => pat == concrete
+    }
+}
+
+priv fn lookup_binding(env: [(u32, Ty)], id: u32) -> Option<Ty> {
+    for b in env {
+        if b.0 == id { return .Some(b.1.clone()) }
+    }
+    .None
+}
+
+priv fn resolve_overlap_ty(t: Ty, env: [(u32, Ty)]) -> Ty {
+    if t is .Param { id, .. } {
+        if lookup_binding(env, id) is .Some(bound) { return bound }
+    }
+    t.clone()
+}
+
+/// True when two pact target types can match the same concrete type (using disjoint param namespaces).
+priv fn tys_overlap(a_raw: Ty, b_raw: Ty, mut env_a: Vec<(u32, Ty)>, mut env_b: Vec<(u32, Ty)>) -> bool {
+    let a = resolve_overlap_ty(a_raw, env_a)
+    let b = resolve_overlap_ty(b_raw, env_b)
+    if a is .Param { id: ia, .. } {
+        if b is .Param { .. } { return true }
+        env_a.push((ia, b.clone()))
+        return true
+    }
+    if b is .Param { id: ib, .. } {
+        env_b.push((ib, a.clone()))
+        return true
+    }
+    match (a, b) {
+        (.List(pa), .List(pb)) => tys_overlap(pa, pb, mut env_a, mut env_b)
+        (.Set(pa), .Set(pb)) => tys_overlap(pa, pb, mut env_a, mut env_b)
+        (.Nullable(pa), .Nullable(pb)) => tys_overlap(pa, pb, mut env_a, mut env_b)
+        (.Dict(ka, va), .Dict(kb, vb)) => tys_overlap(ka, kb, mut env_a, mut env_b) && tys_overlap(va, vb, mut env_a, mut env_b)
+        (.Tuple(pas), .Tuple(pbs)) => {
+            if pas.len() != pbs.len() { return false }
+            for i in 0..pas.len() {
+                if !tys_overlap(pas[i], pbs[i], mut env_a, mut env_b) { return false }
+            }
+            true
+        }
+        _ => a == b
+    }
+}
+
+priv fn pact_targets_overlap(a: PactTarget, ap: [TypeParamInfo], b: PactTarget, bp: [TypeParamInfo]) -> bool {
+    let env_a: Vec<(u32, Ty)> = []
+    let env_b: Vec<(u32, Ty)> = []
+    tys_overlap(pact_target_ty(a, ap), pact_target_ty(b, bp), mut env_a, mut env_b)
+}
+
 /// Resolves the target name written in `impl Pact for Target`.
 priv fn resolve_pact_target(mut c: Checker, span: lina.syntax.Span, owner: str) -> Option<PactTarget> {
     match owner {
@@ -853,27 +1046,46 @@ priv fn resolve_pact_target(mut c: Checker, span: lina.syntax.Span, owner: str) 
     }
     if owner.starts_with("[") && owner.ends_with("]") && owner.len() >= 2 {
         let inner = owner[1..(owner.len() - 1)].trim()
-        if inner.len() == 0 || is_builtin_type_name(inner) {
-            report(mut c, span, "use a type parameter such as `[T]` instead of `$owner` in a pact impl")
+        if inner.len() == 0 {
+            report(mut c, span, "use a type such as `[T]` or `[str]` in a pact impl")
             return .None
         }
+        if inner == "int" { return .Some(.Shape { ty: .List(.Int), param_names: [] }) }
+        if inner == "float" { return .Some(.Shape { ty: .List(.Float), param_names: [] }) }
+        if inner == "str" { return .Some(.Shape { ty: .List(.Str), param_names: [] }) }
+        if inner == "bool" { return .Some(.Shape { ty: .List(.Bool), param_names: [] }) }
+        if find_struct(c, inner) is .Some(s) { return .Some(.Shape { ty: .List(.Struct(s)), param_names: [] }) }
+        if find_enum(c, inner) is .Some(e) { return .Some(.Shape { ty: .List(.Enum(e)), param_names: [] }) }
         return .Some(.List(inner))
     }
     if owner.starts_with("{") && owner.ends_with("}") && owner.len() >= 2 {
         let inner = owner[1..(owner.len() - 1)].trim()
         let colon = inner.find(":") catch {
             _ => {
-                report(mut c, span, "use type parameters such as `{K: V}` instead of `$owner` in a pact impl")
-                return .None
+                if inner.len() == 0 {
+                    report(mut c, span, "use a type such as `{T}` or `{K: V}` in a pact impl")
+                    return .None
+                }
+                if inner == "int" { return .Some(.Shape { ty: .Set(.Int), param_names: [] }) }
+                if inner == "float" { return .Some(.Shape { ty: .Set(.Float), param_names: [] }) }
+                if inner == "str" { return .Some(.Shape { ty: .Set(.Str), param_names: [] }) }
+                if inner == "bool" { return .Some(.Shape { ty: .Set(.Bool), param_names: [] }) }
+                if find_struct(c, inner) is .Some(s) { return .Some(.Shape { ty: .Set(.Struct(s)), param_names: [] }) }
+                if find_enum(c, inner) is .Some(e) { return .Some(.Shape { ty: .Set(.Enum(e)), param_names: [] }) }
+                return .Some(.Shape { ty: .Set(.Param { id: 0, name: inner.clone() }), param_names: [inner] })
             }
         }
         let key = inner[0..colon].trim()
         let value = inner[(colon + 1)..inner.len()].trim()
-        if key.len() == 0 || value.len() == 0 || is_builtin_type_name(key) || is_builtin_type_name(value) {
+        if key.len() == 0 || value.len() == 0 {
             report(mut c, span, "use type parameters such as `{K: V}` instead of `$owner` in a pact impl")
             return .None
         }
-        return .Some(.Dict { key, value })
+        if !is_builtin_type_name(key) && !is_builtin_type_name(value) && find_struct(c, key) is .None && find_enum(c, key) is .None && find_struct(c, value) is .None && find_enum(c, value) is .None {
+            return .Some(.Dict { key, value })
+        }
+        report(mut c, span, "use type parameters such as `{K: V}` instead of `$owner` in a pact impl")
+        return .None
     }
     if find_struct(c, owner) is .Some(s) {
         if c.out.structs[s].type_params.len() > 0 {
@@ -933,7 +1145,10 @@ priv fn register_pact_impl_fn(
     if pact_opt is .None {
         report(mut c, def.span, "no pact is named `$pname` here")
     }
-    let target_opt = resolve_pact_target(mut c, def.span, oname)
+    let target_opt: Option<PactTarget> = match c.current_pact_impl {
+        .Some(cur) if pact_opt == .Some(c.out.pact_impls[cur].pact) => .Some(c.out.pact_impls[cur].target.clone())
+        _ => resolve_pact_target(mut c, def.span, oname)
+    }
     let owner: Option<u32> = .None
     let enum_owner: Option<u32> = .None
     if target_opt is .Some(tgt) {
@@ -947,7 +1162,7 @@ priv fn register_pact_impl_fn(
     }
     let saved_tp = std.mem.take(mut c.type_params)
     let tp_infos = fn_type_params_for_impl(mut c, m, owner, enum_owner, def.type_params)
-    // Built-in shapes like `impl P for [T]` and `impl P for {K: V}` introduce their own type parameters.
+    // Built-in shapes like `impl P for [T]`, `{K: V}`, `{T}`, `(A, B)`, and `T?` introduce their own type parameters.
     if target_opt is .Some(tgt) {
         match tgt {
             .List(elem_name) => {
@@ -966,6 +1181,14 @@ priv fn register_pact_impl_fn(
                 }
                 if !has_k { tp_infos.push(TypeParamInfo { name: key.clone() }) }
                 if !has_v && value != key { tp_infos.push(TypeParamInfo { name: value.clone() }) }
+            }
+            .Shape { param_names, .. } => {
+                for pn in param_names {
+                    let has = for tp in tp_infos {
+                        if tp.name == pn { break true }
+                    } else { false }
+                    if !has { tp_infos.push(TypeParamInfo { name: pn.clone() }) }
+                }
             }
             _ => {}
         }
@@ -1164,6 +1387,10 @@ priv fn target_matches_ty(tgt: PactTarget, t: Ty) -> bool {
         .Bool => t is .Bool
         .List(_) => t is .List(_)
         .Dict { .. } => t is .Dict(_, _)
+        .Shape { ty, .. } => {
+            let bindings: Vec<(u32, Ty)> = []
+            match_shape_ty(ty, t, mut bindings)
+        }
         .Unit(d) => match t {
             .Quantity(td) | .IntQuantity(td) => td == d
             _ => false
@@ -1301,6 +1528,20 @@ pub fn find_pact_impl_for_bound(out: Checked, pb: PactBound, t: Ty) -> Option<u3
                     }
                     if !ok { continue }
                 }
+            }
+            .Shape { ty, .. } => {
+                let bindings: Vec<(u32, Ty)> = []
+                if !match_shape_ty(ty, t, mut bindings) { continue }
+                let ok = true
+                for b in bindings {
+                    let (bid, bty) = b
+                    if bid.to_u64() < pi.impl_params.len() {
+                        for bpb in pi.impl_params[bid.to_u64()].pact_bounds {
+                            if find_pact_impl_for_bound(out, bpb, bty) is .None { ok = false }
+                        }
+                    }
+                }
+                if !ok { continue }
             }
             _ => {}
         }
