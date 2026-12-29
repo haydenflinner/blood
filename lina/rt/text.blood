@@ -1,11 +1,66 @@
 namespace lina.rt
 
-/// Byte offset of the `char_index`-th Unicode scalar in `s`, or `s.len()` when out of range.
-priv fn char_byte_offset(s: str, char_index: u64) -> u64 {
-    let bytes: [u8] = s
+/// Byte offset of the first non-ASCII byte (`>= 0x80`) in `bytes[from..to]`, or `min(to, bytes.len())`.
+/// Uses Blood's SIMD/SWAR [[std.bytes.find_non_ascii]].
+priv fn first_non_ascii(bytes: [u8], from: u64, to: u64) -> u64 {
     let n: u64 = bytes.len()
-    let seen: u64 = 0
-    for i in 0..n {
+    let end: u64 = if to <= n { to } else { n }
+    if from >= end {
+        return end
+    }
+    std.bytes.find_non_ascii(bytes, from, end)
+}
+
+/// Number of UTF-8 scalar leading bytes (`(b & 0xc0) != 0x80`) in `bytes[from..to]`.
+/// Counts continuation bytes eight at a time with a 64-bit SWAR accumulator (no allocation).
+@overflow(wrap)
+priv fn count_non_continuation(bytes: [u8], from: u64, to: u64) -> i64 {
+    let n: u64 = bytes.len()
+    let end: u64 = if to <= n { to } else { n }
+    if from >= end {
+        return 0
+    }
+    let total: u64 = end - from
+    let at: u64 = from
+    let cont: u64 = 0
+    if end - at >= 8u64 {
+        let limit8: u64 = end - 8u64
+        let acc: u64 = 0
+        let words: u64 = 0
+        while at <= limit8 {
+            let w: u64 = std.bytes.load_u64_le(bytes, at)
+            // Bit 7 is set iff the byte is a UTF-8 continuation byte (top two bits 10).
+            let is_cont: u64 = (w & (~w << 1u64)) & 0x8080_8080_8080_8080u64
+            acc += is_cont >> 7u64
+            words += 1u64
+            if words == 255u64 {
+                let pairs: u64 = (acc & 0x00ff_00ff_00ff_00ffu64) + ((acc >> 8u64) & 0x00ff_00ff_00ff_00ffu64)
+                cont += (pairs.wrapping_mul(0x0001_0001_0001_0001u64)) >> 48u64
+                acc = 0u64
+                words = 0u64
+            }
+            at += 8u64
+        }
+        if words != 0u64 {
+            let pairs: u64 = (acc & 0x00ff_00ff_00ff_00ffu64) + ((acc >> 8u64) & 0x00ff_00ff_00ff_00ffu64)
+            cont += (pairs.wrapping_mul(0x0001_0001_0001_0001u64)) >> 48u64
+        }
+    }
+    while at < end {
+        if (bytes[at] & 0xc0u8) == 0x80u8 {
+            cont += 1u64
+        }
+        at += 1u64
+    }
+    (total - cont).to_i64()
+}
+
+/// Walks UTF-8 lead bytes starting at `byte_pos` (where `seen0` scalars precede `byte_pos`)
+/// to find the byte offset of scalar `char_index`, or `bytes.len()` when out of range.
+priv fn char_byte_offset_from(bytes: [u8], byte_pos: u64, seen0: u64, char_index: u64) -> u64 {
+    let n: u64 = bytes.len()
+    let seen: u64 = seen0
+    for i in byte_pos..n {
         if (bytes[i] & 0xc0u8) != 0x80u8 {
             if seen == char_index {
                 return i
@@ -16,16 +71,32 @@ priv fn char_byte_offset(s: str, char_index: u64) -> u64 {
     n
 }
 
+/// Byte offset of the `char_index`-th Unicode scalar in `s`, or `s.len()` when out of range.
+/// Checks only `bytes[0..=char_index]`: if all ASCII the offset is `char_index` directly;
+/// otherwise walks from the first non-ASCII byte.
+priv fn char_byte_offset(s: str, char_index: u64) -> u64 {
+    let bytes: [u8] = s
+    let n: u64 = bytes.len()
+    if char_index >= n {
+        return n
+    }
+    let limit: u64 = char_index + 1
+    let first: u64 = first_non_ascii(bytes, 0, limit)
+    if first == limit {
+        return char_index
+    }
+    char_byte_offset_from(bytes, first, first, char_index)
+}
+
 /// Number of Unicode scalar values in `s` before byte offset `byte_end`.
 priv fn count_chars_before(s: str, byte_end: u64) -> i64 {
     let bytes: [u8] = s
-    let count: i64 = 0
-    for i in 0..byte_end {
-        if (bytes[i] & 0xc0u8) != 0x80u8 {
-            count += 1
-        }
+    let end: u64 = if byte_end <= bytes.len() { byte_end } else { bytes.len() }
+    let first: u64 = first_non_ascii(bytes, 0, end)
+    if first == end {
+        return end.to_i64()
     }
-    count
+    first.to_i64() + count_non_continuation(bytes, first, end)
 }
 
 /// Byte length of the UTF-8 sequence starting at leading byte `b` (valid UTF-8 assumed).
@@ -242,17 +313,35 @@ pub fn str_slice(s: str, start: i64, end: i64) -> str {
     if end <= 0 || start >= end {
         return ""
     }
+    let bytes: [u8] = s
+    let n: u64 = bytes.len()
     let a: u64 = if start <= 0 { 0 } else { start.to_u64() }
-    let b: u64 = end.to_u64()
-    let byte_start: u64 = char_byte_offset(s, a)
-    if byte_start >= s.len() {
+    if a >= n {
         return ""
     }
-    let byte_end: u64 = char_byte_offset(s, b)
+    let b: u64 = end.to_u64()
+    let b_lim: u64 = if b < n { b + 1 } else { n }
+    let first: u64 = first_non_ascii(bytes, 0, b_lim)
+    if first == b_lim {
+        let byte_end: u64 = if b <= n { b } else { n }
+        if a == 0 && byte_end == n {
+            return s.clone()
+        }
+        return s[a..byte_end].clone()
+    }
+    let byte_start: u64 = if a < first { a } else { char_byte_offset_from(bytes, first, first, a) }
+    if byte_start >= n {
+        return ""
+    }
+    let byte_end: u64 = if a < first {
+        char_byte_offset_from(bytes, first, first, b)
+    } else {
+        char_byte_offset_from(bytes, byte_start + 1, a + 1, b)
+    }
     if byte_start >= byte_end {
         return ""
     }
-    if byte_start == 0 && byte_end == s.len() {
+    if byte_start == 0 && byte_end == n {
         return s.clone()
     }
     s[byte_start..byte_end].clone()
