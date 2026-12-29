@@ -403,3 +403,747 @@ priv fn try_bare_variant_struct_lit(mut c: Checker, m: lina.syntax.Module, at: l
     }
     .Some(check_variant_struct_lit(mut c, m, at, id, e, v, fields, base))
 }
+
+// ---------------------------------------------------------------- match & patterns
+
+priv struct PatBind {
+    name: str
+    ty: Ty
+}
+
+/// Normalized pattern used by the exhaustiveness and reachability checker.
+priv enum NormPat {
+    Wild
+    Invalid
+    Bool(bool)
+    Null
+    Some(Box<NormPat>)
+    Variant { idx: u32, args: Vec<NormPat> }
+    Int(i64)
+    Float(f64)
+    Str(str)
+    Or(Vec<NormPat>)
+}
+
+priv fn norm_clone(p: NormPat) -> NormPat {
+    match p {
+        .Wild => .Wild
+        .Invalid => .Invalid
+        .Bool(b) => .Bool(b)
+        .Null => .Null
+        .Some(inner) => .Some(Box.new(norm_clone(inner.get())))
+        .Variant { idx, args } => {
+            let out: Vec<NormPat> = []
+            for a in args { out.push(norm_clone(a)) }
+            .Variant { idx, args: out }
+        }
+        .Int(v) => .Int(v)
+        .Float(v) => .Float(v)
+        .Str(s) => .Str(s.clone())
+        .Or(alts) => {
+            let out: Vec<NormPat> = []
+            for a in alts { out.push(norm_clone(a)) }
+            .Or(out)
+        }
+    }
+}
+
+priv fn pat_lit_norm(mut c: Checker, m: lina.syntax.Module, id: lina.syntax.ExprId, neg: bool, want: Ty) -> NormPat {
+    let e = m.expr(id)
+    match e.kind {
+        .Int(v) => {
+            let n = if neg { -v } else { v }
+            if want is .Float || want is .Quantity(_) {
+                c.out.coerce[id.raw] = .IntToFloat
+                .Float(n.to_f64())
+            } else {
+                .Int(n)
+            }
+        }
+        .Float(v) => {
+            let f = if neg { -v } else { v }
+            .Float(f)
+        }
+        .Str(s) => .Str(s.clone())
+        .Bool(b) => .Bool(b)
+        .Quantity { number, unit } => {
+            if unit_named(unit) is .Some(u) {
+                c.out.target[id.raw] = .Unit(u.scale)
+                let num_expr = m.expr(number)
+                let base: f64 = match num_expr.kind {
+                    .Int(iv) => iv.to_f64()
+                    .Float(fv) => fv
+                    _ => 0.0
+                }
+                let scaled = base * u.scale
+                if neg { .Float(-scaled) } else { .Float(scaled) }
+            } else {
+                .Wild
+            }
+        }
+        _ => .Wild
+    }
+}
+
+/// Checks a pattern literal against `want` and returns its normalized form.
+priv fn check_pat_lit(mut c: Checker, m: lina.syntax.Module, id: lina.syntax.ExprId, neg: bool, want: Ty) -> NormPat {
+    let got = infer(mut c, m, id, .Some(want.clone()))
+    if fits(got, want) is .Some(co) {
+        c.out.coerce[id.raw] = co
+    } else if !(want is .Error) && !(got is .Error) {
+        let w = c.out.show_ty(want)
+        let g = c.out.show_ty(got)
+        report(mut c, m.expr(id).span, "this pattern has type `$g`, expected `$w`")
+    }
+    pat_lit_norm(mut c, m, id, neg, want)
+}
+
+/// Type-checks `pat` against `ty`, appending its bindings to `binds`, and returns its
+/// normalized form for coverage checking.
+priv fn check_pat(mut c: Checker, m: lina.syntax.Module, pat: lina.syntax.Pat, ty: Ty, mut binds: Vec<PatBind>) -> NormPat {
+    match pat {
+        .Wild(_) => .Wild
+        .Null(span) => {
+            if !(ty is .Nullable(_)) && !(ty is .Null) && !(ty is .Error) {
+                let shown = c.out.show_ty(ty)
+                report(mut c, span, "`null` only matches a value that can be null, found `$shown`")
+            }
+            .Null
+        }
+        .Optional { name, span } => {
+            if ty is .Nullable(inner) {
+                binds.push(PatBind { name: name.clone(), ty: inner.clone() })
+                .Some(Box.new(.Wild))
+            } else {
+                if !(ty is .Error) {
+                    let shown = c.out.show_ty(ty)
+                    report(mut c, span, "`$name?` only matches a value that can be null, found `$shown`")
+                }
+                binds.push(PatBind { name: name.clone(), ty: .Error })
+                .Wild
+            }
+        }
+        .LitOptional(eid) => {
+            if ty is .Nullable(inner) {
+                .Some(Box.new(check_pat_lit(mut c, m, eid, false, inner)))
+            } else {
+                let _ = infer(mut c, m, eid, .None)
+                if !(ty is .Error) {
+                    let shown = c.out.show_ty(ty)
+                    report(mut c, m.expr(eid).span, "a `lit?` pattern only matches a value that can be null, found `$shown`")
+                }
+                .Wild
+            }
+        }
+        .Lit(eid) => check_pat_lit(mut c, m, eid, false, ty)
+        .NegLit(eid) => check_pat_lit(mut c, m, eid, true, ty)
+        .Bind { name, span } => {
+            if starts_upper(name) && ty is .Enum(e) {
+                let en = c.out.enums[e].name.clone()
+                let .Some(v) = find_variant(c, e, name) else {
+                    report(mut c, span, "`$en` has no variant `$name`; its variants are ${variant_names(c.out, e)}")
+                    return .Invalid
+                }
+                let np = c.out.enums[e].variants[v].payload.len()
+                let nf = c.out.enums[e].variants[v].fields.len()
+                if np > 0 {
+                    report(mut c, span, "`$en::$name` needs $np payload pattern(s)")
+                    return .Wild
+                }
+                if nf > 0 {
+                    report(mut c, span, "`$en::$name` has named fields; write `$en::$name { .. }`")
+                    return .Wild
+                }
+                return .Variant { idx: v, args: [] }
+            }
+            binds.push(PatBind { name: name.clone(), ty: ty.clone() })
+            .Wild
+        }
+        .Path { owner, name, span } => {
+            let .Enum(e) = ty else {
+                if !(ty is .Error) {
+                    let shown = c.out.show_ty(ty)
+                    report(mut c, span, "`$owner::$name` cannot match `$shown`")
+                }
+                return .Wild
+            }
+            let en = c.out.enums[e].name.clone()
+            if owner != en {
+                report(mut c, span, "expected a variant of `$en`, found `$owner::$name`")
+                return .Wild
+            }
+            let .Some(v) = find_variant(c, e, name) else {
+                report(mut c, span, "`$en` has no variant `$name`; its variants are ${variant_names(c.out, e)}")
+                return .Invalid
+            }
+            let np = c.out.enums[e].variants[v].payload.len()
+            let nf = c.out.enums[e].variants[v].fields.len()
+            if np > 0 {
+                report(mut c, span, "`$en::$name` needs $np payload pattern(s)")
+                return .Wild
+            }
+            if nf > 0 {
+                report(mut c, span, "`$en::$name` has named fields; write `$en::$name { .. }`")
+                return .Wild
+            }
+            .Variant { idx: v, args: [] }
+        }
+        .Variant { owner, name, args, span } => {
+            let .Enum(e) = ty else {
+                if !(ty is .Error) {
+                    let shown = c.out.show_ty(ty)
+                    report(mut c, span, "variant pattern `$name(..)` cannot match `$shown`")
+                }
+                for a in args {
+                    let _ = check_pat(mut c, m, a, .Error, mut binds)
+                }
+                return .Wild
+            }
+            let en = c.out.enums[e].name.clone()
+            if owner is .Some(o) && o != en {
+                report(mut c, span, "expected a variant of `$en`, found `$o::$name`")
+                for a in args {
+                    let _ = check_pat(mut c, m, a, .Error, mut binds)
+                }
+                return .Wild
+            }
+            let .Some(v) = find_variant(c, e, name) else {
+                report(mut c, span, "`$en` has no variant `$name`; its variants are ${variant_names(c.out, e)}")
+                for a in args {
+                    let _ = check_pat(mut c, m, a, .Error, mut binds)
+                }
+                return .Wild
+            }
+            let np = c.out.enums[e].variants[v].payload.len()
+            let nf = c.out.enums[e].variants[v].fields.len()
+            let norm_args: Vec<NormPat> = []
+            if np > 0 {
+                if args.len() != np {
+                    report(mut c, span, "`$en::$name` takes $np payload pattern(s), found ${args.len()}")
+                }
+                for i in 0..args.len() {
+                    let aty: Ty = if i < np { c.out.enums[e].variants[v].payload[i].clone() } else { .Error }
+                    let sub = check_pat(mut c, m, args[i], aty, mut binds)
+                    if i < np { norm_args.push(sub) }
+                }
+                if norm_args.len() < np {
+                    norm_args.reserve(np - norm_args.len())
+                    while norm_args.len() < np { norm_args.push(.Wild) }
+                }
+            } else if nf > 0 {
+                if args.len() != nf {
+                    report(mut c, span, "`$en::$name` has $nf field(s), found ${args.len()} pattern(s)")
+                }
+                for i in 0..args.len() {
+                    let aty: Ty = if i < nf { c.out.enums[e].variants[v].fields[i].ty.clone() } else { .Error }
+                    let sub = check_pat(mut c, m, args[i], aty, mut binds)
+                    if i < nf { norm_args.push(sub) }
+                }
+                if norm_args.len() < nf {
+                    norm_args.reserve(nf - norm_args.len())
+                    while norm_args.len() < nf { norm_args.push(.Wild) }
+                }
+            } else {
+                report(mut c, span, "`$en::$name` has no payload; write `$en::$name`")
+                for a in args {
+                    let _ = check_pat(mut c, m, a, .Error, mut binds)
+                }
+            }
+            .Variant { idx: v, args: norm_args }
+        }
+        .Struct { owner, name, fields, rest, span } => {
+            let .Enum(e) = ty else {
+                if !(ty is .Error) {
+                    let shown = c.out.show_ty(ty)
+                    report(mut c, span, "variant field pattern `$name { .. }` cannot match `$shown`")
+                }
+                for fp in fields {
+                    if fp.pat is .Some(sub) {
+                        let _ = check_pat(mut c, m, sub, .Error, mut binds)
+                    } else {
+                        binds.push(PatBind { name: fp.name.clone(), ty: .Error })
+                    }
+                }
+                return .Wild
+            }
+            let en = c.out.enums[e].name.clone()
+            if owner is .Some(o) && o != en {
+                report(mut c, span, "expected a variant of `$en`, found `$o::$name`")
+                return .Wild
+            }
+            let .Some(v) = find_variant(c, e, name) else {
+                report(mut c, span, "`$en` has no variant `$name`; its variants are ${variant_names(c.out, e)}")
+                return .Invalid
+            }
+            let nf = c.out.enums[e].variants[v].fields.len()
+            if nf == 0 {
+                report(mut c, span, "`$en::$name` does not have named fields")
+                return .Wild
+            }
+            let norm_args: Vec<NormPat> = []
+            for _ in 0..nf { norm_args.push(.Wild) }
+            let seen_field = Vec.filled(nf, false)
+            for fp in fields {
+                let found: Option<u64> = .None
+                for k in 0..nf {
+                    if c.out.enums[e].variants[v].fields[k].name == fp.name { found = .Some(k) }
+                }
+                if found is .Some(k) {
+                    seen_field[k] = true
+                    let fty = c.out.enums[e].variants[v].fields[k].ty.clone()
+                    if fp.pat is .Some(sub) {
+                        norm_args[k] = check_pat(mut c, m, sub, fty, mut binds)
+                    } else {
+                        binds.push(PatBind { name: fp.name.clone(), ty: fty })
+                    }
+                } else {
+                    report(mut c, fp.span, "`$en::$name` has no field `${fp.name}`")
+                    if fp.pat is .Some(sub) {
+                        let _ = check_pat(mut c, m, sub, .Error, mut binds)
+                    }
+                }
+            }
+            if !rest {
+                for k in 0..nf {
+                    if !seen_field[k] {
+                        let fname = c.out.enums[e].variants[v].fields[k].name.clone()
+                        report(mut c, span, "`$en::$name` pattern misses field `$fname` (add it or `..`)")
+                    }
+                }
+            }
+            .Variant { idx: v, args: norm_args }
+        }
+        .Or { alts, span } => {
+            let norm_alts: Vec<NormPat> = []
+            let first_binds: Vec<PatBind> = []
+            for i in 0..alts.len() {
+                let alt_binds: Vec<PatBind> = []
+                let np = check_pat(mut c, m, alts[i], ty, mut alt_binds)
+                norm_alts.push(np)
+                if i == 0 {
+                    first_binds = alt_binds
+                } else {
+                    let same = alt_binds.len() == first_binds.len()
+                    if same {
+                        for b1 in first_binds {
+                            let matched = false
+                            for b2 in alt_binds {
+                                if b1.name == b2.name && b1.ty == b2.ty { matched = true }
+                            }
+                            if !matched { same = false }
+                        }
+                    }
+                    if !same {
+                        report(mut c, span, "each alternative of `|` must bind the same names with the same types")
+                    }
+                }
+            }
+            for b in first_binds { binds.push(PatBind { name: b.name.clone(), ty: b.ty.clone() }) }
+            .Or(norm_alts)
+        }
+        _ => {
+            report(mut c, pat_span_of(pat), "this kind of pattern is not supported yet")
+            .Wild
+        }
+    }
+}
+
+priv fn pat_span_of(pat: lina.syntax.Pat) -> lina.syntax.Span {
+    match pat {
+        .Wild(s) | .Null(s) => s
+        .Bind { span, .. } | .Atom { span, .. } | .Path { span, .. } | .Variant { span, .. } => span
+        .Tuple { span, .. } | .List { span, .. } | .Struct { span, .. } | .Or { span, .. } => span
+        .Range { span, .. } | .IsType { span, .. } | .Optional { span, .. } => span
+        _ => lina.syntax.Span { start: 0, end: 0 }
+    }
+}
+
+// ---------------------------------------------------------------- exhaustiveness (Maranget)
+
+priv enum Head {
+    Bool(bool)
+    Null
+    Some
+    Variant(u32)
+    Int(i64)
+    Float(f64)
+    Str(str)
+}
+
+priv fn head_eq(a: Head, b: Head) -> bool {
+    match a {
+        .Bool(x) => if b is .Bool(y) { x == y } else { false }
+        .Null => b is .Null
+        .Some => b is .Some
+        .Variant(x) => if b is .Variant(y) { x == y } else { false }
+        .Int(x) => if b is .Int(y) { x == y } else { false }
+        .Float(x) => if b is .Float(y) { x == y } else { false }
+        .Str(x) => if b is .Str(y) { x == y } else { false }
+    }
+}
+
+priv fn head_arity(out: Checked, h: Head, ty: Ty) -> u64 {
+    match h {
+        .Some => 1
+        .Variant(v) => {
+            if ty is .Enum(e) {
+                let np = out.enums[e].variants[v].payload.len()
+                let nf = out.enums[e].variants[v].fields.len()
+                np + nf
+            } else {
+                0
+            }
+        }
+        _ => 0
+    }
+}
+
+priv fn head_arg_tys(out: Checked, h: Head, ty: Ty) -> Vec<Ty> {
+    let args: Vec<Ty> = []
+    match h {
+        .Some => {
+            if ty is .Nullable(inner) { args.push(inner.clone()) }
+        }
+        .Variant(v) => {
+            if ty is .Enum(e) {
+                for p in out.enums[e].variants[v].payload { args.push(p.clone()) }
+                for f in out.enums[e].variants[v].fields { args.push(f.ty.clone()) }
+            }
+        }
+        _ => {}
+    }
+    args
+}
+
+priv fn clone_row(row: [NormPat]) -> Vec<NormPat> {
+    let out: Vec<NormPat> = []
+    for p in row { out.push(norm_clone(p)) }
+    out
+}
+
+priv fn expand_wilds(n: u64, rest: [NormPat]) -> Vec<NormPat> {
+    let out: Vec<NormPat> = []
+    for _ in 0..n { out.push(.Wild) }
+    for r in rest { out.push(norm_clone(r)) }
+    out
+}
+
+priv fn push_head_row(out: Checked, mut acc: Vec<Vec<NormPat>>, h: Head, p: NormPat, rest: [NormPat], ty: Ty) {
+    match p {
+        .Or(alts) => {
+            for a in alts { push_head_row(out, mut acc, h, a, rest, ty) }
+        }
+        .Wild => {
+            acc.push(expand_wilds(head_arity(out, h, ty), rest))
+        }
+        .Invalid => {}
+        .Bool(b) => {
+            if head_eq(h, .Bool(b)) { acc.push(clone_row(rest)) }
+        }
+        .Null => {
+            if head_eq(h, .Null) { acc.push(clone_row(rest)) }
+        }
+        .Some(inner) => {
+            if head_eq(h, .Some) {
+                let row: Vec<NormPat> = [norm_clone(inner.get())]
+                for r in rest { row.push(norm_clone(r)) }
+                acc.push(row)
+            }
+        }
+        .Variant { idx, args } => {
+            if head_eq(h, .Variant(idx)) {
+                let row: Vec<NormPat> = []
+                for a in args { row.push(norm_clone(a)) }
+                for r in rest { row.push(norm_clone(r)) }
+                acc.push(row)
+            }
+        }
+        .Int(v) => {
+            if head_eq(h, .Int(v)) { acc.push(clone_row(rest)) }
+        }
+        .Float(v) => {
+            if head_eq(h, .Float(v)) { acc.push(clone_row(rest)) }
+        }
+        .Str(s) => {
+            if head_eq(h, .Str(s.clone())) { acc.push(clone_row(rest)) }
+        }
+    }
+}
+
+priv fn specialize_matrix(out: Checked, rows: [Vec<NormPat>], h: Head, ty: Ty) -> Vec<Vec<NormPat>> {
+    let acc: Vec<Vec<NormPat>> = []
+    for row in rows {
+        if row.len() > 0 {
+            push_head_row(out, mut acc, h, norm_clone(row[0]), row[1..row.len()], ty)
+        }
+    }
+    acc
+}
+
+priv fn push_default_row(mut acc: Vec<Vec<NormPat>>, p: NormPat, rest: [NormPat]) {
+    match p {
+        .Wild => acc.push(clone_row(rest))
+        .Or(alts) => {
+            for a in alts { push_default_row(mut acc, a, rest) }
+        }
+        _ => {}
+    }
+}
+
+priv fn default_matrix(rows: [Vec<NormPat>]) -> Vec<Vec<NormPat>> {
+    let acc: Vec<Vec<NormPat>> = []
+    for row in rows {
+        if row.len() > 0 {
+            push_default_row(mut acc, norm_clone(row[0]), row[1..row.len()])
+        }
+    }
+    acc
+}
+
+priv fn collect_heads(p: NormPat, mut heads: Vec<Head>) {
+    match p {
+        .Or(alts) => {
+            for a in alts { collect_heads(norm_clone(a), mut heads) }
+        }
+        .Wild => {}
+        .Invalid => {}
+        .Bool(b) => heads.push(.Bool(b))
+        .Null => heads.push(.Null)
+        .Some(_) => heads.push(.Some)
+        .Variant { idx, .. } => heads.push(.Variant(idx))
+        .Int(v) => heads.push(.Int(v))
+        .Float(v) => heads.push(.Float(v))
+        .Str(s) => heads.push(.Str(s.clone()))
+    }
+}
+
+priv fn has_head(heads: [Head], want: Head) -> bool {
+    for h in heads {
+        if head_eq(h, want) { return true }
+    }
+    false
+}
+
+/// All constructors of a finite type, or `None` for open domains (`int`, `str`, etc.).
+priv fn all_heads(out: Checked, ty: Ty) -> Option<Vec<Head>> {
+    match ty {
+        .Bool => .Some([.Bool(true), .Bool(false)])
+        .Nullable(_) => .Some([.Null, .Some])
+        .Enum(e) => {
+            let hs: Vec<Head> = []
+            for i in 0..out.enums[e].variants.len() {
+                hs.push(.Variant(i.to_u32()))
+            }
+            .Some(hs)
+        }
+        _ => .None
+    }
+}
+
+priv fn prepend_tys(front: [Ty], rest: [Ty]) -> Vec<Ty> {
+    let out: Vec<Ty> = []
+    for t in front { out.push(t.clone()) }
+    for t in rest { out.push(t.clone()) }
+    out
+}
+
+priv fn is_useful(out: Checked, rows: [Vec<NormPat>], row: [NormPat], tys: [Ty]) -> bool {
+    if tys.len() == 0 { return rows.len() == 0 }
+    if row.len() == 0 { return false }
+    let first = norm_clone(row[0])
+    let rest = row[1..row.len()]
+    let ty = tys[0].clone()
+    let rest_tys = tys[1..tys.len()]
+    match first {
+        .Or(alts) => {
+            for a in alts {
+                let candidate: Vec<NormPat> = [norm_clone(a)]
+                for r in rest { candidate.push(norm_clone(r)) }
+                if is_useful(out, rows, candidate, tys) { return true }
+            }
+            false
+        }
+        .Wild => {
+            let seen_heads: Vec<Head> = []
+            for r in rows {
+                if r.len() > 0 { collect_heads(norm_clone(r[0]), mut seen_heads) }
+            }
+            let complete = false
+            if all_heads(out, ty) is .Some(full) {
+                complete = true
+                for h in full {
+                    if !has_head(seen_heads, h) { complete = false }
+                }
+            }
+            if complete {
+                let .Some(full) = all_heads(out, ty) else { return false }
+                for h in full {
+                    let spec_rows = specialize_matrix(out, rows, h, ty)
+                    let spec_row = expand_wilds(head_arity(out, h, ty), rest)
+                    let spec_tys = prepend_tys(head_arg_tys(out, h, ty), rest_tys)
+                    if is_useful(out, spec_rows, spec_row, spec_tys) { return true }
+                }
+                false
+            } else {
+                is_useful(out, default_matrix(rows), rest, rest_tys)
+            }
+        }
+        _ => {
+            let hs: Vec<Head> = []
+            collect_heads(norm_clone(first), mut hs)
+            if hs.len() == 0 { return false }
+            let h = hs[0]
+            let spec_rows = specialize_matrix(out, rows, h, ty)
+            let spec_row_list: Vec<Vec<NormPat>> = []
+            push_head_row(out, mut spec_row_list, h, first, rest, ty)
+            if spec_row_list.len() == 0 { return false }
+            let spec_tys = prepend_tys(head_arg_tys(out, h, ty), rest_tys)
+            is_useful(out, spec_rows, spec_row_list[0], spec_tys)
+        }
+    }
+}
+
+/// Checks whether `seen` covers all values of `ty`; if not, returns a user-facing message
+/// naming the missing variants or cases.
+priv fn missing_message(out: Checked, seen: [Vec<NormPat>], ty: Ty) -> Option<str> {
+    if ty is .Error { return .None }
+    if !is_useful(out, seen, [.Wild], [ty.clone()]) { return .None }
+    match ty {
+        .Enum(e) => {
+            let en = out.enums[e].name.clone()
+            let missing: Vec<str> = []
+            for i in 0..out.enums[e].variants.len() {
+                let v = i.to_u32()
+                let np = out.enums[e].variants[v].payload.len()
+                let nf = out.enums[e].variants[v].fields.len()
+                let probe_args: Vec<NormPat> = []
+                for _ in 0..(np + nf) { probe_args.push(.Wild) }
+                if is_useful(out, seen, [.Variant { idx: v, args: probe_args }], [ty.clone()]) {
+                    let vn = out.enums[e].variants[v].name.clone()
+                    missing.push("`$en::$vn`")
+                }
+            }
+            if missing.len() > 0 {
+                let s = "this match does not cover "
+                for i in 0..missing.len() {
+                    if i > 0 { s.push(", ") }
+                    s.push(missing[i])
+                }
+                return .Some(s)
+            }
+            .Some("this match does not cover every case of `$en`")
+        }
+        .Nullable(_) => {
+            let missing: Vec<str> = []
+            if is_useful(out, seen, [.Null], [ty.clone()]) { missing.push("`null`") }
+            if is_useful(out, seen, [.Some(Box.new(.Wild))], [ty.clone()]) { missing.push("`x?`") }
+            let s = "this match does not cover "
+            for i in 0..missing.len() {
+                if i > 0 { s.push(", ") }
+                s.push(missing[i])
+            }
+            .Some(s)
+        }
+        .Bool => {
+            let missing: Vec<str> = []
+            if is_useful(out, seen, [.Bool(true)], [ty.clone()]) { missing.push("`true`") }
+            if is_useful(out, seen, [.Bool(false)], [ty.clone()]) { missing.push("`false`") }
+            let s = "this match does not cover "
+            for i in 0..missing.len() {
+                if i > 0 { s.push(", ") }
+                s.push(missing[i])
+            }
+            .Some(s)
+        }
+        _ => .Some("this match is not exhaustive; add a `_` arm to cover the remaining values")
+    }
+}
+
+/// Checks a pattern's alternatives for reachability and pushes unguarded ones into `seen`.
+priv fn check_reachability(mut c: Checker, span: lina.syntax.Span, mut seen: Vec<Vec<NormPat>>, pat: NormPat, scrut_ty: Ty, guarded: bool) {
+    if pat is .Invalid { return }
+    if pat is .Or(alts) {
+        for a in alts {
+            check_reachability(mut c, span, mut seen, norm_clone(a), scrut_ty, guarded)
+        }
+        return
+    }
+    if !is_useful(c.out, seen, [norm_clone(pat)], [scrut_ty.clone()]) {
+        report(mut c, span, "this pattern can never match")
+        return
+    }
+    if !guarded {
+        seen.push([norm_clone(pat)])
+    }
+}
+
+/// Joins two match arm types, matching `if`/`else` rules (`int` widens to `float`,
+/// `null` + `T` becomes `T?`).
+priv fn join_arm_ty(a: Ty, b: Ty) -> Option<Ty> {
+    if a is .Error { return .Some(b.clone()) }
+    if b is .Error { return .Some(a.clone()) }
+    if a == b { return .Some(a.clone()) }
+    if fits(a, b) is .Some(_) { return .Some(b.clone()) }
+    if fits(b, a) is .Some(_) { return .Some(a.clone()) }
+    .None
+}
+
+/// Checks a `match` expression. When `is_stmt` is true, arms are discarded and need not
+/// share a type.
+priv fn check_match(mut c: Checker, m: lina.syntax.Module, id: lina.syntax.ExprId, hint: Option<Ty>, is_stmt: bool) -> Ty {
+    let e = m.expr(id)
+    let .Match { scrutinee, arms, has_panic, .. } = e.kind else { return .Error }
+    let scrut_ty = infer(mut c, m, scrutinee, .None)
+    let seen: Vec<Vec<NormPat>> = []
+    let arm_tys: Vec<Ty> = []
+    let arm_hint: Option<Ty> = if is_stmt { .None } else { hint.clone() }
+    for arm in arms {
+        let mark = c.locals.len()
+        let binds: Vec<PatBind> = []
+        let norm = check_pat(mut c, m, arm.pat, scrut_ty, mut binds)
+        for b in binds {
+            let _ = bind(mut c, b.name.clone(), b.ty.clone(), false)
+        }
+        let guarded = arm.guard is .Some(_)
+        if arm.guard is .Some(g) {
+            expect(mut c, m, g, .Bool)
+        }
+        if !(scrut_ty is .Error) {
+            check_reachability(mut c, arm.span, mut seen, norm, scrut_ty, guarded)
+        }
+        let aty = if is_stmt {
+            infer(mut c, m, arm.body, .None)
+        } else if arm_hint is .Some(want) {
+            expect(mut c, m, arm.body, want)
+            want.clone()
+        } else {
+            infer(mut c, m, arm.body, .None)
+        }
+        arm_tys.push(aty)
+        c.locals.truncate(mark)
+    }
+    if !has_panic {
+        if missing_message(c.out, seen, scrut_ty) is .Some(msg) {
+            report(mut c, e.span, msg)
+        }
+    }
+    if is_stmt { return .Unit }
+    if arm_hint is .Some(want) { return want.clone() }
+    if arm_tys.len() == 0 { return .Unit }
+    let common = arm_tys[0].clone()
+    for i in 1..arm_tys.len() {
+        if join_arm_ty(common, arm_tys[i]) is .Some(joined) {
+            common = joined
+        } else {
+            let a = c.out.show_ty(common)
+            let b = c.out.show_ty(arm_tys[i])
+            report(mut c, m.expr(arms[i].body).span, "expected `$a`, found `$b`")
+        }
+    }
+    for i in 0..arms.len() {
+        if fits(arm_tys[i], common) is .Some(co) {
+            c.out.coerce[arms[i].body.raw] = co
+        }
+    }
+    common
+}
