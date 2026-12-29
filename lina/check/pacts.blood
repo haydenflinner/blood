@@ -1,0 +1,1465 @@
+namespace lina.check
+
+/// The target type of a `pact` implementation.
+@derive(Eq, Show)
+pub enum PactTarget {
+    Struct(u32)
+    GenericStruct { idx: u32, param_names: Vec<str> }
+    Enum(u32)
+    GenericEnum { idx: u32, param_names: Vec<str> }
+    Int
+    Float
+    Str
+    Bool
+    List(str)
+    Dict { key: str, value: str }
+    Unit(Dim)
+}
+
+/// One type parameter declared on a pact (e.g. `Rhs = Self`).
+pub struct PactTypeParam {
+    pub name: str
+    pub default: Option<Ty> = .None
+}
+
+/// One associated type declared on a pact (e.g. `type Out;`).
+pub struct PactAssocType {
+    pub name: str
+}
+
+/// One method signature declared inside a `pact`.
+pub struct PactMethodSig {
+    pub name: str
+    pub params: Vec<ParamInfo>
+    pub ret: Ty
+    pub has_body: bool
+    pub has_self: bool
+    pub self_mut: bool = false
+    pub body: lina.syntax.BlockId
+    pub param_slots: Vec<u32> = []
+    pub type_params: Vec<TypeParamInfo> = []
+    pub span: lina.syntax.Span
+}
+
+/// A pact bound with optional type arguments and associated type pins.
+@derive(Eq, Show)
+pub struct PactBound {
+    pub pact: u32
+    pub type_args: Vec<Ty> = []
+    pub assoc_pins: Vec<(str, Ty)> = []
+}
+
+/// One `pact` declaration recorded in `Checked.pacts`.
+pub struct PactInfo {
+    pub name: str
+    pub type_params: Vec<PactTypeParam> = []
+    pub assoc_types: Vec<PactAssocType> = []
+    pub supers: Vec<PactBound> = []
+    pub methods: Vec<PactMethodSig> = []
+    pub is_builtin: bool = false
+    pub span: lina.syntax.Span
+}
+
+/// One `impl Pact<Args> for Target { ... }` recorded in `Checked.pact_impls`.
+pub struct PactImplInfo {
+    pub pact: u32
+    pub type_args: Vec<Ty> = []
+    pub assoc_bindings: Vec<(str, Ty)> = []
+    pub target: PactTarget
+    pub impl_params: Vec<TypeParamInfo> = []
+    pub fn_indices: Vec<u32> = []
+    /// Maps pact method index to `Checked.fns` index (`None` when defaulted or built-in).
+    pub method_fns: Vec<Option<u32>> = []
+    pub is_builtin: bool = false
+    pub span: lina.syntax.Span
+}
+
+priv fn is_ui_face_impl(def: lina.syntax.FnDef) -> bool {
+    def.pact == .Some("ui::Face")
+}
+
+/// Registers built-in std operator pacts (`Add`, `Sub`, `Mul`, `Div`, `Rem`, `Neg`) when
+/// the module does not declare its own pact with the same name. Primitive impls for `int`
+/// and `float` are registered alongside them so `T: Add` accepts numbers.
+priv fn register_std_op_pacts(mut c: Checker) {
+    let specs: [(str, str, bool)] = [
+        ("Add", "add", true),
+        ("Sub", "sub", true),
+        ("Mul", "mul", true),
+        ("Div", "div", true),
+        ("Rem", "rem", true),
+        ("Neg", "neg", false),
+    ]
+    let dummy_block = lina.syntax.BlockId { raw: 0 }
+    let dummy_span = lina.syntax.Span { start: 0, end: 0 }
+    for spec in specs {
+        let (pname, mname, is_bin) = spec
+        if find_pact(c, pname) is .Some(_) { continue }
+        let p_idx = c.out.pacts.len().to_u32()
+        let tps: Vec<PactTypeParam> = if is_bin {
+            [PactTypeParam { name: "Rhs", default: .Some(.Param { id: 0, name: "Self" }) }]
+        } else {
+            []
+        }
+        let out_id: u32 = if is_bin { 2 } else { 1 }
+        let params: Vec<ParamInfo> = if is_bin {
+            [
+                ParamInfo { name: "self", ty: .Param { id: 0, name: "Self" } },
+                ParamInfo { name: "o", ty: .Param { id: 1, name: "Rhs" } },
+            ]
+        } else {
+            [ParamInfo { name: "self", ty: .Param { id: 0, name: "Self" } }]
+        }
+        c.out.pacts.push(PactInfo {
+            name: pname.clone()
+            type_params: tps
+            assoc_types: [PactAssocType { name: "Out" }]
+            methods: [PactMethodSig {
+                name: mname.clone()
+                params
+                ret: .Param { id: out_id, name: "Out" }
+                has_body: false
+                has_self: true
+                body: dummy_block
+                span: dummy_span
+            }]
+            is_builtin: true
+            span: dummy_span
+        })
+        // Register built-in impls for `int` and `float` (`lina.std.ops`).
+        let int_args: Vec<Ty> = if is_bin { [.Int] } else { [] }
+        let int_out: Ty = if pname == "Div" { .Float } else { .Int }
+        c.out.pact_impls.push(PactImplInfo {
+            pact: p_idx
+            type_args: int_args
+            assoc_bindings: [("Out", int_out)]
+            target: .Int
+            method_fns: [.None]
+            is_builtin: true
+            span: dummy_span
+        })
+        let flt_args: Vec<Ty> = if is_bin { [.Float] } else { [] }
+        c.out.pact_impls.push(PactImplInfo {
+            pact: p_idx
+            type_args: flt_args
+            assoc_bindings: [("Out", .Float)]
+            target: .Float
+            method_fns: [.None]
+            is_builtin: true
+            span: dummy_span
+        })
+    }
+}
+
+/// True when `p` is one of the synthetic std operator pacts.
+pub fn is_std_op_pact(name: str) -> bool {
+    match name {
+        "Add" | "Sub" | "Mul" | "Div" | "Rem" | "Neg" => true
+        _ => false
+    }
+}
+
+/// Maps a binary operator to its operator pact name and method name (`lina.std.ops`).
+priv fn binop_pact_info(op: lina.syntax.BinOp) -> Option<(str, str)> {
+    match op {
+        .Add => .Some(("Add", "add"))
+        .Sub => .Some(("Sub", "sub"))
+        .Mul => .Some(("Mul", "mul"))
+        .Div => .Some(("Div", "div"))
+        .Rem => .Some(("Rem", "rem"))
+        .Lt | .Le | .Gt | .Ge => .Some(("Ord", "cmp"))
+        .Eq | .Ne => .Some(("Eq", "eq"))
+        _ => .None
+    }
+}
+
+/// Marks a std operator pact as referenced by this module so the emitter outputs it.
+priv fn note_pact_used(mut c: Checker, p_idx: u32) {
+    if !c.out.used_std_pacts.contains(p_idx) {
+        c.out.used_std_pacts.push(p_idx)
+    }
+}
+
+/// Tries to resolve a binary operator `lhs op rhs` through an operator pact.
+priv fn try_pact_binary_op(
+    mut c: Checker,
+    m: lina.syntax.Module,
+    at: lina.syntax.Span,
+    id: lina.syntax.ExprId,
+    op: lina.syntax.BinOp,
+    lhs: lina.syntax.ExprId,
+    l: Ty,
+    rhs: lina.syntax.ExprId,
+    r: Ty,
+) -> Option<Ty> {
+    let _ = m
+    let _ = at
+    let _ = lhs
+    let _ = rhs
+    let .Some((pname, mname)) = binop_pact_info(op) else { return .None }
+    let .Some(p_idx) = find_pact(c, pname) else { return .None }
+    let .Some(m_idx) = find_pact_method(c.out, p_idx, mname) else { return .None }
+    let pinfo = c.out.pacts[p_idx].clone()
+    let msig = pinfo.methods[m_idx]
+    let is_cmp = op == .Lt || op == .Le || op == .Gt || op == .Ge
+    let is_eq = op == .Eq || op == .Ne
+    // Case 1: `l` is a bounded type parameter.
+    if l is .Param { id: tp_id, name: tname } {
+        if tp_id.to_u64() >= c.type_params.len() { return .None }
+        let expanded = transitive_pact_bounds(c.out, c.type_params[tp_id.to_u64()].pact_bounds)
+        for pb in expanded {
+            if pb.pact != p_idx { continue }
+            let assoc_tys: Vec<Ty> = []
+            for at_info in pinfo.assoc_types {
+                let found: Ty = .Error
+                for pin in pb.assoc_pins {
+                    if pin.0 == at_info.name { found = pin.1.clone() }
+                }
+                assoc_tys.push(found)
+            }
+            if msig.params.len() < 2 { continue }
+            let want_r = subst_pact_ty(msig.params[1].ty, l, pb.type_args, assoc_tys)
+            if fits(r, want_r) is .Some(co) {
+                c.out.coerce[rhs.raw] = co
+                if pinfo.is_builtin { note_pact_used(mut c, p_idx) }
+                c.out.target[id.raw] = .PactMethod(p_idx, m_idx)
+                c.out.pact_calls.insert(id.raw, (p_idx, m_idx))
+                if is_cmp || is_eq { return .Some(.Bool) }
+                let ret = subst_pact_ty(msig.ret, l, pb.type_args, assoc_tys)
+                return .Some(if ret is .Error { .Param { id: tp_id, name: tname.clone() } } else { ret })
+            }
+        }
+        return .None
+    }
+    // Case 2: `l` is a concrete type implementing the operator pact.
+    for i in 0..c.out.pact_impls.len() {
+        let pi = c.out.pact_impls[i]
+        if pi.pact != p_idx || !target_matches_ty(pi.target, l) { continue }
+        if msig.params.len() < 2 { continue }
+        let assoc_tys: Vec<Ty> = []
+        for at_info in pinfo.assoc_types {
+            let found: Ty = .Error
+            for ab in pi.assoc_bindings {
+                if ab.0 == at_info.name { found = ab.1.clone() }
+            }
+            assoc_tys.push(found)
+        }
+        let want_r = subst_pact_ty(msig.params[1].ty, l, pi.type_args, assoc_tys)
+        if fits(r, want_r) is .Some(co) {
+            c.out.coerce[rhs.raw] = co
+            if pinfo.is_builtin { note_pact_used(mut c, p_idx) }
+            c.out.target[id.raw] = .PactMethod(p_idx, m_idx)
+            c.out.pact_calls.insert(id.raw, (p_idx, m_idx))
+            if is_cmp || is_eq { return .Some(.Bool) }
+            return .Some(subst_pact_ty(msig.ret, l, pi.type_args, assoc_tys))
+        }
+    }
+    .None
+}
+
+/// Tries to resolve unary `-operand` through the `Neg` pact.
+priv fn try_pact_unary_op(
+    mut c: Checker,
+    id: lina.syntax.ExprId,
+    op: lina.syntax.UnOp,
+    t: Ty,
+) -> Option<Ty> {
+    if op != .Neg { return .None }
+    let .Some(p_idx) = find_pact(c, "Neg") else { return .None }
+    let .Some(m_idx) = find_pact_method(c.out, p_idx, "neg") else { return .None }
+    let pinfo = c.out.pacts[p_idx].clone()
+    let msig = pinfo.methods[m_idx]
+    if t is .Param { id: tp_id, name: tname } {
+        if tp_id.to_u64() >= c.type_params.len() { return .None }
+        let expanded = transitive_pact_bounds(c.out, c.type_params[tp_id.to_u64()].pact_bounds)
+        for pb in expanded {
+            if pb.pact != p_idx { continue }
+            let assoc_tys: Vec<Ty> = []
+            for at_info in pinfo.assoc_types {
+                let found: Ty = .Error
+                for pin in pb.assoc_pins {
+                    if pin.0 == at_info.name { found = pin.1.clone() }
+                }
+                assoc_tys.push(found)
+            }
+            if pinfo.is_builtin { note_pact_used(mut c, p_idx) }
+            c.out.target[id.raw] = .PactMethod(p_idx, m_idx)
+            c.out.pact_calls.insert(id.raw, (p_idx, m_idx))
+            let ret = subst_pact_ty(msig.ret, t, pb.type_args, assoc_tys)
+            return .Some(if ret is .Error { .Param { id: tp_id, name: tname.clone() } } else { ret })
+        }
+        return .None
+    }
+    if find_pact_impl_for_ty(c.out, p_idx, t) is .Some(i_idx) {
+        let pi = c.out.pact_impls[i_idx]
+        let assoc_tys: Vec<Ty> = []
+        for at_info in pinfo.assoc_types {
+            let found: Ty = .Error
+            for ab in pi.assoc_bindings {
+                if ab.0 == at_info.name { found = ab.1.clone() }
+            }
+            assoc_tys.push(found)
+        }
+        if pinfo.is_builtin { note_pact_used(mut c, p_idx) }
+        c.out.target[id.raw] = .PactMethod(p_idx, m_idx)
+        c.out.pact_calls.insert(id.raw, (p_idx, m_idx))
+        return .Some(subst_pact_ty(msig.ret, t, pi.type_args, assoc_tys))
+    }
+    .None
+}
+
+/// Desugars a parameter type `impl A + B` into a fresh bounded type parameter on the
+/// enclosing function (`lina.generic.bound`).
+priv fn desugar_impl_param(
+    mut c: Checker,
+    m: lina.syntax.Module,
+    bounds: [lina.syntax.TypeId],
+    mut tp_infos: Vec<TypeParamInfo>,
+) -> Ty {
+    let tp_id = tp_infos.len().to_u32()
+    let pname = "Impl$tp_id"
+    let param_self: Ty = .Param { id: tp_id, name: pname.clone() }
+    let pact_bounds: Vec<PactBound> = []
+    for bid in bounds {
+        if resolve_pact_bound(mut c, m, bid) is .Some(pb) {
+            let sub_args: Vec<Ty> = []
+            for a in pb.type_args {
+                sub_args.push(subst_pact_ty(a, param_self, [], []))
+            }
+            let sub_pins: Vec<(str, Ty)> = []
+            for pin in pb.assoc_pins {
+                sub_pins.push((pin.0.clone(), subst_pact_ty(pin.1, param_self, [], [])))
+            }
+            let sub_pb = PactBound { pact: pb.pact, type_args: sub_args, assoc_pins: sub_pins }
+            if !pact_bounds_contains(pact_bounds, sub_pb) {
+                pact_bounds.push(sub_pb)
+            }
+        }
+    }
+    tp_infos.push(TypeParamInfo { name: pname.clone(), pact_bounds })
+    param_self
+}
+
+/// Checks whether `target` already has an explicit impl matching `(pact, target, type_args)`.
+priv fn has_non_builtin_impl(c: Checker, p_idx: u32, tgt: PactTarget, type_args: [Ty]) -> bool {
+    for pi in c.out.pact_impls {
+        if !pi.is_builtin && pi.pact == p_idx && pi.target == tgt && pi.type_args == type_args {
+            return true
+        }
+    }
+    false
+}
+
+/// Registers built-in std operator pacts when referenced by user code.
+priv fn mark_std_op_used_if_builtin(mut c: Checker, p_idx: u32) {
+    if p_idx.to_u64() < c.out.pacts.len() && c.out.pacts[p_idx].is_builtin {
+        note_pact_used(mut c, p_idx)
+    }
+}
+
+/// Looks up a pact by name in `Checked.pacts`.
+pub fn find_pact(c: Checker, name: str) -> Option<u32> {
+    for i in 0..c.out.pacts.len() {
+        if c.out.pacts[i].name == name { return .Some(i.to_u32()) }
+    }
+    .None
+}
+
+/// Looks up a pact by name on a finished `Checked`.
+pub fn Checked.find_pact_idx(out: Checked, name: str) -> Option<u32> {
+    for i in 0..out.pacts.len() {
+        if out.pacts[i].name == name { return .Some(i.to_u32()) }
+    }
+    .None
+}
+
+/// Looks up a method by name inside a pact.
+pub fn find_pact_method(out: Checked, pact_idx: u32, name: str) -> Option<u32> {
+    let methods = out.pacts[pact_idx].methods
+    for i in 0..methods.len() {
+        if methods[i].name == name { return .Some(i.to_u32()) }
+    }
+    .None
+}
+
+/// Converts a `PactTarget` to a `Ty` using `params` for generic target placeholders.
+pub fn pact_target_ty(target: PactTarget, params: [TypeParamInfo]) -> Ty {
+    match target {
+        .Struct(s) => .Struct(s)
+        .GenericStruct { idx, .. } => .GenericStruct { idx, args: param_tys_of(params) }
+        .Enum(e) => .Enum(e)
+        .GenericEnum { idx, .. } => .GenericEnum { idx, args: param_tys_of(params) }
+        .Int => .Int
+        .Float => .Float
+        .Str => .Str
+        .Bool => .Bool
+        .List(_) => {
+            if params.len() > 0 { .List(.Param { id: 0, name: params[0].name.clone() }) } else { .List(.Error) }
+        }
+        .Dict { .. } => {
+            if params.len() >= 2 {
+                .Dict(.Param { id: 0, name: params[0].name.clone() }, .Param { id: 1, name: params[1].name.clone() })
+            } else {
+                .Dict(.Str, .Error)
+            }
+        }
+        .Unit(d) => if d.is_integer() { Ty.int_number(d) } else { Ty.number(d) }
+    }
+}
+
+/// Substitutes `Self` (id 0), pact type parameters (ids `1..=tp_n`), and associated types
+/// (ids `1+tp_n..`) inside a pact member signature.
+pub fn subst_pact_ty(t: Ty, self_ty: Ty, pact_args: [Ty], assoc_tys: [Ty]) -> Ty {
+    let subs: Vec<Ty> = [self_ty.clone()]
+    for a in pact_args { subs.push(a.clone()) }
+    for at in assoc_tys { subs.push(at.clone()) }
+    subst_ty(t, subs)
+}
+
+/// Registers a pact's name in pass 1 so impls, supers, and bounds can reference it.
+priv fn register_pact_name(mut c: Checker, def: lina.syntax.PactDef) {
+    if find_pact(c, def.name) is .Some(_) {
+        report(mut c, def.span, "the pact `${def.name}` is defined twice")
+    }
+    let dummy_block = lina.syntax.BlockId { raw: 0 }
+    let _ = dummy_block
+    c.out.pacts.push(PactInfo { name: def.name.clone(), span: def.span })
+}
+
+/// Builds the active `type_params` scope for resolving a pact's signature:
+/// slot 0 is `Self`, slots `1..=k` are pact type parameters, remaining slots are assoc types.
+priv fn pact_scope_params(def: lina.syntax.PactDef) -> Vec<TypeParamInfo> {
+    let out: Vec<TypeParamInfo> = [TypeParamInfo { name: "Self" }]
+    for tp in def.type_params {
+        out.push(TypeParamInfo { name: tp.name.clone() })
+    }
+    for mem in def.members {
+        if mem is .Type { name, .. } {
+            out.push(TypeParamInfo { name: name.clone() })
+        }
+    }
+    out
+}
+
+/// Resolves one pact's type parameters, associated types, and method signatures.
+priv fn resolve_pact_def(mut c: Checker, m: lina.syntax.Module, idx: u64, def: lina.syntax.PactDef) {
+    let saved_tp = std.mem.take(mut c.type_params)
+    c.type_params = pact_scope_params(def)
+    let type_params: Vec<PactTypeParam> = []
+    for tp in def.type_params {
+        let def_ty: Option<Ty> = if tp.default is .Some(dt) {
+            .Some(resolve_type(mut c, m, dt))
+        } else {
+            .None
+        }
+        type_params.push(PactTypeParam { name: tp.name.clone(), default: def_ty })
+    }
+    let assoc_types: Vec<PactAssocType> = []
+    for mem in def.members {
+        if mem is .Type { name, .. } {
+            assoc_types.push(PactAssocType { name: name.clone() })
+        }
+    }
+    let methods: Vec<PactMethodSig> = []
+    for mem in def.members {
+        match mem {
+            .Fn(fdef) => {
+                for prev in methods {
+                    if prev.name == fdef.name {
+                        report(mut c, fdef.span, "the method `${fdef.name}` is declared twice in pact `${def.name}`")
+                        break
+                    }
+                }
+                let params: Vec<ParamInfo> = []
+                let has_self = false
+                for k in 0..fdef.params.len() {
+                    let p = fdef.params[k]
+                    let ty: Ty = if p.ty is .Some(t) {
+                        resolve_type(mut c, m, t)
+                    } else if k == 0 && p.name == "self" {
+                        has_self = true
+                        .Param { id: 0, name: "Self" }
+                    } else {
+                        report(mut c, p.span, "parameter `${p.name}` in pact `${def.name}` needs a type")
+                        .Error
+                    }
+                    if k == 0 && p.name == "self" { has_self = true }
+                    if p.inout { report(mut c, p.span, "`inout` parameters are not supported yet") }
+                    params.push(ParamInfo { name: p.name.clone(), ty })
+                }
+                let ret: Ty = if fdef.ret is .Some(t) { resolve_type(mut c, m, t) } else { .Unit }
+                methods.push(PactMethodSig {
+                    name: fdef.name.clone()
+                    params
+                    ret
+                    has_body: fdef.has_body
+                    has_self
+                    body: fdef.body
+                    span: fdef.span
+                })
+            }
+            .Type { .. } => {}
+            .Const { name, span, .. } => {
+                report(mut c, span, "associated constant `$name` in pact `${def.name}` is not supported yet")
+            }
+            .Subscript(sdef) => {
+                report(mut c, sdef.span, "subscripts in pact `${def.name}` are not supported yet")
+            }
+        }
+    }
+    c.type_params = saved_tp
+    c.out.pacts[idx].type_params = type_params
+    c.out.pacts[idx].assoc_types = assoc_types
+    c.out.pacts[idx].methods = methods
+}
+
+/// Resolves supertrait bounds on all pacts after every pact's signature is registered.
+priv fn resolve_all_pact_supers(mut c: Checker, m: lina.syntax.Module) {
+    let idx: u64 = 0
+    for item in m.items {
+        if item is .Pact(def) {
+            let saved_tp = std.mem.take(mut c.type_params)
+            c.type_params = pact_scope_params(def)
+            let supers: Vec<PactBound> = []
+            for bid in def.supers {
+                if resolve_pact_bound(mut c, m, bid) is .Some(pb) {
+                    if pb.pact == idx.to_u32() {
+                        report(mut c, m.type_expr(bid).span, "pact `${def.name}` cannot require itself")
+                    } else if !pact_bounds_contains(supers, pb) {
+                        supers.push(pb)
+                    }
+                }
+            }
+            c.type_params = saved_tp
+            c.out.pacts[idx].supers = supers
+            idx += 1
+        }
+    }
+}
+
+/// Expands `bounds` transitively across pact supertraits (`pact B: A`), cycle-safely,
+/// substituting `Self` and pact type parameters through each edge.
+pub fn transitive_pact_bounds(out: Checked, bounds: [PactBound]) -> Vec<PactBound> {
+    let result: Vec<PactBound> = []
+    for b in bounds {
+        if !pact_bounds_contains(result, b) {
+            result.push(b.clone())
+        }
+    }
+    let cursor: u64 = 0
+    while cursor < result.len() {
+        let cur = result[cursor].clone()
+        cursor += 1
+        if cur.pact.to_u64() >= out.pacts.len() { continue }
+        let pinfo = out.pacts[cur.pact]
+        let assoc_tys: Vec<Ty> = []
+        for at in pinfo.assoc_types {
+            let found: Ty = .Error
+            for pin in cur.assoc_pins {
+                if pin.0 == at.name { found = pin.1.clone() }
+            }
+            assoc_tys.push(found)
+        }
+        for sup in pinfo.supers {
+            let sub_args: Vec<Ty> = []
+            for a in sup.type_args {
+                sub_args.push(subst_pact_ty(a, .Param { id: 0, name: "Self" }, cur.type_args, assoc_tys))
+            }
+            let sub_pins: Vec<(str, Ty)> = []
+            for pin in sup.assoc_pins {
+                sub_pins.push((pin.0.clone(), subst_pact_ty(pin.1, .Param { id: 0, name: "Self" }, cur.type_args, assoc_tys)))
+            }
+            let expanded = PactBound { pact: sup.pact, type_args: sub_args, assoc_pins: sub_pins }
+            if !pact_bounds_contains(result, expanded) {
+                result.push(expanded)
+            }
+        }
+    }
+    result
+}
+
+/// Resolves missing pact type arguments from the pact's defaults (`Rhs = Self`).
+priv fn fill_pact_args(
+    mut c: Checker,
+    span: lina.syntax.Span,
+    p_idx: u32,
+    self_ty: Ty,
+    given: [Ty],
+) -> Vec<Ty> {
+    let pinfo = c.out.pacts[p_idx].clone()
+    let out: Vec<Ty> = []
+    if given.len() > pinfo.type_params.len() {
+        report(mut c, span, "pact `${pinfo.name}` takes ${pinfo.type_params.len()} type argument(s), found ${given.len()}")
+    }
+    for i in 0..pinfo.type_params.len() {
+        if i < given.len() {
+            out.push(given[i].clone())
+        } else if pinfo.type_params[i].default is .Some(def_ty) {
+            out.push(subst_pact_ty(def_ty, self_ty, out, []))
+        } else {
+            let tp_name = pinfo.type_params[i].name
+            report(mut c, span, "pact `${pinfo.name}` needs a type argument for `$tp_name`")
+            out.push(.Error)
+        }
+    }
+    out
+}
+
+/// Registers a `PactImplDef` header (`impl Pact<Args> for Target { ... }`), recording
+/// type arguments, associated type bindings, and shape parameters even when the block has
+/// no `fn` members.
+priv fn register_pact_impl_header(mut c: Checker, m: lina.syntax.Module, def: lina.syntax.PactImplDef) -> Option<u32> {
+    if def.pact == "ui::Face" { return .None }
+    let .Some(p_idx) = find_pact(c, def.pact) else {
+        report(mut c, def.span, "no pact is named `${def.pact}` here")
+        return .None
+    }
+    mark_std_op_used_if_builtin(mut c, p_idx)
+    let .Some(tgt) = resolve_pact_target(mut c, def.span, def.target) else {
+        return .None
+    }
+    let owner: Option<u32> = match tgt {
+        .Struct(s) => .Some(s)
+        .GenericStruct { idx, .. } => .Some(idx)
+        _ => .None
+    }
+    let saved_tp = std.mem.take(mut c.type_params)
+    let tp_infos = fn_type_params_for_impl(mut c, m, owner, def.type_params)
+    match tgt {
+        .List(elem_name) => {
+            let has = false
+            for tp in tp_infos {
+                if tp.name == elem_name { has = true }
+            }
+            if !has { tp_infos.push(TypeParamInfo { name: elem_name.clone() }) }
+        }
+        .Dict { key, value } => {
+            let has_k = false
+            let has_v = false
+            for tp in tp_infos {
+                if tp.name == key { has_k = true }
+                if tp.name == value { has_v = true }
+            }
+            if !has_k { tp_infos.push(TypeParamInfo { name: key.clone() }) }
+            if !has_v && value != key { tp_infos.push(TypeParamInfo { name: value.clone() }) }
+        }
+        _ => {}
+    }
+    c.type_params = tp_infos.clone()
+    let self_ty = pact_target_ty(tgt, tp_infos)
+    let raw_args: Vec<Ty> = []
+    for a in def.pact_args {
+        raw_args.push(resolve_type(mut c, m, a))
+    }
+    let type_args = fill_pact_args(mut c, def.span, p_idx, self_ty, raw_args)
+    let assoc_bindings: Vec<(str, Ty)> = []
+    for ab in def.assoc_bindings {
+        let valid = false
+        for decl in c.out.pacts[p_idx].assoc_types {
+            if decl.name == ab.0 { valid = true }
+        }
+        if !valid {
+            report(mut c, def.span, "pact `${def.pact}` has no associated type `${ab.0}`")
+        }
+        let ty = resolve_type(mut c, m, ab.1)
+        assoc_bindings.push((ab.0.clone(), ty))
+    }
+    c.type_params = saved_tp
+    // Check for duplicate impls with the same (pact, type_args, target).
+    // A user-written impl of a built-in operator pact replaces the synthetic stub.
+    for i in 0..c.out.pact_impls.len() {
+        let prev = c.out.pact_impls[i]
+        if prev.pact == p_idx && prev.target == tgt && prev.type_args == type_args {
+            if prev.is_builtin {
+                c.out.pact_impls[i].is_builtin = false
+                c.out.pact_impls[i].assoc_bindings = assoc_bindings
+                c.out.pact_impls[i].span = def.span
+                c.current_pact_dup = false
+                return .Some(i.to_u32())
+            }
+            let shown = c.out.show_ty(self_ty)
+            report(mut c, def.span, "duplicate implementation of `${def.pact}` for `$shown`")
+            c.current_pact_dup = true
+            return .Some(i.to_u32())
+        }
+    }
+    c.current_pact_dup = false
+    let m_count = c.out.pacts[p_idx].methods.len()
+    let idx = c.out.pact_impls.len().to_u32()
+    c.out.pact_impls.push(PactImplInfo {
+        pact: p_idx
+        type_args
+        assoc_bindings
+        target: tgt
+        impl_params: tp_infos
+        method_fns: Vec.filled(m_count, .None)
+        span: def.span
+    })
+    .Some(idx)
+}
+
+/// Checks every default method body declared inside a `pact` once, against the pact itself
+/// (with `Self` bounded by the pact and its supertraits).
+priv fn check_pact_default_bodies(mut c: Checker, m: lina.syntax.Module) {
+    let p_idx: u64 = 0
+    for item in m.items {
+        if item is .Pact(def) {
+            let pinfo = c.out.pacts[p_idx].clone()
+            let m_idx: u64 = 0
+            for mem in def.members {
+                if mem is .Fn(fdef) {
+                    if fdef.has_body {
+                        c.locals.clear()
+                        let scope = pact_scope_params(def)
+                        scope[0].pact_bounds.push(PactBound { pact: p_idx.to_u32() })
+                        c.type_params = scope
+                        let msig = pinfo.methods[m_idx]
+                        let slots: Vec<u32> = []
+                        for p in msig.params {
+                            let slot = bind(mut c, p.name.clone(), p.ty.clone(), true)
+                            slots.push(slot)
+                        }
+                        c.out.pacts[p_idx].methods[m_idx].param_slots = slots
+                        c.ret = msig.ret.clone()
+                        c.in_fn = true
+                        let hint: Option<Ty> = if c.ret is .Unit { .None } else { .Some(c.ret.clone()) }
+                        let got = infer_block(mut c, m, fdef.body, hint)
+                        c.in_fn = false
+                        if hint is .Some(want) && m.block(fdef.body).tail is .None && !(got is .Never) && !(want is .Fallible(.Unit)) {
+                            let shown = c.out.show_ty(want)
+                            report(mut c, fdef.span, "default method `${fdef.name}` in pact `${def.name}` must end with a value of type `$shown`")
+                        }
+                        if msig.params.len() > 0 && msig.has_self {
+                            let s0 = c.out.pacts[p_idx].methods[m_idx].param_slots[0]
+                            c.out.pacts[p_idx].methods[m_idx].self_mut = c.out.locals[s0].mutated
+                        }
+                        c.ret = .Unit
+                        c.type_params = []
+                    }
+                    m_idx += 1
+                }
+            }
+            p_idx += 1
+        }
+    }
+}
+
+/// True when `name` is a built-in primitive type name.
+priv fn is_builtin_type_name(name: str) -> bool {
+    match name {
+        "int" | "float" | "str" | "bool" | "Percent" => true
+        _ => false
+    }
+}
+
+/// Resolves the target name written in `impl Pact for Target`.
+priv fn resolve_pact_target(mut c: Checker, span: lina.syntax.Span, owner: str) -> Option<PactTarget> {
+    match owner {
+        "int" => return .Some(.Int)
+        "float" => return .Some(.Float)
+        "str" => return .Some(.Str)
+        "bool" => return .Some(.Bool)
+        _ => {}
+    }
+    if owner.starts_with("[") && owner.ends_with("]") && owner.len() >= 2 {
+        let inner = owner[1..(owner.len() - 1)].trim()
+        if inner.len() == 0 || is_builtin_type_name(inner) {
+            report(mut c, span, "use a type parameter such as `[T]` instead of `$owner` in a pact impl")
+            return .None
+        }
+        return .Some(.List(inner))
+    }
+    if owner.starts_with("{") && owner.ends_with("}") && owner.len() >= 2 {
+        let inner = owner[1..(owner.len() - 1)].trim()
+        let colon = inner.find(":") catch {
+            _ => {
+                report(mut c, span, "use type parameters such as `{K: V}` instead of `$owner` in a pact impl")
+                return .None
+            }
+        }
+        let key = inner[0..colon].trim()
+        let value = inner[(colon + 1)..inner.len()].trim()
+        if key.len() == 0 || value.len() == 0 || is_builtin_type_name(key) || is_builtin_type_name(value) {
+            report(mut c, span, "use type parameters such as `{K: V}` instead of `$owner` in a pact impl")
+            return .None
+        }
+        return .Some(.Dict { key, value })
+    }
+    if find_struct(c, owner) is .Some(s) { return .Some(.Struct(s)) }
+    if find_enum(c, owner) is .Some(e) { return .Some(.Enum(e)) }
+    report(mut c, span, "this impl is for `$owner`, which is not a struct, enum, or built-in type here")
+    .None
+}
+
+/// Finds an existing `PactImplInfo` matching `(pact, target)` or appends a new one.
+priv fn get_or_add_pact_impl(mut c: Checker, pact_idx: u32, target: PactTarget, span: lina.syntax.Span) -> u32 {
+    for i in 0..c.out.pact_impls.len() {
+        if c.out.pact_impls[i].pact == pact_idx && c.out.pact_impls[i].target == target {
+            return i.to_u32()
+        }
+    }
+    let m_count = c.out.pacts[pact_idx].methods.len()
+    let idx = c.out.pact_impls.len().to_u32()
+    c.out.pact_impls.push(PactImplInfo {
+        pact: pact_idx
+        target: target.clone()
+        method_fns: Vec.filled(m_count, .None)
+        span
+    })
+    idx
+}
+
+/// Registers one `FnDef` that belongs to an `impl Pact for Target` block.
+/// Returns `(owner_struct, owner_enum, pact_impl_idx, pact_method_idx)`.
+priv fn register_pact_impl_fn(
+    mut c: Checker,
+    m: lina.syntax.Module,
+    def: lina.syntax.FnDef,
+    fn_idx: u32,
+) -> (Option<u32>, Option<u32>, Option<u32>, Option<u32>, Vec<ParamInfo>, Ty, Vec<TypeParamInfo>) {
+    let pname = match def.pact {
+        .Some(p) => p.clone()
+        .None => ""
+    }
+    let oname = match def.owner {
+        .Some(o) => o.clone()
+        .None => ""
+    }
+    let pact_opt = find_pact(c, pname)
+    if pact_opt is .None {
+        report(mut c, def.span, "no pact is named `$pname` here")
+    }
+    let target_opt = resolve_pact_target(mut c, def.span, oname)
+    let owner: Option<u32> = .None
+    let enum_owner: Option<u32> = .None
+    if target_opt is .Some(tgt) {
+        match tgt {
+            .Struct(s) => owner = .Some(s)
+            .GenericStruct { idx, .. } => owner = .Some(idx)
+            .Enum(e) => enum_owner = .Some(e)
+            .GenericEnum { idx, .. } => enum_owner = .Some(idx)
+            _ => {}
+        }
+    }
+    let saved_tp = std.mem.take(mut c.type_params)
+    let tp_infos = fn_type_params_for_impl(mut c, m, owner, def.type_params)
+    // Built-in shapes like `impl P for [T]` and `impl P for {K: V}` introduce their own type parameters.
+    if target_opt is .Some(tgt) {
+        match tgt {
+            .List(elem_name) => {
+                let has = false
+                for tp in tp_infos {
+                    if tp.name == elem_name { has = true }
+                }
+                if !has { tp_infos.push(TypeParamInfo { name: elem_name.clone() }) }
+            }
+            .Dict { key, value } => {
+                let has_k = false
+                let has_v = false
+                for tp in tp_infos {
+                    if tp.name == key { has_k = true }
+                    if tp.name == value { has_v = true }
+                }
+                if !has_k { tp_infos.push(TypeParamInfo { name: key.clone() }) }
+                if !has_v && value != key { tp_infos.push(TypeParamInfo { name: value.clone() }) }
+            }
+            _ => {}
+        }
+    }
+    c.type_params = tp_infos.clone()
+    let self_ty: Ty = match target_opt {
+        .Some(tgt) => pact_target_ty(tgt, tp_infos)
+        .None => .Error
+    }
+    let params: Vec<ParamInfo> = []
+    for k in 0..def.params.len() {
+        let p = def.params[k]
+        let ty: Ty = .Error
+        if p.ty is .Some(t) {
+            let prev_allow = c.allow_generic_fn
+            c.allow_generic_fn = tp_infos.len() > 0
+            ty = resolve_param_type(mut c, m, t)
+            c.allow_generic_fn = prev_allow
+        } else if k == 0 && p.name == "self" {
+            ty = self_ty.clone()
+        }
+        if p.inout { report(mut c, p.span, "`inout` parameters are not supported yet") }
+        params.push(ParamInfo { name: p.name.clone(), ty })
+    }
+    let ret: Ty = if def.ret is .Some(t) { resolve_type(mut c, m, t) } else { .Unit }
+    c.type_params = saved_tp
+
+    let impl_idx_opt: Option<u32> = .None
+    let method_idx_opt: Option<u32> = .None
+    if pact_opt is .Some(p_idx) && target_opt is .Some(tgt) {
+        let impl_idx: u32 = match c.current_pact_impl {
+            .Some(cur) if c.out.pact_impls[cur].pact == p_idx && c.out.pact_impls[cur].target == tgt => cur
+            _ => get_or_add_pact_impl(mut c, p_idx, tgt, def.span)
+        }
+        if c.out.pact_impls[impl_idx].impl_params.len() == 0 && tp_infos.len() > 0 {
+            c.out.pact_impls[impl_idx].impl_params = tp_infos.clone()
+        }
+        c.out.pact_impls[impl_idx].fn_indices.push(fn_idx)
+        impl_idx_opt = .Some(impl_idx)
+        if find_pact_method(c.out, p_idx, def.name) is .Some(m_idx) {
+            if c.out.pact_impls[impl_idx].method_fns[m_idx] is .Some(_) {
+                if !c.current_pact_dup {
+                    let target_shown = c.out.show_ty(self_ty)
+                    report(mut c, def.span, "method `${def.name}` is implemented twice in `impl $pname for $target_shown`")
+                }
+            } else {
+                c.out.pact_impls[impl_idx].method_fns[m_idx] = .Some(fn_idx)
+            }
+            method_idx_opt = .Some(m_idx)
+        } else {
+            let target_shown = c.out.show_ty(self_ty)
+            report(mut c, def.span, "`$pname` has no method `${def.name}` (remove it from `impl $pname for $target_shown`)")
+        }
+    }
+    (owner, enum_owner, impl_idx_opt, method_idx_opt, params, ret, tp_infos)
+}
+
+/// Validates every collected `PactImplInfo`: checks that all required members are present
+/// and that every implemented method's signature matches the pact declaration.
+priv fn validate_pact_impls(mut c: Checker) {
+    for i in 0..c.out.pact_impls.len() {
+        let pi = c.out.pact_impls[i].clone()
+        let pinfo = c.out.pacts[pi.pact].clone()
+        let self_ty = pact_target_ty(pi.target, pi.impl_params)
+        let target_shown = c.out.show_ty(self_ty)
+        let missing: Vec<str> = []
+        for m_idx in 0..pinfo.methods.len() {
+            let msig = pinfo.methods[m_idx]
+            match pi.method_fns[m_idx] {
+                .None => {
+                    if !msig.has_body && !pi.is_builtin {
+                        missing.push(msig.name.clone())
+                    }
+                }
+                .Some(fn_idx) => {
+                    let f = c.out.fns[fn_idx]
+                    let span = pi.span
+                    if f.params.len() != msig.params.len() {
+                        report(mut c, span, "`${msig.name}` in `impl ${pinfo.name} for $target_shown` has ${f.params.len()} parameter(s), but `${pinfo.name}` expects ${msig.params.len()}")
+                        continue
+                    }
+                    let assoc_tys: Vec<Ty> = []
+                    for at in pinfo.assoc_types {
+                        let bound: Ty = .Error
+                        for ab in pi.assoc_bindings {
+                            if ab.0 == at.name { bound = ab.1.clone() }
+                        }
+                        assoc_tys.push(bound)
+                    }
+                    for k in 0..msig.params.len() {
+                        let want = subst_pact_ty(msig.params[k].ty, self_ty, pi.type_args, assoc_tys)
+                        let got = f.params[k].ty.clone()
+                        if want != got && !(want is .Error) && !(got is .Error) {
+                            let ws = c.out.show_ty(want)
+                            let gs = c.out.show_ty(got)
+                            report(mut c, span, "parameter `${f.params[k].name}` of `${msig.name}` in `impl ${pinfo.name} for $target_shown` has type `$gs`, but `${pinfo.name}` expects `$ws`")
+                        }
+                    }
+                    let want_ret = subst_pact_ty(msig.ret, self_ty, pi.type_args, assoc_tys)
+                    let got_ret = f.ret.clone()
+                    if want_ret != got_ret && !(want_ret is .Error) && !(got_ret is .Error) {
+                        let ws = c.out.show_ty(want_ret)
+                        let gs = c.out.show_ty(got_ret)
+                        report(mut c, span, "return type of `${msig.name}` in `impl ${pinfo.name} for $target_shown` is `$gs`, but `${pinfo.name}` expects `$ws`")
+                    }
+                }
+            }
+        }
+        if missing.len() > 0 {
+            let names = std.text.join(missing, ", ")
+            report(mut c, pi.span, "`impl ${pinfo.name} for $target_shown` is missing required member(s): `$names`")
+        }
+        // Check missing associated type bindings.
+        for at in pinfo.assoc_types {
+            let has_at = false
+            for ab in pi.assoc_bindings {
+                if ab.0 == at.name { has_at = true }
+            }
+            if !has_at {
+                report(mut c, pi.span, "`impl ${pinfo.name} for $target_shown` must bind associated type `${at.name}` (write `type ${at.name} = ...;`)")
+            }
+        }
+        // Check supertrait requirements (lina.pact.requires).
+        if pinfo.supers.len() > 0 {
+            let assoc_tys: Vec<Ty> = []
+            for at in pinfo.assoc_types {
+                let bound: Ty = .Error
+                for ab in pi.assoc_bindings {
+                    if ab.0 == at.name { bound = ab.1.clone() }
+                }
+                assoc_tys.push(bound)
+            }
+            let reqs = transitive_pact_bounds(c.out, pinfo.supers)
+            for req in reqs {
+                let sub_args: Vec<Ty> = []
+                for a in req.type_args {
+                    sub_args.push(subst_pact_ty(a, self_ty, pi.type_args, assoc_tys))
+                }
+                let sub_pins: Vec<(str, Ty)> = []
+                for pin in req.assoc_pins {
+                    sub_pins.push((pin.0.clone(), subst_pact_ty(pin.1, self_ty, pi.type_args, assoc_tys)))
+                }
+                let sub_req = PactBound { pact: req.pact, type_args: sub_args, assoc_pins: sub_pins }
+                if find_pact_impl_for_bound(c.out, sub_req, self_ty) is .None {
+                    let sup_name = c.out.pacts[req.pact].name
+                    report(mut c, pi.span, "`$target_shown` implements `${pinfo.name}`, which requires `$sup_name`; write `impl $sup_name for $target_shown { ... }`")
+                }
+            }
+        }
+    }
+}
+
+/// Finds an inherent (non-pact) method named `name` on struct `owner`.
+priv fn find_inherent_fn(c: Checker, name: str, owner: Option<u32>) -> Option<u32> {
+    for i in 0..c.out.fns.len() {
+        if c.out.fns[i].name == name && c.out.fns[i].owner == owner && c.out.fns[i].enum_owner is .None && c.out.fns[i].pact_impl is .None {
+            return .Some(i.to_u32())
+        }
+    }
+    .None
+}
+
+/// Finds an inherent (non-pact) method named `name` on enum `owner`.
+priv fn find_inherent_enum_fn(c: Checker, name: str, owner: u32) -> Option<u32> {
+    for i in 0..c.out.fns.len() {
+        if c.out.fns[i].name == name && c.out.fns[i].enum_owner == .Some(owner) && c.out.fns[i].pact_impl is .None {
+            return .Some(i.to_u32())
+        }
+    }
+    .None
+}
+
+/// True when `tgt` matches concrete type `t`.
+priv fn target_matches_ty(tgt: PactTarget, t: Ty) -> bool {
+    match tgt {
+        .Struct(s) => t is .Struct(ts) && s == ts
+        .GenericStruct { idx, .. } => t is .GenericStruct { idx: ti, .. } && idx == ti
+        .Enum(e) => t is .Enum(te) && e == te
+        .GenericEnum { idx, .. } => t is .GenericEnum { idx: ti, .. } && idx == ti
+        .Int => t is .Int
+        .Float => t is .Float
+        .Str => t is .Str
+        .Bool => t is .Bool
+        .List(_) => t is .List(_)
+        .Dict { .. } => t is .Dict(_, _)
+        .Unit(d) => match t {
+            .Quantity(td) | .IntQuantity(td) => td == d
+            _ => false
+        }
+    }
+}
+
+/// Tries to resolve `recv.name(args)` against pact impls for concrete type `r`.
+/// Reports ambiguity when two distinct pacts provide `name` for `r`.
+priv fn try_pact_method_call(
+    mut c: Checker,
+    m: lina.syntax.Module,
+    at: lina.syntax.Span,
+    id: lina.syntax.ExprId,
+    recv: lina.syntax.ExprId,
+    r: Ty,
+    name: str,
+    args: [lina.syntax.Arg],
+    hint: Option<Ty>,
+) -> Option<Ty> {
+    let _ = recv
+    let _ = hint
+    let matches: Vec<(u32, u32, u32)> = []
+    for i in 0..c.out.pact_impls.len() {
+        let pi = c.out.pact_impls[i]
+        if !target_matches_ty(pi.target, r) { continue }
+        if find_pact_method(c.out, pi.pact, name) is .Some(m_idx) {
+            matches.push((i.to_u32(), pi.pact, m_idx))
+        }
+    }
+    if matches.len() == 0 { return .None }
+    if matches.len() > 1 {
+        let pnames: Vec<str> = []
+        for entry in matches { pnames.push(c.out.pacts[entry.1].name.clone()) }
+        let shown = c.out.show_ty(r)
+        let plist = std.text.join(pnames, ", ")
+        report(mut c, at, "method `$name` on `$shown` is ambiguous between pacts: $plist; call it with `Pact::$name(x, ...)`")
+        for a in args {
+            let _ = infer(mut c, m, a.value, .None)
+        }
+        return .Some(.Error)
+    }
+    let (impl_idx, p_idx, m_idx) = matches[0]
+    let pi = c.out.pact_impls[impl_idx].clone()
+    let pinfo = c.out.pacts[p_idx].clone()
+    let msig = pinfo.methods[m_idx]
+    if !msig.has_self && msig.params.len() == 0 { return .None }
+    let assoc_tys: Vec<Ty> = []
+    for at_info in pinfo.assoc_types {
+        let bound: Ty = .Error
+        for ab in pi.assoc_bindings {
+            if ab.0 == at_info.name { bound = ab.1.clone() }
+        }
+        assoc_tys.push(bound)
+    }
+    let want = msig.params.len() - 1
+    if args.len() != want {
+        report(mut c, at, "`$name` takes $want argument(s), found ${args.len()}")
+    }
+    for i in 0..args.len() {
+        if i + 1 < msig.params.len() {
+            let pt = subst_pact_ty(msig.params[i + 1].ty, r, pi.type_args, assoc_tys)
+            expect(mut c, m, args[i].value, pt)
+        } else {
+            let _ = infer(mut c, m, args[i].value, .None)
+        }
+    }
+    c.out.target[id.raw] = .PactMethod(p_idx, m_idx)
+    c.out.pact_calls.insert(id.raw, (p_idx, m_idx))
+    .Some(subst_pact_ty(msig.ret, r, pi.type_args, assoc_tys))
+}
+
+/// Checks whether concrete type `t` has an impl of `pact_idx`, recursively checking
+/// element bounds for generic shapes such as `[T]` and `{K: V}`.
+pub fn find_pact_impl_for_ty(out: Checked, pact_idx: u32, t: Ty) -> Option<u32> {
+    find_pact_impl_for_bound(out, PactBound { pact: pact_idx }, t)
+}
+
+/// Checks whether concrete type `t` satisfies pact bound `pb` (including type arguments and
+/// pinned associated types).
+pub fn find_pact_impl_for_bound(out: Checked, pb: PactBound, t: Ty) -> Option<u32> {
+    for i in 0..out.pact_impls.len() {
+        let pi = out.pact_impls[i]
+        if pi.pact != pb.pact || !target_matches_ty(pi.target, t) { continue }
+        if pb.type_args.len() > 0 && pi.type_args.len() == pb.type_args.len() {
+            let args_ok = true
+            for k in 0..pb.type_args.len() {
+                let want = pb.type_args[k]
+                let got = pi.type_args[k]
+                if !(want is .Error) && !(got is .Error) && want != got {
+                    args_ok = false
+                }
+            }
+            if !args_ok { continue }
+        }
+        if pb.assoc_pins.len() > 0 {
+            let pins_ok = true
+            for pin in pb.assoc_pins {
+                let matched = false
+                for ab in pi.assoc_bindings {
+                    if ab.0 == pin.0 {
+                        if ab.1 == pin.1 || ab.1 is .Error || pin.1 is .Error { matched = true }
+                    }
+                }
+                if !matched { pins_ok = false }
+            }
+            if !pins_ok { continue }
+        }
+        match pi.target {
+            .List(_) => {
+                if t is .List(elem) && pi.impl_params.len() > 0 {
+                    let ok = true
+                    for epb in pi.impl_params[0].pact_bounds {
+                        if find_pact_impl_for_bound(out, epb, elem) is .None { ok = false }
+                    }
+                    if !ok { continue }
+                }
+            }
+            .Dict { .. } => {
+                if t is .Dict(kt, vt) {
+                    let ok = true
+                    if pi.impl_params.len() > 0 {
+                        for kpb in pi.impl_params[0].pact_bounds {
+                            if find_pact_impl_for_bound(out, kpb, kt) is .None { ok = false }
+                        }
+                    }
+                    if pi.impl_params.len() > 1 {
+                        for vpb in pi.impl_params[1].pact_bounds {
+                            if find_pact_impl_for_bound(out, vpb, vt) is .None { ok = false }
+                        }
+                    }
+                    if !ok { continue }
+                }
+            }
+            _ => {}
+        }
+        return .Some(i.to_u32())
+    }
+    .None
+}
+
+/// Tries to resolve a `Pact::method(args...)` call.
+priv fn try_pact_path_call(
+    mut c: Checker,
+    m: lina.syntax.Module,
+    at: lina.syntax.Span,
+    id: lina.syntax.ExprId,
+    owner: str,
+    name: str,
+    args: [lina.syntax.Arg],
+    hint: Option<Ty>,
+) -> Option<Ty> {
+    let _ = hint
+    let .Some(p_idx) = find_pact(c, owner) else { return .None }
+    let .Some(m_idx) = find_pact_method(c.out, p_idx, name) else {
+        report(mut c, at, "pact `$owner` has no method `$name`")
+        for a in args {
+            let _ = infer(mut c, m, a.value, .None)
+        }
+        return .Some(.Error)
+    }
+    let msig = c.out.pacts[p_idx].methods[m_idx]
+    if args.len() != msig.params.len() {
+        report(mut c, at, "`$owner::$name` takes ${msig.params.len()} argument(s), found ${args.len()}")
+        for a in args {
+            let _ = infer(mut c, m, a.value, .None)
+        }
+        return .Some(.Error)
+    }
+    let self_ty: Ty = .Error
+    if args.len() > 0 {
+        let first_ty = infer(mut c, m, args[0].value, .None)
+        if msig.params[0].ty is .Param { id: 0, .. } {
+            self_ty = first_ty
+        } else {
+            if fits(first_ty, msig.params[0].ty) is .Some(co) {
+                c.out.coerce[args[0].value.raw] = co
+            } else {
+                report_mismatch(mut c, m.expr(args[0].value).span, first_ty, msig.params[0].ty)
+            }
+        }
+    }
+    if !(self_ty is .Error) && !(self_ty is .Param { .. }) {
+        if find_pact_impl_for_ty(c.out, p_idx, self_ty) is .None {
+            let shown = c.out.show_ty(self_ty)
+            report(mut c, at, "`$shown` does not implement `$owner`")
+            for i in 1..args.len() {
+                let _ = infer(mut c, m, args[i].value, .None)
+            }
+            return .Some(.Error)
+        }
+    } else if self_ty is .Param { id: tp_id, name: pname } {
+        if !param_has_pact(c, tp_id, p_idx) {
+            report(mut c, at, "type parameter `$pname` does not have bound `$owner`")
+            for i in 1..args.len() {
+                let _ = infer(mut c, m, args[i].value, .None)
+            }
+            return .Some(.Error)
+        }
+    }
+    for i in 1..args.len() {
+        let pt = subst_pact_ty(msig.params[i].ty, self_ty, [], [])
+        expect(mut c, m, args[i].value, pt)
+    }
+    c.out.target[id.raw] = .PactMethod(p_idx, m_idx)
+    c.out.pact_calls.insert(id.raw, (p_idx, m_idx))
+    .Some(subst_pact_ty(msig.ret, self_ty, [], []))
+}
+
+/// True when `bounds` already contains `pb`.
+priv fn pact_bounds_contains(bounds: [PactBound], pb: PactBound) -> bool {
+    for b in bounds {
+        if b == pb { return true }
+    }
+    false
+}
+
+/// Resolves one type-expression bound (e.g. `Show`, `FromList<int>`, or `Add<Out = T>`) into a `PactBound`.
+priv fn resolve_pact_bound(mut c: Checker, m: lina.syntax.Module, bid: lina.syntax.TypeId) -> Option<PactBound> {
+    let te = m.type_expr(bid)
+    match te.kind {
+        .Name(n) => {
+            let .Some(p_idx) = find_pact(c, n) else {
+                report(mut c, te.span, "no pact is named `$n` here")
+                return .None
+            }
+            mark_std_op_used_if_builtin(mut c, p_idx)
+            let rargs = fill_pact_args(mut c, te.span, p_idx, .Param { id: 0, name: "Self" }, [])
+            let assoc_pins: Vec<(str, Ty)> = []
+            if c.out.pacts[p_idx].is_builtin && c.out.pacts[p_idx].assoc_types.len() == 1 && n != "Div" {
+                assoc_pins.push((c.out.pacts[p_idx].assoc_types[0].name.clone(), .Param { id: 0, name: "Self" }))
+            }
+            .Some(PactBound { pact: p_idx, type_args: rargs, assoc_pins })
+        }
+        .Generic { owner: .None, name, args } => {
+            let .Some(p_idx) = find_pact(c, name) else {
+                report(mut c, te.span, "no pact is named `$name` here")
+                return .None
+            }
+            mark_std_op_used_if_builtin(mut c, p_idx)
+            let raw_args: Vec<Ty> = []
+            for a in args { raw_args.push(resolve_type(mut c, m, a)) }
+            let rargs = fill_pact_args(mut c, te.span, p_idx, .Param { id: 0, name: "Self" }, raw_args)
+            let assoc_pins: Vec<(str, Ty)> = []
+            if m.type_assoc_pins.lookup(bid.raw) is .Some(pins) {
+                for pin in pins {
+                    let valid = false
+                    for decl in c.out.pacts[p_idx].assoc_types {
+                        if decl.name == pin.0 { valid = true }
+                    }
+                    if !valid {
+                        report(mut c, te.span, "pact `$name` has no associated type `${pin.0}`")
+                    }
+                    assoc_pins.push((pin.0.clone(), resolve_type(mut c, m, pin.1)))
+                }
+            } else if c.out.pacts[p_idx].is_builtin && c.out.pacts[p_idx].assoc_types.len() == 1 && name != "Div" {
+                assoc_pins.push((c.out.pacts[p_idx].assoc_types[0].name.clone(), .Param { id: 0, name: "Self" }))
+            }
+            .Some(PactBound { pact: p_idx, type_args: rargs, assoc_pins })
+        }
+        _ => {
+            report(mut c, te.span, "expected a pact name in type parameter bound")
+            .None
+        }
+    }
+}
+
+/// Resolves pact bounds on every `TypeParam` in `def_params` into `tp_infos`, with
+/// `Self` defaults substituted as that type parameter itself.
+priv fn resolve_type_param_bounds(mut c: Checker, m: lina.syntax.Module, def_params: [lina.syntax.TypeParam], mut tp_infos: Vec<TypeParamInfo>) {
+    let saved_tp = std.mem.take(mut c.type_params)
+    c.type_params = tp_infos.clone()
+    for i in 0..def_params.len() {
+        if i >= tp_infos.len() { break }
+        let param_self: Ty = .Param { id: i.to_u32(), name: tp_infos[i].name.clone() }
+        for bid in def_params[i].bounds {
+            if resolve_pact_bound(mut c, m, bid) is .Some(pb) {
+                let sub_args: Vec<Ty> = []
+                for a in pb.type_args {
+                    sub_args.push(subst_pact_ty(a, param_self, [], []))
+                }
+                let sub_pins: Vec<(str, Ty)> = []
+                for pin in pb.assoc_pins {
+                    sub_pins.push((pin.0.clone(), subst_pact_ty(pin.1, param_self, [], [])))
+                }
+                let sub_pb = PactBound { pact: pb.pact, type_args: sub_args, assoc_pins: sub_pins }
+                if !pact_bounds_contains(tp_infos[i].pact_bounds, sub_pb) {
+                    tp_infos[i].pact_bounds.push(sub_pb)
+                }
+            }
+        }
+    }
+    c.type_params = saved_tp
+}
+
+/// Resolves pact bounds declared on all generic structs and enums (after pacts are known).
+priv fn resolve_all_struct_enum_bounds(mut c: Checker, m: lina.syntax.Module) {
+    let ns: u64 = 0
+    let ne: u64 = 0
+    for item in m.items {
+        if item is .Struct(def) {
+            let saved_tp = std.mem.take(mut c.type_params)
+            let infos = c.out.structs[ns].type_params.clone()
+            c.type_params = infos.clone()
+            resolve_type_param_bounds(mut c, m, def.type_params, mut infos)
+            c.type_params = saved_tp
+            c.out.structs[ns].type_params = infos
+            ns += 1
+        }
+        if item is .Enum(def) {
+            let saved_tp = std.mem.take(mut c.type_params)
+            let infos = c.out.enums[ne].type_params.clone()
+            c.type_params = infos.clone()
+            resolve_type_param_bounds(mut c, m, def.type_params, mut infos)
+            c.type_params = saved_tp
+            c.out.enums[ne].type_params = infos
+            ne += 1
+        }
+    }
+}
+
+/// True when active type parameter `tp_id` is bounded by `pact_idx` (directly or through supertraits).
+priv fn param_has_pact(c: Checker, tp_id: u32, pact_idx: u32) -> bool {
+    if tp_id.to_u64() >= c.type_params.len() { return false }
+    let expanded = transitive_pact_bounds(c.out, c.type_params[tp_id.to_u64()].pact_bounds)
+    for pb in expanded {
+        if pb.pact == pact_idx { return true }
+    }
+    false
+}
+
+/// Verifies concrete type arguments satisfy pact bounds declared on a struct or enum.
+priv fn check_type_arg_bounds(
+    mut c: Checker,
+    at: lina.syntax.Span,
+    owner_name: str,
+    params: [TypeParamInfo],
+    args: [Ty],
+) {
+    for k in 0..params.len() {
+        if k >= args.len() { continue }
+        let arg = args[k]
+        if arg is .Error || has_param(arg) { continue }
+        for pb in params[k].pact_bounds {
+            if find_pact_impl_for_ty(c.out, pb.pact, arg) is .None {
+                let shown = c.out.show_ty(arg)
+                let pb_name = c.out.pacts[pb.pact].name
+                let pname = params[k].name
+                report(mut c, at, "`$shown` does not implement `$pb_name`, so it cannot be used as `$pname` in `$owner_name`")
+            }
+        }
+    }
+}
+
+/// Tries to resolve a method call `recv.name(args)` where `recv` has bounded type param `tp_id`.
+priv fn try_bound_method_call(
+    mut c: Checker,
+    m: lina.syntax.Module,
+    at: lina.syntax.Span,
+    id: lina.syntax.ExprId,
+    tp_id: u32,
+    pname: str,
+    name: str,
+    args: [lina.syntax.Arg],
+) -> Option<Ty> {
+    if tp_id.to_u64() >= c.type_params.len() { return .None }
+    let expanded = transitive_pact_bounds(c.out, c.type_params[tp_id.to_u64()].pact_bounds)
+    let matches: Vec<(PactBound, u32)> = []
+    for pb in expanded {
+        if find_pact_method(c.out, pb.pact, name) is .Some(m_idx) {
+            let dup = false
+            for prev in matches {
+                if prev.0.pact == pb.pact && prev.1 == m_idx { dup = true }
+            }
+            if !dup { matches.push((pb.clone(), m_idx)) }
+        }
+    }
+    if matches.len() == 0 { return .None }
+    if matches.len() > 1 {
+        let pnames: Vec<str> = []
+        for entry in matches { pnames.push(c.out.pacts[entry.0.pact].name.clone()) }
+        let plist = std.text.join(pnames, ", ")
+        report(mut c, at, "method `$name` on `$pname` is ambiguous between bounds: $plist; call it with `Pact::$name(x, ...)`")
+        for a in args {
+            let _ = infer(mut c, m, a.value, .None)
+        }
+        return .Some(.Error)
+    }
+    let (pb, m_idx) = matches[0]
+    let pinfo = c.out.pacts[pb.pact].clone()
+    let msig = pinfo.methods[m_idx]
+    let self_ty: Ty = .Param { id: tp_id, name: pname.clone() }
+    let assoc_tys: Vec<Ty> = []
+    for at_info in pinfo.assoc_types {
+        let bound: Ty = .Error
+        for pin in pb.assoc_pins {
+            if pin.0 == at_info.name { bound = pin.1.clone() }
+        }
+        assoc_tys.push(bound)
+    }
+    let want = msig.params.len() - 1
+    if args.len() != want {
+        report(mut c, at, "`$name` takes $want argument(s), found ${args.len()}")
+    }
+    for i in 0..args.len() {
+        if i + 1 < msig.params.len() {
+            let pt = subst_pact_ty(msig.params[i + 1].ty, self_ty, pb.type_args, assoc_tys)
+            expect(mut c, m, args[i].value, pt)
+        } else {
+            let _ = infer(mut c, m, args[i].value, .None)
+        }
+    }
+    c.out.target[id.raw] = .PactMethod(pb.pact, m_idx)
+    c.out.pact_calls.insert(id.raw, (pb.pact, m_idx))
+    .Some(subst_pact_ty(msig.ret, self_ty, pb.type_args, assoc_tys))
+}
