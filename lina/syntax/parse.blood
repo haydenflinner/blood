@@ -1651,16 +1651,167 @@ priv fn Parser.parse_single_pat(mut p: Parser) -> Pat fails { Error } {
 
 // ---------------------------------------------------------------- statements
 
-priv fn Parser.parse_block(mut p: Parser) -> BlockId fails { Error } {
-    let saved_paren = p.paren_depth
-    p.paren_depth = 0
-    let open = p.expect(.LBrace, "`{` to open a block")?
+priv fn Parser.left_arrow_len_at(p: Parser, offset: u64) -> u64 {
+    let t = p.peek_at(offset)
+    if t.kind == .DirOp && p.text(t) == "←" {
+        return 1
+    }
+    let t1 = p.peek_at(offset + 1)
+    if t.kind == .Lt && t1.kind == .Minus && t1.glued && !t1.newline_before {
+        return 2
+    }
+    0
+}
+
+priv fn Parser.eat_left_arrow(mut p: Parser) -> bool {
+    let n = p.left_arrow_len_at(0)
+    if n == 0 { return false }
+    for _ in 0..n {
+        let _ = p.bump()
+    }
+    true
+}
+
+/// True when the cursor opens a `with [pat[, pat]*] <-|← call_expr;` continuation statement.
+/// Matches Rust Lina's `gleam4.rs::is_with_continuation_stmt`.
+priv fn Parser.is_with_continuation(p: Parser) -> bool {
+    if !p.at_word("with") || p.peek_at(1).newline_before {
+        return false
+    }
+    if p.left_arrow_len_at(1) > 0 {
+        return true
+    }
+    let depth: i64 = 0
+    let i: u64 = 1
+    while i < 64 {
+        let tok = p.peek_at(i)
+        if tok.kind == .Eof { return false }
+        if depth == 0 {
+            if tok.newline_before { return false }
+            if p.left_arrow_len_at(i) > 0 { return true }
+            if tok.kind == .Semi || tok.kind == .LBrace || tok.kind == .RBrace || tok.kind == .Eq {
+                return false
+            }
+        }
+        if tok.kind == .LParen || tok.kind == .LBracket {
+            depth += 1
+        } else if tok.kind == .RParen || tok.kind == .RBracket {
+            depth -= 1
+            if depth < 0 { return false }
+        }
+        i += 1
+    }
+    false
+}
+
+/// Parses `with [pat[, pat]*] <-|← call_expr; <tail>` and desugars it to `call_expr(..., |params| { tail })`.
+priv fn Parser.parse_with_continuation(mut p: Parser, open_span: Span) -> ExprId fails { Error } {
+    let kw = p.bump()
+    let params: Vec<Param> = []
+    let plain: Vec<str> = []
+    let typed = false
+    let prologue: Vec<(str, Pat)> = []
+    if !p.eat_left_arrow() {
+        while !p.at(.Eof) {
+            if p.at(.LParen) {
+                let pat = p.parse_pat()?
+                let synth = "__with_p_${prologue.len()}"
+                let sp = pat_span(pat)
+                let ty: Option<TypeId> = if p.eat(.Colon) {
+                    typed = true
+                    .Some(p.parse_type()?)
+                } else {
+                    .None
+                }
+                plain.push(synth.clone())
+                params.push(Param { name: synth.clone(), ty, inout: false, span: sp, rest: false, optional: false })
+                prologue.push((synth, pat))
+            } else {
+                let pt = p.field_name("a name to bind in `with`")?
+                let pname = p.text(pt)
+                let ty: Option<TypeId> = if p.eat(.Colon) {
+                    typed = true
+                    .Some(p.parse_type()?)
+                } else {
+                    .None
+                }
+                plain.push(pname.clone())
+                params.push(Param { name: pname, ty, inout: false, span: pt.span, rest: false, optional: false })
+            }
+            if !p.eat(.Comma) { break }
+        }
+        if !p.eat_left_arrow() {
+            fail Error { at: p.peek().span, message: "expected `<-` or `←` after `with` binding" }
+        }
+    }
+    let call_expr = p.parse_expr(true)?
+    p.end_stmt()?
+    let tail_start = p.peek().span
+    let (tail_stmts, tail_expr) = p.parse_block_contents(open_span)?
+    let stmts: Vec<StmtId> = []
+    for (synth, pat) in move prologue {
+        let sp = pat_span(pat)
+        let rhs = p.add_expr(.Name(synth), sp)
+        stmts.push(p.add_stmt(.LetPat { pat, ty: .None, value: rhs, unwrap: false, otherwise: .None }, sp))
+    }
+    for sid in move tail_stmts {
+        stmts.push(sid)
+    }
+    let tail_end = if tail_expr is .Some(te) {
+        p.expr_span(te)
+    } else if stmts.len() > 0 {
+        p.m.stmts[stmts[stmts.len() - 1].raw].span
+    } else {
+        tail_start
+    }
+    p.m.blocks.push(Block { stmts, tail: tail_expr, span: tail_start.join(tail_end) })
+    let body_block = BlockId { raw: (p.m.blocks.len() - 1).to_u32() }
+    let body_expr = p.add_expr(.Block(body_block), p.block_span(body_block))
+    let lam_span = kw.span.join(p.expr_span(body_expr))
+    let lam = if typed {
+        p.add_expr(.TypedLambda { params, ret: .None, body: body_expr, is_async: false }, lam_span)
+    } else {
+        p.add_expr(.Lambda { params: plain, body: body_expr, is_async: false }, lam_span)
+    }
+    let arg = Arg { name: .None, value: lam }
+    let full_span = kw.span.join(lam_span)
+    let ckind = p.m.exprs[call_expr.raw].kind
+    match ckind {
+        .Call { callee, args } => {
+            let new_args = args.clone()
+            new_args.push(arg)
+            p.add_expr(.Call { callee, args: new_args }, full_span)
+        }
+        .MethodCall { recv, name, args } => {
+            let new_args = args.clone()
+            new_args.push(arg)
+            p.add_expr(.MethodCall { recv, name: name.clone(), args: new_args }, full_span)
+        }
+        .GenericCall { callee, type_args, args } => {
+            let new_args = args.clone()
+            new_args.push(arg)
+            p.add_expr(.GenericCall { callee, type_args: type_args.clone(), args: new_args }, full_span)
+        }
+        .GenericMethodCall { recv, name, type_args, args } => {
+            let new_args = args.clone()
+            new_args.push(arg)
+            p.add_expr(.GenericMethodCall { recv, name: name.clone(), type_args: type_args.clone(), args: new_args }, full_span)
+        }
+        _ => p.add_expr(.Call { callee: call_expr, args: [arg] }, full_span)
+    }
+}
+
+priv fn Parser.parse_block_contents(mut p: Parser, open_span: Span) -> (Vec<StmtId>, Option<ExprId>) fails { Error } {
     let stmts: Vec<StmtId> = []
     let tail: Option<ExprId> = .None
     while !p.at(.RBrace) {
         if p.eat(.Semi) { continue }
         if p.at(.Eof) {
-            fail Error { at: open.span, message: "this `{` has no closing `}`" }
+            fail Error { at: open_span, message: "this `{` has no closing `}`" }
+        }
+        if p.is_with_continuation() {
+            tail = .Some(p.parse_with_continuation(open_span)?)
+            break
         }
         let before = p.pos
         let s = p.parse_stmt()?
@@ -1688,6 +1839,14 @@ priv fn Parser.parse_block(mut p: Parser) -> BlockId fails { Error } {
             stmts.push(s)
         }
     }
+    (stmts, tail)
+}
+
+priv fn Parser.parse_block(mut p: Parser) -> BlockId fails { Error } {
+    let saved_paren = p.paren_depth
+    p.paren_depth = 0
+    let open = p.expect(.LBrace, "`{` to open a block")?
+    let (stmts, tail) = p.parse_block_contents(open.span)?
     let close = p.bump()
     p.paren_depth = saved_paren
     p.m.blocks.push(Block { stmts, tail, span: open.span.join(close.span) })
