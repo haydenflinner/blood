@@ -233,11 +233,50 @@ priv fn resolve_pact_def(mut c: Checker, m: lina.syntax.Module, idx: u64, def: l
     c.out.pacts[idx].methods = methods
 }
 
+/// True when `name` is a built-in primitive type name.
+priv fn is_builtin_type_name(name: str) -> bool {
+    match name {
+        "int" | "float" | "str" | "bool" | "Percent" => true
+        _ => false
+    }
+}
+
 /// Resolves the target name written in `impl Pact for Target`.
 priv fn resolve_pact_target(mut c: Checker, span: lina.syntax.Span, owner: str) -> Option<PactTarget> {
+    match owner {
+        "int" => return .Some(.Int)
+        "float" => return .Some(.Float)
+        "str" => return .Some(.Str)
+        "bool" => return .Some(.Bool)
+        _ => {}
+    }
+    if owner.starts_with("[") && owner.ends_with("]") && owner.len() >= 2 {
+        let inner = owner[1..(owner.len() - 1)].trim()
+        if inner.len() == 0 || is_builtin_type_name(inner) {
+            report(mut c, span, "use a type parameter such as `[T]` instead of `$owner` in a pact impl")
+            return .None
+        }
+        return .Some(.List(inner))
+    }
+    if owner.starts_with("{") && owner.ends_with("}") && owner.len() >= 2 {
+        let inner = owner[1..(owner.len() - 1)].trim()
+        let colon = inner.find(":") catch {
+            _ => {
+                report(mut c, span, "use type parameters such as `{K: V}` instead of `$owner` in a pact impl")
+                return .None
+            }
+        }
+        let key = inner[0..colon].trim()
+        let value = inner[(colon + 1)..inner.len()].trim()
+        if key.len() == 0 || value.len() == 0 || is_builtin_type_name(key) || is_builtin_type_name(value) {
+            report(mut c, span, "use type parameters such as `{K: V}` instead of `$owner` in a pact impl")
+            return .None
+        }
+        return .Some(.Dict { key, value })
+    }
     if find_struct(c, owner) is .Some(s) { return .Some(.Struct(s)) }
     if find_enum(c, owner) is .Some(e) { return .Some(.Enum(e)) }
-    report(mut c, span, "this impl is for `$owner`, which is not a struct or enum here")
+    report(mut c, span, "this impl is for `$owner`, which is not a struct, enum, or built-in type here")
     .None
 }
 
@@ -293,6 +332,29 @@ priv fn register_pact_impl_fn(
     }
     let saved_tp = std.mem.take(mut c.type_params)
     let tp_infos = fn_type_params_for_impl(mut c, m, owner, def.type_params)
+    // Built-in shapes like `impl P for [T]` and `impl P for {K: V}` introduce their own type parameters.
+    if target_opt is .Some(tgt) {
+        match tgt {
+            .List(elem_name) => {
+                let has = false
+                for tp in tp_infos {
+                    if tp.name == elem_name { has = true }
+                }
+                if !has { tp_infos.push(TypeParamInfo { name: elem_name.clone() }) }
+            }
+            .Dict { key, value } => {
+                let has_k = false
+                let has_v = false
+                for tp in tp_infos {
+                    if tp.name == key { has_k = true }
+                    if tp.name == value { has_v = true }
+                }
+                if !has_k { tp_infos.push(TypeParamInfo { name: key.clone() }) }
+                if !has_v && value != key { tp_infos.push(TypeParamInfo { name: value.clone() }) }
+            }
+            _ => {}
+        }
+    }
     c.type_params = tp_infos.clone()
     let self_ty: Ty = match target_opt {
         .Some(tgt) => pact_target_ty(tgt, tp_infos)
@@ -320,6 +382,9 @@ priv fn register_pact_impl_fn(
     let method_idx_opt: Option<u32> = .None
     if pact_opt is .Some(p_idx) && target_opt is .Some(tgt) {
         let impl_idx = get_or_add_pact_impl(mut c, p_idx, tgt, def.span)
+        if c.out.pact_impls[impl_idx].impl_params.len() == 0 && tp_infos.len() > 0 {
+            c.out.pact_impls[impl_idx].impl_params = tp_infos.clone()
+        }
         c.out.pact_impls[impl_idx].fn_indices.push(fn_idx)
         impl_idx_opt = .Some(impl_idx)
         if find_pact_method(c.out, p_idx, def.name) is .Some(m_idx) {
@@ -501,13 +566,41 @@ priv fn try_pact_method_call(
     .Some(subst_pact_ty(msig.ret, r, pi.type_args, assoc_tys))
 }
 
-/// Checks whether concrete type `t` has an impl of `pact_idx`.
+/// Checks whether concrete type `t` has an impl of `pact_idx`, recursively checking
+/// element bounds for generic shapes such as `[T]` and `{K: V}`.
 pub fn find_pact_impl_for_ty(out: Checked, pact_idx: u32, t: Ty) -> Option<u32> {
     for i in 0..out.pact_impls.len() {
         let pi = out.pact_impls[i]
-        if pi.pact == pact_idx && target_matches_ty(pi.target, t) {
-            return .Some(i.to_u32())
+        if pi.pact != pact_idx || !target_matches_ty(pi.target, t) { continue }
+        match pi.target {
+            .List(_) => {
+                if t is .List(elem) && pi.impl_params.len() > 0 {
+                    let ok = true
+                    for pb in pi.impl_params[0].pact_bounds {
+                        if find_pact_impl_for_ty(out, pb.pact, elem) is .None { ok = false }
+                    }
+                    if !ok { continue }
+                }
+            }
+            .Dict { .. } => {
+                if t is .Dict(kt, vt) {
+                    let ok = true
+                    if pi.impl_params.len() > 0 {
+                        for pb in pi.impl_params[0].pact_bounds {
+                            if find_pact_impl_for_ty(out, pb.pact, kt) is .None { ok = false }
+                        }
+                    }
+                    if pi.impl_params.len() > 1 {
+                        for pb in pi.impl_params[1].pact_bounds {
+                            if find_pact_impl_for_ty(out, pb.pact, vt) is .None { ok = false }
+                        }
+                    }
+                    if !ok { continue }
+                }
+            }
+            _ => {}
         }
+        return .Some(i.to_u32())
     }
     .None
 }
