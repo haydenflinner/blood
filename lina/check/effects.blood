@@ -1,0 +1,410 @@
+namespace lina.check
+
+/// Where a hidden pact-effect handler argument comes from at a call site.
+@derive(Copy, Eq, Show)
+pub enum EffectArgSource {
+    /// Forward the enclosing function's hidden handler parameter for pact `u32`.
+    Param(u32)
+    /// Pass the local binding created by a `with P = expr { ... }` region (`slot_id`).
+    WithLocal(u32)
+    /// Pass the caller's lent place directly from `with P = &place { ... }` (`ExprId.raw` of place).
+    WithLent(u32)
+    /// Pass a plain named place copied without `&` (only valid when no `inout self` method is called).
+    WithPlace(u32)
+}
+
+/// Checked metadata for one binding in a `with P = h { ... }` expression.
+pub struct WithBindingInfo {
+    pub pact: u32
+    /// Unique local variable suffix for emitted `let lina_fx_<slot_id> = ...`.
+    pub slot_id: u32
+    pub lent: bool = false
+    /// `ExprId.raw` of the inner place expression when `lent` is true (or `WithPlace` when `place_direct`).
+    pub place_expr: u32 = 0
+    /// True when the handler is a fresh expression owned by the region.
+    pub owned: bool = false
+    /// True when the handler is a plain local/param read passed directly without cloning.
+    pub place_direct: bool = false
+    /// True when any `inout self` method on this pact is called inside the region (directly or transitively).
+    pub mut_used: bool = false
+    /// Variable name shown in refusal diagnostics when `mut_used && !lent && !owned`.
+    pub place_name: Option<str> = .None
+    pub span: lina.syntax.Span
+}
+
+/// Checked metadata for one `P::method(args)` effect call.
+@derive(Copy, Eq, Show)
+pub struct EffectCallInfo {
+    pub pact: u32
+    pub method: u32
+    pub source: EffectArgSource
+    pub is_mut: bool = false
+}
+
+/// One active handler in scope during type checking.
+priv struct ActiveEffect {
+    pact: u32
+    source: EffectArgSource
+    lent: bool = false
+    owned: bool = false
+    /// When supplied by the enclosing function's `needs { ... }`, `(fn_idx, need_pos)`.
+    fn_need: Option<(u32, u64)> = .None
+    /// When supplied by a `with` binding, `(with_expr_raw, bind_idx)`.
+    with_site: Option<(u32, u64)> = .None
+    /// Variable name for refusal diagnostics when neither `lent` nor `owned`.
+    place_name: Option<str> = .None
+    span: lina.syntax.Span
+}
+
+/// Records one call to a function with `needs { ... }` so `inout self` mutability propagates.
+@derive(Copy)
+priv struct EffectEdge {
+    callee: u32
+    need_idx: u64
+    fn_need: Option<(u32, u64)> = .None
+    with_site: Option<(u32, u64)> = .None
+}
+
+/// Resolves `needs { P, Q }` on a function declaration into pact indices in `Checked.fn_effect_needs`.
+/// Unknown names are refused naming the unknown pact (`lina.fx.fn-needs`).
+priv fn resolve_fn_effect_needs(mut c: Checker, def: lina.syntax.FnDef) -> (Vec<u32>, Vec<bool>) {
+    let pacts: Vec<u32> = []
+    let muts: Vec<bool> = []
+    for name in def.needs {
+        let .Some(p_idx) = find_pact(c, name) else {
+            report(mut c, def.span, "no pact is named `$name` here (cannot list it in `needs`)")
+            continue
+        }
+        if !pacts.contains(p_idx) {
+            pacts.push(p_idx)
+            muts.push(false)
+        }
+    }
+    (pacts, muts)
+}
+
+/// Pushes the enclosing function's declared `needs { P, Q }` onto `c.active_effects`.
+priv fn push_fn_effects(mut c: Checker, fn_idx: u32, span: lina.syntax.Span) -> u64 {
+    let saved = c.active_effects.len()
+    let fi = fn_idx.to_u64()
+    if fi >= c.out.fn_effect_needs.len() { return saved }
+    for k in 0..c.out.fn_effect_needs[fi].len() {
+        let p_idx = c.out.fn_effect_needs[fi][k]
+        c.active_effects.push(ActiveEffect {
+            pact: p_idx
+            source: .Param(p_idx)
+            lent: true
+            owned: false
+            fn_need: .Some((fn_idx, k))
+            span
+        })
+    }
+    saved
+}
+
+/// Finds the innermost active effect handler for `p_idx`.
+priv fn find_active_effect(c: Checker, p_idx: u32) -> Option<u64> {
+    let i = c.active_effects.len()
+    while i > 0 {
+        i -= 1
+        if c.active_effects[i].pact == p_idx { return .Some(i) }
+    }
+    .None
+}
+
+/// Marks the active effect handler at index `ae_idx` as requiring mutable (`inout self`) access.
+priv fn mark_active_effect_mut(mut c: Checker, ae_idx: u64) {
+    let fn_need = c.active_effects[ae_idx].fn_need
+    let with_site = c.active_effects[ae_idx].with_site
+    if fn_need is .Some((f_idx, k)) {
+        let fi = f_idx.to_u64()
+        if fi < c.out.fn_effect_mut.len() && k < c.out.fn_effect_mut[fi].len() {
+            c.out.fn_effect_mut[fi][k] = true
+        }
+    }
+    if with_site is .Some((we, bi)) {
+        if c.out.with_bindings.lookup(we) is .Some(list) {
+            if bi < list.len() {
+                list[bi].mut_used = true
+                c.out.with_bindings.insert(we, move list)
+            }
+        }
+    }
+}
+
+/// Returns the refusal message for calling `callee_name` when pact `pact_name` has no handler in scope.
+priv fn missing_effect_msg(c: Checker, callee_name: str, pact_name: str) -> str {
+    if c.in_fn {
+        if c.fn_idx is .Some(cf) {
+            let caller_name = c.out.fns[cf].name.clone()
+            return "cannot call `$callee_name`: it needs `$pact_name`; add `needs { $pact_name }` to `$caller_name` or wrap the call in `with $pact_name = handler { .. }`"
+        }
+    }
+    "cannot call `$callee_name`: it needs `$pact_name`; wrap the call in `with $pact_name = handler { .. }`"
+}
+
+/// Checks that every pact in `callee`'s `needs { ... }` has a handler in scope at `id`,
+/// and records the handler sources in `Checked.call_effect_args` (`lina.fx.pact-effect`).
+priv fn check_call_effects(mut c: Checker, at: lina.syntax.Span, id: lina.syntax.ExprId, callee: u32) {
+    let ci = callee.to_u64()
+    if ci >= c.out.fn_effect_needs.len() || c.out.fn_effect_needs[ci].len() == 0 { return }
+    let callee_name = c.out.fns[callee].name.clone()
+    let args: Vec<EffectArgSource> = []
+    for k in 0..c.out.fn_effect_needs[ci].len() {
+        let p_idx = c.out.fn_effect_needs[ci][k]
+        if find_active_effect(c, p_idx) is .Some(ae_idx) {
+            let ae = c.active_effects[ae_idx]
+            args.push(ae.source)
+            c.effect_edges.push(EffectEdge {
+                callee
+                need_idx: k
+                fn_need: ae.fn_need
+                with_site: ae.with_site
+            })
+        } else {
+            let pact_name = c.out.pacts[p_idx].name.clone()
+            report(mut c, at, missing_effect_msg(c, callee_name, pact_name))
+        }
+    }
+    if args.len() > 0 {
+        c.out.call_effect_args.insert(id.raw, args)
+    }
+}
+
+/// Tries to check `Pact::method(args)` as an effect call using the handler in force (`lina.fx.pact-effect`).
+/// Explicit-`self` calls (`args.len() == msig.params.len()`) fall through to plain `try_pact_path_call`.
+priv fn try_effect_path_call(
+    mut c: Checker,
+    m: lina.syntax.Module,
+    at: lina.syntax.Span,
+    id: lina.syntax.ExprId,
+    owner: str,
+    name: str,
+    args: [lina.syntax.Arg],
+) -> Option<Ty> {
+    let .Some(p_idx) = find_pact(c, owner) else { return .None }
+    let .Some(m_idx) = find_pact_method(c.out, p_idx, name) else { return .None }
+    let msig = c.out.pacts[p_idx].methods[m_idx].clone()
+    if !msig.has_self || msig.params.len() == 0 { return .None }
+    if args.len() != msig.params.len() - 1 { return .None }
+    let .Some(ae_idx) = find_active_effect(c, p_idx) else {
+        for a in args { let _ = infer(mut c, m, a.value, .None) }
+        let msg = if c.in_fn && c.fn_idx is .Some(cf) {
+            let caller_name = c.out.fns[cf].name.clone()
+            "cannot call `$owner::$name`: it needs `$owner`; add `needs { $owner }` to `$caller_name` or wrap the call in `with $owner = handler { .. }`"
+        } else {
+            "cannot call `$owner::$name`: it needs `$owner`; wrap the call in `with $owner = handler { .. }`"
+        }
+        report(mut c, at, msg)
+        return .Some(.Error)
+    }
+    let ae_source = c.active_effects[ae_idx].source
+    let ae_lent = c.active_effects[ae_idx].lent
+    let ae_owned = c.active_effects[ae_idx].owned
+    let ae_place_name = c.active_effects[ae_idx].place_name.clone()
+    if msig.self_inout {
+        if !ae_lent && !ae_owned {
+            if ae_place_name is .Some(vname) {
+                report(mut c, at, "`$owner::$name` takes `inout self`, so lend the handler with `&` (write `with $owner = &$vname { .. }`)")
+            } else {
+                report(mut c, at, "`$owner::$name` takes `inout self`, so lend the handler with `&`")
+            }
+        }
+        mark_active_effect_mut(mut c, ae_idx)
+    }
+    let self_ty: Ty = .Param { id: 0, name: "Self" }
+    for i in 0..args.len() {
+        let pt = subst_pact_ty(msig.params[i + 1].ty, self_ty, [], [])
+        expect(mut c, m, args[i].value, pt)
+    }
+    c.out.target[id.raw] = .PactMethod(p_idx, m_idx)
+    c.out.pact_calls.insert(id.raw, (p_idx, m_idx))
+    c.out.effect_calls.insert(id.raw, EffectCallInfo {
+        pact: p_idx
+        method: m_idx
+        source: ae_source
+        is_mut: msig.self_inout
+    })
+    .Some(subst_pact_ty(msig.ret, self_ty, [], []))
+}
+
+/// Checks whether `ty` implements pact `p_idx` (including a bounded generic type parameter).
+priv fn ty_implements_pact(c: Checker, p_idx: u32, ty: Ty) -> bool {
+    if ty is .Error { return true }
+    if ty is .Param { id: tp_id, .. } {
+        return param_has_pact(c, tp_id, p_idx)
+    }
+    find_pact_impl_for_ty(c.out, p_idx, ty) is .Some(_)
+}
+
+/// Checks a `with A = a, B = b { body }` expression (`lina.fx.with-discharge`).
+priv fn check_with(
+    mut c: Checker,
+    m: lina.syntax.Module,
+    id: lina.syntax.ExprId,
+    bindings: [lina.syntax.WithBinding],
+    body: lina.syntax.BlockId,
+    hint: Option<Ty>,
+) -> Ty {
+    let infos: Vec<WithBindingInfo> = []
+    let pending: Vec<ActiveEffect> = []
+    for bi in 0..bindings.len() {
+        let b = bindings[bi]
+        let .Some(p_idx) = find_pact(c, b.name) else {
+            let _ = infer(mut c, m, b.value, .None)
+            report(mut c, b.span, "no pact is named `${b.name}` here")
+            continue
+        }
+        let ve = m.expr(b.value)
+        let lent = false
+        let owned = false
+        let place_direct = false
+        let place_expr: u32 = 0
+        let place_name: Option<str> = .None
+        let hty: Ty = .Error
+        if ve.kind is .Unary { op: .Borrow, operand } {
+            lent = true
+            place_expr = operand.raw
+            let prev_assign = c.in_assign_target
+            c.in_assign_target = true
+            hty = infer(mut c, m, operand, .None)
+            c.in_assign_target = prev_assign
+            c.out.expr_ty[b.value.raw] = hty.clone()
+            if !is_place(c, m, operand) {
+                if !c.in_fn && root_is_mutable_global(c, m, operand) {
+                    c.out.has_top_mutation = true
+                } else if root_is_const(c, m, operand) {
+                    report(mut c, expr_span_of(m, b.value.raw), "cannot lend a constant as a `${b.name}` handler")
+                } else if c.in_fn && root_is_mutable_global(c, m, operand) {
+                    report(mut c, b.span, "assigning to a top-level binding from inside a function is not supported yet")
+                } else if !(hty is .Error) {
+                    report(mut c, b.span, "lend a variable, field, or element of one with `&` for `${b.name}`")
+                }
+            } else if m.expr(operand).kind is .Index { base, .. } && c.out.expr_ty[base.raw] is .Dict(_, _) {
+                report(mut c, b.span, "dictionary entries cannot be lent with `&` for `${b.name}`")
+            } else {
+                mark_mutated(mut c, m, operand)
+                if m.expr(operand).kind is .Name(vname) {
+                    place_name = .Some(vname.clone())
+                }
+            }
+        } else {
+            hty = infer(mut c, m, b.value, .None)
+            if is_place(c, m, b.value) {
+                owned = false
+                if m.expr(b.value).kind is .Name(vname) {
+                    place_name = .Some(vname.clone())
+                    place_direct = true
+                    place_expr = b.value.raw
+                }
+            } else {
+                owned = true
+            }
+        }
+        if !ty_implements_pact(c, p_idx, hty) {
+            let shown = c.out.show_ty(hty)
+            report(mut c, b.span, "`$shown` does not implement `${b.name}`")
+        }
+        c.with_seq += 1
+        let slot_id = c.with_seq
+        let source: EffectArgSource = if lent {
+            .WithLent(place_expr)
+        } else if place_direct {
+            .WithPlace(place_expr)
+        } else {
+            .WithLocal(slot_id)
+        }
+        infos.push(WithBindingInfo {
+            pact: p_idx
+            slot_id
+            lent
+            place_expr
+            owned
+            place_direct
+            place_name: place_name.clone()
+            span: b.span
+        })
+        pending.push(ActiveEffect {
+            pact: p_idx
+            source
+            lent
+            owned
+            with_site: .Some((id.raw, bi))
+            place_name
+            span: b.span
+        })
+    }
+    c.out.with_bindings.insert(id.raw, infos)
+    let saved = c.active_effects.len()
+    for ae in move pending {
+        c.active_effects.push(move ae)
+    }
+    let body_ty = infer_block(mut c, m, body, hint)
+    c.active_effects.truncate(saved)
+    body_ty
+}
+
+/// Propagates `inout self` handler requirements across call edges and checks that every
+/// `with` binding whose region calls an `inout self` method is lent with `&` or owned.
+priv fn finalize_effects(mut c: Checker) {
+    let edges = std.mem.take(mut c.effect_edges)
+    let changed = true
+    while changed {
+        changed = false
+        for edge in edges {
+            let ci = edge.callee.to_u64()
+            if ci >= c.out.fn_effect_mut.len() || edge.need_idx >= c.out.fn_effect_mut[ci].len() { continue }
+            if !c.out.fn_effect_mut[ci][edge.need_idx] { continue }
+            if edge.fn_need is .Some((cf, ck)) {
+                let cfi = cf.to_u64()
+                if cfi < c.out.fn_effect_mut.len() && ck < c.out.fn_effect_mut[cfi].len() && !c.out.fn_effect_mut[cfi][ck] {
+                    c.out.fn_effect_mut[cfi][ck] = true
+                    changed = true
+                }
+            }
+            if edge.with_site is .Some((we, bi)) {
+                if c.out.with_bindings.lookup(we) is .Some(list) {
+                    if bi < list.len() && !list[bi].mut_used {
+                        list[bi].mut_used = true
+                        c.out.with_bindings.insert(we, move list)
+                        changed = true
+                    }
+                }
+            }
+        }
+    }
+    // Check copied (non-lent, non-owned) `with` bindings that transitively call `inout self`.
+    // Deduplicate against direct `P::method()` refusals by only checking `with_bindings` whose
+    // `mut_used` was set by transitive edges (or when `with_site` is not lent/owned).
+    let keys: Vec<u32> = []
+    for k in c.out.with_bindings.keys_view() {
+        keys.push(k)
+    }
+    for k in keys {
+        if c.out.with_bindings.lookup(k) is .Some(list) {
+            for wb in list {
+                if wb.mut_used && !wb.lent && !wb.owned {
+                    let pname = c.out.pacts[wb.pact].name.clone()
+                    let already = false
+                    for d in c.out.diags {
+                        if d.message.contains("`$pname::") && d.message.contains("takes `inout self`") {
+                            already = true
+                        }
+                    }
+                    if !already {
+                        if wb.place_name is .Some(vname) {
+                            report(mut c, wb.span, "`$pname` handler method takes `inout self`, so lend it with `&` (write `with $pname = &$vname { .. }`)")
+                        } else {
+                            report(mut c, wb.span, "`$pname` handler method takes `inout self`, so lend the handler with `&`")
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Helper: span of an expression id in `m`.
+priv fn expr_span_of(m: lina.syntax.Module, raw: u32) -> lina.syntax.Span {
+    m.expr(lina.syntax.ExprId { raw }).span
+}
