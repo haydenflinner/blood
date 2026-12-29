@@ -71,6 +71,112 @@ priv fn block_ends_in_null(m: lina.syntax.Module, id: lina.syntax.ExprId) -> boo
     false
 }
 
+/// Peeks a generic enum variant expression (or block/if/match producing one) and merges any
+/// inferred type arguments into `subst` (setting `enum_out` on first match).
+priv fn peek_enum_ctor_subst(
+    c: Checker,
+    m: lina.syntax.Module,
+    id: lina.syntax.ExprId,
+    locals: Map<str, Ty>,
+    mut enum_out: Option<u32>,
+    mut subst: Vec<Option<Ty>>,
+    depth: u64,
+) {
+    if depth > 8 { return }
+    match m.expr(id).kind {
+        .Block(bid) => {
+            let b = m.block(bid)
+            let lb = locals.clone()
+            for sid in b.stmts {
+                if m.stmt(sid).kind is .Let { name, ty: .None, value, .. } {
+                    if peek_expr_ty(c, m, value, lb, 0) is .Some(lt) {
+                        lb.insert(name.clone(), lt)
+                    }
+                }
+            }
+            if b.tail is .Some(t) {
+                peek_enum_ctor_subst(c, m, t, lb, mut enum_out, mut subst, depth + 1)
+            }
+        }
+        .Match { arms, .. } => {
+            for a in arms {
+                peek_enum_ctor_subst(c, m, a.body, locals, mut enum_out, mut subst, depth + 1)
+            }
+        }
+        .If { then, otherwise, .. } | .IfLet { then, otherwise, .. } => {
+            if m.block(then).tail is .Some(t) {
+                peek_enum_ctor_subst(c, m, t, locals, mut enum_out, mut subst, depth + 1)
+            }
+            if otherwise is .Some(o) {
+                peek_enum_ctor_subst(c, m, o, locals, mut enum_out, mut subst, depth + 1)
+            }
+        }
+        .Call { callee, args } => {
+            let .Path { owner, name } = m.expr(callee).kind else { return }
+            let .Some(e) = find_enum(c, owner) else { return }
+            let n_tp = c.out.enums[e].type_params.len()
+            if n_tp == 0 { return }
+            let v_opt: Option<u32> = .None
+            for vi in 0..c.out.enums[e].variants.len() {
+                if c.out.enums[e].variants[vi].name == name {
+                    v_opt = .Some(vi.to_u32())
+                    break
+                }
+            }
+            let .Some(v) = v_opt else { return }
+            if enum_out is .Some(prev) && prev != e { return }
+            if enum_out is .None {
+                enum_out = .Some(e)
+                subst = Vec.filled(n_tp, .None)
+            }
+            let payload = c.out.enums[e].variants[v].payload
+            let lim = if args.len() < payload.len() { args.len() } else { payload.len() }
+            for i in 0..lim {
+                if payload[i] is .Param { id: pid, .. } {
+                    let k = pid.to_u64()
+                    if k < subst.len() && subst[k] is .None {
+                        if peek_expr_ty(c, m, args[i].value, locals, 0) is .Some(pt) {
+                            subst[k] = .Some(pt)
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Infers a shared generic enum hint (such as `Result<T, E>`) across the `try` body and `catch`
+/// handler when neither side alone names every type parameter.
+priv fn try_catch_enum_hint(
+    c: Checker,
+    m: lina.syntax.Module,
+    body: lina.syntax.ExprId,
+    binder: Option<str>,
+    handler: lina.syntax.ExprId,
+) -> Option<Ty> {
+    let enum_out: Option<u32> = .None
+    let subst: Vec<Option<Ty>> = []
+    let empty_locals: Map<str, Ty> = Map.new()
+    peek_enum_ctor_subst(c, m, body, empty_locals, mut enum_out, mut subst, 0)
+    if enum_out is .None { return .None }
+    let h_locals: Map<str, Ty> = Map.new()
+    if binder is .Some(name) {
+        h_locals.insert(name.clone(), .Str)
+    }
+    peek_enum_ctor_subst(c, m, handler, h_locals, mut enum_out, mut subst, 0)
+    let resolved: Vec<Ty> = []
+    if subst.len() == 0 { return .None }
+    for s_opt in subst {
+        if s_opt is .Some(t) {
+            resolved.push(t.clone())
+        } else {
+            return .None
+        }
+    }
+    if enum_out is .Some(e) { .Some(.GenericEnum { idx: e, args: resolved }) } else { .None }
+}
+
 /// Checks `body catch [|e|] handler` and `try { body } catch [|e|] handler`.
 priv fn check_catch(
     mut c: Checker,
@@ -85,8 +191,9 @@ priv fn check_catch(
     let at = m.expr(id).span
     let ok_ty: Ty = .Error
     if is_try {
+        let body_hint = if hint is .Some(_) { hint } else { try_catch_enum_hint(c, m, body, binder, handler) }
         c.try_depth += 1
-        ok_ty = infer(mut c, m, body, hint)
+        ok_ty = infer(mut c, m, body, body_hint)
         c.try_depth -= 1
     } else {
         let body_hint: Option<Ty> = if hint is .Some(h) {
