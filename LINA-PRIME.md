@@ -1,4 +1,4 @@
-# Lina′ blueprint (draft for owner check-in, 2026-12-28)
+# Lina′ blueprint
 
 Status: approved by the owner on 2026-12-28 (architecture A, value semantics, M1-M5).
 Supersedes the architecture claims in `PICKUP.md`.
@@ -86,6 +86,29 @@ call.
    mutation and write the migration rewrite.
 5. **M5 In-process integration.** `.lina` files become first-class store
    inputs (no generated files on disk), diagnostics carry Lina′ spans, LSP.
+
+State on 2026-12-28 (run `lina test lina/examples` for the live answer):
+
+- **M1 done.** `lina test lina/examples/timer.lina`: 7 checks through
+  `blood test`, about 1.2 s cold, about 1.0 s after a code edit, 13 ms when
+  nothing changed.
+- **M2 done.** `lina/examples/roster.lina` holds the owner's `create`
+  verbatim; it elaborates to a Blood function that takes the roster by
+  `move`, gives it back untouched when the form is incomplete, and passes
+  ten checks including the one that the caller's old roster is unchanged.
+- **M3 in progress.** `lina.ui` runs counter, timer and CRUD natively and
+  as zero-import WASM (about 910 KB, 1.3 to 2.1 s warm rebuild) from
+  hand-written Blood in the emitter's shape. Closures are values (one
+  generated enum per function type), which is what view handlers need.
+  Left: the `ui::` names and `impl ui::Face` in the checker and emitter.
+- **M4 started.** `lina.tools.check_corpus` and `lina.tools.conformance`
+  measure the Lina corpus: 91% of 217 files parse; the refusal table from
+  `check_corpus` is the priority list.
+
+Where things live: `lina/syntax` (lexer, parser), `lina/check` (types,
+units, nullability, members, closures), `lina/elab` (Blood text),
+`lina/rt` (runtime library), `lina/ui` (views on `pkg/ui`), `lina/cli`
+(the `lina` command), `lina/tools` (measurement), `lina/examples`.
 
 Two tracks from M1 on. Workhorse: write the real target programs and the
 conformance harness against whatever exists, logging each friction point.
