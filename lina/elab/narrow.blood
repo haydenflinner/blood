@@ -1,7 +1,25 @@
 namespace lina.elab
 
-/// Returns a narrowed binding read (for a previously narrowed `cfg.port` or `d[k]`).
-priv fn narrow_read_text(mut o: Out, c: lina.check.Checked, id: lina.syntax.ExprId, owned: bool) -> Option<str> {
+/// Emits the plain Blood place expression (`x`, `cfg.port`, `a.b.c`) without applying narrow reads.
+priv fn plain_place_text(mut o: Out, m: lina.syntax.Module, c: lina.check.Checked, id: lina.syntax.ExprId, depth: u64) -> str {
+    match m.expr(id).kind {
+        .Name(n) => ident(n)
+        .Field { base, name } => "${plain_place_text(mut o, m, c, base, depth)}.${ident(name)}"
+        _ => expr(mut o, m, c, id, false, depth)
+    }
+}
+
+/// Returns a narrowed binding read (unwrap_some or a previously narrowed `cfg.port` / `d[k]`).
+priv fn narrow_read_text(mut o: Out, m: lina.syntax.Module, c: lina.check.Checked, id: lina.syntax.ExprId, owned: bool, depth: u64) -> Option<str> {
+    if c.narrow_unwraps.lookup(id.raw) is .Some(_) {
+        let place = plain_place_text(mut o, m, c, id, depth)
+        let copy_ok = is_copy(c, c.expr_ty[id.raw], 0)
+        if copy_ok {
+            return .Some("lina.rt.unwrap_some(move $place)")
+        }
+        note_clone_ty(mut o, c.expr_ty[id.raw])
+        return .Some("lina.rt.unwrap_some(move $place.clone())")
+    }
     if c.narrow_reads.lookup(id.raw) is .Some(shadow) {
         return .Some(kept_out(mut o, c, id, shadow, owned))
     }
@@ -24,10 +42,17 @@ priv fn narrow_site_expr_text(mut o: Out, m: lina.syntax.Module, c: lina.check.C
 priv fn narrow_cond_text(mut o: Out, m: lina.syntax.Module, c: lina.check.Checked, id: lina.syntax.ExprId, depth: u64) -> Option<str> {
     if c.narrow_conds.lookup(id.raw) is .Some(name) {
         let id_name = ident(name)
+        if c.narrow_unshadowed.lookup(id.raw) is .Some(_) {
+            return .Some("$id_name is .Some(_)")
+        }
         return .Some("$id_name is .Some($id_name)")
     }
     if c.narrow_place_conds.lookup(id.raw) is .Some(site) {
-        let scrut = narrow_site_expr_text(mut o, m, c, site, true, depth)
+        let unshadowed = c.narrow_unshadowed.lookup(id.raw) is .Some(_)
+        let scrut = narrow_site_expr_text(mut o, m, c, site, !unshadowed, depth)
+        if unshadowed {
+            return .Some("$scrut is .Some(_)")
+        }
         return .Some("$scrut is .Some(${site.shadow})")
     }
     .None
@@ -45,14 +70,21 @@ priv fn narrow_if_text(
     tail: Tail,
     depth: u64,
 ) -> Option<str> {
+    let unshadowed = c.narrow_unshadowed.lookup(id.raw) is .Some(_)
     if c.narrow_exits.lookup(id.raw) is .Some(name) && otherwise is .None {
         let id_name = ident(name)
         let fallback = block(mut o, m, c, then, .Discard, depth)
+        if unshadowed {
+            return .Some("if $id_name is .None $fallback")
+        }
         return .Some("let .Some($id_name) = $id_name else $fallback")
     }
     if c.narrow_place_exits.lookup(id.raw) is .Some(site) && otherwise is .None {
-        let scrut = narrow_site_expr_text(mut o, m, c, site, true, depth)
+        let scrut = narrow_site_expr_text(mut o, m, c, site, !unshadowed, depth)
         let fallback = block(mut o, m, c, then, .Discard, depth)
+        if unshadowed {
+            return .Some("if $scrut is .None $fallback")
+        }
         return .Some("let .Some(${site.shadow}) = $scrut else $fallback")
     }
     if c.narrow_flips.lookup(id.raw) is .Some(name) {
@@ -63,19 +95,56 @@ priv fn narrow_if_text(
             let chained = (oe.kind is .If { .. } && else_body.starts_with("if ")) || (oe.kind is .Block(_) && else_body.starts_with("{"))
             let some_branch = if chained { else_body } else { "{ $else_body }" }
             let none_branch = block(mut o, m, c, then, tail, depth)
+            if unshadowed {
+                return .Some("if $id_name is .Some(_) $some_branch else $none_branch")
+            }
             return .Some("if $id_name is .Some($id_name) $some_branch else $none_branch")
         }
     }
     if c.narrow_place_flips.lookup(id.raw) is .Some(site) {
         if otherwise is .Some(other) {
-            let scrut = narrow_site_expr_text(mut o, m, c, site, true, depth)
+            let scrut = narrow_site_expr_text(mut o, m, c, site, !unshadowed, depth)
             let oe = m.expr(other)
             let else_body = tail_text(mut o, m, c, other, tail, depth)
             let chained = (oe.kind is .If { .. } && else_body.starts_with("if ")) || (oe.kind is .Block(_) && else_body.starts_with("{"))
             let some_branch = if chained { else_body } else { "{ $else_body }" }
             let none_branch = block(mut o, m, c, then, tail, depth)
+            if unshadowed {
+                return .Some("if $scrut is .Some(_) $some_branch else $none_branch")
+            }
             return .Some("if $scrut is .Some(${site.shadow}) $some_branch else $none_branch")
         }
     }
     .None
+}
+
+/// Emits a compound assignment (`x += v`, `cfg.port += v`) targeting a narrowed `Option<T>` place.
+priv fn narrow_compound_assign_text(
+    mut o: Out,
+    m: lina.syntax.Module,
+    c: lina.check.Checked,
+    target: lina.syntax.ExprId,
+    bin: lina.syntax.BinOp,
+    value: lina.syntax.ExprId,
+    depth: u64,
+) -> str {
+    let v = expr(mut o, m, c, value, true, depth)
+    let place = expr(mut o, m, c, target, false, depth)
+    let inner_ty: lina.check.Ty = match c.expr_ty[target.raw] {
+        .Nullable(t) => t.clone()
+        _ => c.expr_ty[target.raw].clone()
+    }
+    let copy_ok = is_copy(c, inner_ty, 0)
+    if !copy_ok { note_clone_ty(mut o, inner_ty) }
+    let cur = if copy_ok { place.clone() } else { "$place.clone()" }
+    let step = if bin == .Add && inner_ty is .Str {
+        "lina_nv.push($v)"
+    } else if bin == .Add && inner_ty is .List(_) {
+        "lina.rt.list_extend(mut lina_nv, $v)"
+    } else {
+        "lina_nv ${bin_text(bin)}= $v"
+    }
+    let pin = pad(depth + 1)
+    let p = pad(depth)
+    "{\n${pin}let lina_nv = lina.rt.unwrap_some(move $cur)\n${pin}$step\n${pin}$place = Option.Some(lina_nv)\n$p}"
 }

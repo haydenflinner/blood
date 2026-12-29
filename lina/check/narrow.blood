@@ -1,11 +1,31 @@
 namespace lina.check
 
-/// One active narrowing binding shadowing a nullable local for the rest of a region.
+/// Known nullability state of a local variable or field path at a program point.
+@derive(Copy, Eq)
+priv enum NullState {
+    /// Known non-null (`T`).
+    NonNull
+    /// Known `null` (`T?`, statically known to hold `null`).
+    IsNull
+}
+
+/// One active narrowing fact for a nullable local variable.
 priv struct NarrowInfo {
-    shadow_slot: u32
     orig_slot: u32
     name: str
+    inner: Ty
     reason: str
+    state: NullState
+    /// True when reads must emit `lina.rt.unwrap_some(...)` instead of using a shadowing binding.
+    use_unwrap: bool
+    /// The `narrow_conds` / `narrow_flips` / `narrow_exits` id that introduced this binding, if any.
+    origin_id: Option<u32>
+}
+
+/// A saved snapshot of flow-sensitive narrowing facts for branch joining and loops.
+priv struct NarrowSnap {
+    locals: Vec<NarrowInfo>
+    places: Vec<NarrowPlace>
 }
 
 /// A positive null-check narrowing discovered while checking a condition.
@@ -16,6 +36,163 @@ priv struct NullNarrow {
     positive: bool
     reason: str
     atom_id: u32
+}
+
+/// Records that expression `expr_id` was read under narrowing origin `origin_id`.
+priv fn record_origin_read(mut c: Checker, origin_id: u32, expr_id: u32) {
+    if c.narrow_origin_reads.lookup(origin_id) is .Some(existing) {
+        let next = existing.clone()
+        next.push(expr_id)
+        c.narrow_origin_reads.insert(origin_id, next)
+    } else {
+        c.narrow_origin_reads.insert(origin_id, [expr_id])
+    }
+}
+
+/// Marks narrowing origin `origin_id` unshadowed and upgrades all earlier reads under it to unwrap.
+priv fn unshadow_origin(mut c: Checker, origin_id: u32) {
+    c.out.narrow_unshadowed.insert(origin_id, true)
+    if c.narrow_origin_reads.lookup(origin_id) is .Some(reads) {
+        for rid in reads {
+            c.out.narrow_unwraps.insert(rid, true)
+        }
+    }
+}
+
+/// Finds the active narrowing fact for local `slot`, if any.
+priv fn find_narrow_local(c: Checker, slot: u32) -> Option<NarrowInfo> {
+    let i = c.narrowed.len()
+    while i > 0 {
+        i -= 1
+        if c.narrowed[i].orig_slot == slot {
+            return .Some(c.narrowed[i].clone())
+        }
+    }
+    .None
+}
+
+/// Sets or replaces the narrowing fact for local `slot`.
+priv fn set_narrow_local(
+    mut c: Checker,
+    slot: u32,
+    move name: str,
+    move inner: Ty,
+    state: NullState,
+    use_unwrap: bool,
+    origin_id: Option<u32>,
+    move reason: str,
+) {
+    for i in 0..c.narrowed.len() {
+        if c.narrowed[i].orig_slot == slot {
+            if c.narrowed[i].origin_id is .Some(old_oid) && old_oid != (origin_id ?? old_oid + 1) {
+                if use_unwrap { unshadow_origin(mut c, old_oid) }
+            }
+            c.narrowed[i] = NarrowInfo { orig_slot: slot, name, inner, reason, state, use_unwrap, origin_id }
+            return
+        }
+    }
+    c.narrowed.push(NarrowInfo { orig_slot: slot, name, inner, reason, state, use_unwrap, origin_id })
+}
+
+/// Removes the narrowing fact for local `slot` and unshadows its origin if it had one.
+priv fn invalidate_narrow_local(mut c: Checker, slot: u32) {
+    if c.narrowed.len() == 0 { return }
+    let taken = std.mem.take(mut c.narrowed)
+    let keep: Vec<NarrowInfo> = []
+    for info in move taken {
+        if info.orig_slot == slot {
+            if info.origin_id is .Some(oid) {
+                unshadow_origin(mut c, oid)
+            }
+        } else {
+            keep.push(move info)
+        }
+    }
+    c.narrowed = keep
+}
+
+/// Removes the narrowing fact for local `slot` without touching `narrow_unshadowed` (for snapshots).
+priv fn snapshot_narrow(c: Checker) -> NarrowSnap {
+    NarrowSnap {
+        locals: c.narrowed.clone(),
+        places: c.narrow_places.clone(),
+    }
+}
+
+priv fn restore_narrow(mut c: Checker, move snap: NarrowSnap) {
+    c.narrowed = snap.locals
+    c.narrow_places = snap.places
+}
+
+/// Intersects the narrowing facts that hold at the end of two converging branches.
+/// Joined facts always emit `unwrap_some` because branch-local shadow bindings are out of scope.
+priv fn intersect_narrow(a: NarrowSnap, b: NarrowSnap) -> NarrowSnap {
+    let locals: Vec<NarrowInfo> = []
+    for la in a.locals {
+        for lb in b.locals {
+            if la.orig_slot == lb.orig_slot && la.state == lb.state {
+                let same_origin = la.origin_id is .Some(oa) && lb.origin_id is .Some(ob) && oa == ob
+                let kept_origin: Option<u32> = if same_origin { la.origin_id } else { .None }
+                let kept_unwrap = if same_origin { la.use_unwrap || lb.use_unwrap } else { true }
+                locals.push(NarrowInfo {
+                    orig_slot: la.orig_slot,
+                    name: la.name.clone(),
+                    inner: la.inner.clone(),
+                    reason: la.reason.clone(),
+                    state: la.state,
+                    use_unwrap: kept_unwrap,
+                    origin_id: kept_origin,
+                })
+                break
+            }
+        }
+    }
+    let places: Vec<NarrowPlace> = []
+    for pa in a.places {
+        match pa {
+            .FieldPath { root_slot, path_key, inner, shadow, reason, state, use_unwrap: ua, origin_id: oa } => {
+                for pb in b.places {
+                    if pb is .FieldPath { root_slot: rs2, path_key: pk2, state: st2, use_unwrap: ub, origin_id: ob, .. } {
+                        if rs2 == root_slot && pk2 == path_key && st2 == state {
+                            let same_origin = oa is .Some(o1) && ob is .Some(o2) && o1 == o2
+                            let kept_origin: Option<u32> = if same_origin { oa } else { .None }
+                            let kept_unwrap = if same_origin { ua || ub } else { true }
+                            places.push(.FieldPath {
+                                root_slot,
+                                path_key: path_key.clone(),
+                                inner: inner.clone(),
+                                shadow: shadow.clone(),
+                                reason: reason.clone(),
+                                state,
+                                use_unwrap: kept_unwrap,
+                                origin_id: kept_origin,
+                            })
+                            break
+                        }
+                    }
+                }
+            }
+            .DictEntry { dict_root_slot, dict_key, key_slot, key_key, val_ty, shadow, reason } => {
+                for pb in b.places {
+                    if pb is .DictEntry { dict_root_slot: dr2, dict_key: dk2, key_key: kk2, shadow: sh2, .. } {
+                        if dr2 == dict_root_slot && dk2 == dict_key && kk2 == key_key && sh2 == shadow {
+                            places.push(.DictEntry {
+                                dict_root_slot,
+                                dict_key: dict_key.clone(),
+                                key_slot,
+                                key_key: key_key.clone(),
+                                val_ty: val_ty.clone(),
+                                shadow: shadow.clone(),
+                                reason: reason.clone(),
+                            })
+                            break
+                        }
+                    }
+                }
+            }
+        }
+    }
+    NarrowSnap { locals, places }
 }
 
 /// Inspects `cond` to see if it tests a local nullable binding against `null`.
@@ -72,41 +249,99 @@ priv fn match_null_test(c: Checker, m: lina.syntax.Module, id: lina.syntax.ExprI
     }
 }
 
-/// Pushes a narrowing shadow binding for `n` onto `c.locals` and `c.narrowed`.
-priv fn push_narrow(mut c: Checker, n: NullNarrow) {
-    let borrowed = c.out.locals[n.orig_slot].param && !c.out.locals[n.orig_slot].mutated
-    let shadow_slot = bind(mut c, n.name.clone(), n.inner.clone(), borrowed)
-    c.narrowed.push(NarrowInfo {
-        shadow_slot,
-        orig_slot: n.orig_slot,
-        name: n.name.clone(),
-        reason: n.reason.clone(),
-    })
+/// Pushes a positive narrowing fact for `n` onto `c.narrowed`.
+priv fn push_narrow(mut c: Checker, n: NullNarrow, origin_id: Option<u32>, use_unwrap: bool) {
+    set_narrow_local(mut c, n.orig_slot, n.name.clone(), n.inner.clone(), .NonNull, use_unwrap, origin_id, n.reason.clone())
 }
 
-/// Refuses assigning to a binding inside a region where a null test narrowed it.
-priv fn check_narrowed_assign(mut c: Checker, m: lina.syntax.Module, place: lina.syntax.ExprId) {
-    let at = place
-    loop {
-        match m.expr(at).kind {
-            .Field { base, .. } => at = base
-            .Index { base, .. } => at = base
-            _ => break
-        }
-    }
-    if c.out.target[at.raw] is .Local(slot) {
-        for info in c.narrowed {
-            if info.shadow_slot == slot {
-                report(mut c, m.expr(place).span, "cannot assign to `${info.name}` while it is narrowed by `${info.reason}`; bind a new variable name instead")
-                return
+/// Pushes a negative (`IsNull`) narrowing fact for `n` onto `c.narrowed`.
+priv fn push_null_narrow(mut c: Checker, n: NullNarrow) {
+    set_narrow_local(mut c, n.orig_slot, n.name.clone(), n.inner.clone(), .IsNull, true, .None, n.reason.clone())
+}
+
+/// Returns the inner non-null type if `target` is currently narrowed to `NonNull`.
+priv fn narrowed_nonnull_inner(c: Checker, m: lina.syntax.Module, target: lina.syntax.ExprId) -> Option<Ty> {
+    if m.expr(target).kind is .Name(name) {
+        if find_local(c, name) is .Some(slot) {
+            if find_narrow_local(c, slot) is .Some(info) && info.state == .NonNull {
+                return .Some(info.inner.clone())
             }
         }
+        return .None
     }
+    if find_narrow_field_info(c, m, target) is .Some((_, inner, _, _)) {
+        return .Some(inner)
+    }
+    .None
+}
+
+/// Updates narrowing facts after assigning `val_ty` (with optional compound `op`) to `target`.
+priv fn mark_assigned_narrow(mut c: Checker, m: lina.syntax.Module, target: lina.syntax.ExprId, op: Option<lina.syntax.BinOp>, val_ty: Ty) {
+    let te = m.expr(target)
+    if te.kind is .Name(name) {
+        if find_local(c, name) is .Some(slot) {
+            if is_captured(c, slot) {
+                report(mut c, te.span, "a closure holds its own copy of `$name`, so changing it here would not change the original: return the new value instead")
+            }
+            c.out.locals[slot].mutated = true
+            invalidate_where_facts(mut c, slot)
+            invalidate_narrow_places(mut c, slot)
+            if find_narrow_local(c, slot) is .Some(prev) && prev.origin_id is .Some(oid) {
+                unshadow_origin(mut c, oid)
+            }
+            if c.out.locals[slot].ty is .Nullable(inner) {
+                if op is .Some(_) {
+                    if find_narrow_local(c, slot) is .Some(prev) && prev.state == .NonNull {
+                        set_narrow_local(mut c, slot, name.clone(), inner.clone(), .NonNull, true, .None, "$name != null")
+                    } else {
+                        invalidate_narrow_local(mut c, slot)
+                    }
+                } else if val_ty is .Null {
+                    set_narrow_local(mut c, slot, name.clone(), inner.clone(), .IsNull, true, .None, "$name == null")
+                } else if val_ty is .Nullable(_) || val_ty is .Error {
+                    invalidate_narrow_local(mut c, slot)
+                } else {
+                    set_narrow_local(mut c, slot, name.clone(), inner.clone(), .NonNull, true, .None, "$name = non-null")
+                }
+            } else {
+                invalidate_narrow_local(mut c, slot)
+            }
+        }
+        return
+    }
+    if te.kind is .Field { .. } {
+        if field_path_info(c, m, target) is .Some((root_slot, path_key)) {
+            if is_captured(c, root_slot) {
+                let rname = c.out.locals[root_slot].name.clone()
+                report(mut c, te.span, "a closure holds its own copy of `$rname`, so changing it here would not change the original: return the new value instead")
+            }
+            c.out.locals[root_slot].mutated = true
+            invalidate_where_facts(mut c, root_slot)
+            invalidate_narrow_field_subtree(mut c, root_slot, path_key)
+            if peek_field_path_ty(c, m, target) is .Some(.Nullable(inner)) {
+                if op is .Some(_) {
+                    if find_narrow_field_info(c, m, target) is .Some((_, _, _, _)) {
+                        set_narrow_field(mut c, root_slot, path_key, inner, .NonNull, true, .None)
+                    } else {
+                        invalidate_narrow_field_exact(mut c, root_slot, path_key)
+                    }
+                } else if val_ty is .Null {
+                    set_narrow_field(mut c, root_slot, path_key, inner, .IsNull, true, .None)
+                } else if val_ty is .Nullable(_) || val_ty is .Error {
+                    invalidate_narrow_field_exact(mut c, root_slot, path_key)
+                } else {
+                    set_narrow_field(mut c, root_slot, path_key, inner, .NonNull, true, .None)
+                }
+            }
+            return
+        }
+    }
+    mark_mutated(mut c, m, target)
 }
 
 /// Checks a boolean condition, collecting positive null-narrowings across `&&` so the
 /// right-hand side of `x != null && x > 0` already sees `x` as its inner type.
-/// Leaves the collected positive narrowings pushed on `c.locals` and `c.narrowed`.
+/// Leaves the collected positive narrowings active on `c.narrowed` / `c.narrow_places`.
 priv fn check_cond_narrowing(mut c: Checker, m: lina.syntax.Module, id: lina.syntax.ExprId) {
     let e = m.expr(id)
     if e.kind is .Binary { op: .And, lhs, rhs } {
@@ -117,13 +352,13 @@ priv fn check_cond_narrowing(mut c: Checker, m: lina.syntax.Module, id: lina.syn
     if match_null_test(c, m, id) is .Some(n) && n.positive {
         expect(mut c, m, id, .Bool)
         c.out.narrow_conds.insert(n.atom_id, n.name.clone())
-        push_narrow(mut c, n)
+        push_narrow(mut c, n, .Some(n.atom_id), false)
         return
     }
     if match_place_test(mut c, m, id) is .Some(pm) && pm.positive {
         expect(mut c, m, id, .Bool)
         c.out.narrow_place_conds.insert(pm.atom_id, pm.site)
-        c.narrow_places.push(pm.place)
+        push_narrow_place(mut c, pm.place, .Some(pm.atom_id), false)
         return
     }
     expect(mut c, m, id, .Bool)
@@ -132,10 +367,8 @@ priv fn check_cond_narrowing(mut c: Checker, m: lina.syntax.Module, id: lina.syn
     }
 }
 
-/// Checks an `if` expression with null-narrowing for `then`, `else`, and early exits
-/// (`if x == null { return }`). When `allow_exit_narrow` is true and an early-exit
-/// narrows the rest of the enclosing block, the narrowed binding stays pushed on
-/// `c.locals` / `c.narrowed` until the enclosing block finishes.
+/// Checks an `if` expression with flow-sensitive null narrowing for `then`, `else`,
+/// early exits (`if x == null { return }`), and branch joins.
 priv fn infer_if_with_narrow(
     mut c: Checker,
     m: lina.syntax.Module,
@@ -146,39 +379,45 @@ priv fn infer_if_with_narrow(
     hint: Option<Ty>,
     allow_exit_narrow: bool,
 ) -> Ty {
-    let neg_narrow: Option<NullNarrow> = match match_null_test(c, m, cond) {
-        .Some(n) if !n.positive => .Some(n)
+    let null_test = match_null_test(c, m, cond)
+    let neg_narrow: Option<NullNarrow> = match null_test {
+        .Some(n) if !n.positive => .Some(n.clone())
         _ => .None
     }
-    let neg_place: Option<PlaceNarrowMatch> = if neg_narrow is .None {
-        match match_place_test(mut c, m, cond) {
-            .Some(pm) if !pm.positive => .Some(pm)
-            _ => .None
-        }
+    let place_test: Option<PlaceNarrowMatch> = if null_test is .None {
+        match_place_test(mut c, m, cond)
     } else {
         .None
     }
+    let neg_place: Option<PlaceNarrowMatch> = match place_test {
+        .Some(pm) if !pm.positive => .Some(pm.clone())
+        _ => .None
+    }
+    let entry_snap = snapshot_narrow(c)
     let lmark = c.locals.len()
-    let nmark = c.narrowed.len()
-    let npmark = c.narrow_places.len()
     let nvmark = c.narrow_variants.len()
     check_cond_narrowing(mut c, m, cond)
+    if neg_narrow is .Some(nn) {
+        push_null_narrow(mut c, nn)
+    } else if neg_place is .Some(np) && np.place is .FieldPath { root_slot, path_key, inner, .. } {
+        set_narrow_field(mut c, root_slot, path_key.clone(), inner.clone(), .IsNull, true, .None)
+    }
     if otherwise is .Some(other) {
         let t = infer_block(mut c, m, then, hint)
+        let then_snap = snapshot_narrow(c)
         c.locals.truncate(lmark)
-        c.narrowed.truncate(nmark)
-        c.narrow_places.truncate(npmark)
         c.narrow_variants.truncate(nvmark)
+        restore_narrow(mut c, entry_snap.clone())
         let el_lmark = c.locals.len()
-        let el_nmark = c.narrowed.len()
-        let el_npmark = c.narrow_places.len()
         let el_nvmark = c.narrow_variants.len()
         if neg_narrow is .Some(nn) {
             c.out.narrow_flips.insert(id.raw, nn.name.clone())
-            push_narrow(mut c, nn)
+            push_narrow(mut c, nn, .Some(id.raw), false)
         } else if neg_place is .Some(np) {
             c.out.narrow_place_flips.insert(id.raw, np.site)
-            c.narrow_places.push(np.place)
+            push_narrow_place(mut c, np.place, .Some(id.raw), false)
+        } else if null_test is .Some(pn) && pn.positive {
+            push_null_narrow(mut c, pn)
         }
         let res: Ty = if t is .Never {
             if hint is .Some(want) {
@@ -214,25 +453,321 @@ priv fn infer_if_with_narrow(
             expect(mut c, m, other, t)
             t
         }
+        let other_diverged = c.out.expr_ty[other.raw] is .Never
+        let else_snap = snapshot_narrow(c)
         c.locals.truncate(el_lmark)
-        c.narrowed.truncate(el_nmark)
-        c.narrow_places.truncate(el_npmark)
         c.narrow_variants.truncate(el_nvmark)
+        if t is .Never && other_diverged {
+            restore_narrow(mut c, entry_snap)
+        } else if t is .Never {
+            // Keep facts from the surviving `else` branch; convert any flip shadow to unwrap for later reads.
+            restore_narrow(mut c, make_unwrapped_snap(else_snap))
+        } else if other_diverged {
+            restore_narrow(mut c, make_unwrapped_snap(then_snap))
+        } else {
+            restore_narrow(mut c, intersect_narrow(then_snap, else_snap))
+        }
         return res
     }
     let then_ty = infer_block(mut c, m, then, .None)
+    let then_snap = snapshot_narrow(c)
     c.locals.truncate(lmark)
-    c.narrowed.truncate(nmark)
-    c.narrow_places.truncate(npmark)
     c.narrow_variants.truncate(nvmark)
-    if allow_exit_narrow && then_ty is .Never {
-        if neg_narrow is .Some(nn) {
-            c.out.narrow_exits.insert(id.raw, nn.name.clone())
-            push_narrow(mut c, nn)
-        } else if neg_place is .Some(np) {
-            c.out.narrow_place_exits.insert(id.raw, np.site)
-            c.narrow_places.push(np.place)
+    restore_narrow(mut c, entry_snap.clone())
+    if then_ty is .Never {
+        if allow_exit_narrow {
+            if neg_narrow is .Some(nn) {
+                c.out.narrow_exits.insert(id.raw, nn.name.clone())
+                push_narrow(mut c, nn, .Some(id.raw), false)
+            } else if neg_place is .Some(np) {
+                c.out.narrow_place_exits.insert(id.raw, np.site)
+                push_narrow_place(mut c, np.place, .Some(id.raw), false)
+            } else if null_test is .Some(pn) && pn.positive {
+                push_null_narrow(mut c, pn)
+            }
+        }
+        return .Unit
+    }
+    let implicit_else = snapshot_narrow(c)
+    if neg_narrow is .Some(nn) {
+        set_narrow_local_in_snap(mut implicit_else, nn.orig_slot, nn.name.clone(), nn.inner.clone(), .NonNull, nn.reason.clone())
+    } else if neg_place is .Some(np) && np.place is .FieldPath { root_slot, path_key, inner, shadow, reason, .. } {
+        set_narrow_field_in_snap(mut implicit_else, root_slot, path_key.clone(), inner.clone(), shadow.clone(), reason.clone(), .NonNull)
+    } else if null_test is .Some(pn) && pn.positive {
+        set_narrow_local_in_snap(mut implicit_else, pn.orig_slot, pn.name.clone(), pn.inner.clone(), .IsNull, pn.reason.clone())
+    }
+    restore_narrow(mut c, intersect_narrow(then_snap, implicit_else))
+    .Unit
+}
+
+priv fn make_unwrapped_snap(snap: NarrowSnap) -> NarrowSnap {
+    let locals: Vec<NarrowInfo> = []
+    for info in snap.locals {
+        locals.push(NarrowInfo {
+            orig_slot: info.orig_slot,
+            name: info.name.clone(),
+            inner: info.inner.clone(),
+            reason: info.reason.clone(),
+            state: info.state,
+            use_unwrap: true,
+            origin_id: info.origin_id,
+        })
+    }
+    let places: Vec<NarrowPlace> = []
+    for p in snap.places {
+        match p {
+            .FieldPath { root_slot, path_key, inner, shadow, reason, state, origin_id, .. } => {
+                places.push(.FieldPath {
+                    root_slot,
+                    path_key: path_key.clone(),
+                    inner: inner.clone(),
+                    shadow: shadow.clone(),
+                    reason: reason.clone(),
+                    state,
+                    use_unwrap: true,
+                    origin_id,
+                })
+            }
+            _ => places.push(p.clone())
         }
     }
-    .Unit
+    NarrowSnap { locals, places }
+}
+
+priv fn set_narrow_local_in_snap(mut snap: NarrowSnap, slot: u32, move name: str, move inner: Ty, state: NullState, move reason: str) {
+    for i in 0..snap.locals.len() {
+        if snap.locals[i].orig_slot == slot {
+            snap.locals[i] = NarrowInfo { orig_slot: slot, name, inner, reason, state, use_unwrap: true, origin_id: .None }
+            return
+        }
+    }
+    snap.locals.push(NarrowInfo { orig_slot: slot, name, inner, reason, state, use_unwrap: true, origin_id: .None })
+}
+
+priv fn set_narrow_field_in_snap(mut snap: NarrowSnap, root_slot: u32, move path_key: str, move inner: Ty, move shadow: str, move reason: str, state: NullState) {
+    for i in 0..snap.places.len() {
+        if snap.places[i] is .FieldPath { root_slot: rs, path_key: pk, .. } && rs == root_slot && pk == path_key {
+            snap.places[i] = .FieldPath { root_slot, path_key, inner, shadow, reason, state, use_unwrap: true, origin_id: .None }
+            return
+        }
+    }
+    snap.places.push(.FieldPath { root_slot, path_key, inner, shadow, reason, state, use_unwrap: true, origin_id: .None })
+}
+
+/// Invalidates narrowing facts for any local or field path assigned/mutated inside a loop body.
+priv fn invalidate_loop_narrows(mut c: Checker, m: lina.syntax.Module, body: lina.syntax.BlockId) {
+    let locals_out: Vec<str> = []
+    let fields_out: Vec<str> = []
+    scan_block_mutations(m, body, mut locals_out, mut fields_out)
+    invalidate_named_mutations(mut c, locals_out, fields_out)
+}
+
+priv fn invalidate_loop_expr_narrows(mut c: Checker, m: lina.syntax.Module, body: lina.syntax.ExprId) {
+    let locals_out: Vec<str> = []
+    let fields_out: Vec<str> = []
+    scan_expr_mutations(m, body, mut locals_out, mut fields_out)
+    invalidate_named_mutations(mut c, locals_out, fields_out)
+}
+
+priv fn invalidate_named_mutations(mut c: Checker, locals_out: [str], fields_out: [str]) {
+    for name in locals_out {
+        if find_local(c, name) is .Some(slot) {
+            invalidate_narrow_local(mut c, slot)
+            invalidate_narrow_places(mut c, slot)
+        }
+    }
+    for path_key in fields_out {
+        invalidate_narrow_field_by_key(mut c, path_key)
+    }
+}
+
+priv fn add_unique_str(mut out: Vec<str>, move s: str) {
+    for existing in out {
+        if existing == s { return }
+    }
+    out.push(s)
+}
+
+priv fn record_mut_place(m: lina.syntax.Module, target: lina.syntax.ExprId, mut locals_out: Vec<str>, mut fields_out: Vec<str>) {
+    let segs: Vec<str> = []
+    let cur = target
+    let had_index = false
+    loop {
+        match m.expr(cur).kind {
+            .Field { base, name } => {
+                segs.push(name.clone())
+                cur = base
+            }
+            .Index { base, .. } => {
+                had_index = true
+                segs.clear()
+                cur = base
+            }
+            .Name(root) => {
+                if had_index || segs.len() == 0 {
+                    add_unique_str(mut locals_out, root.clone())
+                } else {
+                    let key = root.clone()
+                    let i = segs.len()
+                    while i > 0 {
+                        i -= 1
+                        key.push(".")
+                        key.push(segs[i])
+                    }
+                    add_unique_str(mut fields_out, key)
+                }
+                return
+            }
+            _ => return
+        }
+    }
+}
+
+priv fn scan_block_mutations(m: lina.syntax.Module, id: lina.syntax.BlockId, mut locals_out: Vec<str>, mut fields_out: Vec<str>) {
+    let b = m.block(id)
+    for s in b.stmts {
+        scan_stmt_mutations(m, s, mut locals_out, mut fields_out)
+    }
+    if b.tail is .Some(t) {
+        scan_expr_mutations(m, t, mut locals_out, mut fields_out)
+    }
+}
+
+priv fn scan_stmt_mutations(m: lina.syntax.Module, id: lina.syntax.StmtId, mut locals_out: Vec<str>, mut fields_out: Vec<str>) {
+    match m.stmt(id).kind {
+        .Let { value, otherwise, .. } => {
+            scan_expr_mutations(m, value, mut locals_out, mut fields_out)
+            if otherwise is .Some(b) { scan_block_mutations(m, b, mut locals_out, mut fields_out) }
+        }
+        .LetPat { value, otherwise, .. } => {
+            scan_expr_mutations(m, value, mut locals_out, mut fields_out)
+            if otherwise is .Some(b) { scan_block_mutations(m, b, mut locals_out, mut fields_out) }
+        }
+        .Assign { target, value, .. } => {
+            record_mut_place(m, target, mut locals_out, mut fields_out)
+            scan_expr_mutations(m, target, mut locals_out, mut fields_out)
+            scan_expr_mutations(m, value, mut locals_out, mut fields_out)
+        }
+        .Expr(e) | .Check(e) | .Collect(e) | .Raise(e) | .Yield(e) => {
+            scan_expr_mutations(m, e, mut locals_out, mut fields_out)
+        }
+        .Return(v) | .Break(v) => {
+            if v is .Some(e) { scan_expr_mutations(m, e, mut locals_out, mut fields_out) }
+        }
+        .For { iter, guard, body, .. } => {
+            scan_expr_mutations(m, iter, mut locals_out, mut fields_out)
+            if guard is .Some(g) { scan_expr_mutations(m, g, mut locals_out, mut fields_out) }
+            scan_block_mutations(m, body, mut locals_out, mut fields_out)
+        }
+        .ForCollect { iter, guard, body, .. } => {
+            scan_expr_mutations(m, iter, mut locals_out, mut fields_out)
+            if guard is .Some(g) { scan_expr_mutations(m, g, mut locals_out, mut fields_out) }
+            scan_expr_mutations(m, body, mut locals_out, mut fields_out)
+        }
+        .While { cond, body } => {
+            scan_expr_mutations(m, cond, mut locals_out, mut fields_out)
+            scan_block_mutations(m, body, mut locals_out, mut fields_out)
+        }
+        .WhileLet { value, body, .. } => {
+            scan_expr_mutations(m, value, mut locals_out, mut fields_out)
+            scan_block_mutations(m, body, mut locals_out, mut fields_out)
+        }
+        .Loop(body) => scan_block_mutations(m, body, mut locals_out, mut fields_out)
+        _ => {}
+    }
+}
+
+priv fn scan_expr_mutations(m: lina.syntax.Module, id: lina.syntax.ExprId, mut locals_out: Vec<str>, mut fields_out: Vec<str>) {
+    match m.expr(id).kind {
+        .Unary { op: .Borrow, operand } => {
+            record_mut_place(m, operand, mut locals_out, mut fields_out)
+            scan_expr_mutations(m, operand, mut locals_out, mut fields_out)
+        }
+        .Unary { operand, .. } | .Try(operand) | .Unwrap(operand) | .Raise(operand) | .Collect(operand) | .PostfixGlyph { operand, .. } | .PrefixGlyph { operand, .. } | .Norm(operand) => {
+            scan_expr_mutations(m, operand, mut locals_out, mut fields_out)
+        }
+        .Binary { lhs, rhs, .. } | .NamedOp { lhs, rhs, .. } => {
+            scan_expr_mutations(m, lhs, mut locals_out, mut fields_out)
+            scan_expr_mutations(m, rhs, mut locals_out, mut fields_out)
+        }
+        .Field { base, .. } | .OptionalField { base, .. } | .Is { value: base, .. } => {
+            scan_expr_mutations(m, base, mut locals_out, mut fields_out)
+        }
+        .Index { base, index } | .OptionalIndex { base, index } => {
+            scan_expr_mutations(m, base, mut locals_out, mut fields_out)
+            scan_expr_mutations(m, index, mut locals_out, mut fields_out)
+        }
+        .Call { callee, args } | .GenericCall { callee, args, .. } => {
+            scan_expr_mutations(m, callee, mut locals_out, mut fields_out)
+            for a in args { scan_expr_mutations(m, a.value, mut locals_out, mut fields_out) }
+        }
+        .MethodCall { recv, name, args } | .GenericMethodCall { recv, name, args, .. } => {
+            if is_mutating_method_name(name) {
+                record_mut_place(m, recv, mut locals_out, mut fields_out)
+            }
+            scan_expr_mutations(m, recv, mut locals_out, mut fields_out)
+            for a in args { scan_expr_mutations(m, a.value, mut locals_out, mut fields_out) }
+        }
+        .If { cond, then, otherwise } => {
+            scan_expr_mutations(m, cond, mut locals_out, mut fields_out)
+            scan_block_mutations(m, then, mut locals_out, mut fields_out)
+            if otherwise is .Some(o) { scan_expr_mutations(m, o, mut locals_out, mut fields_out) }
+        }
+        .IfLet { value, then, otherwise, .. } => {
+            scan_expr_mutations(m, value, mut locals_out, mut fields_out)
+            scan_block_mutations(m, then, mut locals_out, mut fields_out)
+            if otherwise is .Some(o) { scan_expr_mutations(m, o, mut locals_out, mut fields_out) }
+        }
+        .Block(b) | .Loop(b) => scan_block_mutations(m, b, mut locals_out, mut fields_out)
+        .While { cond, body } => {
+            scan_expr_mutations(m, cond, mut locals_out, mut fields_out)
+            scan_block_mutations(m, body, mut locals_out, mut fields_out)
+        }
+        .WhileLet { value, body, .. } => {
+            scan_expr_mutations(m, value, mut locals_out, mut fields_out)
+            scan_block_mutations(m, body, mut locals_out, mut fields_out)
+        }
+        .For { iter, guard, body, .. } => {
+            scan_expr_mutations(m, iter, mut locals_out, mut fields_out)
+            if guard is .Some(g) { scan_expr_mutations(m, g, mut locals_out, mut fields_out) }
+            scan_expr_mutations(m, body, mut locals_out, mut fields_out)
+        }
+        .Match { scrutinee, arms, .. } => {
+            scan_expr_mutations(m, scrutinee, mut locals_out, mut fields_out)
+            for arm in arms {
+                if arm.guard is .Some(g) { scan_expr_mutations(m, g, mut locals_out, mut fields_out) }
+                scan_expr_mutations(m, arm.body, mut locals_out, mut fields_out)
+            }
+        }
+        .Return(v) | .Break(v) => {
+            if v is .Some(e) { scan_expr_mutations(m, e, mut locals_out, mut fields_out) }
+        }
+        .Catch { body, handler, .. } | .Absolve { body, handler } => {
+            scan_expr_mutations(m, body, mut locals_out, mut fields_out)
+            scan_expr_mutations(m, handler, mut locals_out, mut fields_out)
+        }
+        .StructLit { fields, base, .. } | .PathStructLit { fields, base, .. } => {
+            for f in fields { scan_expr_mutations(m, f.value, mut locals_out, mut fields_out) }
+            if base is .Some(b) { scan_expr_mutations(m, b, mut locals_out, mut fields_out) }
+        }
+        .ListLit(xs) | .Tuple(xs) | .SetLit(xs) => {
+            for x in xs { scan_expr_mutations(m, x, mut locals_out, mut fields_out) }
+        }
+        .MapLit(entries) => {
+            for e in entries {
+                scan_expr_mutations(m, e.key, mut locals_out, mut fields_out)
+                scan_expr_mutations(m, e.value, mut locals_out, mut fields_out)
+            }
+        }
+        .ChainCmp { first, steps } => {
+            scan_expr_mutations(m, first, mut locals_out, mut fields_out)
+            for st in steps { scan_expr_mutations(m, st.rhs, mut locals_out, mut fields_out) }
+        }
+        _ => {}
+    }
+}
+
+priv fn is_mutating_method_name(name: str) -> bool {
+    name == "push" || name == "add" || name == "pop" || name == "remove" || name == "clear"
+        || name == "insert" || name == "set" || name == "sort" || name == "reverse" || name == "extend"
 }
