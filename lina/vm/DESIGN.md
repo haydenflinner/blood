@@ -104,7 +104,9 @@ The existing extern service ABI remains available for column and UI calls.
 Each native run creates one `lina.sys.Hub` and closes it on return.
 The process, file-lock and TCP kits exchange integer handles through that
 hub. Regex values carry the pattern string. The native adapters use
-`lina.sysx.regex` for matching and `lina.sysx.crypto` for the crypto kit.
+`lina.sysx.regex` for matching, `lina.sysx.crypto` for the crypto kit, and
+`lina.sysx.http` for HTTP clients and local servers. HTTPS uses the early,
+unaudited `pkg/tls` implementation.
 Adding a primitive requires a checked kit declaration and a supported
 argument and result representation in the builder. Rebuild the binary
 when the declarations change.
