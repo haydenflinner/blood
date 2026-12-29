@@ -96,14 +96,24 @@ State on 2026-12-28 (run `lina test lina/examples` for the live answer):
   verbatim; it elaborates to a Blood function that takes the roster by
   `move`, gives it back untouched when the form is incomplete, and passes
   ten checks including the one that the caller's old roster is unchanged.
-- **M3 in progress.** `lina.ui` runs counter, timer and CRUD natively and
-  as zero-import WASM (about 910 KB, 1.3 to 2.1 s warm rebuild) from
-  hand-written Blood in the emitter's shape. Closures are values (one
-  generated enum per function type), which is what view handlers need.
-  Left: the `ui::` names and `impl ui::Face` in the checker and emitter.
-- **M4 started.** `lina.tools.check_corpus` and `lina.tools.conformance`
-  measure the Lina corpus: 91% of 217 files parse; the refusal table from
-  `check_corpus` is the priority list.
+- **M3 done for three apps.** `lina/examples/ui/counter.lina`, `timer.lina`
+  and `crud.lina` are Lina′ sources: `impl ui::Face` gives the view, `check`
+  lines drive it (`ui::click`, `ui::type_text`, `ui::toggle`, `ui::drag`),
+  and a top-level `ui::run(title, model)` or `ui::run_ticking(title, model,
+  on_tick)` opens the window. `lina build FILE.lina` gives a native binary
+  (about 1.5 MB); `lina build FILE.lina --target web -o DIR` gives a folder
+  with `surface.wasm` (about 910 KB, no imports), the host scripts of
+  `pkg/ui/web` and a page, checked in Chrome. A warm rebuild takes 5 to 12 s
+  and is the next thing to shorten. Left: more widgets (`ui::list`,
+  disabled buttons, placeholders, sliders that carry a unit), window size
+  and theme on `ui::run`.
+- **M4 in progress.** `lina.tools.conformance` runs Lina's six conformance
+  files for real: 126 cases, 76 agree, 7 disagree, 30 refused, 13 need
+  Lina's own VM. `lina.tools.check_corpus` checks the 217-file Lina corpus
+  (91% parse, 7 files check cleanly; most of the rest name library types
+  such as `Tensor` that Lina′ does not have). The language now has enums
+  with methods, `match` with exhaustiveness, tuples, generics, `T!` with
+  `raise`/`catch`, dicts, type aliases, loops, f-strings and `print`.
 
 Where things live: `lina/syntax` (lexer, parser), `lina/check` (types,
 units, nullability, members, closures), `lina/elab` (Blood text),
