@@ -23,7 +23,7 @@ check is a separate test. `--store` requires a `.svelte.ts` destination.
 `--check` compares existing output with this emitter's current bytes.
 
 Use ES modules for generated suites. Checks before a later assignment,
-`for inout` loop or call with a borrowed argument use top-level `await`
+`for x in &xs` loop or call with a borrowed argument use top-level `await`
 so they observe the value at that point. Mutable loops evaluate the
 list once and store each item back by index, including on early exits.
 Format specifications use the parser in `lina.rt`. Generated helpers use
