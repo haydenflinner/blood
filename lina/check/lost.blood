@@ -26,6 +26,8 @@ pub struct LostChange {
     pub method_name: str
     /// Refusal message written for the programmer.
     pub message: str
+    /// True when the binding is the item of a plain `for` over a place (its own copy).
+    pub loop_copy: bool = false
 }
 
 /// True when `name` is a built-in member that mutates its receiver in place.
@@ -163,6 +165,9 @@ priv struct BindingInfo {
     is_container: bool = false
     /// Skip reporting (e.g. `Ty.Error`, read-only `span`, or `_` wildcard).
     skip: bool
+    /// The item of a plain `for` over a place: its own copy, so a change made through an
+    /// `inout` call (`next(&f)`) is lost too, unlike one on an ordinary local.
+    loop_copy: bool = false
 }
 
 /// Resolved per-function facts consumed by the single backward observation walk.
@@ -194,6 +199,9 @@ priv struct FnFacts {
     with_lent_places: Map<u32, Vec<u32>> = Map.new()
     /// `ExprId.raw -> [place ExprId.raw]` for direct `with P = place` reads.
     with_direct_places: Map<u32, Vec<u32>> = Map.new()
+    /// Loop span start -> [local_id]: the items a plain `for` binds afresh each time round, so a
+    /// read in the next round never observes this round's change to them.
+    for_items: Map<u32, Vec<u32>> = Map.new()
 }
 
 priv fn set_add(mut s: Vec<u32>, id: u32) {
@@ -371,7 +379,7 @@ priv fn check_mutation(
     if id.to_u64() >= ctx.facts.locals.len() { return }
     let info = ctx.facts.locals[id]
     if info.is_inout || info.skip { return }
-    if from_inout_call && !info.is_param { return }
+    if from_inout_call && !info.is_param && !info.loop_copy { return }
     let param_member_loss = info.is_param && info.is_container && is_member_write
     if param_member_loss {
         if set_has(ctx.returned_whole, id) { return }
@@ -393,6 +401,7 @@ priv fn check_mutation(
         is_call
         method_name: method_name.clone()
         message
+        loop_copy: info.loop_copy
     })
 }
 
@@ -734,6 +743,7 @@ priv fn obs_loop_for(
     guard: Option<lina.syntax.ExprId>,
     obs_after: [u32],
     record: bool,
+    items: [u32] = [],
 ) -> Vec<u32> {
     let saved_head = std.mem.take(mut ctx.loop_head)
     let saved_exit = std.mem.take(mut ctx.loop_exit)
@@ -752,6 +762,7 @@ priv fn obs_loop_for(
         if guard is .Some(g) {
             before = obs_expr(mut ctx, m, g, move before, false)
         }
+        for it in items { set_remove(mut before, it) }
         if set_subset(before, head) { break }
         set_union(mut head, before)
         iter += 1
@@ -768,6 +779,7 @@ priv fn obs_loop_for(
         if guard is .Some(g) {
             b = obs_expr(mut ctx, m, g, move b, true)
         }
+        for it in items { set_remove(mut b, it) }
         b
     } else {
         set_clone(head)
@@ -1108,13 +1120,16 @@ priv fn obs_expr(
         .While { cond, body } => obs_loop_while(mut ctx, m, cond, body, obs, record)
         .WhileLet { value, body, .. } => obs_loop_while(mut ctx, m, value, body, obs, record)
         .Loop(b) => obs_loop_infinite(mut ctx, m, b, obs, record)
-        .For { iter, body, guard, .. } => {
+        .For { binders, iter, body, guard, .. } => {
             let be = m.expr(body)
+            let before = ctx.found.len()
+            let items = ctx.facts.for_items.lookup(e.span.start) ?? []
             let l_body = if be.kind is .Block(b) {
-                obs_loop_for(mut ctx, m, .Some(b), .None, guard, obs, record)
+                obs_loop_for(mut ctx, m, .Some(b), .None, guard, obs, record, items)
             } else {
-                obs_loop_for(mut ctx, m, .None, .Some(body), guard, obs, record)
+                obs_loop_for(mut ctx, m, .None, .Some(body), guard, obs, record, items)
             }
+            name_loop_copy_losses(mut ctx, m, before, binders, iter)
             obs_expr(mut ctx, m, iter, move l_body, record)
         }
         .Catch { body, handler, .. } | .Absolve { body, handler } => {
@@ -1197,18 +1212,9 @@ priv fn obs_stmt(
                 }
             }
             let before = ctx.found.len()
-            let l_body = obs_loop_for(mut ctx, m, .Some(body), .None, guard, obs, record)
-            // A change to the loop variable of a plain loop over a place is lost for a reason
-            // the general message does not give: name the loop that keeps it.
-            let over_place = m.expr(iter).kind is .Name(_) || m.expr(iter).kind is .Field { .. } || m.expr(iter).kind is .Index { .. }
-            if !inout && over_place && binders.len() == 1 {
-                let item = binders[0]
-                for i in before..ctx.found.len() {
-                    if !ctx.found[i].is_param && ctx.found[i].name == item {
-                        ctx.found[i].message = "`$item` is this loop's own copy of the item, so the change is lost: write `for inout $item in ..` to change the items in place"
-                    }
-                }
-            }
+            let items = ctx.facts.for_items.lookup(st.span.start) ?? []
+            let l_body = obs_loop_for(mut ctx, m, .Some(body), .None, guard, obs, record, items)
+            if !inout { name_loop_copy_losses(mut ctx, m, before, binders, iter) }
             obs_expr(mut ctx, m, iter, move l_body, record)
         }
         .ForCollect { iter, body, guard, .. } => {
@@ -1395,10 +1401,11 @@ priv fn build_facts_checked_stmt(
             build_facts_checked_block(m, c, body, mut slot_to_local, param_slot_map, mut facts)
         }
         .Loop(b) => build_facts_checked_block(m, c, b, mut slot_to_local, param_slot_map, mut facts)
-        .For { iter, body, guard, .. } => {
+        .For { binders, iter, body, guard, inout, .. } => {
             build_facts_checked_expr(m, c, iter, mut slot_to_local, param_slot_map, mut facts)
             if guard is .Some(g) { build_facts_checked_expr(m, c, g, mut slot_to_local, param_slot_map, mut facts) }
             build_facts_checked_block(m, c, body, mut slot_to_local, param_slot_map, mut facts)
+            if !inout { note_for_items(m, c, binders, iter, st.span, mut slot_to_local, param_slot_map, mut facts) }
         }
         .ForCollect { iter, body, guard, .. } => {
             build_facts_checked_expr(m, c, iter, mut slot_to_local, param_slot_map, mut facts)
@@ -1533,10 +1540,11 @@ priv fn build_facts_checked_expr(
             build_facts_checked_expr(m, c, value, mut slot_to_local, param_slot_map, mut facts)
             build_facts_checked_block(m, c, body, mut slot_to_local, param_slot_map, mut facts)
         }
-        .For { iter, body, guard, .. } => {
+        .For { binders, iter, body, guard, .. } => {
             build_facts_checked_expr(m, c, iter, mut slot_to_local, param_slot_map, mut facts)
             if guard is .Some(g) { build_facts_checked_expr(m, c, g, mut slot_to_local, param_slot_map, mut facts) }
             build_facts_checked_expr(m, c, body, mut slot_to_local, param_slot_map, mut facts)
+            note_for_items(m, c, binders, iter, e.span, mut slot_to_local, param_slot_map, mut facts)
         }
         .StructLit { fields, base, .. } | .PathStructLit { fields, base, .. } => {
             for f in fields { build_facts_checked_expr(m, c, f.value, mut slot_to_local, param_slot_map, mut facts) }
@@ -1709,6 +1717,7 @@ pub fn find_lost_changes_checked(m: lina.syntax.Module, c: Checked) -> Vec<LostC
         let returns_value = !(icl.ret is .Unit || icl.ret is .Never || icl.ret is .Error)
         analyze_closure_lost(m, c, icl.body, icl.params, icl.floor, 4294967295u32, returns_value, mut all_found)
     }
+    lost_changes_top_for(m, c, mut all_found)
     all_found
 }
 
