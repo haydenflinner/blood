@@ -57,7 +57,7 @@ call.
 | `.add` = `.push`, `+= [p]`, `.last`, properties without parens | Lina′ resolver + `lina.rt` | method calls | none |
 | `Selectable<T>` | library (`lina.rt`) | generic struct + methods | none |
 | Derived `Draft<T>` / `Builder<T>` | Lina′ frontend (it sees the struct) | generated `TDraft` struct + `build() -> T?` | none (Blood's own `@derive` cannot emit generic companions) |
-| Units (`10s`, `K`, `px↔`, `px↓`, `usd@wealth`, `snorm`, `unorm`), `axis`, `.to(1s)` | Lina′ checker (port `shared/units.rs` incl. 10 axis parity slots and negating coercion) | `f64`/`i64` | none |
+| Units (`10s`, `K`, `px↔`, `px↓`, `usd@wealth`, `snorm`, `unorm`), `axis`, `.to(1s)` | Lina′ checker (port `shared/units.rs` incl. 10 axis parity slots; construction follows `units.rs` / `lina.unit.direction.signed` convention claims rather than `lina.unit.axis` sign folding because 9 owner files depend on it; `lina.unit.direction.refuse` and `lina.unit.direction.endless` follow the stricter spec rules) | `f64`/`i64` | none |
 | `At<T>`, `@0s` | Lina′ checker | base number | none |
 | Operators on user types, `[]` | Lina′ checker | method calls | none |
 | `where` refinements | Lina′ checker; Blood prover for intervals | Blood `where` type or checked constructor | none at first |
