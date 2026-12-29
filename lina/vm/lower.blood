@@ -420,6 +420,12 @@ priv fn expression(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked,
     let p = raw_expr(mut b, m, c, id)?
     match c.coerce[id.raw] {
         .None | .Wrap | .OkWrap | .WrapOkWrap => p
+        .PathToStr | .PathToStrWrap => {
+            // The checked Path kit stores raw in slot zero. A present
+            // optional uses the same representation as its payload.
+            let raw = literal(mut b, 0)?
+            project(mut b, p, raw)?
+        }
         .IntToFloat | .IntToFloatWrap | .IntToFloatOkWrap | .IntToFloatWrapOkWrap => {
             let d = reserve(mut b)?
             put(mut b, .Widen, d.start, p.start)
@@ -432,10 +438,11 @@ priv fn expression(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked,
     }
 }
 
-priv fn record(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, defs: [lina.syntax.FieldDef], fields: [lina.syntax.FieldInit], kind: i64, tag: i64) -> Place fails { Refusal } {
+priv fn record(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, layout: [lina.check.FieldInfo], defs: [lina.syntax.FieldDef], fields: [lina.syntax.FieldInit], kind: i64, tag: i64) -> Place fails { Refusal } {
     let values: Vec<Place> = []
-    for def in defs {
-        let init = def.default
+    for i in 0..layout.len() {
+        let def = layout[i]
+        let init: Option<lina.syntax.ExprId> = if def.has_default { defs[i].default } else { .None }
         for f in fields { if f.name == def.name { init = .Some(f.value) } }
         let value = if init is .Some(id) { expression(mut b, m, c, id)? } else { literal(mut b, 0, 0.0, false, 0)? }
         values.push(snapshot(mut b, value)?)
@@ -596,11 +603,11 @@ priv fn method(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, res
         let dst = if name == "reverse" { p } else { d }
         put(mut b, .ReverseList, dst.start, p.start)
         if name == "reverse" { write_back(mut b, p) }
-    } else if name == "map" || name == "filter" || name == "count" || name == "any" || name == "all" || (name == "find" && ty is .List(_)) {
+    } else if name == "map" || name == "filter" || name == "where" || name == "count" || name == "any" || name == "all" || (name == "find" && ty is .List(_)) {
         let fn_value = expression(mut b, m, c, args[0].value)?
         let mode = match name {
             "map" => Transform.Map
-            "filter" => Transform.Filter
+            "filter" | "where" => Transform.Filter
             "any" => Transform.Any
             "all" => Transform.All
             "find" => Transform.Find
@@ -880,11 +887,11 @@ priv fn raw_expr(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, i
         }
         if e.kind is .StructLit { fields, .. } {
             let .Enum(def) = m.items[b.enums[owner]] else { fail unsupported(at, "enum definition") }
-            return record(mut b, m, c, def.variants[v].named_fields, fields, 3, v.to_i64())?
+            return record(mut b, m, c, c.enums[owner].variants[v].fields, def.variants[v].named_fields, fields, 3, v.to_i64())?
         }
         if e.kind is .PathStructLit { fields, .. } {
             let .Enum(def) = m.items[b.enums[owner]] else { fail unsupported(at, "enum definition") }
-            return record(mut b, m, c, def.variants[v].named_fields, fields, 3, v.to_i64())?
+            return record(mut b, m, c, c.enums[owner].variants[v].fields, def.variants[v].named_fields, fields, 3, v.to_i64())?
         }
         let values: Vec<Place> = []
         if e.kind is .Call { args, .. } {
@@ -1248,10 +1255,11 @@ priv fn raw_expr(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, i
                 .Struct(index) | .GenericStruct { idx: index, .. } => index
                 _ => fail unsupported(at, "record type")
             }
-            if owner.to_u64() >= b.structs.len() { fail unsupported(at, "library record literal") }
             let .Some(src) = base else {
+                let layout = c.structs[owner]
+                if layout.prelude { return record(mut b, m, c, layout.fields, [], fields, 0, owner.to_i64() + 1)? }
                 let .Struct(def) = m.items[b.structs[owner]] else { fail unsupported(at, "struct definition") }
-                return record(mut b, m, c, def.fields, fields, 0, owner.to_i64() + 1)?
+                return record(mut b, m, c, layout.fields, def.fields, fields, 0, owner.to_i64() + 1)?
             }
             let x = expression(mut b, m, c, src)?
             let p = snapshot(mut b, x)?
@@ -1350,6 +1358,9 @@ priv fn raw_expr(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, i
             patch(mut b, done)
             d
         }
+        .Break(item) => { leave_loop(mut b, m, c, item, at)?; unit }
+        .Continue if b.loops > 0 => { let pc = branch(mut b, .Jump); b.continues.push(pc); unit }
+        .Return(.None) => { put(mut b, .Return, 0, unit.start); unit }
         .Return(.Some(inner)) | .Raise(inner) => {
             let p = if e.kind is .Raise(_) { raised_text(mut b, m, c, inner)? } else { expression(mut b, m, c, inner)? }
             if e.kind is .Raise(_) {
@@ -1572,6 +1583,17 @@ priv fn repeat_block(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checke
     result
 }
 
+priv fn leave_loop(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, item: Option<lina.syntax.ExprId>, at: lina.syntax.Span) fails { Refusal } {
+    if item is .Some(id) {
+        if b.loop_results.is_empty() { fail unsupported(at, "break value outside loop") }
+        let result = b.loop_results[b.loop_results.len() - 1]
+        let x = expression(mut b, m, c, id)?
+        copy_into(mut b, result, x)?
+    } else if b.loops == 0 { fail unsupported(at, "break outside loop") }
+    let pc = branch(mut b, .Jump)
+    b.breaks.push(pc)
+}
+
 priv fn statement(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, id: lina.syntax.StmtId) fails { Refusal } {
     let s = m.stmt(id)
     match s.kind {
@@ -1623,17 +1645,7 @@ priv fn statement(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, 
             propagate(mut b, error)
         }
         .Loop(body) => { let _ = repeat_block(mut b, m, c, body)? }
-        .Break(.Some(item)) if !b.loop_results.is_empty() => {
-            let result = b.loop_results[b.loop_results.len() - 1]
-            let x = expression(mut b, m, c, item)?
-            copy_into(mut b, result, x)?
-            let pc = branch(mut b, .Jump)
-            b.breaks.push(pc)
-        }
-        .Break(.None) if b.loops > 0 => {
-            let pc = branch(mut b, .Jump)
-            b.breaks.push(pc)
-        }
+        .Break(item) => leave_loop(mut b, m, c, item, s.span)?
         .Continue if b.loops > 0 => {
             let pc = branch(mut b, .Jump)
             b.continues.push(pc)
