@@ -327,7 +327,13 @@ Language:
   raises `http::HttpError` (`Status { url, status, body }`, `Connect`, `Tls`,
   `Timeout`, `Invalid`, `Server`, `Other`), so a caller writes
   `IoError::NotFound { path, .. } => ..` instead of `e.contains(..)`;
-  `json::decode` and `cli::parse` still raise `str`; a `str`
+  `json::decode` raises `json::DecodeError` (`Syntax`, `MissingField { path,
+  field }`, `WrongType { path, expected }`, `UnknownVariant { path, name }`,
+  `Refinement { path }`, each with its `message`; `path` has no leading `.`)
+  and checks each `where` refinement of the target type, so a `Port` of 99999
+  or an empty `NonEmpty` fails as `Refinement` instead of decoding (`--vm`
+  refuses a decode of a refined type; the TypeScript generator refuses a
+  pattern on `json::DecodeError`). `cli::parse` still raises `str`; a `str`
   method on a typed error is refused with that hint, and `f"{e}"` still gives
   the old message. Because a
   raised template is rendered to `str` where raised, `e is Template` and

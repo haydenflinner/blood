@@ -3,6 +3,9 @@ namespace vm
 priv struct JsonDefs {
     priv structs: Vec<lina.check.StructInfo> = []
     priv enums: Vec<lina.check.EnumInfo> = []
+    /// True when the program has `json::DecodeError`: a failed decode then returns the fault
+    /// text that `json::decode_error` reads, not the bare message.
+    priv faults: bool = false
 }
 
 priv struct JsonSite {
@@ -12,6 +15,42 @@ priv struct JsonSite {
 
 priv struct JsonError {
     priv message: str
+    /// The `json::DecodeError` variant this failure becomes (`WrongType`, `MissingField`, `UnknownVariant`).
+    priv kind: str = "WrongType"
+    priv path: str = ""
+    /// The missing field, the expected shape, or the unknown variant name.
+    priv name: str = ""
+}
+
+/// The value at `path` is not `what`.
+priv fn wrong(path: str, what: str) -> JsonError {
+    JsonError { message: "expected $what at $path", path: path.clone(), name: what.clone() }
+}
+
+/// The fault text `json::decode_error` reads back (the native decoder writes the same header):
+/// `\u{1f}kind\u{1f}<path length>\u{1f}path<name length>\u{1f}name` then the message,
+/// lengths in code points.
+priv fn json_fault(e: JsonError) -> str {
+    let out = "\u{1f}"
+    out.push(e.kind)
+    out.push("\u{1f}")
+    out.push_u64(code_points(e.path))
+    out.push("\u{1f}")
+    out.push(e.path)
+    out.push_u64(code_points(e.name))
+    out.push("\u{1f}")
+    out.push(e.name)
+    out.push(e.message)
+    out
+}
+
+priv fn code_points(s: str) -> u64 {
+    let bytes: [u8] = s
+    let n: u64 = 0
+    for b in bytes {
+        if (b & 192u8) != 128u8 { n += 1 }
+    }
+    n
 }
 
 priv fn json_type(t: lina.check.Ty, args: [lina.check.Ty]) -> lina.check.Ty {
@@ -28,14 +67,14 @@ priv fn type_args(t: lina.check.Ty) -> Vec<lina.check.Ty> {
 // Project the standard library's JSON DOM into VM rows. Only publish the
 // rows when the entire expected shape has matched.
 priv fn read_fields(defs: JsonDefs, fields: [lina.check.FieldInfo], args: [lina.check.Ty], j: std.json.Value, path: str, base: i64, mut rows: Vec<Vec<Value>>) -> Vec<Value> fails { JsonError } {
-    if !(j is .Object { .. }) { fail JsonError { message: "expected an object at $path" } }
+    if !(j is .Object { .. }) { fail wrong(path, "an object") }
     let out: Vec<Value> = []
     for field in fields {
         let ty = json_type(field.ty, args)
         let at = "$path.${field.name}"
         let member = j.get(field.name) catch {
             std.NotFound {} => {
-                if !(ty is .Nullable(_)) { fail JsonError { message: "missing field $at" } }
+                if !(ty is .Nullable(_)) { fail JsonError { message: "missing field $at", kind: "MissingField", path: path.clone(), name: field.name.clone() } }
                 std.json.Value.Null
             }
         }
@@ -49,7 +88,7 @@ priv fn read_variant(defs: JsonDefs, variants: [lina.check.VariantInfo], args: [
     let name = match j {
         .Str { value: s } => s.clone()
         .Object { keys, .. } if keys.len() == 1 => keys.get(0).clone()
-        _ => fail JsonError { message: "expected a variant at $path" }
+        _ => fail wrong(path, "a variant")
     }
     for i in 0..variants.len() {
         let v = variants[i]
@@ -57,15 +96,15 @@ priv fn read_variant(defs: JsonDefs, variants: [lina.check.VariantInfo], args: [
         let fields: Vec<Value> = []
         if !v.fields.is_empty() || !v.payload.is_empty() {
             let at = "$path.$name"
-            let p = j.get(name) ?? fail JsonError { message: "missing payload at $at" }
+            let p = j.get(name) ?? fail wrong(at, "a payload")
             if !v.fields.is_empty() {
                 fields = read_fields(defs, v.fields, args, p, at, base, mut rows)?
             } else if v.payload.len() == 1 {
                 let x = from_json(defs, json_type(v.payload[0], args), p, at, base, mut rows)?
                 fields.push(move x)
             } else {
-                let .List { items } = p else { fail JsonError { message: "expected an array at $at" } }
-                if items.len() != v.payload.len() { fail JsonError { message: "wrong payload length at $at" } }
+                let .List { items } = p else { fail wrong(at, "an array") }
+                if items.len() != v.payload.len() { fail JsonError { message: "wrong payload length at $at", path: at.clone(), name: "an array of ${v.payload.len()}" } }
                 for k in 0..items.len() {
                     let x = from_json(defs, json_type(v.payload[k], args), items.get(k), "$at[$k]", base, mut rows)?
                     fields.push(move x)
@@ -77,11 +116,11 @@ priv fn read_variant(defs: JsonDefs, variants: [lina.check.VariantInfo], args: [
         result.tag = i.to_i64()
         return result
     }
-    fail JsonError { message: "no variant $name at $path" }
+    fail JsonError { message: "no variant $name at $path", kind: "UnknownVariant", path: path.clone(), name: name.clone() }
 }
 
 priv fn from_json(defs: JsonDefs, t: lina.check.Ty, j: std.json.Value, path: str, base: i64, mut rows: Vec<Vec<Value>>) -> Value fails { JsonError } {
-    if rows.len() >= 1048576 { fail JsonError { message: "row limit at $path" } }
+    if rows.len() >= 1048576 { fail JsonError { message: "row limit at $path", kind: "", path: path.clone() } }
     let fields: Vec<Value> = []
     match t {
         .Nullable(inner) => {
@@ -90,27 +129,27 @@ priv fn from_json(defs: JsonDefs, t: lina.check.Ty, j: std.json.Value, path: str
         }
         .Unit if j is .Null => return whole(0)
         .Int => {
-            let .Number { value: num } = j else { fail JsonError { message: "expected an int at $path" } }
+            let .Number { value: num } = j else { fail wrong(path, "an int") }
             let exact: Option<i64> = try std.num.parse_i64(num.text)
             if exact is .Some(n) { return whole(n) }
-            let x = std.num.parse_f64(num.text) ?? fail JsonError { message: "expected an int at $path" }
+            let x = std.num.parse_f64(num.text) ?? fail wrong(path, "an int")
             if !x.is_finite() || x != std.f64.floor(x) || std.f64.abs(x) >= 9223372036854775808.0 {
-                fail JsonError { message: "expected an int at $path" }
+                fail wrong(path, "an int")
             }
             return whole(x.to_i64())
         }
         .Float => {
-            let .Number { value: num } = j else { fail JsonError { message: "expected a number at $path" } }
-            let x = std.num.parse_f64(num.text) ?? fail JsonError { message: "expected a number at $path" }
-            if !x.is_finite() { fail JsonError { message: "expected a finite number at $path" } }
+            let .Number { value: num } = j else { fail wrong(path, "a number") }
+            let x = std.num.parse_f64(num.text) ?? fail wrong(path, "a number")
+            if !x.is_finite() { fail wrong(path, "a finite number") }
             return decimal(x)
         }
         .Bool => {
-            let .Bool { value: b } = j else { fail JsonError { message: "expected a bool at $path" } }
+            let .Bool { value: b } = j else { fail wrong(path, "a bool") }
             return flag(b)
         }
         .Str => {
-            let .Str { value: s } = j else { fail JsonError { message: "expected a string at $path" } }
+            let .Str { value: s } = j else { fail wrong(path, "a string") }
             return string_value(s)
         }
         .Struct(index) | .GenericStruct { idx: index, .. } => {
@@ -123,26 +162,26 @@ priv fn from_json(defs: JsonDefs, t: lina.check.Ty, j: std.json.Value, path: str
             return read_variant(defs, defs.enums[index].variants, type_args(t), j, path, base, mut rows)?
         }
         .List(inner) => {
-            let .List { items } = j else { fail JsonError { message: "expected an array at $path" } }
+            let .List { items } = j else { fail wrong(path, "an array") }
             for i in 0..items.len() {
                 let x = from_json(defs, inner, items.get(i), "$path[$i]", base, mut rows)?
                 fields.push(move x)
             }
         }
         .Tuple(types) => {
-            let .List { items } = j else { fail JsonError { message: "expected an array at $path" } }
-            if items.len() != types.len() { fail JsonError { message: "wrong tuple length at $path" } }
+            let .List { items } = j else { fail wrong(path, "an array") }
+            if items.len() != types.len() { fail JsonError { message: "wrong tuple length at $path", path: path.clone(), name: "${types.len()} items" } }
             for i in 0..items.len() {
                 let x = from_json(defs, types[i], items.get(i), "$path[$i]", base, mut rows)?
                 fields.push(move x)
             }
         }
         .Dict(key, inner) => {
-            let .Object { keys, values } = j else { fail JsonError { message: "expected an object at $path" } }
+            let .Object { keys, values } = j else { fail wrong(path, "an object") }
             for i in 0..keys.len() {
                 let k = keys.get(i)
                 if key is .Int {
-                    let n = std.num.parse_i64(k) ?? fail JsonError { message: "expected an integer key at $path" }
+                    let n = std.num.parse_i64(k) ?? fail wrong(path, "an integer key")
                     fields.push(whole(n))
                 } else { fields.push(string_value(k)) }
                 let x = from_json(defs, inner, values.get(i), "$path.$k", base, mut rows)?
@@ -152,7 +191,7 @@ priv fn from_json(defs: JsonDefs, t: lina.check.Ty, j: std.json.Value, path: str
             result.kind = .Dictionary
             return result
         }
-        _ => fail JsonError { message: "unsupported JSON type at $path" }
+        _ => fail JsonError { message: "unsupported JSON type at $path", kind: "", path: path.clone() }
     }
     row(mut rows, base, move fields)
 }
@@ -163,8 +202,8 @@ priv fn decode_json(defs: JsonDefs, t: lina.check.Ty, text: str, base: i64) -> T
     error.kind = .Error
     let j: std.json.Value = std.json.decode(text) ?? return Transfer { root: error, rows: [], used: 0 }
     let root = from_json(defs, t, j, "", base, mut rows) catch {
-        JsonError { message } => {
-            error.text = message.clone()
+        e => {
+            error.text = if defs.faults { json_fault(e) } else { e.message.clone() }
             return Transfer { root: error, rows: [], used: 0 }
         }
     }
