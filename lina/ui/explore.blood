@@ -64,6 +64,10 @@ pub struct TraceStep {
     pub description: str
     pub path: Vec<u64>
     pub event: Event
+    /// When true, scrolls the viewport to `scroll_y` to bring the control at `path` into view
+    /// rather than firing `event`.
+    pub scroll_to: bool = false
+    pub scroll_y: f64 = 0.0f64
 }
 
 /// Outcome of exploring one scenario.
@@ -165,9 +169,69 @@ priv fn actions_for_control(c: ControlInfo) -> Vec<TraceStep> {
     out
 }
 
+/// True when an enabled visible control lies partly or wholly outside `viewport` at `scroll_y`.
+pub fn is_control_out_of_view(c: ControlInfo, viewport: ui.Rect, scroll_y: f32 = 0.0) -> bool {
+    if !c.visible || !c.enabled || c.rect.w <= 0.0 || c.rect.h <= 0.0 { return false }
+    let top = c.rect.y - scroll_y
+    let bottom = c.rect.bottom() - scroll_y
+    top < viewport.y - 1.5 || bottom > viewport.bottom() + 1.5
+}
+
+/// Computes the vertical scroll offset `>= 0.0` that brings `c` comfortably inside `viewport`.
+pub fn scroll_y_for_control(c: ControlInfo, viewport: ui.Rect, cur_scroll_y: f32 = 0.0) -> f32 {
+    let margin: f32 = 16.0
+    let top = c.rect.y - cur_scroll_y
+    let bottom = c.rect.bottom() - cur_scroll_y
+    if bottom > viewport.bottom() {
+        let next = c.rect.bottom() - viewport.bottom() + margin
+        if next > 0.0 { next } else { 0.0 }
+    } else if top < viewport.y {
+        let next = c.rect.y - viewport.y - margin
+        if next > 0.0 { next } else { 0.0 }
+    } else if cur_scroll_y > 0.0 {
+        cur_scroll_y
+    } else {
+        0.0
+    }
+}
+
+/// Builds a `scroll_to` step that scrolls vertically to `target_y` for control `c`.
+pub fn scroll_to_step(c: ControlInfo, target_y: f32) -> TraceStep {
+    let label = if !c.label.is_empty() { c.label.clone() } else { format_path(c.path.view_of()) }
+    TraceStep {
+        description: "scroll to \"$label\" (y=${target_y.to_i64()})"
+        path: c.path.clone()
+        event: Event { kind: .Click }
+        scroll_to: true
+        scroll_y: target_y.to_f64()
+    }
+}
+
+/// Lists explorer actions for laid-out `controls` at `scroll_y`: enabled out-of-view controls
+/// get a `scroll_to` step so a walk brings them into view before interacting; in-view controls
+/// get their normal widget actions.
+pub fn actions_for_frame(controls: [ControlInfo], viewport: ui.Rect, scroll_y: f32 = 0.0) -> Vec<TraceStep> {
+    let out: Vec<TraceStep> = []
+    for c in controls {
+        if !c.enabled || !c.visible { continue }
+        if is_control_out_of_view(c, viewport, scroll_y) {
+            let target_y = scroll_y_for_control(c, viewport, scroll_y)
+            if (target_y - scroll_y) > 0.5 || (scroll_y - target_y) > 0.5 {
+                out.push(scroll_to_step(c, target_y))
+            }
+        } else {
+            for st in actions_for_control(c) { out.push(st.clone()) }
+        }
+    }
+    out
+}
+
 /// Human-readable label for a decoded [[TraceStep]].
 pub fn describe_step(st: TraceStep) -> str {
     let p = format_path(st.path.view_of())
+    if st.scroll_to {
+        return "scroll to $p (y=${st.scroll_y.to_i64()})"
+    }
     match st.event.kind {
         .Click => "click $p"
         .Select => "select #${st.event.index} at $p"
@@ -259,6 +323,10 @@ priv fn split_on(s: str, sep: u8) -> Vec<str> {
 /// Encodes one [[TraceStep]] into a deterministic string for [[lina.explore.encode_token]].
 pub fn encode_step(st: TraceStep) -> str {
     let p = encode_path(st.path.view_of())
+    if st.scroll_to {
+        let yb = u64_to_hex(st.scroll_y.to_bits())
+        return "y:$yb:$p"
+    }
     match st.event.kind {
         .Click => if p.is_empty() { "c" } else { "c_$p" }
         .Select => if p.is_empty() { "s${st.event.index}" } else { "s${st.event.index}_$p" }
@@ -337,6 +405,26 @@ pub fn decode_step(raw: str) -> Option<TraceStep> {
         let text = raw[ci + 1u64..].clone()
         let st = TraceStep { description: "", path, event: Event { kind: .Input, text } }
         return .Some(TraceStep { description: describe_step(st), path: st.path, event: st.event })
+    }
+    if tag == 'y' {
+        let parts = split_on(raw, ':')
+        if parts.len() != 3u64 { return .None }
+        let .Some(yb) = hex_to_u64(parts[1u64]) else { return .None }
+        let .Some(path) = decode_path(parts[2u64]) else { return .None }
+        let st = TraceStep {
+            description: ""
+            path
+            event: Event { kind: .Click }
+            scroll_to: true
+            scroll_y: std.f64.from_bits(yb)
+        }
+        return .Some(TraceStep {
+            description: describe_step(st)
+            path: st.path
+            event: st.event
+            scroll_to: true
+            scroll_y: st.scroll_y
+        })
     }
     if tag == 'a' || tag == 'h' {
         let parts = split_on(raw, ':')
@@ -419,13 +507,26 @@ pub fn decode_ui_token(raw: str, program_id: str) -> (str, str, Vec<TraceStep>) 
     (tok.scenario, tok.meta, steps)
 }
 
-priv fn judge_ui_state<T, H>(
+priv struct UiScrollState<T> {
+    model: T
+    scroll_y: f32
+}
+
+priv fn ui_scroll_key(base_key: str, scroll_y: f32) -> str {
+    if scroll_y == 0.0 {
+        base_key.clone()
+    } else {
+        "$base_key@y=${scroll_y.to_i64()}"
+    }
+}
+
+priv fn judge_ui_state_with_controls<T, H>(
     model: T,
     scenario: str,
     view_fn: fn(T) -> View<H>,
     invariants: [ModelInvariant<T>],
     cfg: ExploreConfig,
-) -> Vec<FrameFinding> {
+) -> (Vec<FrameFinding>, Vec<ControlInfo>) {
     let frame = render_offscreen(view_fn(model), cfg.width, cfg.height, cfg.theme)
     let findings = check_frame_invariants(frame, scenario, cfg.invariants)
     let th = if cfg.theme is .Light { "light" } else { "dark" }
@@ -446,6 +547,17 @@ priv fn judge_ui_state<T, H>(
             })
         }
     }
+    (findings, frame.controls)
+}
+
+priv fn judge_ui_state<T, H>(
+    model: T,
+    scenario: str,
+    view_fn: fn(T) -> View<H>,
+    invariants: [ModelInvariant<T>],
+    cfg: ExploreConfig,
+) -> Vec<FrameFinding> {
+    let (findings, _) = judge_ui_state_with_controls(model, scenario, view_fn, invariants, cfg)
     findings
 }
 
@@ -464,7 +576,8 @@ priv fn to_core_findings(findings: [FrameFinding]) -> Vec<lina.explore.Finding> 
     out
 }
 
-/// Replays `steps` directly from `start` and returns `(models, final_findings, failed)`.
+/// Replays `steps` directly from `start` (honoring `scroll_to` steps) and returns
+/// `(models, final_findings, failed)`.
 pub fn replay_ui_steps<T: std.Storable + std.Clone, H: std.Storable>(
     scenario: str,
     start: T,
@@ -477,9 +590,13 @@ pub fn replay_ui_steps<T: std.Storable + std.Clone, H: std.Storable>(
     let cur = start.clone()
     let models: Vec<T> = [cur.clone()]
     for st in steps {
-        let next = step_model(move cur, st.path.view_of(), st.event.clone(), view_fn, apply_fn)
-        models.push(next.clone())
-        cur = move next
+        if st.scroll_to {
+            models.push(cur.clone())
+        } else {
+            let next = step_model(move cur, st.path.view_of(), st.event.clone(), view_fn, apply_fn)
+            models.push(next.clone())
+            cur = move next
+        }
     }
     let findings = judge_ui_state(cur, scenario, view_fn, invariants, config)
     let core = to_core_findings(findings.view_of())
@@ -510,7 +627,8 @@ priv fn shrink_ui_trace<T: std.Storable + std.Clone, H: std.Storable>(
 }
 
 /// Explores the state space of `start` using [[lina.explore.Session]] and [[lina.explore.Shrinker]]
-/// (BFS followed by optional seeded random walks). On failure, shrinks the trace and attaches a
+/// (BFS followed by optional seeded random walks), offering `scroll_to` for any enabled control
+/// outside the viewport before interacting with it. On failure, shrinks the trace and attaches a
 /// deterministic replay token keyed by `program_id`.
 pub fn explore_model<T: std.Storable + std.Clone, H: std.Storable>(
     scenario: str,
@@ -530,8 +648,12 @@ pub fn explore_model<T: std.Storable + std.Clone, H: std.Storable>(
         walk_len: config.walk_len
         strict: config.strict
     }
-    let sess: lina.explore.Session<T, TraceStep> = lina.explore.Session.open(scenario.clone(), start.clone(), key_fn(start), scfg)
-    let init_findings = judge_ui_state(start, scenario, view_fn, invariants, config)
+    let vp = ui.Rect.new(0.0, 0.0, config.width, config.height)
+    let start_s = UiScrollState { model: start.clone(), scroll_y: 0.0 }
+    let sess: lina.explore.Session<UiScrollState<T>, TraceStep> = lina.explore.Session.open(
+        scenario.clone(), start_s, ui_scroll_key(key_fn(start), 0.0), scfg,
+    )
+    let (init_findings, init_controls) = judge_ui_state_with_controls(start, scenario, view_fn, invariants, config)
     let init_core = to_core_findings(init_findings.view_of())
     if lina.explore.has_failure(init_core.view_of(), config.strict) {
         let token = if !program_id.is_empty() {
@@ -554,16 +676,26 @@ pub fn explore_model<T: std.Storable + std.Clone, H: std.Storable>(
             token
         }
     }
-    while sess.next_bfs() is .Some((idx, cur_model)) {
-        let ctrls = enumerate_controls(view_fn(cur_model))
-        for ctrl in ctrls {
-            let steps = actions_for_control(ctrl)
-            for si in 0..steps.len() {
-                let st = steps[si].clone()
-                let next_model = step_model(cur_model.clone(), st.path.view_of(), st.event.clone(), view_fn, apply_fn)
-                let k = key_fn(next_model)
-                if sess.push_bfs(idx, st, next_model.clone(), k) is .Some(next_idx) {
-                    let findings = judge_ui_state(next_model, scenario, view_fn, invariants, config)
+    let node_controls: Vec<Vec<ControlInfo>> = [init_controls.clone()]
+    while sess.next_bfs() is .Some((idx, cur_state)) {
+        let cur_ctrls = node_controls[idx].view_of()
+        let steps = actions_for_frame(cur_ctrls, vp, cur_state.scroll_y)
+        for si in 0..steps.len() {
+            let st = steps[si].clone()
+            if st.scroll_to {
+                let next_state = UiScrollState { model: cur_state.model.clone(), scroll_y: st.scroll_y.to_f32() }
+                let k = ui_scroll_key(key_fn(next_state.model), next_state.scroll_y)
+                if sess.push_bfs(idx, st, next_state, k) is .Some(_) {
+                    // Model unchanged, so reuse the laid-out controls for the scrolled state.
+                    node_controls.push(node_controls[idx].clone())
+                }
+            } else {
+                let next_model = step_model(cur_state.model.clone(), st.path.view_of(), st.event.clone(), view_fn, apply_fn)
+                let next_state = UiScrollState { model: next_model.clone(), scroll_y: cur_state.scroll_y }
+                let k = ui_scroll_key(key_fn(next_model), next_state.scroll_y)
+                if sess.push_bfs(idx, st, next_state, k) is .Some(next_idx) {
+                    let (findings, next_ctrls) = judge_ui_state_with_controls(next_model, scenario, view_fn, invariants, config)
+                    node_controls.push(next_ctrls)
                     let core = to_core_findings(findings.view_of())
                     if lina.explore.pick_lock(core.view_of(), config.strict) is .Some((lock_kind, lock_subject)) {
                         let raw = sess.trace_to(next_idx)
@@ -592,7 +724,6 @@ pub fn explore_model<T: std.Storable + std.Clone, H: std.Storable>(
                         }
                     }
                 }
-                if sess.hit_budget { break }
             }
             if sess.hit_budget { break }
         }
@@ -600,49 +731,58 @@ pub fn explore_model<T: std.Storable + std.Clone, H: std.Storable>(
     for _wi in 0..config.walks {
         sess.walks_run += 1u64
         let cur_model = start.clone()
+        let cur_scroll_y: f32 = 0.0
+        let cur_ctrls = init_controls.clone()
         let path: Vec<TraceStep> = []
         for step_i in 0..config.walk_len {
-            let ctrls = enumerate_controls(view_fn(cur_model))
-            let choices: Vec<TraceStep> = []
-            for ctrl in ctrls {
-                for s in actions_for_control(ctrl) { choices.push(s.clone()) }
-            }
+            let choices = actions_for_frame(cur_ctrls.view_of(), vp, cur_scroll_y)
             if choices.len() == 0u64 { break }
             let pick = sess.rng.next_bounded(choices.len())
             let st = choices[pick].clone()
-            let next_model = step_model(cur_model.clone(), st.path.view_of(), st.event.clone(), view_fn, apply_fn)
-            path.push(st)
-            let k = key_fn(next_model)
-            if sess.visit_walk(k, step_i + 1u64) {
-                let findings = judge_ui_state(next_model, scenario, view_fn, invariants, config)
-                let core = to_core_findings(findings.view_of())
-                if lina.explore.pick_lock(core.view_of(), config.strict) is .Some((lock_kind, lock_subject)) {
-                    let (shrunk, models, final_findings) = shrink_ui_trace(
-                        scenario, start.clone(), move path, lock_kind, lock_subject,
-                        view_fn, apply_fn, invariants, config,
-                    )
-                    let token = if !program_id.is_empty() {
-                        encode_ui_token(program_id, scenario, config.width, config.height, config.theme, shrunk.view_of())
-                    } else { "" }
-                    return ExploreOutcome {
-                        scenario: scenario.clone()
-                        ok: false
-                        failed_in: .Some(.RandomWalk)
-                        states_seen: sess.bfs_states + sess.walk_states
-                        bfs_states: sess.bfs_states
-                        walk_states: sess.walk_states
-                        walks_run: sess.walks_run
-                        edges_explored: sess.edges_explored
-                        max_depth_reached: sess.max_depth_reached
-                        hit_budget: sess.hit_budget
-                        trace: shrunk
-                        trace_models: models
-                        findings: final_findings
-                        token
+            if st.scroll_to {
+                cur_scroll_y = st.scroll_y.to_f32()
+                path.push(st)
+                let k = ui_scroll_key(key_fn(cur_model), cur_scroll_y)
+                let _ = sess.visit_walk(k, step_i + 1u64)
+            } else {
+                let next_model = step_model(cur_model.clone(), st.path.view_of(), st.event.clone(), view_fn, apply_fn)
+                path.push(st)
+                let k = ui_scroll_key(key_fn(next_model), cur_scroll_y)
+                if sess.visit_walk(k, step_i + 1u64) {
+                    let (findings, next_ctrls) = judge_ui_state_with_controls(next_model, scenario, view_fn, invariants, config)
+                    let core = to_core_findings(findings.view_of())
+                    if lina.explore.pick_lock(core.view_of(), config.strict) is .Some((lock_kind, lock_subject)) {
+                        let (shrunk, models, final_findings) = shrink_ui_trace(
+                            scenario, start.clone(), move path, lock_kind, lock_subject,
+                            view_fn, apply_fn, invariants, config,
+                        )
+                        let token = if !program_id.is_empty() {
+                            encode_ui_token(program_id, scenario, config.width, config.height, config.theme, shrunk.view_of())
+                        } else { "" }
+                        return ExploreOutcome {
+                            scenario: scenario.clone()
+                            ok: false
+                            failed_in: .Some(.RandomWalk)
+                            states_seen: sess.bfs_states + sess.walk_states
+                            bfs_states: sess.bfs_states
+                            walk_states: sess.walk_states
+                            walks_run: sess.walks_run
+                            edges_explored: sess.edges_explored
+                            max_depth_reached: sess.max_depth_reached
+                            hit_budget: sess.hit_budget
+                            trace: shrunk
+                            trace_models: models
+                            findings: final_findings
+                            token
+                        }
                     }
+                    cur_ctrls = next_ctrls
+                } else {
+                    let frame = render_offscreen(view_fn(next_model), config.width, config.height, config.theme)
+                    cur_ctrls = frame.controls
                 }
+                cur_model = move next_model
             }
-            cur_model = move next_model
         }
     }
     ExploreOutcome {
