@@ -1,0 +1,131 @@
+namespace lina.tsgen
+
+priv fn relative_import(output: str, target: str) -> str {
+    let path = std.path.relative(std.path.parent(output) ?? ".", target)
+    std.json.encode(if path.starts_with(".") { path.clone() } else { "./$path" })
+}
+
+priv fn source_header(input: str) -> str {
+    "// Source ${std.json.encode(std.path.normalize(input))}\n"
+}
+
+// Search only generated trees for relocated kits. Match by source identity,
+// never by an ambiguous basename or the contents of a handwritten module.
+priv fn locate(dir: str, header: str) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    if !std.sys.Fs.exists(dir)? { return .None }
+    for entry in std.fs_ops.walk_dir(dir)? {
+        if !entry.is_dir && entry.path.ends_with(".gen.ts") && std.sys.Fs.read_text(entry.path)?.contains(header) {
+            return .Some(entry.path.clone())
+        }
+    }
+    .None
+}
+
+priv fn module_path(input: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let stem = input.strip_suffix(".lina") ?? input.clone()
+    let dest = "/$stem".replace("/memex/", "/src/").replace("/rules/", "/src/")
+    let expected = "${dest[1..dest.len()]}.gen.ts"
+    if std.sys.Fs.exists(expected)? { return expected }
+    let header = source_header(input)
+    for dir in ["src", "dist"] {
+        if locate(dir, header)? is .Some(path) { return path }
+    }
+    expected
+}
+
+priv fn exported(attrs: [lina.syntax.Attr]) -> bool {
+    !marked(attrs, "private") && !marked(attrs, "import") && !marked(attrs, "global")
+        && !marked(attrs, "default_import") && !marked(attrs, "ns_import")
+}
+
+priv fn named_import(tree: lina.syntax.Module, path: str, ts: bool) -> str {
+    let names: Vec<str> = []
+    for item in tree.items {
+        match item {
+            .Fn(f) => { if f.owner.is_none() && exported(f.attrs) { names.push(ident(f.name)) } }
+            .Const(c) => { if c.owner.is_none() && exported(c.attrs) { names.push(ident(c.name)) } }
+            .Enum(e) => { if exported(e.attrs) { names.push(e.name.clone()) } }
+            .Struct(s) => {
+                if !exported(s.attrs) { continue }
+                if marked(s.attrs, "class") { names.push(s.name.clone()) }
+                else if ts { names.push("type ${s.name}") }
+            }
+            .TypeAlias(a) => { if ts && exported(a.attrs) { names.push("type ${a.name}") } }
+            _ => ()
+        }
+    }
+    "import { ${std.text.join(names, ", ")} } from $path;\n"
+}
+
+priv fn prepare(mut m: Source, input: str, output: str, module: Option<str>) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, Unsupported } {
+    m.ts = m.svelte || output.ends_with(".ts")
+    m.companion = module.is_some()
+    m.imports = source_header(input)
+    if module is .Some(file) { m.imports.push(named_import(m.tree, relative_import(output, file), m.ts)) }
+    let visited: Set<str> = Set.new()
+    let _ = visited.insert(input.clone())
+    for i in 0..m.tree.items.len() {
+        let .Use(raw) = m.tree.items[i] else { continue }
+        let span = m.tree.use_spans.lookup(i.to_u32()) ?? lina.syntax.Span { start: 0, end: 0 }
+        let .Some(req) = lina.load.parse_use_request(raw, i.to_u32(), span) else {
+            fail Unsupported { at: span.start, reason: "non-file import" }
+        }
+        if m.svelte {
+            if req.spec.ends_with(".svelte") && req.alias is .Some(a) {
+                m.imports.push("import $a from ${std.json.encode(req.spec)};\n")
+                continue
+            }
+            let pos = raw.find("::") ?? raw.len()
+            if pos < raw.len() {
+                let names = raw[pos + 2..raw.len()].trim().clone()
+                if !names.starts_with("{") { names = "{ $names }" }
+                m.imports.push("import $names from ${std.json.encode(req.spec)};\n")
+                continue
+            }
+        }
+        for path in lina.load.candidate_paths(input, req.spec) {
+            if !std.sys.Fs.exists(path)? { continue }
+            let spec = relative_import(output, module_path(path)?)
+            if req.alias is .Some(alias) {
+                m.imports.push("import * as ${ident(alias)} from $spec;\n")
+            } else {
+                let kit = lina.syntax.parse(std.sys.Fs.read_text(path)?) catch {
+                    lina.syntax.Error { message, .. } => fail Unsupported { at: span.start, reason: "$path: $message" }
+                    _ => ?
+                }
+                m.imports.push(named_import(kit, spec, m.ts))
+            }
+            if !m.svelte {
+                nested_namespaces(m.tree, path, output, mut visited, mut m.imports)?
+            }
+            break
+        } else { fail Unsupported { at: span.start, reason: "unresolved import ${req.spec}" } }
+    }
+}
+
+// The loader gives nested file aliases program scope. TypeScript namespace
+// imports are file-local, so import the aliases referenced by this module.
+priv fn nested_namespaces(tree: lina.syntax.Module, input: str, output: str, mut seen: Set<str>, mut out: str) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, Unsupported } {
+    if !seen.insert(input.clone()) { return }
+    let kit = lina.syntax.parse(std.sys.Fs.read_text(input)?) catch {
+        lina.syntax.Error { message, .. } => fail Unsupported { at: 0, reason: "$input: $message" }
+        _ => ?
+    }
+    for req in lina.load.module_use_requests(kit) {
+        if !(req.kind is .File) { continue }
+        for path in lina.load.candidate_paths(input, req.spec) {
+            if !std.sys.Fs.exists(path)? { continue }
+            if req.alias is .Some(alias) {
+                for e in tree.exprs {
+                    if e.kind is .Path { owner, .. } && owner == alias {
+                        let line = "import * as ${ident(alias)} from ${relative_import(output, module_path(path)?)};\n"
+                        if !out.contains(line) { out.push(line) }
+                        break
+                    }
+                }
+            }
+            nested_namespaces(tree, path, output, mut seen, mut out)?
+            break
+        }
+    }
+}

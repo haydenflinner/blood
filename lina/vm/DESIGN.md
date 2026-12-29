@@ -104,16 +104,19 @@ The existing extern service ABI remains available for column and UI calls.
 Each native run creates one `lina.sys.Hub` and closes it on return.
 The process, file-lock and TCP kits exchange integer handles through that
 hub. Regex values carry the pattern string. The native adapters use
-`lina.sysx.regex` for matching and `lina.sysx.crypto` for the crypto kit.
+`lina.sysx.regex` for matching, `lina.sysx.crypto` for the crypto kit, and
+`lina.sysx.http` for HTTP clients and local servers. HTTPS uses the early,
+unaudited `pkg/tls` implementation.
 Adding a primitive requires a checked kit declaration and a supported
 argument and result representation in the builder. Rebuild the binary
 when the declarations change.
 
 The JSON instructions use Blood's JSON DOM and writer. The VM supports
-primitive values, optional values, tuples, lists, string-keyed dictionaries
-and plain records. The decoder selects fields by their checked names.
-Generic records, enum variants and path-specific error messages remain
-outside this subset. Encoding refuses nesting beyond 128 and output
+primitive values, optional values, tuples, lists, string and integer keys,
+records and enum variants. A unit variant is a string. Other variants
+encode as one-key objects containing a single value, a tuple or named
+fields. Decoding uses the checked type and reports field and index paths.
+Encoding refuses nesting beyond 128 and output
 larger than 16 MiB.
 
 ## Execution
