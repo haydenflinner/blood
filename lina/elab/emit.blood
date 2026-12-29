@@ -1,0 +1,485 @@
+namespace lina.elab
+
+/// Blood text for one Lina′ module.
+pub struct Emitted {
+    /// The program: structs, functions and top-level bindings.
+    pub code: str
+    /// Each top-level `check` line as one Blood `test`.
+    pub tests: str
+    /// How many `check` lines `tests` holds.
+    pub checks: u64
+}
+
+/// Where a block's last expression goes.
+@derive(Copy, Eq)
+priv enum Tail {
+    /// It is the block's value.
+    Value
+    /// It is the function's result, so a local may be given away rather than cloned.
+    Exit
+    /// Nobody reads it.
+    Discard
+}
+
+priv fn is_blood_keyword(name: str) -> bool {
+    match name {
+        "namespace" | "priv" | "fn" | "struct" | "enum" | "const" | "test" | "requires" | "ensures" => true
+        "view" | "mut" | "move" | "let" | "if" | "else" | "match" | "loop" | "for" | "recur" => true
+        "continue" | "while" | "return" | "break" | "region" | "self" | "true" | "false" | "assert" => true
+        "fail" | "try" | "provide" | "scope" | "fork" | "all" | "race" | "quote" | "race_ok" => true
+        "with_timeout" | "dyn" | "buf" | "simd" | "is" | "as" | "in" | "where" | "from" | "needs" => true
+        "fails" | "catch" | "extern" | "service" | "layer" | "bundle" | "default" | "trait" | "impl" => true
+        "type" | "linear" | "defer" | "copy" | "errdefer" | "shareable" | "pub" | "prop" => true
+        _ => false
+    }
+}
+
+/// A Lina′ name as a Blood identifier.
+priv fn ident(name: str) -> str {
+    let out = ""
+    if is_blood_keyword(name) { out.push("r#") }
+    out.push(name)
+    out
+}
+
+priv fn pad(depth: u64) -> str {
+    let s = ""
+    for _ in 0..depth { s.push("    ") }
+    s
+}
+
+priv fn float_lit(v: f64) -> str {
+    if v < 0.0 { "(${v}f64)" } else { "${v}f64" }
+}
+
+/// `text` with every character that is special inside a Blood string escaped.
+priv fn escaped(text: str) -> str {
+    let out = ""
+    let from: u64 = 0
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        let with: str = if b == '"' {
+            "\\\""
+        } else if b == '\\' {
+            "\\\\"
+        } else if b == '\n' {
+            "\\n"
+        } else if b == '\r' {
+            "\\r"
+        } else if b == '\t' {
+            "\\t"
+        } else if b == '$' {
+            "$$$$"
+        } else {
+            ""
+        }
+        if with.len() > 0 {
+            out.push(text[from..i])
+            out.push(with)
+            from = i + 1
+        }
+    }
+    out.push(text[from..text.len()])
+    out
+}
+
+priv fn ty_text(c: lina.check.Checked, t: lina.check.Ty) -> str {
+    match t {
+        .Int => "i64"
+        .Float => "f64"
+        .Quantity(_) => "f64"
+        .Bool => "bool"
+        .Str => "str"
+        .Nullable(inner) => "Option<${ty_text(c, inner)}>"
+        .List(inner) => "Vec<${ty_text(c, inner)}>"
+        .Struct(i) => ident(c.structs[i].name)
+        .Fn { params, ret } => {
+            let s = "fn("
+            for i in 0..params.len() {
+                if i > 0 { s.push(", ") }
+                s.push("move ")
+                s.push(ty_text(c, params[i]))
+            }
+            s.push(") -> ")
+            s.push(ty_text(c, ret))
+            s
+        }
+        _ => "()"
+    }
+}
+
+/// Whether a value of this type is plain bits in Blood, so using it twice needs no clone.
+priv fn is_copy(c: lina.check.Checked, t: lina.check.Ty, depth: u64) -> bool {
+    if depth > 16 { return false }
+    match t {
+        .Int => true
+        .Float => true
+        .Quantity(_) => true
+        .Bool => true
+        .Unit => true
+        .Nullable(inner) => is_copy(c, inner, depth + 1)
+        .Struct(i) => {
+            for f in c.structs[i].fields {
+                if !is_copy(c, f.ty, depth + 1) { return false }
+            }
+            true
+        }
+        _ => false
+    }
+}
+
+/// Whether the function owns this local: a `let`, or a parameter it takes by `move`.
+priv fn owns(c: lina.check.Checked, slot: u32) -> bool {
+    !c.locals[slot].param || c.locals[slot].mutated
+}
+
+/// `text`, cloned when the context keeps the value and the type is not plain bits.
+priv fn kept(c: lina.check.Checked, id: lina.syntax.ExprId, move text: str, owned: bool) -> str {
+    if owned && !is_copy(c, c.expr_ty[id.raw], 0) { "$text.clone()" } else { text }
+}
+
+priv fn bin_text(op: lina.syntax.BinOp) -> str {
+    match op {
+        .Add => "+"
+        .Sub => "-"
+        .Mul => "*"
+        .Div => "/"
+        .Rem => "%"
+        .Eq => "=="
+        .Ne => "!="
+        .Lt => "<"
+        .Le => "<="
+        .Gt => ">"
+        .Ge => ">="
+        .And => "&&"
+        .Or => "||"
+        _ => "?"
+    }
+}
+
+/// A call's argument list. `skip` is 1 when `first` already holds the receiver.
+priv fn args_text(m: lina.syntax.Module, c: lina.check.Checked, f: u32, move first: Option<lina.syntax.ExprId>, args: [lina.syntax.Arg], depth: u64) -> str {
+    let s = "("
+    let k: u64 = 0
+    if first is .Some(recv) {
+        s.push(arg_text(m, c, f, 0, recv, depth))
+        k = 1
+    }
+    for a in args {
+        if k > 0 { s.push(", ") }
+        if k < c.fns[f].params.len() { s.push(arg_text(m, c, f, k, a.value, depth)) }
+        k += 1
+    }
+    s.push(")")
+    s
+}
+
+/// One argument: handed over when the callee changes its parameter, lent otherwise.
+priv fn arg_text(m: lina.syntax.Module, c: lina.check.Checked, f: u32, k: u64, id: lina.syntax.ExprId, depth: u64) -> str {
+    if c.locals[c.fns[f].params[k].slot].mutated {
+        "move ${expr(m, c, id, true, depth)}"
+    } else {
+        expr(m, c, id, false, depth)
+    }
+}
+
+priv fn fn_name(c: lina.check.Checked, f: u32) -> str {
+    if c.fns[f].owner is .Some(o) {
+        "${ident(c.structs[o].name)}.${ident(c.fns[f].name)}"
+    } else {
+        ident(c.fns[f].name)
+    }
+}
+
+priv fn builtin_text(m: lina.syntax.Module, c: lina.check.Checked, b: lina.check.Builtin, recv: lina.syntax.ExprId, args: [lina.syntax.Arg], depth: u64) -> str {
+    let r = expr(m, c, recv, false, depth)
+    let int = c.expr_ty[recv.raw] is .Int
+    match b {
+        .Min => {
+            let a = expr(m, c, args[0].value, false, depth)
+            if int { "std.num.min($r, $a)" } else { "std.f64.min($r, $a)" }
+        }
+        .Max => {
+            let a = expr(m, c, args[0].value, false, depth)
+            if int { "std.num.max($r, $a)" } else { "std.f64.max($r, $a)" }
+        }
+        .Abs => if int { "std.num.max($r, (0i64 - $r))" } else { "std.f64.abs($r)" }
+        .To => "($r / ${expr(m, c, args[0].value, false, depth)})"
+    }
+}
+
+/// The Blood text of `id`. `owned` says the context keeps the value, so a place that is
+/// not plain bits is cloned.
+priv fn expr(m: lina.syntax.Module, c: lina.check.Checked, id: lina.syntax.ExprId, owned: bool, depth: u64) -> str {
+    let text = bare(m, c, id, owned, depth)
+    match c.coerce[id.raw] {
+        .None => text
+        .IntToFloat => as_float(m, id, text)
+        .Wrap => "Option.Some($text)"
+        .IntToFloatWrap => "Option.Some(${as_float(m, id, text)})"
+    }
+}
+
+priv fn as_float(m: lina.syntax.Module, id: lina.syntax.ExprId, move text: str) -> str {
+    if m.expr(id).kind is .Int(v) { float_lit(v.to_f64()) } else { "$text.to_f64()" }
+}
+
+priv fn bare(m: lina.syntax.Module, c: lina.check.Checked, id: lina.syntax.ExprId, owned: bool, depth: u64) -> str {
+    let e = m.expr(id)
+    match e.kind {
+        .Int(v) => "${v}i64"
+        .Float(v) => float_lit(v)
+        .Str(s) => "\"${escaped(s)}\""
+        .Bool(b) => if b { "true" } else { "false" }
+        .Null => "Option.None"
+        .Quantity { number, .. } => {
+            let scale: f64 = if c.target[id.raw] is .Unit(s) { s } else { 1.0 }
+            match m.expr(number).kind {
+                .Int(v) => float_lit(v.to_f64() * scale)
+                .Float(v) => float_lit(v * scale)
+                _ => "(${expr(m, c, number, false, depth)} * ${float_lit(scale)})"
+            }
+        }
+        .Name(n) => {
+            match c.target[id.raw] {
+                .Local(_) => kept(c, id, ident(n), owned)
+                .Global(_) => "${ident(n)}()"
+                .Unit(scale) => float_lit(scale)
+                _ => ident(n)
+            }
+        }
+        .Field { base, name } => kept(c, id, "${expr(m, c, base, false, depth)}.${ident(name)}", owned)
+        .Index { base, index } => kept(c, id, "${expr(m, c, base, false, depth)}[${expr(m, c, index, false, depth)}.to_u64()]", owned)
+        .Call { args, .. } => {
+            if c.target[id.raw] is .Fn(f) { "${fn_name(c, f)}${args_text(m, c, f, .None, args, depth)}" } else { "()" }
+        }
+        .MethodCall { recv, args, .. } => {
+            match c.target[id.raw] {
+                .Fn(f) => "${fn_name(c, f)}${args_text(m, c, f, .Some(recv), args, depth)}"
+                .Builtin(b) => builtin_text(m, c, b, recv, args, depth)
+                _ => "()"
+            }
+        }
+        .Unary { op, operand } => {
+            let inner = expr(m, c, operand, false, depth)
+            if op == .Not { "(!$inner)" } else { "(-$inner)" }
+        }
+        .Binary { op, lhs, rhs } => {
+            if op == .Coalesce {
+                return "(if ${expr(m, c, lhs, true, depth)} is .Some(lina_value) { lina_value } else { ${expr(m, c, rhs, true, depth)} })"
+            }
+            if (op == .Eq || op == .Ne) && (m.expr(rhs).kind is .Null || m.expr(lhs).kind is .Null) {
+                let other = if m.expr(rhs).kind is .Null { lhs } else { rhs }
+                let probe = "(${expr(m, c, other, false, depth)} is .None)"
+                return if op == .Eq { probe } else { "(!$probe)" }
+            }
+            "(${expr(m, c, lhs, false, depth)} ${bin_text(op)} ${expr(m, c, rhs, false, depth)})"
+        }
+        .If { .. } => if_text(m, c, id, .Value, depth)
+        .Block(b) => block(m, c, b, .Value, depth)
+        .StructLit { name, fields, base } => {
+            let s = "${ident(name)} { "
+            let n: u64 = 0
+            for f in fields {
+                if n > 0 { s.push(", ") }
+                s.push("${ident(f.name)}: ${expr(m, c, f.value, true, depth)}")
+                n += 1
+            }
+            if base is .Some(b) {
+                if n > 0 { s.push(", ") }
+                s.push("..${expr(m, c, b, true, depth)}")
+            } else {
+                // A field the literal leaves out takes its default, evaluated here.
+                for item in m.items {
+                    if item is .Struct(def) && def.name == name {
+                        for fd in def.fields {
+                            if fd.default is .Some(d) && !names(fields, fd.name) {
+                                if n > 0 { s.push(", ") }
+                                s.push("${ident(fd.name)}: ${expr(m, c, d, true, depth)}")
+                                n += 1
+                            }
+                        }
+                    }
+                }
+            }
+            s.push(" }")
+            s
+        }
+        .ListLit(items) => {
+            let s = "["
+            for i in 0..items.len() {
+                if i > 0 { s.push(", ") }
+                s.push(expr(m, c, items[i], true, depth))
+            }
+            s.push("]")
+            s
+        }
+        _ => "()"
+    }
+}
+
+priv fn names(fields: [lina.syntax.FieldInit], name: str) -> bool {
+    for f in fields {
+        if f.name == name { return true }
+    }
+    false
+}
+
+/// An expression in tail position: `if` and blocks pass `tail` down to their own tails.
+priv fn tail_text(m: lina.syntax.Module, c: lina.check.Checked, id: lina.syntax.ExprId, tail: Tail, depth: u64) -> str {
+    if c.coerce[id.raw] == .None {
+        match m.expr(id).kind {
+            .If { .. } => return if_text(m, c, id, tail, depth)
+            .Block(b) => return block(m, c, b, tail, depth)
+            _ => {}
+        }
+    }
+    if tail == .Discard {
+        let text = expr(m, c, id, false, depth)
+        return if c.expr_ty[id.raw] is .Unit { text } else { "let _ = $text" }
+    }
+    // A local the function owns leaves with the result: no clone.
+    let leaves = tail == .Exit && c.target[id.raw] is .Local(slot) && owns(c, slot)
+    expr(m, c, id, !leaves, depth)
+}
+
+priv fn if_text(m: lina.syntax.Module, c: lina.check.Checked, id: lina.syntax.ExprId, tail: Tail, depth: u64) -> str {
+    let .If { cond, then, otherwise } = m.expr(id).kind else { return "()" }
+    let .Some(other) = otherwise else {
+        return "if ${expr(m, c, cond, false, depth)} ${block(m, c, then, .Discard, depth)}"
+    }
+    let rest = if m.expr(other).kind is .If { .. } || m.expr(other).kind is .Block(_) {
+        tail_text(m, c, other, tail, depth)
+    } else {
+        "{ ${tail_text(m, c, other, tail, depth)} }"
+    }
+    "if ${expr(m, c, cond, false, depth)} ${block(m, c, then, tail, depth)} else $rest"
+}
+
+priv fn block(m: lina.syntax.Module, c: lina.check.Checked, id: lina.syntax.BlockId, tail: Tail, depth: u64) -> str {
+    let b = m.block(id)
+    let s = "{\n"
+    for st in b.stmts {
+        s.push(pad(depth + 1))
+        s.push(stmt(m, c, st, depth + 1))
+        s.push("\n")
+    }
+    if b.tail is .Some(t) {
+        s.push(pad(depth + 1))
+        s.push(tail_text(m, c, t, tail, depth + 1))
+        s.push("\n")
+    }
+    s.push(pad(depth))
+    s.push("}")
+    s
+}
+
+priv fn stmt(m: lina.syntax.Module, c: lina.check.Checked, id: lina.syntax.StmtId, depth: u64) -> str {
+    let st = m.stmt(id)
+    match st.kind {
+        .Let { name, value, unwrap, otherwise, .. } => {
+            let v = expr(m, c, value, true, depth)
+            if unwrap {
+                let fallback = if otherwise is .Some(b) { block(m, c, b, .Discard, depth) } else { "{ return }" }
+                return "let .Some(${ident(name)}) = $v else $fallback"
+            }
+            if c.let_slot[id.raw] is .Some(slot) {
+                "let ${ident(name)}: ${ty_text(c, c.locals[slot].ty)} = $v"
+            } else {
+                "let ${ident(name)} = $v"
+            }
+        }
+        .Assign { target, op, value } => {
+            let place = expr(m, c, target, false, depth)
+            let v = expr(m, c, value, true, depth)
+            if op is .Some(o) { "$place ${bin_text(o)}= $v" } else { "$place = $v" }
+        }
+        .Expr(e) => tail_text(m, c, e, .Discard, depth)
+        .Return(v) => if v is .Some(e) { "return ${tail_text(m, c, e, .Exit, depth)}" } else { "return" }
+        .Check(e) => "assert ${expr(m, c, e, false, depth)}"
+        .While { cond, body } => "while ${expr(m, c, cond, false, depth)} ${block(m, c, body, .Discard, depth)}"
+        _ => "()"
+    }
+}
+
+/// The 1-based line of byte `at` in `src`.
+priv fn line_of(src: str, at: u32) -> u64 {
+    let line: u64 = 1
+    for i in 0..at.to_u64() {
+        if i < src.len() && src.byte(i) == '\n' { line += 1 }
+    }
+    line
+}
+
+priv fn struct_text(c: lina.check.Checked, i: u32) -> str {
+    let s = ""
+    if is_copy(c, .Struct(i), 0) { s.push("@derive(Copy)\n") }
+    s.push("pub struct ${ident(c.structs[i].name)} {\n")
+    for f in c.structs[i].fields {
+        s.push("    pub ${ident(f.name)}: ${ty_text(c, f.ty)}\n")
+    }
+    s.push("}\n\n")
+    s
+}
+
+priv fn fn_text(m: lina.syntax.Module, c: lina.check.Checked, f: u32, body: lina.syntax.BlockId) -> str {
+    let s = "pub fn ${fn_name(c, f)}("
+    for k in 0..c.fns[f].params.len() {
+        if k > 0 { s.push(", ") }
+        let slot = c.fns[f].params[k].slot
+        if c.locals[slot].mutated { s.push("move ") }
+        s.push("${ident(c.fns[f].params[k].name)}: ${ty_text(c, c.fns[f].params[k].ty)}")
+    }
+    s.push(")")
+    let tail: Tail = .Discard
+    if !(c.fns[f].ret is .Unit) {
+        s.push(" -> ${ty_text(c, c.fns[f].ret)}")
+        tail = .Exit
+    }
+    s.push(" ${block(m, c, body, tail, 0)}\n\n")
+    s
+}
+
+/// Emits the checked module `m` as Blood in namespace `ns`. `file` and `src` name each
+/// `check` line in its test. `c` must come from `lina.check.check(m)` with no `diags`.
+pub fn emit(m: lina.syntax.Module, c: lina.check.Checked, ns: str, file: str, src: str) -> Emitted {
+    let code = "namespace $ns\n\n"
+    let tests = "namespace $ns\n\n"
+    let main = ""
+    let checks: u64 = 0
+    for i in 0..c.structs.len() { code.push(struct_text(c, i.to_u32())) }
+    let next_fn: u32 = 0
+    let next_global: u64 = 0
+    for item in m.items {
+        match item {
+            .Fn(def) => {
+                code.push(fn_text(m, c, next_fn, def.body))
+                next_fn += 1
+            }
+            .Const(def) => {
+                code.push("pub fn ${ident(def.name)}() -> ${ty_text(c, c.globals[next_global].ty)} {\n    ${expr(m, c, def.value, true, 1)}\n}\n\n")
+                next_global += 1
+            }
+            .Stmt(s) => {
+                match m.stmt(s).kind {
+                    .Let { name, value, .. } => {
+                        code.push("pub fn ${ident(name)}() -> ${ty_text(c, c.globals[next_global].ty)} {\n    ${expr(m, c, value, true, 1)}\n}\n\n")
+                        next_global += 1
+                    }
+                    .Check(e) => {
+                        let span = m.expr(e).span
+                        let text = escaped(src[span.start.to_u64()..span.end.to_u64()])
+                        tests.push("test \"$file:${line_of(src, span.start)}: $text\" {\n    assert ${expr(m, c, e, false, 1)}\n}\n\n")
+                        checks += 1
+                    }
+                    _ => {
+                        main.push("    ${stmt(m, c, s, 1)}\n")
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if main.len() > 0 { code.push("pub fn main() {\n$main}\n") }
+    Emitted { code, tests, checks }
+}
