@@ -290,18 +290,18 @@ Language:
     copies the inner dict, so the writes to `models[r.model]` never reach
     `by_day`; add `by_day[day] = models;` after the write. `lina check` does
     not refuse this one: the copy is read again in the same statement).
-- **`for inout x in xs` changes the items in place.** In a plain
+- **`for x in &xs` changes the items in place.** In a plain
   `for b in blocks`, `b` is the loop's own copy, so `b.gen = gen` is refused
-  as a lost change (Lina writes through to the list). `for inout b in blocks
+  as a lost change (Lina writes through to the list). `for b in &blocks
   { b.gen = gen }` makes `b` the item itself: it can be assigned, changed
   through fields and indexes, and passed as `&b`. The list must be a place
   that can be changed (a local, a field or index of one, an `inout`
   parameter, a top-level `let`); a by-value parameter still has to be
   returned. The body may not name the list (`blocks`), and the loop has one
-  variable and builds no list; an index loop covers the rest. `lina migrate`
-  still writes index loops; 6 of the 8 loops it rewrites under `tools/`
-  could be `for inout`. The VM and the TypeScript generator do not have
-  this loop yet.
+  variable and builds no list; an index loop covers the rest. `lina check`
+  refuses the old `for inout b in blocks` and Rust's `for b in &mut blocks`,
+  naming `for b in &blocks`, and `lina migrate` rewrites the old form and a
+  plain loop whose copy loses a change.
 - **One level of null.** `T??` is `T?`. A variant pattern matches a `T?`
   value directly.
 - **Float `==` is refused.** Compare with a tolerance or an ordering.
@@ -490,6 +490,8 @@ carries them in `--json` and the LSP without changing the exit code):
   excluded), as well as indexing or slicing an outer `str` inside a loop by a
   loop-varying position. Mark a function, `impl` method, or subscript with
   `@scans` to acknowledge the walk.
+- `unchanged_loop_item`: flags a `for x in &xs` loop whose body never changes
+  `x`; drop the `&` and write `for x in xs`.
 
 To silence a warning for one file, put `//# allow: code1 code2` (blank- or
 comma-separated) at the top of the file. An unknown code emits
