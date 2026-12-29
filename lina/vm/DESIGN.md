@@ -140,6 +140,8 @@ parameters releases its temporary rows. Top-level checks also reclaim
 their temporary rows after world restoration. At the next allocation
 threshold the VM traces rows reachable from registers, compacts them in
 allocation order and remaps handles, frame marks and the world boundary.
+Shared row writes also schedule a sweep after copying 1,048,576 cells.
+This accounts for large dictionaries even when the row count stays low.
 Retaining a snapshot between every append can still take quadratic space.
 The limits of 256 active calls, 1,048,576 registers,
 1,048,576 rows and the instruction budget do not bound total allocation or
