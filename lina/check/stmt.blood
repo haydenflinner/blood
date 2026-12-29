@@ -158,9 +158,8 @@ priv fn find_returned_let_stmts(m: lina.syntax.Module, body: lina.syntax.BlockId
     out
 }
 
-priv fn generic_list_call_fn(c: Checker, m: lina.syntax.Module, value: lina.syntax.ExprId) -> Option<u32> {
-    let .Call { callee, .. } = m.expr(value).kind else { return .None }
-    let f_opt: Option<u32> = match m.expr(callee).kind {
+priv fn resolve_callee_fn(c: Checker, m: lina.syntax.Module, callee: lina.syntax.ExprId) -> Option<u32> {
+    match m.expr(callee).kind {
         .Name(fn_name) => find_fn(c, fn_name, .None)
         .Path { owner, name } => {
             if find_struct(c, owner) is .Some(s) {
@@ -173,10 +172,181 @@ priv fn generic_list_call_fn(c: Checker, m: lina.syntax.Module, value: lina.synt
         }
         _ => .None
     }
-    if f_opt is .Some(f) && c.out.fns[f].type_params.len() > 0 && c.out.fns[f].ret is .List(.Param { .. }) {
+}
+
+priv fn generic_list_call_fn(c: Checker, m: lina.syntax.Module, value: lina.syntax.ExprId) -> Option<u32> {
+    let .Call { callee, .. } = m.expr(value).kind else { return .None }
+    if resolve_callee_fn(c, m, callee) is .Some(f) && c.out.fns[f].type_params.len() > 0 && c.out.fns[f].ret is .List(.Param { .. }) {
         return .Some(f)
     }
     .None
+}
+
+priv fn generic_open_ret_call_fn(c: Checker, m: lina.syntax.Module, value: lina.syntax.ExprId) -> Option<u32> {
+    let .Call { callee, .. } = m.expr(value).kind else { return .None }
+    if resolve_callee_fn(c, m, callee) is .Some(f) && c.out.fns[f].type_params.len() > 0 && has_param(c.out.fns[f].ret) {
+        return .Some(f)
+    }
+    .None
+}
+
+priv fn expr_is_open_generic_call(c: Checker, m: lina.syntax.Module, id: lina.syntax.ExprId, depth: u64) -> bool {
+    if depth > 8 { return false }
+    let .Call { callee, args } = m.expr(id).kind else { return false }
+    let .Some(f) = resolve_callee_fn(c, m, callee) else { return false }
+    let n_tp = c.out.fns[f].type_params.len()
+    if n_tp == 0 || !has_param(c.out.fns[f].ret) { return false }
+    let fparams = c.out.fns[f].params
+    let subst: Vec<Option<Ty>> = Vec.filled(n_tp, .None)
+    let locals: Map<str, Ty> = Map.new()
+    for i in 0..args.len() {
+        let av = args[i].value
+        let p_idx: Option<u64> = if args[i].name is .Some(lbl) {
+            for j in 0..fparams.len() {
+                if fparams[j].name == lbl { break .Some(j) }
+            } else {
+                .None
+            }
+        } else if i < fparams.len() {
+            .Some(i)
+        } else {
+            .None
+        }
+        let .Some(pi) = p_idx else { continue }
+        let pat = fparams[pi].ty
+        if peek_expr_ty(c, m, av, locals, 0) is .Some(at) {
+            seed_subst_from_hint(pat, at, mut subst)
+        } else if m.expr(av).kind is .ListLit(xs) && pat is .List(elem_pat) {
+            for el in xs {
+                if !expr_is_open_generic_call(c, m, el, depth + 1) {
+                    if peek_expr_ty(c, m, el, locals, 0) is .Some(elt) {
+                        seed_subst_from_hint(elem_pat, elt, mut subst)
+                        break
+                    }
+                    if m.expr(el).kind is .Call { callee: ec, .. } {
+                        if resolve_callee_fn(c, m, ec) is .Some(ef) {
+                            let ep_ids: Vec<u32> = []
+                            collect_params(elem_pat, mut ep_ids)
+                            for pid in ep_ids {
+                                if pid.to_u64() < n_tp { subst[pid.to_u64()] = .Some(.Int) }
+                            }
+                            let _ = ef
+                            break
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for s in subst {
+        if s is .None { return true }
+    }
+    false
+}
+
+priv fn ty_matches_ret_shape(pat: Ty, actual: Ty) -> bool {
+    match pat {
+        .Param { .. } => ty_is_concrete(actual)
+        .List(p) => actual is .List(a) && ty_matches_ret_shape(p, a)
+        .Nullable(p) => actual is .Nullable(a) && ty_matches_ret_shape(p, a)
+        .Fallible(p) => actual is .Fallible(a) && ty_matches_ret_shape(p, a)
+        .Set(p) => actual is .Set(a) && ty_matches_ret_shape(p, a)
+        .GenericStruct { idx: pi, args: pa } => {
+            if actual is .GenericStruct { idx: ai, args: aa } && pi == ai && pa.len() == aa.len() {
+                for i in 0..pa.len() {
+                    if !ty_matches_ret_shape(pa[i], aa[i]) { return false }
+                }
+                return true
+            }
+            false
+        }
+        .GenericEnum { idx: pi, args: pa } => {
+            if actual is .GenericEnum { idx: ai, args: aa } && pi == ai && pa.len() == aa.len() {
+                for i in 0..pa.len() {
+                    if !ty_matches_ret_shape(pa[i], aa[i]) { return false }
+                }
+                return true
+            }
+            false
+        }
+        _ => pat == actual
+    }
+}
+
+priv fn call_arg_hint_for_target(
+    c: Checker,
+    m: lina.syntax.Module,
+    callee: lina.syntax.ExprId,
+    args: [lina.syntax.Arg],
+    target: str,
+    want_fn_ret: Option<Ty>,
+    ret_hint: Option<Ty>,
+    locals: Map<str, Ty>,
+) -> Option<Ty> {
+    let .Some(f) = resolve_callee_fn(c, m, callee) else { return .None }
+    let fparams = c.out.fns[f].params
+    let n_tp = c.out.fns[f].type_params.len()
+    let target_slot: Option<u64> = .None
+    for i in 0..args.len() {
+        let av = args[i].value
+        if m.expr(av).kind is .Name(an) && an == target {
+            if args[i].name is .Some(lbl) {
+                for j in 0..fparams.len() {
+                    if fparams[j].name == lbl { target_slot = .Some(j); break }
+                }
+            } else if i < fparams.len() {
+                target_slot = .Some(i)
+            }
+            break
+        }
+    }
+    let .Some(slot) = target_slot else { return .None }
+    let p_ty = fparams[slot].ty.clone()
+    if n_tp == 0 {
+        return if ty_is_concrete(p_ty) {
+            if want_fn_ret is .Some(wr) {
+                if ty_matches_ret_shape(wr, p_ty) { .Some(p_ty) } else { .None }
+            } else {
+                .Some(p_ty)
+            }
+        } else {
+            .None
+        }
+    }
+    let subst: Vec<Option<Ty>> = Vec.filled(n_tp, .None)
+    if ret_hint is .Some(rh) {
+        seed_subst_from_hint(c.out.fns[f].ret, rh, mut subst)
+    }
+    for i in 0..args.len() {
+        let av = args[i].value
+        if m.expr(av).kind is .Name(an) && an == target { continue }
+        let p_idx: Option<u64> = if args[i].name is .Some(lbl) {
+            for j in 0..fparams.len() {
+                if fparams[j].name == lbl { break .Some(j) }
+            } else {
+                .None
+            }
+        } else if i < fparams.len() {
+            .Some(i)
+        } else {
+            .None
+        }
+        if p_idx is .Some(pi) {
+            if peek_expr_ty(c, m, av, locals, 0) is .Some(at) {
+                seed_subst_from_hint(fparams[pi].ty, at, mut subst)
+            }
+        }
+    }
+    let resolved = subst_ty_opt(p_ty, subst)
+    if ty_is_concrete(resolved) {
+        if want_fn_ret is .Some(wr) {
+            if ty_matches_ret_shape(wr, resolved) { .Some(resolved) } else { .None }
+        } else {
+            .Some(resolved)
+        }
+    } else {
+        .None
+    }
 }
 
 priv fn generic_enum_owner_of(c: Checker, m: lina.syntax.Module, value: lina.syntax.ExprId) -> Option<u32> {
@@ -254,6 +424,36 @@ priv fn peek_expr_ty(c: Checker, m: lina.syntax.Module, id: lina.syntax.ExprId, 
             if bu is .Struct(s) {
                 for f in c.out.structs[s].fields {
                     if f.name == name && ty_is_concrete(f.ty) { return .Some(f.ty.clone()) }
+                }
+            }
+            .None
+        }
+        .Path { owner, name } => {
+            if find_struct(c, owner) is .Some(s) {
+                if find_fn(c, name, .Some(s)) is .Some(f) && c.out.fns[f].type_params.len() == 0 {
+                    let ps: Vec<Ty> = []
+                    let ok = for p in c.out.fns[f].params {
+                        if !ty_is_concrete(p.ty) { break false }
+                        ps.push(p.ty.clone())
+                    } else {
+                        true
+                    }
+                    if ok && ty_is_concrete(c.out.fns[f].ret) {
+                        return .Some(.Fn { params: ps, ret: c.out.fns[f].ret.clone() })
+                    }
+                }
+            } else if find_enum(c, owner) is .Some(e) {
+                if find_enum_fn(c, name, e) is .Some(f) && c.out.fns[f].type_params.len() == 0 {
+                    let ps: Vec<Ty> = []
+                    let ok = for p in c.out.fns[f].params {
+                        if !ty_is_concrete(p.ty) { break false }
+                        ps.push(p.ty.clone())
+                    } else {
+                        true
+                    }
+                    if ok && ty_is_concrete(c.out.fns[f].ret) {
+                        return .Some(.Fn { params: ps, ret: c.out.fns[f].ret.clone() })
+                    }
                 }
             }
             .None
@@ -340,11 +540,22 @@ priv fn scan_expr_for_later_hint(
     id: lina.syntax.ExprId,
     target: str,
     want_enum: Option<u32>,
+    want_fn_ret: Option<Ty>,
+    ret_hint: Option<Ty>,
     locals: Map<str, Ty>,
     depth: u64,
 ) -> Option<Ty> {
     if depth > 12 { return .None }
     match m.expr(id).kind {
+        .Name(n) if n == target => {
+            if want_fn_ret is .Some(wr) && ret_hint is .Some(rh) && ty_matches_ret_shape(wr, rh) {
+                return .Some(rh.clone())
+            }
+            .None
+        }
+        .Call { callee, args } if want_enum is .None => {
+            call_arg_hint_for_target(c, m, callee, args, target, want_fn_ret, ret_hint, locals)
+        }
         .MethodCall { recv, name, args } if want_enum is .None && (name == "push" || name == "add") && args.len() == 1 => {
             if m.expr(recv).kind is .Name(rn) && rn == target {
                 if peek_expr_ty(c, m, args[0].value, locals, 0) is .Some(et) {
@@ -353,27 +564,39 @@ priv fn scan_expr_for_later_hint(
             }
             .None
         }
-        .Block(bid) | .Loop(bid) => scan_block_for_later_hint(c, m, bid, 0, target, want_enum, locals, depth + 1)
+        .Block(bid) => scan_block_for_later_hint(c, m, bid, 0, target, want_enum, want_fn_ret, ret_hint, locals, depth + 1)
+        .Loop(bid) => scan_block_for_later_hint(c, m, bid, 0, target, want_enum, want_fn_ret, .None, locals, depth + 1)
         .If { then, otherwise, .. } => {
-            if scan_block_for_later_hint(c, m, then, 0, target, want_enum, locals, depth + 1) is .Some(h) { return .Some(h) }
-            if otherwise is .Some(o) { return scan_expr_for_later_hint(c, m, o, target, want_enum, locals, depth + 1) }
+            if scan_block_for_later_hint(c, m, then, 0, target, want_enum, want_fn_ret, ret_hint, locals, depth + 1) is .Some(h) { return .Some(h) }
+            if otherwise is .Some(o) { return scan_expr_for_later_hint(c, m, o, target, want_enum, want_fn_ret, ret_hint, locals, depth + 1) }
             .None
         }
         .IfLet { then, otherwise, .. } => {
-            if scan_block_for_later_hint(c, m, then, 0, target, want_enum, locals, depth + 1) is .Some(h) { return .Some(h) }
-            if otherwise is .Some(o) { return scan_expr_for_later_hint(c, m, o, target, want_enum, locals, depth + 1) }
+            if scan_block_for_later_hint(c, m, then, 0, target, want_enum, want_fn_ret, ret_hint, locals, depth + 1) is .Some(h) { return .Some(h) }
+            if otherwise is .Some(o) { return scan_expr_for_later_hint(c, m, o, target, want_enum, want_fn_ret, ret_hint, locals, depth + 1) }
             .None
         }
-        .While { body, .. } | .WhileLet { body, .. } => scan_block_for_later_hint(c, m, body, 0, target, want_enum, locals, depth + 1)
+        .While { body, .. } | .WhileLet { body, .. } => scan_block_for_later_hint(c, m, body, 0, target, want_enum, want_fn_ret, .None, locals, depth + 1)
         .For { binders, iter, body, .. } => {
             let lb = bind_for_hint_locals(c, m, binders, iter, locals)
-            scan_expr_for_later_hint(c, m, body, target, want_enum, lb, depth + 1)
+            scan_expr_for_later_hint(c, m, body, target, want_enum, want_fn_ret, .None, lb, depth + 1)
         }
         .Match { arms, .. } => {
             for a in arms {
-                if scan_expr_for_later_hint(c, m, a.body, target, want_enum, locals, depth + 1) is .Some(h) { return .Some(h) }
+                if scan_expr_for_later_hint(c, m, a.body, target, want_enum, want_fn_ret, ret_hint, locals, depth + 1) is .Some(h) { return .Some(h) }
             }
             .None
+        }
+        .Return(.Some(re)) => {
+            let fn_ret: Option<Ty> = if c.in_fn && ty_is_concrete(c.ret) {
+                match c.ret {
+                    .Fallible(inner) => .Some(inner.clone())
+                    _ => .Some(c.ret.clone())
+                }
+            } else {
+                .None
+            }
+            scan_expr_for_later_hint(c, m, re, target, want_enum, want_fn_ret, fn_ret, locals, depth + 1)
         }
         _ => .None
     }
@@ -385,11 +608,23 @@ priv fn scan_stmt_for_later_hint(
     sid: lina.syntax.StmtId,
     target: str,
     want_enum: Option<u32>,
+    want_fn_ret: Option<Ty>,
     mut locals: Map<str, Ty>,
     depth: u64,
 ) -> Option<Ty> {
     if depth > 12 { return .None }
     match m.stmt(sid).kind {
+        .Return(.Some(re)) => {
+            let fn_ret: Option<Ty> = if c.in_fn && ty_is_concrete(c.ret) {
+                match c.ret {
+                    .Fallible(inner) => .Some(inner.clone())
+                    _ => .Some(c.ret.clone())
+                }
+            } else {
+                .None
+            }
+            scan_expr_for_later_hint(c, m, re, target, want_enum, want_fn_ret, fn_ret, locals, depth + 1)
+        }
         .Assign { target: lhs, op: .None, value } => {
             if want_enum is .Some(e_idx) && m.expr(lhs).kind is .Name(ln) && ln == target {
                 if peek_expr_ty(c, m, value, locals, 0) is .Some(rt) {
@@ -398,10 +633,10 @@ priv fn scan_stmt_for_later_hint(
                     }
                 }
             }
-            scan_expr_for_later_hint(c, m, value, target, want_enum, locals, depth + 1)
+            scan_expr_for_later_hint(c, m, value, target, want_enum, want_fn_ret, .None, locals, depth + 1)
         }
         .Let { name, ty, value, .. } => {
-            if scan_expr_for_later_hint(c, m, value, target, want_enum, locals, depth + 1) is .Some(h) { return .Some(h) }
+            if scan_expr_for_later_hint(c, m, value, target, want_enum, want_fn_ret, .None, locals, depth + 1) is .Some(h) { return .Some(h) }
             if name != target && ty is .None {
                 if peek_expr_ty(c, m, value, locals, 0) is .Some(lt) {
                     locals.insert(name.clone(), lt)
@@ -409,13 +644,13 @@ priv fn scan_stmt_for_later_hint(
             }
             .None
         }
-        .Expr(e) | .Assign { value: e, .. } => scan_expr_for_later_hint(c, m, e, target, want_enum, locals, depth + 1)
+        .Expr(e) | .Assign { value: e, .. } => scan_expr_for_later_hint(c, m, e, target, want_enum, want_fn_ret, .None, locals, depth + 1)
         .While { body, .. } | .WhileLet { body, .. } | .Loop(body) => {
-            scan_block_for_later_hint(c, m, body, 0, target, want_enum, locals, depth + 1)
+            scan_block_for_later_hint(c, m, body, 0, target, want_enum, want_fn_ret, .None, locals, depth + 1)
         }
         .For { binders, iter, body, .. } => {
             let lb = bind_for_hint_locals(c, m, binders, iter, locals)
-            scan_block_for_later_hint(c, m, body, 0, target, want_enum, lb, depth + 1)
+            scan_block_for_later_hint(c, m, body, 0, target, want_enum, want_fn_ret, .None, lb, depth + 1)
         }
         _ => .None
     }
@@ -428,6 +663,8 @@ priv fn scan_block_for_later_hint(
     start_idx: u64,
     target: str,
     want_enum: Option<u32>,
+    want_fn_ret: Option<Ty>,
+    ret_hint: Option<Ty>,
     locals: Map<str, Ty>,
     depth: u64,
 ) -> Option<Ty> {
@@ -439,24 +676,37 @@ priv fn scan_block_for_later_hint(
         if m.stmt(sid).kind is .Let { name, .. } && name == target {
             break
         }
-        if scan_stmt_for_later_hint(c, m, sid, target, want_enum, mut lb, depth + 1) is .Some(h) {
+        if scan_stmt_for_later_hint(c, m, sid, target, want_enum, want_fn_ret, mut lb, depth + 1) is .Some(h) {
             return .Some(h)
         }
     }
     if b.tail is .Some(t) {
-        return scan_expr_for_later_hint(c, m, t, target, want_enum, lb, depth + 1)
+        return scan_expr_for_later_hint(c, m, t, target, want_enum, want_fn_ret, ret_hint, lb, depth + 1)
     }
     .None
 }
 
-priv fn let_later_use_hint(c: Checker, m: lina.syntax.Module, bid: lina.syntax.BlockId, start_idx: u64, name: str, value: lina.syntax.ExprId) -> Option<Ty> {
+priv fn let_later_use_hint(
+    c: Checker,
+    m: lina.syntax.Module,
+    bid: lina.syntax.BlockId,
+    start_idx: u64,
+    name: str,
+    value: lina.syntax.ExprId,
+    ret_hint: Option<Ty>,
+) -> Option<Ty> {
     if generic_list_call_fn(c, m, value) is .Some(_) {
         let locals: Map<str, Ty> = Map.new()
-        return scan_block_for_later_hint(c, m, bid, start_idx, name, .None, locals, 0)
+        return scan_block_for_later_hint(c, m, bid, start_idx, name, .None, .None, ret_hint, locals, 0)
+    }
+    if generic_open_ret_call_fn(c, m, value) is .Some(f) {
+        let locals: Map<str, Ty> = Map.new()
+        let wr = c.out.fns[f].ret.clone()
+        return scan_block_for_later_hint(c, m, bid, start_idx, name, .None, .Some(wr), ret_hint, locals, 0)
     }
     if generic_enum_owner_of(c, m, value) is .Some(e_idx) {
         let locals: Map<str, Ty> = Map.new()
-        return scan_block_for_later_hint(c, m, bid, start_idx, name, .Some(e_idx), locals, 0)
+        return scan_block_for_later_hint(c, m, bid, start_idx, name, .Some(e_idx), .None, ret_hint, locals, 0)
     }
     .None
 }
@@ -496,7 +746,7 @@ priv fn infer_block(mut c: Checker, m: lina.syntax.Module, id: lina.syntax.Block
     for i in 0..b.stmts.len() {
         let s = b.stmts[i]
         let later_hint: Option<Ty> = match m.stmt(s).kind {
-            .Let { name, ty: .None, value, .. } => let_later_use_hint(c, m, id, i + 1, name, value)
+            .Let { name, ty: .None, value, .. } => let_later_use_hint(c, m, id, i + 1, name, value, hint)
             _ => .None
         }
         if check_stmt_with_hint(mut c, m, s, later_hint) { diverged = true }
@@ -524,7 +774,7 @@ priv fn infer_block_discarded(mut c: Checker, m: lina.syntax.Module, id: lina.sy
     for i in 0..b.stmts.len() {
         let s = b.stmts[i]
         let later_hint: Option<Ty> = match m.stmt(s).kind {
-            .Let { name, ty: .None, value, .. } => let_later_use_hint(c, m, id, i + 1, name, value)
+            .Let { name, ty: .None, value, .. } => let_later_use_hint(c, m, id, i + 1, name, value, .None)
             _ => .None
         }
         if check_stmt_with_hint(mut c, m, s, later_hint) { diverged = true }
