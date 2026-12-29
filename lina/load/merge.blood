@@ -1,5 +1,13 @@
 namespace lina.load
 
+/// Unqualified imports brought in by `use std::mod::Name;`, `use std::mod::{A, B};`,
+/// or `use std::mod::*;` for a loaded std kit.
+pub struct StdImportLink {
+    pub target_idx: u64
+    pub imports: Vec<str> = []
+    pub glob: bool = false
+}
+
 /// One parsed module ready to be merged into a program.
 pub struct LoadedUnit {
     pub path: str
@@ -13,6 +21,8 @@ pub struct LoadedUnit {
     pub is_root: bool = false
     /// Maps each local `use "..." as k;` alias in this unit to the target unit index in `units`.
     pub alias_targets: Map<str, u64> = Map.new()
+    /// Unqualified std-kit imports active in this unit.
+    pub std_imports: Vec<StdImportLink> = []
 }
 
 /// Top-level declaration names defined by one unit, used for alias rewriting.
@@ -20,25 +30,45 @@ priv struct UnitDecls {
     types: Set<str> = Set.new()
     values: Set<str> = Set.new()
     pacts: Set<str> = Set.new()
+    pub_types: Set<str> = Set.new()
+    pub_values: Set<str> = Set.new()
+    pub_pacts: Set<str> = Set.new()
 }
 
 priv fn collect_unit_decls(m: lina.syntax.Module) -> UnitDecls {
     let d = UnitDecls {}
     for item in m.items {
         match item {
-            .Struct(def) => { let _ = d.types.insert(def.name.clone()) }
-            .Enum(def) => { let _ = d.types.insert(def.name.clone()) }
-            .TypeAlias(def) => { let _ = d.types.insert(def.name.clone()) }
-            .ExternService(def) => { let _ = d.types.insert(def.name.clone()) }
-            .Pact(def) => { let _ = d.pacts.insert(def.name.clone()) }
+            .Struct(def) => {
+                let _ = d.types.insert(def.name.clone())
+                if def.is_pub { let _ = d.pub_types.insert(def.name.clone()) }
+            }
+            .Enum(def) => {
+                let _ = d.types.insert(def.name.clone())
+                if def.is_pub { let _ = d.pub_types.insert(def.name.clone()) }
+            }
+            .TypeAlias(def) => {
+                let _ = d.types.insert(def.name.clone())
+                if def.is_pub { let _ = d.pub_types.insert(def.name.clone()) }
+            }
+            .ExternService(def) => {
+                let _ = d.types.insert(def.name.clone())
+                if def.is_pub { let _ = d.pub_types.insert(def.name.clone()) }
+            }
+            .Pact(def) => {
+                let _ = d.pacts.insert(def.name.clone())
+                if def.is_pub { let _ = d.pub_pacts.insert(def.name.clone()) }
+            }
             .Fn(def) => {
                 if def.owner is .None && def.pact is .None {
                     let _ = d.values.insert(def.name.clone())
+                    if def.is_pub { let _ = d.pub_values.insert(def.name.clone()) }
                 }
             }
             .Const(def) => {
                 if def.owner is .None && def.pact is .None {
                     let _ = d.values.insert(def.name.clone())
+                    if def.is_pub { let _ = d.pub_values.insert(def.name.clone()) }
                 }
             }
             .Stmt(sid) => {
@@ -71,6 +101,9 @@ priv struct MergeCtx {
     self_decls: UnitDecls
     /// Maps local alias name `k` -> `(unique_prefix, target_decls)`.
     alias_table: Map<str, (str, u64)>
+    /// Maps unqualified imported std-kit names -> prefixed target name (e.g. `"Value"` -> `"parse::Value"`).
+    unqual_types: Map<str, str>
+    unqual_values: Map<str, str>
     all_decls: Vec<UnitDecls>
 }
 
@@ -113,6 +146,11 @@ priv fn rewrite_type_name(c: MergeCtx, owner: Option<str>, name: str) -> (Option
             if c.self_prefix is .Some(p) {
                 if c.self_decls.types.contains(name) || c.self_decls.pacts.contains(name) {
                     return (.None, prefix_name(p, name))
+                }
+            }
+            if !c.self_decls.types.contains(name) && !c.self_decls.pacts.contains(name) {
+                if c.unqual_types.get_cloned(name) is .Some(mapped) {
+                    return (.None, mapped)
                 }
             }
             (.None, name.clone())
@@ -166,6 +204,11 @@ priv fn rewrite_path_owner(c: MergeCtx, owner: str) -> str {
             return prefix_name(p, owner)
         }
     }
+    if !c.self_decls.types.contains(owner) && !c.self_decls.pacts.contains(owner) {
+        if c.unqual_types.get_cloned(owner) is .Some(mapped) {
+            return mapped
+        }
+    }
     owner.clone()
 }
 
@@ -175,6 +218,11 @@ priv fn rewrite_struct_ref(c: MergeCtx, owner: Option<str>, name: str) -> (Optio
         .None => {
             if c.self_prefix is .Some(p) && c.self_decls.types.contains(name) {
                 return (.None, prefix_name(p, name))
+            }
+            if !c.self_decls.types.contains(name) {
+                if c.unqual_types.get_cloned(name) is .Some(mapped) {
+                    return (.None, mapped)
+                }
             }
             (.None, name.clone())
         }
@@ -1007,6 +1055,332 @@ priv fn prefix_self_refs_unit(mut m: lina.syntax.Module, prefix: str, decls: Uni
     }
 }
 
+/// Applies internal self-prefixing and unqualified std-kit import rewriting to every
+/// item body inside a unit, respecting local variable shadowing.
+priv fn prefix_refs_unit(
+    mut m: lina.syntax.Module,
+    prefix: Option<str>,
+    decls: UnitDecls,
+    unqual_values: Map<str, str>,
+    unqual_types: Map<str, str>,
+) {
+    let eff_decls = decls.clone()
+    let eff_prefix = prefix.clone()
+    if eff_prefix is .Some(p) {
+        prefix_self_refs_unit(mut m, p, eff_decls)
+    }
+    if unqual_values.len() == 0 && unqual_types.len() == 0 {
+        return
+    }
+    let top_bound: Set<str> = Set.new()
+    for i in 0..m.items.len() {
+        let item = m.items[i].clone()
+        match item {
+            .Fn(def) => {
+                let bound: Set<str> = Set.new()
+                for p in def.params {
+                    if p.default is .Some(d) { rewrite_unqual_expr(mut m, d, unqual_values, unqual_types, decls, Set.new()) }
+                    let _ = bound.insert(p.name.clone())
+                }
+                for w in def.where_clauses { rewrite_unqual_expr(mut m, w, unqual_values, unqual_types, decls, bound) }
+                for e in def.ensures_clauses { rewrite_unqual_expr(mut m, e, unqual_values, unqual_types, decls, bound) }
+                if def.has_body { rewrite_unqual_block(mut m, def.body, unqual_values, unqual_types, decls, bound) }
+            }
+            .Const(def) => rewrite_unqual_expr(mut m, def.value, unqual_values, unqual_types, decls, Set.new())
+            .Struct(def) => {
+                for f in def.fields {
+                    if f.default is .Some(d) { rewrite_unqual_expr(mut m, d, unqual_values, unqual_types, decls, Set.new()) }
+                }
+            }
+            .Enum(def) => {
+                for v in def.variants {
+                    for f in v.named_fields {
+                        if f.default is .Some(d) { rewrite_unqual_expr(mut m, d, unqual_values, unqual_types, decls, Set.new()) }
+                    }
+                }
+            }
+            .Stmt(sid) => rewrite_unqual_stmt(mut m, sid, unqual_values, unqual_types, decls, mut top_bound)
+            _ => {}
+        }
+    }
+}
+
+priv fn rewrite_unqual_expr(
+    mut m: lina.syntax.Module,
+    id: lina.syntax.ExprId,
+    unqual_values: Map<str, str>,
+    unqual_types: Map<str, str>,
+    decls: UnitDecls,
+    bound: Set<str>,
+) {
+    let kind = m.expr(id).kind.clone()
+    match kind {
+        .Name(n) => {
+            if !bound.contains(n) && !decls.values.contains(n) && !decls.types.contains(n) {
+                if unqual_values.get_cloned(n) is .Some(mapped) {
+                    m.exprs[id.raw].kind = .Name(mapped)
+                } else if unqual_types.get_cloned(n) is .Some(mapped) {
+                    m.exprs[id.raw].kind = .Name(mapped)
+                }
+            }
+        }
+        .Quantity { number, .. } => rewrite_unqual_expr(mut m, number, unqual_values, unqual_types, decls, bound)
+        .Field { base, .. } => rewrite_unqual_expr(mut m, base, unqual_values, unqual_types, decls, bound)
+        .Index { base, index } => {
+            rewrite_unqual_expr(mut m, base, unqual_values, unqual_types, decls, bound)
+            rewrite_unqual_expr(mut m, index, unqual_values, unqual_types, decls, bound)
+        }
+        .Call { callee, args } => {
+            rewrite_unqual_expr(mut m, callee, unqual_values, unqual_types, decls, bound)
+            for a in args { rewrite_unqual_expr(mut m, a.value, unqual_values, unqual_types, decls, bound) }
+        }
+        .MethodCall { recv, args, .. } => {
+            rewrite_unqual_expr(mut m, recv, unqual_values, unqual_types, decls, bound)
+            for a in args { rewrite_unqual_expr(mut m, a.value, unqual_values, unqual_types, decls, bound) }
+        }
+        .Unary { operand, .. } => rewrite_unqual_expr(mut m, operand, unqual_values, unqual_types, decls, bound)
+        .Binary { lhs, rhs, .. } => {
+            rewrite_unqual_expr(mut m, lhs, unqual_values, unqual_types, decls, bound)
+            rewrite_unqual_expr(mut m, rhs, unqual_values, unqual_types, decls, bound)
+        }
+        .If { cond, then, otherwise } => {
+            rewrite_unqual_expr(mut m, cond, unqual_values, unqual_types, decls, bound)
+            rewrite_unqual_block(mut m, then, unqual_values, unqual_types, decls, bound)
+            if otherwise is .Some(o) { rewrite_unqual_expr(mut m, o, unqual_values, unqual_types, decls, bound) }
+        }
+        .Block(b) => rewrite_unqual_block(mut m, b, unqual_values, unqual_types, decls, bound)
+        .StructLit { fields, base, .. } | .PathStructLit { fields, base, .. } => {
+            for f in fields { rewrite_unqual_expr(mut m, f.value, unqual_values, unqual_types, decls, bound) }
+            if base is .Some(b) { rewrite_unqual_expr(mut m, b, unqual_values, unqual_types, decls, bound) }
+        }
+        .ListLit(elems) | .SetLit(elems) | .Tuple(elems) => {
+            for el in elems { rewrite_unqual_expr(mut m, el, unqual_values, unqual_types, decls, bound) }
+        }
+        .MapLit(entries) => {
+            for en in entries {
+                rewrite_unqual_expr(mut m, en.key, unqual_values, unqual_types, decls, bound)
+                rewrite_unqual_expr(mut m, en.value, unqual_values, unqual_types, decls, bound)
+            }
+        }
+        .Try(x) | .Unwrap(x) | .Raise(x) | .Collect(x) | .Norm(x) | .PrefixGlyph { operand: x, .. } | .PostfixGlyph { operand: x, .. } => {
+            rewrite_unqual_expr(mut m, x, unqual_values, unqual_types, decls, bound)
+        }
+        .Return(v) | .Break(v) => {
+            if v is .Some(x) { rewrite_unqual_expr(mut m, x, unqual_values, unqual_types, decls, bound) }
+        }
+        .FStr(parts) => {
+            for p in parts {
+                match p {
+                    .Hole(x) | .HoleSpec { expr: x, .. } => rewrite_unqual_expr(mut m, x, unqual_values, unqual_types, decls, bound)
+                    _ => {}
+                }
+            }
+        }
+        .Lambda { params, body } => {
+            let inner = bound.clone()
+            for p in params { let _ = inner.insert(p.clone()) }
+            rewrite_unqual_expr(mut m, body, unqual_values, unqual_types, decls, inner)
+        }
+        .TypedLambda { params, body, .. } => {
+            let inner = bound.clone()
+            for p in params {
+                if p.default is .Some(d) { rewrite_unqual_expr(mut m, d, unqual_values, unqual_types, decls, bound) }
+                let _ = inner.insert(p.name.clone())
+            }
+            rewrite_unqual_expr(mut m, body, unqual_values, unqual_types, decls, inner)
+        }
+        .Match { scrutinee, arms, .. } => {
+            rewrite_unqual_expr(mut m, scrutinee, unqual_values, unqual_types, decls, bound)
+            for a in arms {
+                let inner = bound.clone()
+                collect_pat_binders(a.pat, mut inner)
+                if a.guard is .Some(g) { rewrite_unqual_expr(mut m, g, unqual_values, unqual_types, decls, inner) }
+                rewrite_unqual_expr(mut m, a.body, unqual_values, unqual_types, decls, inner)
+            }
+        }
+        .Range { start, end, .. } => {
+            if start is .Some(s) { rewrite_unqual_expr(mut m, s, unqual_values, unqual_types, decls, bound) }
+            if end is .Some(en) { rewrite_unqual_expr(mut m, en, unqual_values, unqual_types, decls, bound) }
+        }
+        .Catch { body, binder, handler, .. } => {
+            rewrite_unqual_expr(mut m, body, unqual_values, unqual_types, decls, bound)
+            let inner = bound.clone()
+            if binder is .Some(b) { let _ = inner.insert(b.clone()) }
+            rewrite_unqual_expr(mut m, handler, unqual_values, unqual_types, decls, inner)
+        }
+        .Absolve { body, handler } => {
+            rewrite_unqual_expr(mut m, body, unqual_values, unqual_types, decls, bound)
+            rewrite_unqual_expr(mut m, handler, unqual_values, unqual_types, decls, bound)
+        }
+        .With { bindings, body } => {
+            for b in bindings { rewrite_unqual_expr(mut m, b.value, unqual_values, unqual_types, decls, bound) }
+            rewrite_unqual_block(mut m, body, unqual_values, unqual_types, decls, bound)
+        }
+        .IfLet { pat, value, then, otherwise, .. } => {
+            rewrite_unqual_expr(mut m, value, unqual_values, unqual_types, decls, bound)
+            let inner = bound.clone()
+            collect_pat_binders(pat, mut inner)
+            rewrite_unqual_block(mut m, then, unqual_values, unqual_types, decls, inner)
+            if otherwise is .Some(o) { rewrite_unqual_expr(mut m, o, unqual_values, unqual_types, decls, bound) }
+        }
+        .WhileLet { pat, value, body } => {
+            rewrite_unqual_expr(mut m, value, unqual_values, unqual_types, decls, bound)
+            let inner = bound.clone()
+            collect_pat_binders(pat, mut inner)
+            rewrite_unqual_block(mut m, body, unqual_values, unqual_types, decls, inner)
+        }
+        .While { cond, body } => {
+            rewrite_unqual_expr(mut m, cond, unqual_values, unqual_types, decls, bound)
+            rewrite_unqual_block(mut m, body, unqual_values, unqual_types, decls, bound)
+        }
+        .For { binders, iter, body, guard, .. } => {
+            rewrite_unqual_expr(mut m, iter, unqual_values, unqual_types, decls, bound)
+            let inner = bound.clone()
+            for b in binders { let _ = inner.insert(b.clone()) }
+            if guard is .Some(g) { rewrite_unqual_expr(mut m, g, unqual_values, unqual_types, decls, inner) }
+            rewrite_unqual_expr(mut m, body, unqual_values, unqual_types, decls, inner)
+        }
+        .Loop(b) => rewrite_unqual_block(mut m, b, unqual_values, unqual_types, decls, bound)
+        .Is { value, .. } | .OptionalField { base: value, .. } => {
+            rewrite_unqual_expr(mut m, value, unqual_values, unqual_types, decls, bound)
+        }
+        .OptionalIndex { base, index } => {
+            rewrite_unqual_expr(mut m, base, unqual_values, unqual_types, decls, bound)
+            rewrite_unqual_expr(mut m, index, unqual_values, unqual_types, decls, bound)
+        }
+        .GenericCall { callee, args, .. } => {
+            rewrite_unqual_expr(mut m, callee, unqual_values, unqual_types, decls, bound)
+            for a in args { rewrite_unqual_expr(mut m, a.value, unqual_values, unqual_types, decls, bound) }
+        }
+        .GenericMethodCall { recv, args, .. } => {
+            rewrite_unqual_expr(mut m, recv, unqual_values, unqual_types, decls, bound)
+            for a in args { rewrite_unqual_expr(mut m, a.value, unqual_values, unqual_types, decls, bound) }
+        }
+        .NamedOp { lhs, rhs, .. } => {
+            rewrite_unqual_expr(mut m, lhs, unqual_values, unqual_types, decls, bound)
+            rewrite_unqual_expr(mut m, rhs, unqual_values, unqual_types, decls, bound)
+        }
+        .ChainCmp { first, steps } => {
+            rewrite_unqual_expr(mut m, first, unqual_values, unqual_types, decls, bound)
+            for st in steps { rewrite_unqual_expr(mut m, st.rhs, unqual_values, unqual_types, decls, bound) }
+        }
+        _ => {}
+    }
+}
+
+priv fn rewrite_unqual_stmt(
+    mut m: lina.syntax.Module,
+    sid: lina.syntax.StmtId,
+    unqual_values: Map<str, str>,
+    unqual_types: Map<str, str>,
+    decls: UnitDecls,
+    mut bound: Set<str>,
+) {
+    let kind = m.stmt(sid).kind.clone()
+    match kind {
+        .Let { name, value, otherwise, .. } => {
+            rewrite_unqual_expr(mut m, value, unqual_values, unqual_types, decls, bound)
+            if otherwise is .Some(b) { rewrite_unqual_block(mut m, b, unqual_values, unqual_types, decls, bound) }
+            let _ = bound.insert(name.clone())
+        }
+        .LetPat { pat, value, otherwise, .. } => {
+            rewrite_unqual_expr(mut m, value, unqual_values, unqual_types, decls, bound)
+            if otherwise is .Some(b) { rewrite_unqual_block(mut m, b, unqual_values, unqual_types, decls, bound) }
+            collect_pat_binders(pat, mut bound)
+        }
+        .Assign { target, value, .. } => {
+            rewrite_unqual_expr(mut m, target, unqual_values, unqual_types, decls, bound)
+            rewrite_unqual_expr(mut m, value, unqual_values, unqual_types, decls, bound)
+        }
+        .Expr(e) | .Check(e) | .Collect(e) | .Raise(e) | .Yield(e) => {
+            rewrite_unqual_expr(mut m, e, unqual_values, unqual_types, decls, bound)
+        }
+        .Return(v) | .Break(v) => {
+            if v is .Some(e) { rewrite_unqual_expr(mut m, e, unqual_values, unqual_types, decls, bound) }
+        }
+        .For { binders, iter, body, guard, .. } => {
+            rewrite_unqual_expr(mut m, iter, unqual_values, unqual_types, decls, bound)
+            let inner = bound.clone()
+            for b in binders { let _ = inner.insert(b.clone()) }
+            if guard is .Some(g) { rewrite_unqual_expr(mut m, g, unqual_values, unqual_types, decls, inner) }
+            rewrite_unqual_block(mut m, body, unqual_values, unqual_types, decls, inner)
+        }
+        .ForCollect { binders, iter, body, guard, .. } => {
+            rewrite_unqual_expr(mut m, iter, unqual_values, unqual_types, decls, bound)
+            let inner = bound.clone()
+            for b in binders { let _ = inner.insert(b.clone()) }
+            if guard is .Some(g) { rewrite_unqual_expr(mut m, g, unqual_values, unqual_types, decls, inner) }
+            rewrite_unqual_expr(mut m, body, unqual_values, unqual_types, decls, inner)
+        }
+        .While { cond, body } => {
+            rewrite_unqual_expr(mut m, cond, unqual_values, unqual_types, decls, bound)
+            rewrite_unqual_block(mut m, body, unqual_values, unqual_types, decls, bound)
+        }
+        .WhileLet { pat, value, body } => {
+            rewrite_unqual_expr(mut m, value, unqual_values, unqual_types, decls, bound)
+            let inner = bound.clone()
+            collect_pat_binders(pat, mut inner)
+            rewrite_unqual_block(mut m, body, unqual_values, unqual_types, decls, inner)
+        }
+        .Loop(b) => rewrite_unqual_block(mut m, b, unqual_values, unqual_types, decls, bound)
+        _ => {}
+    }
+}
+
+priv fn rewrite_unqual_block(
+    mut m: lina.syntax.Module,
+    bid: lina.syntax.BlockId,
+    unqual_values: Map<str, str>,
+    unqual_types: Map<str, str>,
+    decls: UnitDecls,
+    bound: Set<str>,
+) {
+    let local_bound = bound.clone()
+    let b = m.block(bid)
+    let stmts = b.stmts.clone()
+    let tail = b.tail
+    for sid in stmts {
+        rewrite_unqual_stmt(mut m, sid, unqual_values, unqual_types, decls, mut local_bound)
+    }
+    if tail is .Some(e) {
+        rewrite_unqual_expr(mut m, e, unqual_values, unqual_types, decls, local_bound)
+    }
+}
+
+/// Builds unqualified type/value rewrite maps from a unit's `std_imports`.
+priv fn build_unqual_tables(
+    links: [StdImportLink],
+    units: [LoadedUnit],
+    all_decls: [UnitDecls],
+) -> (Map<str, str>, Map<str, str>) {
+    let ut: Map<str, str> = Map.new()
+    let uv: Map<str, str> = Map.new()
+    for link in links {
+        let .Some(target_prefix) = units[link.target_idx].prefix else { continue }
+        let td = all_decls[link.target_idx]
+        if link.glob {
+            for nm in td.pub_types.items_view() {
+                ut.insert(nm.clone(), prefix_name(target_prefix, nm))
+            }
+            for nm in td.pub_pacts.items_view() {
+                ut.insert(nm.clone(), prefix_name(target_prefix, nm))
+            }
+            for nm in td.pub_values.items_view() {
+                uv.insert(nm.clone(), prefix_name(target_prefix, nm))
+            }
+        }
+        for nm in link.imports {
+            if td.types.contains(nm) || td.pacts.contains(nm) {
+                ut.insert(nm.clone(), prefix_name(target_prefix, nm))
+            }
+            if td.values.contains(nm) {
+                uv.insert(nm.clone(), prefix_name(target_prefix, nm))
+            }
+        }
+    }
+    (ut, uv)
+}
+
 /// Assigns a unique internal prefix to each aliased unit (keeping `alias` verbatim when unique).
 pub fn assign_prefixes(mut units: Vec<LoadedUnit>) {
     let used: Set<str> = Set.new()
@@ -1058,6 +1432,8 @@ pub fn merge_units(units: [LoadedUnit]) -> (lina.syntax.Module, SourceMap) {
             }
         }
 
+        let (unqual_types, unqual_values) = build_unqual_tables(u.std_imports, units, all_decls)
+
         let ctx = MergeCtx {
             span_base
             expr_base
@@ -1067,13 +1443,13 @@ pub fn merge_units(units: [LoadedUnit]) -> (lina.syntax.Module, SourceMap) {
             self_prefix: u.prefix.clone()
             self_decls: self_decls.clone()
             alias_table
+            unqual_types: unqual_types.clone()
+            unqual_values: unqual_values.clone()
             all_decls: all_decls.clone()
         }
 
         let um = u.module.clone()
-        if u.prefix is .Some(p) {
-            prefix_self_refs_unit(mut um, p, self_decls)
-        }
+        prefix_refs_unit(mut um, u.prefix, self_decls, unqual_values, unqual_types)
 
         let top_let_stmts: Set<u32> = Set.new()
         for item in um.items {

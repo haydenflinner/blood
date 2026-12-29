@@ -38,6 +38,8 @@ priv struct Frame {
     next_cand: u64 = 0
     /// Recorded alias -> target unit index (or pending request key).
     alias_keys: Map<str, str> = Map.new()
+    /// Recorded unqualified std-kit import requests `(unit_key, imports, glob)`.
+    std_keys: Vec<(str, Vec<str>, bool)> = []
     /// `true` once we have tried reading candidate paths for `reqs[next_req]`.
     probing: bool = false
 }
@@ -79,6 +81,9 @@ pub struct Loader {
     units: Vec<LoadedUnit> = []
     unit_index: Map<str, u64> = Map.new()
     unit_alias_keys: Vec<Map<str, str>> = []
+    unit_std_keys: Vec<Vec<(str, Vec<str>, bool)>> = []
+    /// Optional directory containing `lina/std/<mod>.lina` kits.
+    std_dir: Option<str> = .None
     /// Cached raw file contents (`path -> Option<text>`) so each path is read at most once.
     raw_cache: Map<str, Option<str>> = Map.new()
     /// Cached parsed modules (`path -> (effective_text, module)`) so each file is parsed once.
@@ -94,8 +99,14 @@ pub struct Loader {
 
 /// Creates a new `Loader` starting at `root_path` with contents `root_src`.
 pub fn Loader.new(root_path: str, root_src: str) -> Loader {
+    Loader.new_with_std(root_path, root_src, .None)
+}
+
+/// Creates a new `Loader` starting at `root_path` with contents `root_src` and an optional
+/// `lina/std` directory for resolving `use std::<mod>;` kits.
+pub fn Loader.new_with_std(root_path: str, root_src: str, std_dir: Option<str>) -> Loader {
     let norm_root = normalize_path(root_path)
-    let loader = Loader {}
+    let loader = Loader { std_dir: std_dir.clone() }
     let effective = if norm_root.ends_with(".memex") { memex_code(root_src) } else { root_src.clone() }
     loader.raw_cache.insert(norm_root.clone(), .Some(root_src.clone()))
     let parsed = try lina.syntax.parse(effective)
@@ -113,7 +124,9 @@ pub fn Loader.new(root_path: str, root_src: str) -> Loader {
         }
         .Ok(m) => {
             let reqs = module_use_requests(m)
-            if reqs.len() > 0 { loader.has_quoted_use = true }
+            for req in reqs {
+                if req.kind is .File { loader.has_quoted_use = true }
+            }
             loader.parse_cache.insert(norm_root.clone(), (effective.clone(), m.clone()))
             loader.stack.push(Frame {
                 path: norm_root
@@ -129,7 +142,7 @@ pub fn Loader.new(root_path: str, root_src: str) -> Loader {
     loader
 }
 
-priv fn push_loaded_file(mut loader: Loader, path: str, raw_text: str, alias: Option<str>, use_span: lina.syntax.Span) {
+priv fn push_loaded_file(mut loader: Loader, path: str, raw_text: str, alias: Option<str>, use_span: lina.syntax.Span, is_std: bool) {
     let key = unit_key(path, alias)
     if loader.unit_index.contains(key) {
         return
@@ -166,7 +179,11 @@ priv fn push_loaded_file(mut loader: Loader, path: str, raw_text: str, alias: Op
         }
         .None => {
             let effective = if path.ends_with(".memex") { memex_code(raw_text) } else { raw_text.clone() }
-            let parsed = try lina.syntax.parse(effective)
+            let parsed = if is_std {
+                try lina.syntax.parse_lib(effective)
+            } else {
+                try lina.syntax.parse(effective)
+            }
             match parsed {
                 .Err(e) => {
                     loader.diags.push(Diag {
@@ -207,6 +224,7 @@ priv fn advance(mut loader: Loader) {
                     let uidx = loader.units.len()
                     loader.unit_index.insert(key, uidx)
                     loader.unit_alias_keys.push(fr.alias_keys)
+                    loader.unit_std_keys.push(fr.std_keys)
                     loader.units.push(LoadedUnit {
                         path: fr.path
                         text: fr.text
@@ -222,7 +240,17 @@ priv fn advance(mut loader: Loader) {
         if !loader.stack[top_idx].probing {
             let from = loader.stack[top_idx].path
             let req = loader.stack[top_idx].reqs[loader.stack[top_idx].next_req]
-            loader.stack[top_idx].candidates = candidate_paths(from, req.spec)
+            let cands: Vec<str> = match req.kind {
+                .File => candidate_paths(from, req.spec)
+                .Std { mod_name, .. } => {
+                    if loader.std_dir is .Some(dir) {
+                        [join_norm(dir, "$mod_name.lina")]
+                    } else {
+                        []
+                    }
+                }
+            }
+            loader.stack[top_idx].candidates = cands
             loader.stack[top_idx].next_cand = 0
             loader.stack[top_idx].probing = true
         }
@@ -241,16 +269,24 @@ priv fn advance(mut loader: Loader) {
                 }
                 .Some(.Some(text)) => {
                     let req = loader.stack[top_idx].reqs[loader.stack[top_idx].next_req].clone()
+                    let is_std = false
                     if req.alias is .Some(a) {
                         let ak = a.clone()
-                        loader.stack[top_idx].alias_keys.insert(ak.clone(), unit_key(cand, .Some(ak)))
+                        let key = unit_key(cand, .Some(ak.clone()))
+                        loader.stack[top_idx].alias_keys.insert(ak, key.clone())
+                        if req.kind is .Std { imports, glob, .. } {
+                            is_std = true
+                            if imports.len() > 0 || glob {
+                                loader.stack[top_idx].std_keys.push((key, imports.clone(), glob))
+                            }
+                        }
                     }
                     loader.stack[top_idx].next_req += 1
                     loader.stack[top_idx].probing = false
                     loader.stack[top_idx].candidates = []
                     loader.stack[top_idx].next_cand = 0
                     let prev_len = loader.stack.len()
-                    push_loaded_file(mut loader, cand, text, req.alias, req.span)
+                    push_loaded_file(mut loader, cand, text, req.alias, req.span, is_std)
                     handled_req = true
                     if loader.stack.len() > prev_len {
                         break
@@ -264,21 +300,24 @@ priv fn advance(mut loader: Loader) {
         }
 
         // Exhausted every candidate without finding the file.
+        // Missing `std::<mod>` kits fall back silently to hand-wired builtins / libmod.
         let req = loader.stack[top_idx].reqs[loader.stack[top_idx].next_req].clone()
-        let from = loader.stack[top_idx].path.clone()
-        let from_text = loader.stack[top_idx].text.clone()
-        let primary = if loader.stack[top_idx].candidates.len() > 0 {
-            loader.stack[top_idx].candidates[0].clone()
-        } else {
-            req.spec.clone()
+        if req.kind is .File {
+            let from = loader.stack[top_idx].path.clone()
+            let from_text = loader.stack[top_idx].text.clone()
+            let primary = if loader.stack[top_idx].candidates.len() > 0 {
+                loader.stack[top_idx].candidates[0].clone()
+            } else {
+                req.spec.clone()
+            }
+            loader.diags.push(Diag {
+                file: from.clone()
+                text: from_text
+                at: req.span
+                message: missing_include_message(req.spec, primary, from)
+            })
+            loader.all_uses_loaded = false
         }
-        loader.diags.push(Diag {
-            file: from.clone()
-            text: from_text
-            at: req.span
-            message: missing_include_message(req.spec, primary, from)
-        })
-        loader.all_uses_loaded = false
         loader.stack[top_idx].next_req += 1
         loader.stack[top_idx].probing = false
         loader.stack[top_idx].candidates = []
@@ -313,6 +352,14 @@ pub fn Loader.finish(mut loader: Loader) -> LoadedProgram {
             }
         }
         units[i].alias_targets = targets
+        let std_links: Vec<StdImportLink> = []
+        for sk in loader.unit_std_keys[i] {
+            let (key, imports, glob) = sk
+            if loader.unit_index.lookup(key) is .Some(tidx) {
+                std_links.push(StdImportLink { target_idx: tidx, imports: imports.clone(), glob })
+            }
+        }
+        units[i].std_imports = std_links
     }
     let included_count: u64 = if units.len() > 0 { units.len() - 1 } else { 0 }
     assign_prefixes(mut units)
@@ -329,7 +376,12 @@ pub fn Loader.finish(mut loader: Loader) -> LoadedProgram {
 
 /// Convenience helper for pure in-memory callers and unit tests.
 pub fn load_with(root_path: str, root_src: str, read: str -> Option<str>) -> LoadedProgram {
-    let loader = Loader.new(root_path, root_src)
+    load_with_std(root_path, root_src, .None, read)
+}
+
+/// Convenience helper for pure in-memory callers with an optional `std_dir` for `use std::...` kits.
+pub fn load_with_std(root_path: str, root_src: str, std_dir: Option<str>, read: str -> Option<str>) -> LoadedProgram {
+    let loader = Loader.new_with_std(root_path, root_src, std_dir)
     while loader.next_request() is .Some(path) {
         let contents = read(path)
         loader.supply(path, contents)
