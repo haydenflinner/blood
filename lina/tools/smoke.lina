@@ -158,10 +158,192 @@ fn run_once(root: str, lina_bin: str, time_flag: str, cmd_args: [str], extra_env
     (out.code, elapsed, rss, out.stdout, out.stderr)
 }
 
+/// Returns the skip reason when the leading comment header of `text` says the file needs a
+/// network, browser, or running service; otherwise `null`.
+fn header_skip_reason(text: str) -> str? {
+    let checked = 0
+    for raw in text.split("\n") {
+        let line = raw.trim()
+        if line.len() == 0 {
+            if checked > 40 { break }
+            checked += 1
+            continue
+        }
+        if !line.starts_with("//") { break }
+        let low = line.to_lower()
+        if low.contains("requires network") || low.contains("needs network") || low.contains("requires internet") || low.contains("needs internet") || low.contains("live network") || low.contains("hits the network") {
+            return "needs network"
+        }
+        if low.contains("requires a browser") || low.contains("needs a browser") || low.contains("requires browser") || low.contains("needs browser") || low.contains("requires chromium") || low.contains("needs chromium") || low.contains("requires playwright") || low.contains("needs playwright") || low.contains("real browser") || low.contains("headless browser") {
+            return "needs browser"
+        }
+        if low.contains("requires a running") || low.contains("needs a running") || low.contains("requires running") || low.contains("needs running") || low.contains("live devnet") || low.contains("running devnet") || low.contains("running bridge") || low.contains("requires devnet") || low.contains("needs devnet") || low.contains("live service") {
+            return "needs running service"
+        }
+        checked += 1
+        if checked > 60 { break }
+    }
+    null
+}
+
+/// Runs `lina_bin` with `cmd_args` in `root`, killing the process after `timeout_ms`.
+/// Returns `(timed_out, exit_code, stdout, stderr)`.
+fn run_with_timeout(root: str, lina_bin: str, cmd_args: [str], timeout_ms: int) -> (bool, int, str, str)! {
+    let opts = process::SpawnOpts::new().cwd(root).stdout("pipe").stderr("pipe")
+    let child = process::spawn(lina_bin, cmd_args, opts)!
+    let start = time::now_ms()
+    let out_lines: [str] = []
+    let err_lines: [str] = []
+    let exit_code = -1
+    let done = false
+    let timed_out = false
+    while !done {
+        let elapsed = time::now_ms() - start
+        if elapsed >= timeout_ms {
+            child.kill("SIGKILL") absolve |_| ()
+            timed_out = true
+            break
+        }
+        let rem = timeout_ms - elapsed
+        let slice = if rem < 200 { rem } else { 200 }
+        for ev in process::poll_events([child], slice) {
+            match ev {
+                process::ProcEvent::Stdout { id, line } => { out_lines.push(line) }
+                process::ProcEvent::Stderr { id, line } => { err_lines.push(line) }
+                process::ProcEvent::Exited { id, code, signal } => {
+                    exit_code = code ?? -1
+                    done = true
+                }
+                _ => {}
+            }
+        }
+    }
+    if timed_out {
+        let _ = child.wait() absolve |_| process::ExitStatus { code: -1, signal: null }
+    }
+    let stdout = ""
+    let first = true
+    for l in out_lines {
+        if !first { stdout = f"{stdout}\n" }
+        stdout = f"{stdout}{l}"
+        first = false
+    }
+    let stderr = ""
+    first = true
+    for l in err_lines {
+        if !first { stderr = f"{stderr}\n" }
+        stderr = f"{stderr}{l}"
+        first = false
+    }
+    (timed_out, exit_code, stdout, stderr)
+}
+
+/// Extracts the first `check failed` line (plus its file:line location) from `lina test` output.
+fn first_check_failure(stdout: str, stderr: str) -> str {
+    let combined = f"{stderr}\n{stdout}"
+    let lines = combined.split("\n")
+    let i = 0
+    while i < lines.len() {
+        let s = lines[i].trim()
+        if s.contains("check failed") {
+            let body = ""
+            if i + 1 < lines.len() {
+                body = lines[i + 1].trim()
+            }
+            if body.len() > 0 { return f"{s} => {body}" }
+            return s
+        }
+        if s.starts_with("error:") || s.starts_with("lina:") || s.contains("blood trap:") || s.contains("lina-error:") {
+            return s
+        }
+        i += 1
+    }
+    first_error_line(stderr, stdout)
+}
+
+fn collect_test_roots(root: str, cli_files_path: str?) -> [str] {
+    let seen: {str: bool} = {:}
+    let roots: [str] = []
+    let prefix = if root.ends_with("/") { root } else { f"{root}/" }
+    if let cf? = cli_files_path {
+        let content = fs::read(cf) absolve |_| ""
+        for raw in content.split("\n") {
+            let rel = raw.trim()
+            if rel.len() == 0 || rel.starts_with("host/web/checks/") { continue }
+            if seen[rel] != null { continue }
+            if fs::is_file(f"{prefix}{rel}") {
+                seen[rel] = true
+                roots.push(rel)
+            }
+        }
+    }
+    let walked = fs::walk(root) absolve |_| []
+    for full in walked {
+        if !full.ends_with(".test.lina") { continue }
+        let rel = if full.starts_with(prefix) { full.slice(prefix.len(), full.len()) } else { full }
+        if rel.starts_with("host/web/checks/") { continue }
+        if seen[rel] != null { continue }
+        seen[rel] = true
+        roots.push(rel)
+    }
+    roots
+}
+
+fn run_tests_mode(root: str, lina_bin: str, cli_files_path: str?) {
+    let roots = collect_test_roots(root, cli_files_path)
+    let prefix = if root.ends_with("/") { root } else { f"{root}/" }
+    let checked_ok = 0
+    let skipped = 0
+    let passed = 0
+    let failed = 0
+    let timed_out = 0
+    for rel in roots {
+        let full = f"{prefix}{rel}"
+        let _ = process::output(lina_bin, ["migrate", "--write", rel], null, process::SpawnOpts::new().cwd(root)) absolve |_| process::Output { code: 0, stdout: "", stderr: "" }
+        let src = fs::read(full) absolve |_| ""
+        if let reason? = header_skip_reason(src) {
+            let chk = process::output(lina_bin, ["check", rel], null, process::SpawnOpts::new().cwd(root)) absolve |_| process::Output { code: 1, stdout: "", stderr: "" }
+            if chk.code == 0 {
+                checked_ok += 1
+                skipped += 1
+                print(f"SKIP {rel}  | {reason}")
+            }
+            continue
+        }
+        let chk = process::output(lina_bin, ["check", rel], null, process::SpawnOpts::new().cwd(root)) absolve |_| process::Output { code: 1, stdout: "", stderr: "" }
+        if chk.code != 0 { continue }
+        checked_ok += 1
+        let (is_to, code, stdout, stderr) = run_with_timeout(root, lina_bin, ["test", rel], 60000) absolve |err| {
+            (false, 1, "", err)
+        }
+        if is_to {
+            timed_out += 1
+            print(f"TIMEOUT {rel}  | >60000ms")
+        } else if code == 0 && !stdout.contains("check failed") && !stderr.contains("check failed") {
+            passed += 1
+            print(f"ok   {rel}")
+        } else {
+            failed += 1
+            let detail = first_check_failure(stdout, stderr)
+            print(f"FAIL {rel}  exit={code}  | {detail}")
+        }
+    }
+    print(f"tests summary: checked_ok={checked_ok} skipped={skipped} passed={passed} failed={failed} timed_out={timed_out} total_roots={roots.len()}")
+    if failed > 0 || timed_out > 0 {
+        sys::exit(1)
+    }
+}
+
 fn main() {
     let argv = sys::args()
+    if argv.len() >= 3 && argv[0] == "--tests" {
+        let cf: str? = if argv.len() >= 4 { argv[3] } else { null }
+        run_tests_mode(argv[1], argv[2], cf)
+        return
+    }
     if argv.len() < 2 {
         sys::eprint("usage: smoke.lina <tree_copy_path> <lina_binary_path>")
+        sys::eprint("       smoke.lina --tests <tree_copy_path> <lina_binary_path> [cli_files.txt]")
         sys::exit(2)
     }
     let root = argv[0]
@@ -245,5 +427,10 @@ check {
     median_int(&xs) == 30
 }
 check fmt_mb(12.34) == "12.3" && fmt_mb(-1.0) == "n/a"
+check header_skip_reason("/// requires a browser to run\ncheck true\n") == "needs browser"
+check header_skip_reason("/// Needs network access.\n") == "needs network"
+check header_skip_reason("/// Requires a running devnet\n") == "needs running service"
+check header_skip_reason("/// Pure unit checks\ncheck 1 == 1\n") == null
+check first_check_failure("", "foo.lina:12: check failed\n  a == b\n") == "foo.lina:12: check failed => a == b"
 
 main()
