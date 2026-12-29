@@ -17,6 +17,60 @@ lina run timer.lina             # run top-level statements (or `lina build -o ou
 
 Colors turn on only for a terminal and honor `NO_COLOR`.
 
+## The language in one file
+
+`lina/examples/tour.lina` walks through the language with 23 checks; the other files in `lina/examples/` each show one area. The short version:
+
+```lina
+struct Cart { items: [str] }
+
+fn with_item(c: Cart, item: str) -> Cart {   // values: the caller's cart is untouched
+    c.items.add(item)
+    c
+}
+
+fn clear(inout c: Cart) { c.items = [] }     // unless the function says `inout` and the caller writes clear(&cart)
+
+fn pace(dist: m, time: s) -> m/s { dist / time }          // units are checked, then erased
+check pace(100m, 20s) == 5m/s
+
+type Port = int where 1 <= it <= 65535                    // a refined type is proof the test was made
+struct Server { name: str, port: Port }
+fn server(name: str, port: int) -> Server? {              // `T?` may be null; `?` returns null early
+    Server { name, port: Port::from(port)? }
+}
+check server("api", 70000) == null
+
+fn parse_port(text: str) -> Port! {                       // `T!` can fail; `catch` ends the failure
+    let n = text.to_int() ?? raise "not a number: {text}"
+    Port::from(n) ?? raise "out of range: {n}"
+}
+check (parse_port("http") catch 8080) == 8080
+```
+
+Also in the language: enums with `match` that must cover every case, tuples, generics, pacts (`pact Priced { fn price(self) -> usd }`, `impl Priced for Book`, `fn total<T: Priced>(xs: [T])`), dicts, closures, `for .. collect`, f-strings, `where` and `ensures` on functions, top-level state, and fixed-width numbers, `span<T>` and SIMD for code at the machine boundary.
+
+## Programs that talk to the system
+
+```sh
+lina run lina/examples/wordcount.lina -- README.md   # arguments after -- reach sys::args()
+```
+
+`print`, `sys::args`, `sys::stdin`, `sys::exit`, `fs::read`, `fs::write`, `fs::exists` and `int::random` are available; a function that reaches none of them cannot touch the system.
+
+## Libraries and WebAssembly modules
+
+A function marked `@export("name")` is callable from C or JavaScript, and an `extern service` block names functions the host supplies:
+
+```sh
+lina build lina/examples/columns.lina --emit staticlib -o libcolumns.a
+lina build lina/examples/columns.lina --target wasm32-unknown-unknown --emit cdylib -o columns.wasm   # about 4 KB
+```
+
+## How fast is the result
+
+`blood run lina.tools.bench.main` builds the seven programs in `lina/bench/` and a hand-written Blood twin of each in release mode and prints time, ratio, allocations and binary size. Five of the seven are within 1.3x of the twin; the table names the two that are not and why.
+
 ## Programs with a window
 
 A program whose model implements `ui::Face` and ends with `ui::run(title, model)` is a desktop app and a web page from the same file (`lina/examples/ui/` has four):
