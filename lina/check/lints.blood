@@ -1,0 +1,1116 @@
+namespace lina.check
+
+/// Records a non-fatal advice lint warning (`warning[NAME]: ...`). Never fails `lina check`.
+priv fn warn_lint(mut c: Checker, at: lina.syntax.Span, lint: str, move message: str, help: Option<str> = .None) {
+    c.out.warnings.push(Diag {
+        at
+        message
+        help: help.clone()
+        severity: .Warning
+        lint: .Some(lint.clone())
+    })
+}
+
+priv fn str_list_has(xs: [str], needle: str) -> bool {
+    for x in xs {
+        if x == needle { return true }
+    }
+    false
+}
+
+priv fn is_known_lint(name: str) -> bool {
+    name == "hungarian_unit" || name == "stringly_state" || name == "loop_call"
+}
+
+/// Returns the `base` byte offset of the source file containing `at`, or `0` for single-file input.
+priv fn file_base_of(sources: [SourceFileSpan], at: lina.syntax.Span) -> u32 {
+    for sf in sources {
+        if at.start >= sf.base && at.start < sf.end {
+            return sf.base
+        }
+    }
+    0u32
+}
+
+/// True when `lint` is suppressed by a file-level `//# allow: code1 code2` directive
+/// from the same source file as `at` (matching `program.allow`).
+priv fn lint_suppressed(m: lina.syntax.Module, sources: [SourceFileSpan], lint: str, at: lina.syntax.Span) -> bool {
+    let target_file = file_base_of(sources, at)
+    for fa in m.file_allows {
+        let (name, fsp) = fa
+        if name == lint && file_base_of(sources, fsp) == target_file {
+            return true
+        }
+    }
+    false
+}
+
+/// True when `attrs` carries `@scans` (acknowledging a loop walk per `lina.lint.loop-call`).
+priv fn has_scans_attr(attrs: [lina.syntax.Attr]) -> bool {
+    for a in attrs {
+        if a.name == "scans" { return true }
+    }
+    false
+}
+
+/// True when `attrs` carries `@blood(...)`, marking a foreign runtime binding.
+priv fn has_blood_attr(attrs: [lina.syntax.Attr]) -> bool {
+    for a in attrs {
+        if a.name == "blood" { return true }
+    }
+    false
+}
+
+/// True when `attrs` marks a struct or field as belonging to an external JSON or wire format.
+priv fn has_wire_attr(attrs: [lina.syntax.Attr]) -> bool {
+    for a in attrs {
+        if a.name == "json" || a.name == "wire" || a.name == "serde" || a.name == "rename" || a.name == "repr" || a.name == "ts" || a.name == "proto" {
+            return true
+        }
+    }
+    false
+}
+
+// ---- hungarian_unit ----------------------------------------------------------
+
+priv fn is_plain_scalar_unit_ty(ty: Ty) -> bool {
+    match ty {
+        .Int | .Float => true
+        .List(inner) => inner is .Int || inner is .Float
+        .Nullable(inner) => inner is .Int || inner is .Float
+        _ => false
+    }
+}
+
+priv fn hungarian_unit_match(name: str) -> Option<(str, str, bool)> {
+    // Longer suffixes first so `_secs` beats `_s`.
+    if name.len() > 6 && name.ends_with("_bytes") { return .Some(("_bytes", "B", true)) }
+    if name.len() > 6 && name.ends_with("_cents") { return .Some(("_cents", "cents", false)) }
+    if name.len() > 5 && name.ends_with("_secs") { return .Some(("_secs", "s", true)) }
+    if name.len() > 4 && name.ends_with("_sec") { return .Some(("_sec", "s", true)) }
+    if name.len() > 4 && name.ends_with("_rad") { return .Some(("_rad", "rad", true)) }
+    if name.len() > 4 && name.ends_with("_deg") { return .Some(("_deg", "deg", true)) }
+    if name.len() > 4 && name.ends_with("_bps") { return .Some(("_bps", "bps", false)) }
+    if name.len() > 4 && name.ends_with("_pct") { return .Some(("_pct", "pct", true)) }
+    if name.len() > 3 && name.ends_with("_ms") { return .Some(("_ms", "ms", true)) }
+    if name.len() > 3 && name.ends_with("_px") { return .Some(("_px", "px", true)) }
+    if name.len() > 3 && name.ends_with("_hz") { return .Some(("_hz", "Hz", true)) }
+    if name.len() > 2 && name.ends_with("_s") { return .Some(("_s", "s", true)) }
+    .None
+}
+
+priv fn check_hungarian_binding(
+    mut c: Checker,
+    m: lina.syntax.Module,
+    sources: [SourceFileSpan],
+    name: str,
+    ty: Ty,
+    at: lina.syntax.Span,
+) {
+    if !is_plain_scalar_unit_ty(ty) { return }
+    let .Some((suffix, unit_name, builtin)) = hungarian_unit_match(name) else { return }
+    if lint_suppressed(m, sources, "hungarian_unit", at) { return }
+    let stem = name[0..name.len() - suffix.len()]
+    let shown_ty = c.out.show_ty(ty)
+    let msg = if builtin {
+        "use a unit type (`$stem: $unit_name`) instead of `$name: $shown_ty`"
+    } else {
+        "declare `unit $unit_name` and write `$stem: $unit_name` instead of `$name: $shown_ty`"
+    }
+    warn_lint(mut c, at, "hungarian_unit", msg)
+}
+
+priv fn scan_hungarian_block(mut c: Checker, m: lina.syntax.Module, sources: [SourceFileSpan], bid: lina.syntax.BlockId) {
+    let b = m.block(bid)
+    for sid in b.stmts {
+        match m.stmt(sid).kind {
+            .Let { name, value, otherwise, .. } => {
+                let ty = c.out.expr_ty[value.raw].clone()
+                check_hungarian_binding(mut c, m, sources, name, ty, m.stmt(sid).span)
+                scan_hungarian_expr(mut c, m, sources, value)
+                if otherwise is .Some(ob) { scan_hungarian_block(mut c, m, sources, ob) }
+            }
+            .For { body, .. } | .While { body, .. } | .WhileLet { body, .. } | .Loop(body) => {
+                scan_hungarian_block(mut c, m, sources, body)
+            }
+            .Expr(e) => scan_hungarian_expr(mut c, m, sources, e)
+            _ => {}
+        }
+    }
+    if b.tail is .Some(t) { scan_hungarian_expr(mut c, m, sources, t) }
+}
+
+priv fn scan_hungarian_expr(mut c: Checker, m: lina.syntax.Module, sources: [SourceFileSpan], id: lina.syntax.ExprId) {
+    match m.expr(id).kind {
+        .Block(b) => scan_hungarian_block(mut c, m, sources, b)
+        .If { then, otherwise, .. } | .IfLet { then, otherwise, .. } => {
+            scan_hungarian_block(mut c, m, sources, then)
+            if otherwise is .Some(oe) { scan_hungarian_expr(mut c, m, sources, oe) }
+        }
+        .Match { arms, .. } => {
+            for arm in arms { scan_hungarian_expr(mut c, m, sources, arm.body) }
+        }
+        .Lambda { body, .. } | .TypedLambda { body, .. } => {
+            scan_hungarian_expr(mut c, m, sources, body)
+        }
+        _ => {}
+    }
+}
+
+// ---- stringly_state ----------------------------------------------------------
+
+priv struct StrCmpTrack {
+    key: str
+    lits: Vec<str>
+    span: lina.syntax.Span
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+/// True when `s` is shaped like an enum variant / state name: length >= 2, starts with
+/// an ASCII letter, followed by ASCII letters, digits, `_`, or `-`.
+priv fn is_name_shaped_lit(s: str) -> bool {
+    let n = s.len()
+    if n < 2 { return false }
+    if !is_ascii_alpha(s.byte(0)) { return false }
+    for i in 1..n {
+        let b = s.byte(i)
+        if !is_ascii_alpha(b) && !(b >= '0' && b <= '9') && b != '_' && b != '-' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn str_target_key_any(m: lina.syntax.Module, id: lina.syntax.ExprId) -> Option<str> {
+    match m.expr(id).kind {
+        .Name(name) => .Some(name.clone())
+        .Field { base, name } => {
+            let bp = str_target_key_any(m, base)?
+            .Some("$bp.$name")
+        }
+        _ => .None
+    }
+}
+
+priv fn str_target_key(c: Checker, m: lina.syntax.Module, id: lina.syntax.ExprId) -> Option<str> {
+    if !(c.out.expr_ty[id.raw] is .Str) { return .None }
+    str_target_key_any(m, id)
+}
+
+priv fn record_str_lit_cmp(mut tracks: Vec<StrCmpTrack>, key: str, lit: str, at: lina.syntax.Span) {
+    for i in 0..tracks.len() {
+        if tracks[i].key == key {
+            if !str_list_has(tracks[i].lits.view_of(), lit) {
+                tracks[i].lits.push(lit.clone())
+            }
+            return
+        }
+    }
+    tracks.push(StrCmpTrack { key: key.clone(), lits: [lit.clone()], span: at })
+}
+
+priv fn scan_stringly_pat(m: lina.syntax.Module, pat: lina.syntax.Pat, mut out: Vec<str>) {
+    match pat {
+        .Lit(eid) => {
+            if m.expr(eid).kind is .Str(s) && !str_list_has(out.view_of(), s) {
+                out.push(s.clone())
+            }
+        }
+        .Or { alts, .. } => {
+            for p in alts { scan_stringly_pat(m, p, mut out) }
+        }
+        _ => {}
+    }
+}
+
+priv fn scan_stringly_expr(c: Checker, m: lina.syntax.Module, id: lina.syntax.ExprId, mut tracks: Vec<StrCmpTrack>) {
+    let e = m.expr(id)
+    match e.kind {
+        .Binary { op, lhs, rhs } => {
+            if op is .Eq || op is .Ne {
+                if m.expr(rhs).kind is .Str(lit) {
+                    if str_target_key(c, m, lhs) is .Some(key) {
+                        record_str_lit_cmp(mut tracks, key, lit.clone(), e.span)
+                    }
+                } else if m.expr(lhs).kind is .Str(lit) {
+                    if str_target_key(c, m, rhs) is .Some(key) {
+                        record_str_lit_cmp(mut tracks, key, lit.clone(), e.span)
+                    }
+                }
+            }
+            scan_stringly_expr(c, m, lhs, mut tracks)
+            scan_stringly_expr(c, m, rhs, mut tracks)
+        }
+        .Match { scrutinee, arms, .. } => {
+            if str_target_key(c, m, scrutinee) is .Some(key) {
+                for arm in arms {
+                    let lits: Vec<str> = []
+                    scan_stringly_pat(m, arm.pat, mut lits)
+                    for lit in lits {
+                        record_str_lit_cmp(mut tracks, key, lit, e.span)
+                    }
+                }
+            }
+            scan_stringly_expr(c, m, scrutinee, mut tracks)
+            for arm in arms {
+                if arm.guard is .Some(g) { scan_stringly_expr(c, m, g, mut tracks) }
+                scan_stringly_expr(c, m, arm.body, mut tracks)
+            }
+        }
+        .Block(b) => scan_stringly_block(c, m, b, mut tracks)
+        .If { cond, then, otherwise } => {
+            scan_stringly_expr(c, m, cond, mut tracks)
+            scan_stringly_block(c, m, then, mut tracks)
+            if otherwise is .Some(oe) { scan_stringly_expr(c, m, oe, mut tracks) }
+        }
+        .IfLet { value, then, otherwise, .. } => {
+            scan_stringly_expr(c, m, value, mut tracks)
+            scan_stringly_block(c, m, then, mut tracks)
+            if otherwise is .Some(oe) { scan_stringly_expr(c, m, oe, mut tracks) }
+        }
+        .Call { callee, args } => {
+            scan_stringly_expr(c, m, callee, mut tracks)
+            for a in args { scan_stringly_expr(c, m, a.value, mut tracks) }
+        }
+        .MethodCall { recv, args, .. } => {
+            scan_stringly_expr(c, m, recv, mut tracks)
+            for a in args { scan_stringly_expr(c, m, a.value, mut tracks) }
+        }
+        .Unary { operand, .. } | .Try(operand) | .Unwrap(operand) | .Raise(operand) => {
+            scan_stringly_expr(c, m, operand, mut tracks)
+        }
+        .Field { base, .. } => scan_stringly_expr(c, m, base, mut tracks)
+        .Index { base, index } => {
+            scan_stringly_expr(c, m, base, mut tracks)
+            scan_stringly_expr(c, m, index, mut tracks)
+        }
+        .Tuple(xs) | .ListLit(xs) | .SetLit(xs) => {
+            for x in xs { scan_stringly_expr(c, m, x, mut tracks) }
+        }
+        .StructLit { fields, base, .. } => {
+            for f in fields { scan_stringly_expr(c, m, f.value, mut tracks) }
+            if base is .Some(be) { scan_stringly_expr(c, m, be, mut tracks) }
+        }
+        .Lambda { body, .. } | .TypedLambda { body, .. } => {
+            let inner: Vec<StrCmpTrack> = []
+            scan_stringly_expr(c, m, body, mut inner)
+        }
+        .WhileLet { value, body, .. } => {
+            scan_stringly_expr(c, m, value, mut tracks)
+            scan_stringly_block(c, m, body, mut tracks)
+        }
+        .Catch { body, handler, .. } | .Absolve { body, handler } => {
+            scan_stringly_expr(c, m, body, mut tracks)
+            scan_stringly_expr(c, m, handler, mut tracks)
+        }
+        .With { bindings, body } => {
+            for wb in bindings { scan_stringly_expr(c, m, wb.value, mut tracks) }
+            scan_stringly_block(c, m, body, mut tracks)
+        }
+        _ => {}
+    }
+}
+
+priv fn scan_stringly_block(c: Checker, m: lina.syntax.Module, bid: lina.syntax.BlockId, mut tracks: Vec<StrCmpTrack>) {
+    let b = m.block(bid)
+    for sid in b.stmts {
+        match m.stmt(sid).kind {
+            .Let { value, otherwise, .. } | .LetPat { value, otherwise, .. } => {
+                scan_stringly_expr(c, m, value, mut tracks)
+                if otherwise is .Some(ob) { scan_stringly_block(c, m, ob, mut tracks) }
+            }
+            .Expr(value) | .Check(value) => scan_stringly_expr(c, m, value, mut tracks)
+            .Assign { target, value, .. } => {
+                scan_stringly_expr(c, m, target, mut tracks)
+                scan_stringly_expr(c, m, value, mut tracks)
+            }
+            .While { cond, body } => {
+                scan_stringly_expr(c, m, cond, mut tracks)
+                scan_stringly_block(c, m, body, mut tracks)
+            }
+            .WhileLet { value, body, .. } => {
+                scan_stringly_expr(c, m, value, mut tracks)
+                scan_stringly_block(c, m, body, mut tracks)
+            }
+            .For { iter, guard, body, .. } => {
+                scan_stringly_expr(c, m, iter, mut tracks)
+                if guard is .Some(g) { scan_stringly_expr(c, m, g, mut tracks) }
+                scan_stringly_block(c, m, body, mut tracks)
+            }
+            .ForCollect { iter, guard, body, .. } => {
+                scan_stringly_expr(c, m, iter, mut tracks)
+                if guard is .Some(g) { scan_stringly_expr(c, m, g, mut tracks) }
+                scan_stringly_expr(c, m, body, mut tracks)
+            }
+            .Loop(body) => scan_stringly_block(c, m, body, mut tracks)
+            .Return(.Some(e)) | .Break(.Some(e)) => scan_stringly_expr(c, m, e, mut tracks)
+            _ => {}
+        }
+    }
+    if b.tail is .Some(t) { scan_stringly_expr(c, m, t, mut tracks) }
+}
+
+// ---- loop_call (`lina.lint.loop-call` + UTF-8 string scan in loop) -----------
+
+priv fn is_collection_ty(ty: Ty) -> bool {
+    match ty {
+        .List(_) | .Dict(_, _) | .Set(_) | .Str => true
+        _ => false
+    }
+}
+
+@derive(Copy)
+priv struct ParamCallEdge {
+    caller: u64
+    caller_param: u64
+    callee: u64
+    callee_param: u64
+}
+
+priv fn root_name(m: lina.syntax.Module, id: lina.syntax.ExprId) -> Option<str> {
+    match m.expr(id).kind {
+        .Name(n) => .Some(n.clone())
+        .Field { base, .. } | .Index { base, .. } => root_name(m, base)
+        _ => .None
+    }
+}
+
+priv fn param_idx_of_name(params: [str], name: str) -> Option<u64> {
+    for i in 0..params.len() {
+        if params[i] == name { return .Some(i) }
+    }
+    .None
+}
+
+priv fn root_param_idx(m: lina.syntax.Module, id: lina.syntax.ExprId, params: [str]) -> Option<u64> {
+    let .Some(rn) = root_name(m, id) else { return .None }
+    param_idx_of_name(params, rn)
+}
+
+priv fn resolve_arg_param_idx(c: Checker, fi_u: u64, arg: lina.syntax.Arg, pos: u64) -> Option<u64> {
+    if fi_u >= c.out.fns.len() { return .None }
+    if arg.name is .Some(an) {
+        let ps = c.out.fns[fi_u].params
+        for i in 0..ps.len() {
+            if ps[i].name == an { return .Some(i) }
+        }
+        return .None
+    }
+    if pos < c.out.fns[fi_u].params.len() { .Some(pos) } else { .None }
+}
+
+priv fn is_scan_method(name: str) -> bool {
+    name == "each" || name == "map" || name == "filter" || name == "any" || name == "all" || name == "fold" || name == "find" || name == "count" || name == "contains" || name == "index_of" || name == "position"
+}
+
+priv fn collect_param_scans_block(
+    c: Checker,
+    m: lina.syntax.Module,
+    caller: u64,
+    params: [str],
+    bid: lina.syntax.BlockId,
+    in_loop: bool,
+    mut direct: Vec<bool>,
+    mut edges: Vec<ParamCallEdge>,
+) {
+    let b = m.block(bid)
+    for sid in b.stmts {
+        match m.stmt(sid).kind {
+            .Let { value, otherwise, .. } | .LetPat { value, otherwise, .. } => {
+                collect_param_scans_expr(c, m, caller, params, value, in_loop, mut direct, mut edges)
+                if otherwise is .Some(ob) { collect_param_scans_block(c, m, caller, params, ob, in_loop, mut direct, mut edges) }
+            }
+            .Expr(e) | .Check(e) | .Return(.Some(e)) | .Break(.Some(e)) => {
+                collect_param_scans_expr(c, m, caller, params, e, in_loop, mut direct, mut edges)
+            }
+            .Assign { target, value, .. } => {
+                collect_param_scans_expr(c, m, caller, params, target, in_loop, mut direct, mut edges)
+                collect_param_scans_expr(c, m, caller, params, value, in_loop, mut direct, mut edges)
+            }
+            .For { iter, guard, body, .. } => {
+                if root_param_idx(m, iter, params) is .Some(pi) { direct[pi] = true }
+                collect_param_scans_expr(c, m, caller, params, iter, in_loop, mut direct, mut edges)
+                if guard is .Some(g) { collect_param_scans_expr(c, m, caller, params, g, true, mut direct, mut edges) }
+                collect_param_scans_block(c, m, caller, params, body, true, mut direct, mut edges)
+            }
+            .ForCollect { iter, guard, body, .. } => {
+                if root_param_idx(m, iter, params) is .Some(pi) { direct[pi] = true }
+                collect_param_scans_expr(c, m, caller, params, iter, in_loop, mut direct, mut edges)
+                if guard is .Some(g) { collect_param_scans_expr(c, m, caller, params, g, true, mut direct, mut edges) }
+                collect_param_scans_expr(c, m, caller, params, body, true, mut direct, mut edges)
+            }
+            .While { cond, body } => {
+                collect_param_scans_expr(c, m, caller, params, cond, true, mut direct, mut edges)
+                collect_param_scans_block(c, m, caller, params, body, true, mut direct, mut edges)
+            }
+            .WhileLet { value, body, .. } => {
+                collect_param_scans_expr(c, m, caller, params, value, true, mut direct, mut edges)
+                collect_param_scans_block(c, m, caller, params, body, true, mut direct, mut edges)
+            }
+            .Loop(body) => collect_param_scans_block(c, m, caller, params, body, true, mut direct, mut edges)
+            _ => {}
+        }
+    }
+    if b.tail is .Some(t) { collect_param_scans_expr(c, m, caller, params, t, in_loop, mut direct, mut edges) }
+}
+
+priv fn collect_param_scans_expr(
+    c: Checker,
+    m: lina.syntax.Module,
+    caller: u64,
+    params: [str],
+    id: lina.syntax.ExprId,
+    in_loop: bool,
+    mut direct: Vec<bool>,
+    mut edges: Vec<ParamCallEdge>,
+) {
+    match m.expr(id).kind {
+        .Index { base, index } => {
+            if in_loop {
+                if root_param_idx(m, base, params) is .Some(pi) { direct[pi] = true }
+            }
+            collect_param_scans_expr(c, m, caller, params, base, in_loop, mut direct, mut edges)
+            collect_param_scans_expr(c, m, caller, params, index, in_loop, mut direct, mut edges)
+        }
+        .Call { callee, args } => {
+            if c.out.target[id.raw] is .Fn(ci) {
+                let ci_u = ci.to_u64()
+                for k in 0..args.len() {
+                    if root_param_idx(m, args[k].value, params) is .Some(pi) {
+                        if resolve_arg_param_idx(c, ci_u, args[k], k) is .Some(cpi) {
+                            edges.push(ParamCallEdge { caller, caller_param: pi, callee: ci_u, callee_param: cpi })
+                        }
+                    }
+                }
+            }
+            collect_param_scans_expr(c, m, caller, params, callee, in_loop, mut direct, mut edges)
+            for a in args { collect_param_scans_expr(c, m, caller, params, a.value, in_loop, mut direct, mut edges) }
+        }
+        .MethodCall { recv, name, args } => {
+            if is_scan_method(name) || (in_loop && name == "slice" && args.len() == 2) {
+                if root_param_idx(m, recv, params) is .Some(pi) { direct[pi] = true }
+            }
+            if c.out.target[id.raw] is .Fn(ci) {
+                let ci_u = ci.to_u64()
+                if root_param_idx(m, recv, params) is .Some(pi) && c.out.fns[ci_u].params.len() > 0 {
+                    edges.push(ParamCallEdge { caller, caller_param: pi, callee: ci_u, callee_param: 0 })
+                }
+                for k in 0..args.len() {
+                    if root_param_idx(m, args[k].value, params) is .Some(pi) {
+                        if resolve_arg_param_idx(c, ci_u, args[k], k + 1) is .Some(cpi) {
+                            edges.push(ParamCallEdge { caller, caller_param: pi, callee: ci_u, callee_param: cpi })
+                        }
+                    }
+                }
+            }
+            collect_param_scans_expr(c, m, caller, params, recv, in_loop, mut direct, mut edges)
+            for a in args { collect_param_scans_expr(c, m, caller, params, a.value, in_loop, mut direct, mut edges) }
+        }
+        .Block(b) => collect_param_scans_block(c, m, caller, params, b, in_loop, mut direct, mut edges)
+        .If { cond, then, otherwise } => {
+            collect_param_scans_expr(c, m, caller, params, cond, in_loop, mut direct, mut edges)
+            collect_param_scans_block(c, m, caller, params, then, in_loop, mut direct, mut edges)
+            if otherwise is .Some(oe) { collect_param_scans_expr(c, m, caller, params, oe, in_loop, mut direct, mut edges) }
+        }
+        .IfLet { value, then, otherwise, .. } => {
+            collect_param_scans_expr(c, m, caller, params, value, in_loop, mut direct, mut edges)
+            collect_param_scans_block(c, m, caller, params, then, in_loop, mut direct, mut edges)
+            if otherwise is .Some(oe) { collect_param_scans_expr(c, m, caller, params, oe, in_loop, mut direct, mut edges) }
+        }
+        .Match { scrutinee, arms, .. } => {
+            collect_param_scans_expr(c, m, caller, params, scrutinee, in_loop, mut direct, mut edges)
+            for arm in arms {
+                if arm.guard is .Some(g) { collect_param_scans_expr(c, m, caller, params, g, in_loop, mut direct, mut edges) }
+                collect_param_scans_expr(c, m, caller, params, arm.body, in_loop, mut direct, mut edges)
+            }
+        }
+        .Binary { lhs, rhs, .. } => {
+            collect_param_scans_expr(c, m, caller, params, lhs, in_loop, mut direct, mut edges)
+            collect_param_scans_expr(c, m, caller, params, rhs, in_loop, mut direct, mut edges)
+        }
+        .Unary { operand, .. } | .Try(operand) | .Unwrap(operand) | .Raise(operand) => {
+            collect_param_scans_expr(c, m, caller, params, operand, in_loop, mut direct, mut edges)
+        }
+        .Tuple(xs) | .ListLit(xs) | .SetLit(xs) => {
+            for x in xs { collect_param_scans_expr(c, m, caller, params, x, in_loop, mut direct, mut edges) }
+        }
+        .StructLit { fields, base, .. } => {
+            for f in fields { collect_param_scans_expr(c, m, caller, params, f.value, in_loop, mut direct, mut edges) }
+            if base is .Some(be) { collect_param_scans_expr(c, m, caller, params, be, in_loop, mut direct, mut edges) }
+        }
+        .WhileLet { value, body, .. } => {
+            collect_param_scans_expr(c, m, caller, params, value, true, mut direct, mut edges)
+            collect_param_scans_block(c, m, caller, params, body, true, mut direct, mut edges)
+        }
+        .While { cond, body } => {
+            collect_param_scans_expr(c, m, caller, params, cond, true, mut direct, mut edges)
+            collect_param_scans_block(c, m, caller, params, body, true, mut direct, mut edges)
+        }
+        .For { iter, guard, body, .. } => {
+            if root_param_idx(m, iter, params) is .Some(pi) { direct[pi] = true }
+            collect_param_scans_expr(c, m, caller, params, iter, in_loop, mut direct, mut edges)
+            if guard is .Some(g) { collect_param_scans_expr(c, m, caller, params, g, true, mut direct, mut edges) }
+            collect_param_scans_expr(c, m, caller, params, body, true, mut direct, mut edges)
+        }
+        .Loop(body) => collect_param_scans_block(c, m, caller, params, body, true, mut direct, mut edges)
+        .Return(.Some(operand)) | .Break(.Some(operand)) => {
+            collect_param_scans_expr(c, m, caller, params, operand, in_loop, mut direct, mut edges)
+        }
+        .Lambda { body, .. } | .TypedLambda { body, .. } => {
+            collect_param_scans_expr(c, m, caller, params, body, in_loop, mut direct, mut edges)
+        }
+        _ => {}
+    }
+}
+
+priv fn collect_assigned_names_block(m: lina.syntax.Module, bid: lina.syntax.BlockId, mut assigned: Vec<str>) {
+    let b = m.block(bid)
+    for sid in b.stmts {
+        match m.stmt(sid).kind {
+            .Assign { target, value, .. } => {
+                if str_target_key_any(m, target) is .Some(nm) && !str_list_has(assigned.view_of(), nm) {
+                    assigned.push(nm)
+                }
+                collect_assigned_names_expr(m, value, mut assigned)
+            }
+            .While { cond, body } => {
+                collect_assigned_names_expr(m, cond, mut assigned)
+                collect_assigned_names_block(m, body, mut assigned)
+            }
+            .WhileLet { value, body, .. } => {
+                collect_assigned_names_expr(m, value, mut assigned)
+                collect_assigned_names_block(m, body, mut assigned)
+            }
+            .For { iter, guard, body, .. } => {
+                collect_assigned_names_expr(m, iter, mut assigned)
+                if guard is .Some(g) { collect_assigned_names_expr(m, g, mut assigned) }
+                collect_assigned_names_block(m, body, mut assigned)
+            }
+            .Loop(body) => collect_assigned_names_block(m, body, mut assigned)
+            .Let { value, .. } | .LetPat { value, .. } | .Expr(value) => collect_assigned_names_expr(m, value, mut assigned)
+            _ => {}
+        }
+    }
+    if b.tail is .Some(t) { collect_assigned_names_expr(m, t, mut assigned) }
+}
+
+priv fn collect_assigned_names_expr(m: lina.syntax.Module, id: lina.syntax.ExprId, mut assigned: Vec<str>) {
+    match m.expr(id).kind {
+        .Block(b) => collect_assigned_names_block(m, b, mut assigned)
+        .If { cond, then, otherwise } => {
+            collect_assigned_names_expr(m, cond, mut assigned)
+            collect_assigned_names_block(m, then, mut assigned)
+            if otherwise is .Some(oe) { collect_assigned_names_expr(m, oe, mut assigned) }
+        }
+        .IfLet { value, then, otherwise, .. } => {
+            collect_assigned_names_expr(m, value, mut assigned)
+            collect_assigned_names_block(m, then, mut assigned)
+            if otherwise is .Some(oe) { collect_assigned_names_expr(m, oe, mut assigned) }
+        }
+        .Match { scrutinee, arms, .. } => {
+            collect_assigned_names_expr(m, scrutinee, mut assigned)
+            for arm in arms { collect_assigned_names_expr(m, arm.body, mut assigned) }
+        }
+        .Binary { lhs, rhs, .. } => {
+            collect_assigned_names_expr(m, lhs, mut assigned)
+            collect_assigned_names_expr(m, rhs, mut assigned)
+        }
+        .Call { callee, args } => {
+            collect_assigned_names_expr(m, callee, mut assigned)
+            for a in args { collect_assigned_names_expr(m, a.value, mut assigned) }
+        }
+        .MethodCall { recv, args, .. } => {
+            collect_assigned_names_expr(m, recv, mut assigned)
+            for a in args { collect_assigned_names_expr(m, a.value, mut assigned) }
+        }
+        _ => {}
+    }
+}
+
+priv fn expr_mentions_any(m: lina.syntax.Module, id: lina.syntax.ExprId, names: [str]) -> bool {
+    match m.expr(id).kind {
+        .Name(n) => str_list_has(names, n)
+        .Binary { lhs, rhs, .. } => expr_mentions_any(m, lhs, names) || expr_mentions_any(m, rhs, names)
+        .Unary { operand, .. } | .Try(operand) | .Unwrap(operand) => expr_mentions_any(m, operand, names)
+        .Field { base, .. } => expr_mentions_any(m, base, names)
+        .Index { base, index } => expr_mentions_any(m, base, names) || expr_mentions_any(m, index, names)
+        _ => false
+    }
+}
+
+priv fn expr_eq_name(m: lina.syntax.Module, a: lina.syntax.ExprId, b: lina.syntax.ExprId) -> bool {
+    if m.expr(a).kind is .Name(na) && m.expr(b).kind is .Name(nb) { na == nb } else { false }
+}
+
+priv fn escape_lit(s: str) -> str {
+    s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t")
+}
+
+priv fn is_plus_one_of(m: lina.syntax.Module, start_id: lina.syntax.ExprId, end_id: lina.syntax.ExprId) -> bool {
+    let .Binary { op: .Add, lhs, rhs } = m.expr(end_id).kind else { return false }
+    if m.expr(rhs).kind is .Int(1) && expr_eq_name(m, lhs, start_id) { return true }
+    if m.expr(lhs).kind is .Int(1) && expr_eq_name(m, rhs, start_id) { return true }
+    false
+}
+
+/// Checks if a call argument is an outer-bound collection (not a list literal, per
+/// `lina.lint.loop-call.literal`, and not derived from the loop's own element).
+priv fn is_outer_collection_arg(c: Checker, m: lina.syntax.Module, arg_id: lina.syntax.ExprId, loop_binders: [str]) -> Option<str> {
+    if m.expr(arg_id).kind is .ListLit(_) { return .None }
+    if !is_collection_ty(c.out.expr_ty[arg_id.raw]) { return .None }
+    let .Some(nm) = str_target_key_any(m, arg_id) else { return .None }
+    if expr_mentions_any(m, arg_id, loop_binders) { return .None }
+    .Some(nm)
+}
+
+priv fn scan_loop_call_expr(
+    mut c: Checker,
+    m: lina.syntax.Module,
+    sources: [SourceFileSpan],
+    id: lina.syntax.ExprId,
+    in_loop: bool,
+    loop_vars: [str],
+    loop_binders: [str],
+    assigned_in_loop: [str],
+    fn_scan_params: [Vec<bool>],
+    fn_quiet: [bool],
+    caller_quiet: bool,
+) {
+    let e = m.expr(id)
+    match e.kind {
+        .Index { base, index } => {
+            if !caller_quiet && c.out.expr_ty[base.raw] is .Str && loop_vars.len() > 0 {
+                if str_target_key_any(m, base) is .Some(sname) && !str_list_has(assigned_in_loop, sname) {
+                    if expr_mentions_any(m, index, loop_vars) && !lint_suppressed(m, sources, "loop_call", e.span) {
+                        warn_lint(mut c, e.span, "loop_call", "indexing `$sname` inside a loop is O(n^2) on UTF-8 strings; iterate `$sname.chars()` or `$sname.bytes()`, read with `fs::read_bytes`, or mark `@scans`")
+                    }
+                }
+            }
+            scan_loop_call_expr(mut c, m, sources, base, in_loop, loop_vars, loop_binders, assigned_in_loop, fn_scan_params, fn_quiet, caller_quiet)
+            scan_loop_call_expr(mut c, m, sources, index, in_loop, loop_vars, loop_binders, assigned_in_loop, fn_scan_params, fn_quiet, caller_quiet)
+        }
+        .MethodCall { recv, name, args } => {
+            if !caller_quiet && name == "slice" && args.len() == 2 && c.out.expr_ty[recv.raw] is .Str && loop_vars.len() > 0 {
+                if str_target_key_any(m, recv) is .Some(sname) && !str_list_has(assigned_in_loop, sname) {
+                    let is_one_step = is_plus_one_of(m, args[0].value, args[1].value)
+                    let varies = expr_mentions_any(m, args[0].value, loop_vars) || expr_mentions_any(m, args[1].value, loop_vars)
+                    if (is_one_step || varies) && !lint_suppressed(m, sources, "loop_call", e.span) {
+                        warn_lint(mut c, e.span, "loop_call", "slicing `$sname` inside a loop is O(n^2) on UTF-8 strings; iterate `$sname.chars()` or `$sname.bytes()`, read with `fs::read_bytes`, or mark `@scans`")
+                    }
+                }
+            }
+            if !caller_quiet && in_loop && c.out.target[id.raw] is .Fn(fi) {
+                let fi_u = fi.to_u64()
+                if fi_u < fn_scan_params.len() && !fn_quiet[fi_u] {
+                    let ps = fn_scan_params[fi_u]
+                    let found_arg: Option<str> = .None
+                    if ps.len() > 0 && ps[0] {
+                        found_arg = is_outer_collection_arg(c, m, recv, loop_binders)
+                    }
+                    if found_arg is .None {
+                        for k in 0..args.len() {
+                            if resolve_arg_param_idx(c, fi_u, args[k], k + 1) is .Some(cpi) && cpi < ps.len() && ps[cpi] {
+                                if is_outer_collection_arg(c, m, args[k].value, loop_binders) is .Some(nm) {
+                                    found_arg = .Some(nm)
+                                    break
+                                }
+                            }
+                        }
+                    }
+                    if found_arg is .Some(coll) && !lint_suppressed(m, sources, "loop_call", e.span) {
+                        let callee_name = c.out.fns[fi_u].name.clone()
+                        warn_lint(mut c, e.span, "loop_call", "call to `$callee_name` inside a loop scans `$coll` on every pass; hoist it out of the loop, index it, or mark `@scans`")
+                    }
+                }
+            }
+            scan_loop_call_expr(mut c, m, sources, recv, in_loop, loop_vars, loop_binders, assigned_in_loop, fn_scan_params, fn_quiet, caller_quiet)
+            for a in args { scan_loop_call_expr(mut c, m, sources, a.value, in_loop, loop_vars, loop_binders, assigned_in_loop, fn_scan_params, fn_quiet, caller_quiet) }
+        }
+        .Call { callee, args } => {
+            if !caller_quiet && in_loop && c.out.target[id.raw] is .Fn(fi) {
+                let fi_u = fi.to_u64()
+                if fi_u < fn_scan_params.len() && !fn_quiet[fi_u] {
+                    let ps = fn_scan_params[fi_u]
+                    for k in 0..args.len() {
+                        if resolve_arg_param_idx(c, fi_u, args[k], k) is .Some(cpi) && cpi < ps.len() && ps[cpi] {
+                            if is_outer_collection_arg(c, m, args[k].value, loop_binders) is .Some(coll) {
+                                if !lint_suppressed(m, sources, "loop_call", e.span) {
+                                    let callee_name = c.out.fns[fi_u].name.clone()
+                                    warn_lint(mut c, e.span, "loop_call", "call to `$callee_name` inside a loop scans `$coll` on every pass; hoist it out of the loop, index it, or mark `@scans`")
+                                }
+                                break
+                            }
+                        }
+                    }
+                }
+            }
+            scan_loop_call_expr(mut c, m, sources, callee, in_loop, loop_vars, loop_binders, assigned_in_loop, fn_scan_params, fn_quiet, caller_quiet)
+            for a in args { scan_loop_call_expr(mut c, m, sources, a.value, in_loop, loop_vars, loop_binders, assigned_in_loop, fn_scan_params, fn_quiet, caller_quiet) }
+        }
+        .Block(b) => scan_loop_call_block(mut c, m, sources, b, in_loop, loop_vars, loop_binders, assigned_in_loop, fn_scan_params, fn_quiet, caller_quiet)
+        .If { cond, then, otherwise } => {
+            scan_loop_call_expr(mut c, m, sources, cond, in_loop, loop_vars, loop_binders, assigned_in_loop, fn_scan_params, fn_quiet, caller_quiet)
+            scan_loop_call_block(mut c, m, sources, then, in_loop, loop_vars, loop_binders, assigned_in_loop, fn_scan_params, fn_quiet, caller_quiet)
+            if otherwise is .Some(oe) { scan_loop_call_expr(mut c, m, sources, oe, in_loop, loop_vars, loop_binders, assigned_in_loop, fn_scan_params, fn_quiet, caller_quiet) }
+        }
+        .IfLet { value, then, otherwise, .. } => {
+            scan_loop_call_expr(mut c, m, sources, value, in_loop, loop_vars, loop_binders, assigned_in_loop, fn_scan_params, fn_quiet, caller_quiet)
+            scan_loop_call_block(mut c, m, sources, then, in_loop, loop_vars, loop_binders, assigned_in_loop, fn_scan_params, fn_quiet, caller_quiet)
+            if otherwise is .Some(oe) { scan_loop_call_expr(mut c, m, sources, oe, in_loop, loop_vars, loop_binders, assigned_in_loop, fn_scan_params, fn_quiet, caller_quiet) }
+        }
+        .Match { scrutinee, arms, .. } => {
+            scan_loop_call_expr(mut c, m, sources, scrutinee, in_loop, loop_vars, loop_binders, assigned_in_loop, fn_scan_params, fn_quiet, caller_quiet)
+            for arm in arms {
+                if arm.guard is .Some(g) { scan_loop_call_expr(mut c, m, sources, g, in_loop, loop_vars, loop_binders, assigned_in_loop, fn_scan_params, fn_quiet, caller_quiet) }
+                scan_loop_call_expr(mut c, m, sources, arm.body, in_loop, loop_vars, loop_binders, assigned_in_loop, fn_scan_params, fn_quiet, caller_quiet)
+            }
+        }
+        .Binary { lhs, rhs, .. } => {
+            scan_loop_call_expr(mut c, m, sources, lhs, in_loop, loop_vars, loop_binders, assigned_in_loop, fn_scan_params, fn_quiet, caller_quiet)
+            scan_loop_call_expr(mut c, m, sources, rhs, in_loop, loop_vars, loop_binders, assigned_in_loop, fn_scan_params, fn_quiet, caller_quiet)
+        }
+        .Unary { operand, .. } | .Try(operand) | .Unwrap(operand) | .Raise(operand) => {
+            scan_loop_call_expr(mut c, m, sources, operand, in_loop, loop_vars, loop_binders, assigned_in_loop, fn_scan_params, fn_quiet, caller_quiet)
+        }
+        .Tuple(xs) | .ListLit(xs) | .SetLit(xs) => {
+            for x in xs { scan_loop_call_expr(mut c, m, sources, x, in_loop, loop_vars, loop_binders, assigned_in_loop, fn_scan_params, fn_quiet, caller_quiet) }
+        }
+        .StructLit { fields, base, .. } => {
+            for f in fields { scan_loop_call_expr(mut c, m, sources, f.value, in_loop, loop_vars, loop_binders, assigned_in_loop, fn_scan_params, fn_quiet, caller_quiet) }
+            if base is .Some(be) { scan_loop_call_expr(mut c, m, sources, be, in_loop, loop_vars, loop_binders, assigned_in_loop, fn_scan_params, fn_quiet, caller_quiet) }
+        }
+        .Lambda { body, .. } | .TypedLambda { body, .. } => {
+            scan_loop_call_expr(mut c, m, sources, body, false, [], [], [], fn_scan_params, fn_quiet, caller_quiet)
+        }
+        .WhileLet { value, body, .. } => {
+            let asgn: Vec<str> = []
+            for x in assigned_in_loop { asgn.push(x.clone()) }
+            collect_assigned_names_block(m, body, mut asgn)
+            let lv: Vec<str> = []
+            for x in loop_vars { lv.push(x.clone()) }
+            for a in asgn { if !str_list_has(lv.view_of(), a) { lv.push(a.clone()) } }
+            scan_loop_call_expr(mut c, m, sources, value, true, lv.view_of(), loop_binders, asgn.view_of(), fn_scan_params, fn_quiet, caller_quiet)
+            scan_loop_call_block(mut c, m, sources, body, true, lv.view_of(), loop_binders, asgn.view_of(), fn_scan_params, fn_quiet, caller_quiet)
+        }
+        .While { cond, body } => {
+            let asgn: Vec<str> = []
+            for x in assigned_in_loop { asgn.push(x.clone()) }
+            collect_assigned_names_block(m, body, mut asgn)
+            let lv: Vec<str> = []
+            for x in loop_vars { lv.push(x.clone()) }
+            for a in asgn { if !str_list_has(lv.view_of(), a) { lv.push(a.clone()) } }
+            scan_loop_call_expr(mut c, m, sources, cond, true, lv.view_of(), loop_binders, asgn.view_of(), fn_scan_params, fn_quiet, caller_quiet)
+            scan_loop_call_block(mut c, m, sources, body, true, lv.view_of(), loop_binders, asgn.view_of(), fn_scan_params, fn_quiet, caller_quiet)
+        }
+        .For { binders, iter, guard, body, .. } => {
+            scan_loop_call_expr(mut c, m, sources, iter, in_loop, loop_vars, loop_binders, assigned_in_loop, fn_scan_params, fn_quiet, caller_quiet)
+            if guard is .Some(g) { scan_loop_call_expr(mut c, m, sources, g, in_loop, loop_vars, loop_binders, assigned_in_loop, fn_scan_params, fn_quiet, caller_quiet) }
+            let lv: Vec<str> = []
+            for x in loop_vars { lv.push(x.clone()) }
+            let lb: Vec<str> = []
+            for x in loop_binders { lb.push(x.clone()) }
+            for bn in binders {
+                if bn != "_" {
+                    if !str_list_has(lv.view_of(), bn) { lv.push(bn.clone()) }
+                    if !str_list_has(lb.view_of(), bn) { lb.push(bn.clone()) }
+                }
+            }
+            scan_loop_call_expr(mut c, m, sources, body, true, lv.view_of(), lb.view_of(), assigned_in_loop, fn_scan_params, fn_quiet, caller_quiet)
+        }
+        .Loop(body) => {
+            let asgn: Vec<str> = []
+            for x in assigned_in_loop { asgn.push(x.clone()) }
+            collect_assigned_names_block(m, body, mut asgn)
+            let lv: Vec<str> = []
+            for x in loop_vars { lv.push(x.clone()) }
+            for a in asgn { if !str_list_has(lv.view_of(), a) { lv.push(a.clone()) } }
+            scan_loop_call_block(mut c, m, sources, body, true, lv.view_of(), loop_binders, asgn.view_of(), fn_scan_params, fn_quiet, caller_quiet)
+        }
+        .Return(.Some(operand)) | .Break(.Some(operand)) => {
+            scan_loop_call_expr(mut c, m, sources, operand, in_loop, loop_vars, loop_binders, assigned_in_loop, fn_scan_params, fn_quiet, caller_quiet)
+        }
+        _ => {}
+    }
+}
+
+priv fn scan_loop_call_stmt(
+    mut c: Checker,
+    m: lina.syntax.Module,
+    sources: [SourceFileSpan],
+    sid: lina.syntax.StmtId,
+    in_loop: bool,
+    loop_vars: [str],
+    loop_binders: [str],
+    assigned_in_loop: [str],
+    fn_scan_params: [Vec<bool>],
+    fn_quiet: [bool],
+    caller_quiet: bool,
+) {
+    match m.stmt(sid).kind {
+        .Let { value, otherwise, .. } | .LetPat { value, otherwise, .. } => {
+            scan_loop_call_expr(mut c, m, sources, value, in_loop, loop_vars, loop_binders, assigned_in_loop, fn_scan_params, fn_quiet, caller_quiet)
+            if otherwise is .Some(ob) { scan_loop_call_block(mut c, m, sources, ob, in_loop, loop_vars, loop_binders, assigned_in_loop, fn_scan_params, fn_quiet, caller_quiet) }
+        }
+        .Expr(value) | .Check(value) => scan_loop_call_expr(mut c, m, sources, value, in_loop, loop_vars, loop_binders, assigned_in_loop, fn_scan_params, fn_quiet, caller_quiet)
+        .Assign { target, value, .. } => {
+            scan_loop_call_expr(mut c, m, sources, target, in_loop, loop_vars, loop_binders, assigned_in_loop, fn_scan_params, fn_quiet, caller_quiet)
+            scan_loop_call_expr(mut c, m, sources, value, in_loop, loop_vars, loop_binders, assigned_in_loop, fn_scan_params, fn_quiet, caller_quiet)
+        }
+        .For { binders, iter, guard, body, .. } => {
+            scan_loop_call_expr(mut c, m, sources, iter, in_loop, loop_vars, loop_binders, assigned_in_loop, fn_scan_params, fn_quiet, caller_quiet)
+            if guard is .Some(g) { scan_loop_call_expr(mut c, m, sources, g, in_loop, loop_vars, loop_binders, assigned_in_loop, fn_scan_params, fn_quiet, caller_quiet) }
+            let lv: Vec<str> = []
+            for x in loop_vars { lv.push(x.clone()) }
+            let lb: Vec<str> = []
+            for x in loop_binders { lb.push(x.clone()) }
+            for bn in binders {
+                if bn != "_" {
+                    if !str_list_has(lv.view_of(), bn) { lv.push(bn.clone()) }
+                    if !str_list_has(lb.view_of(), bn) { lb.push(bn.clone()) }
+                }
+            }
+            let asgn: Vec<str> = []
+            for x in assigned_in_loop { asgn.push(x.clone()) }
+            collect_assigned_names_block(m, body, mut asgn)
+            for a in asgn { if !str_list_has(lv.view_of(), a) { lv.push(a.clone()) } }
+            scan_loop_call_block(mut c, m, sources, body, true, lv.view_of(), lb.view_of(), asgn.view_of(), fn_scan_params, fn_quiet, caller_quiet)
+        }
+        .ForCollect { binders, iter, guard, body, .. } => {
+            scan_loop_call_expr(mut c, m, sources, iter, in_loop, loop_vars, loop_binders, assigned_in_loop, fn_scan_params, fn_quiet, caller_quiet)
+            if guard is .Some(g) { scan_loop_call_expr(mut c, m, sources, g, in_loop, loop_vars, loop_binders, assigned_in_loop, fn_scan_params, fn_quiet, caller_quiet) }
+            let lv: Vec<str> = []
+            for x in loop_vars { lv.push(x.clone()) }
+            let lb: Vec<str> = []
+            for x in loop_binders { lb.push(x.clone()) }
+            for bn in binders {
+                if bn != "_" {
+                    if !str_list_has(lv.view_of(), bn) { lv.push(bn.clone()) }
+                    if !str_list_has(lb.view_of(), bn) { lb.push(bn.clone()) }
+                }
+            }
+            scan_loop_call_expr(mut c, m, sources, body, true, lv.view_of(), lb.view_of(), assigned_in_loop, fn_scan_params, fn_quiet, caller_quiet)
+        }
+        .While { cond, body } => {
+            let asgn: Vec<str> = []
+            for x in assigned_in_loop { asgn.push(x.clone()) }
+            collect_assigned_names_block(m, body, mut asgn)
+            let lv: Vec<str> = []
+            for x in loop_vars { lv.push(x.clone()) }
+            for a in asgn { if !str_list_has(lv.view_of(), a) { lv.push(a.clone()) } }
+            scan_loop_call_expr(mut c, m, sources, cond, true, lv.view_of(), loop_binders, asgn.view_of(), fn_scan_params, fn_quiet, caller_quiet)
+            scan_loop_call_block(mut c, m, sources, body, true, lv.view_of(), loop_binders, asgn.view_of(), fn_scan_params, fn_quiet, caller_quiet)
+        }
+        .WhileLet { value, body, .. } => {
+            let asgn: Vec<str> = []
+            for x in assigned_in_loop { asgn.push(x.clone()) }
+            collect_assigned_names_block(m, body, mut asgn)
+            let lv: Vec<str> = []
+            for x in loop_vars { lv.push(x.clone()) }
+            for a in asgn { if !str_list_has(lv.view_of(), a) { lv.push(a.clone()) } }
+            scan_loop_call_expr(mut c, m, sources, value, true, lv.view_of(), loop_binders, asgn.view_of(), fn_scan_params, fn_quiet, caller_quiet)
+            scan_loop_call_block(mut c, m, sources, body, true, lv.view_of(), loop_binders, asgn.view_of(), fn_scan_params, fn_quiet, caller_quiet)
+        }
+        .Loop(body) => {
+            let asgn: Vec<str> = []
+            for x in assigned_in_loop { asgn.push(x.clone()) }
+            collect_assigned_names_block(m, body, mut asgn)
+            let lv: Vec<str> = []
+            for x in loop_vars { lv.push(x.clone()) }
+            for a in asgn { if !str_list_has(lv.view_of(), a) { lv.push(a.clone()) } }
+            scan_loop_call_block(mut c, m, sources, body, true, lv.view_of(), loop_binders, asgn.view_of(), fn_scan_params, fn_quiet, caller_quiet)
+        }
+        .Return(.Some(e)) | .Break(.Some(e)) => scan_loop_call_expr(mut c, m, sources, e, in_loop, loop_vars, loop_binders, assigned_in_loop, fn_scan_params, fn_quiet, caller_quiet)
+        _ => {}
+    }
+}
+
+priv fn collect_pat_names(pat: lina.syntax.Pat, mut out: Vec<str>) {
+    match pat {
+        .Bind { name, .. } | .Optional { name, .. } => {
+            if name != "_" && !str_list_has(out.view_of(), name) { out.push(name.clone()) }
+        }
+        .Variant { args, .. } => {
+            for a in args { collect_pat_names(a, mut out) }
+        }
+        .Tuple { elems, .. } => {
+            for e in elems { collect_pat_names(e, mut out) }
+        }
+        .List { elems, rest, .. } => {
+            for e in elems { collect_pat_names(e, mut out) }
+            if rest is .Some(rn) && rn != "_" && !str_list_has(out.view_of(), rn) { out.push(rn.clone()) }
+        }
+        .Struct { fields, .. } => {
+            for f in fields {
+                match f.pat {
+                    .Some(fp) => collect_pat_names(fp, mut out)
+                    .None => {
+                        if f.name != "_" && !str_list_has(out.view_of(), f.name) { out.push(f.name.clone()) }
+                    }
+                }
+            }
+        }
+        .Or { alts, .. } => {
+            for a in alts { collect_pat_names(a, mut out) }
+        }
+        _ => {}
+    }
+}
+
+priv fn scan_loop_call_block(
+    mut c: Checker,
+    m: lina.syntax.Module,
+    sources: [SourceFileSpan],
+    bid: lina.syntax.BlockId,
+    in_loop: bool,
+    loop_vars: [str],
+    loop_binders: [str],
+    assigned_in_loop: [str],
+    fn_scan_params: [Vec<bool>],
+    fn_quiet: [bool],
+    caller_quiet: bool,
+) {
+    let b = m.block(bid)
+    let lb: Vec<str> = []
+    if in_loop {
+        for x in loop_binders { lb.push(x.clone()) }
+    }
+    for sid in b.stmts {
+        let cur_lb = if in_loop { lb.view_of() } else { loop_binders }
+        scan_loop_call_stmt(mut c, m, sources, sid, in_loop, loop_vars, cur_lb, assigned_in_loop, fn_scan_params, fn_quiet, caller_quiet)
+        if in_loop {
+            match m.stmt(sid).kind {
+                .Let { name, .. } => {
+                    if name != "_" && !str_list_has(lb.view_of(), name) { lb.push(name.clone()) }
+                }
+                .LetPat { pat, .. } => {
+                    collect_pat_names(pat, mut lb)
+                }
+                _ => {}
+            }
+        }
+    }
+    let cur_lb = if in_loop { lb.view_of() } else { loop_binders }
+    if b.tail is .Some(t) { scan_loop_call_expr(mut c, m, sources, t, in_loop, loop_vars, cur_lb, assigned_in_loop, fn_scan_params, fn_quiet, caller_quiet) }
+}
+
+/// Runs the three advice lints (`hungarian_unit`, `stringly_state`, `loop_call`) and
+/// checks `//# allow:` directives for unknown lint names.
+pub fn check_advice_lints(mut c: Checker, m: lina.syntax.Module, sources: [SourceFileSpan]) {
+    for fa in m.file_allows {
+        let (nm, sp) = fa
+        if !is_known_lint(nm) {
+            warn_lint(mut c, sp, "unknown_lint", "unknown lint `$nm`")
+        }
+    }
+
+    // Precompute per-parameter scan flags (direct and transitive) and `@scans` markers.
+    let n_fns = c.out.fns.len()
+    let fn_scan_params: Vec<Vec<bool>> = []
+    for fi in 0..n_fns {
+        fn_scan_params.push(Vec.filled(c.out.fns[fi].params.len(), false))
+    }
+    let fn_quiet = Vec.filled(n_fns, false)
+    let edges: Vec<ParamCallEdge> = []
+    let pre_fi: u64 = 0
+    for item in m.items {
+        if item is .Fn(def) {
+            if pre_fi < n_fns {
+                fn_quiet[pre_fi] = has_scans_attr(def.attrs.view_of())
+                let pnames: Vec<str> = []
+                for p in def.params { pnames.push(p.name.clone()) }
+                let direct = Vec.filled(pnames.len(), false)
+                collect_param_scans_block(c, m, pre_fi, pnames.view_of(), def.body, false, mut direct, mut edges)
+                for pi in 0..direct.len() {
+                    if pi < fn_scan_params[pre_fi].len() && direct[pi] {
+                        fn_scan_params[pre_fi][pi] = true
+                    }
+                }
+            }
+            pre_fi += 1
+        }
+    }
+    let changed = true
+    while changed {
+        changed = false
+        for e in edges {
+            if e.caller < n_fns && e.callee < n_fns {
+                if e.caller_param < fn_scan_params[e.caller].len() && e.callee_param < fn_scan_params[e.callee].len() {
+                    if fn_scan_params[e.callee][e.callee_param] && !fn_scan_params[e.caller][e.caller_param] {
+                        fn_scan_params[e.caller][e.caller_param] = true
+                        changed = true
+                    }
+                }
+            }
+        }
+    }
+
+    let struct_idx: u64 = 0
+    let fn_idx: u64 = 0
+    for item in m.items {
+        match item {
+            .Struct(def) => {
+                let s_wire = has_wire_attr(def.attrs.view_of())
+                if struct_idx < c.out.structs.len() && !s_wire {
+                    let sinfo = c.out.structs[struct_idx]
+                    for fi in 0..def.fields.len() {
+                        if fi >= sinfo.fields.len() { break }
+                        let fdef = def.fields[fi]
+                        if has_wire_attr(fdef.attrs.view_of()) { continue }
+                        check_hungarian_binding(mut c, m, sources, fdef.name, sinfo.fields[fi].ty.clone(), fdef.span)
+                    }
+                }
+                struct_idx += 1
+            }
+            .Const(def) => {
+                let ty = c.out.expr_ty[def.value.raw].clone()
+                check_hungarian_binding(mut c, m, sources, def.name, ty, def.span)
+            }
+            .Fn(def) => {
+                let quiet = fn_idx < fn_quiet.len() && fn_quiet[fn_idx]
+                if !has_blood_attr(def.attrs.view_of()) && fn_idx < c.out.fns.len() {
+                    let finfo = c.out.fns[fn_idx]
+                    for pi in 0..def.params.len() {
+                        if pi >= finfo.params.len() { break }
+                        check_hungarian_binding(mut c, m, sources, def.params[pi].name, finfo.params[pi].ty.clone(), def.params[pi].span)
+                    }
+                }
+                scan_hungarian_block(mut c, m, sources, def.body)
+
+                let tracks: Vec<StrCmpTrack> = []
+                scan_stringly_block(c, m, def.body, mut tracks)
+                for tr in tracks {
+                    if tr.lits.len() >= 3 && !lint_suppressed(m, sources, "stringly_state", tr.span) {
+                        let all_names = for l in tr.lits {
+                            if !is_name_shaped_lit(l) {
+                                break false
+                            }
+                        } else {
+                            true
+                        }
+                        if all_names {
+                            let quoted: Vec<str> = []
+                            for l in tr.lits { quoted.push("\"${escape_lit(l)}\"") }
+                            let list = std.text.join(quoted, ", ")
+                            warn_lint(mut c, tr.span, "stringly_state", "parse `${tr.key}` into an enum once and match on the enum instead of comparing it to string literals ($list)")
+                        }
+                    }
+                }
+
+                scan_loop_call_block(mut c, m, sources, def.body, false, [], [], [], fn_scan_params.view_of(), fn_quiet.view_of(), quiet)
+                fn_idx += 1
+            }
+            .Stmt(sid) => {
+                if m.stmt(sid).kind is .Let { name, value, .. } {
+                    let ty = c.out.expr_ty[value.raw].clone()
+                    check_hungarian_binding(mut c, m, sources, name, ty, m.stmt(sid).span)
+                    scan_hungarian_expr(mut c, m, sources, value)
+                }
+                scan_loop_call_stmt(mut c, m, sources, sid, false, [], [], [], fn_scan_params.view_of(), fn_quiet.view_of(), false)
+            }
+            _ => {}
+        }
+    }
+}

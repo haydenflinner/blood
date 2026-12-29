@@ -423,6 +423,31 @@ Running:
   and free memory with 25% headroom (no arbitrary ceiling). `-j 1` keeps the
   sequential per-file path.
 
+Advice lints:
+
+`lina check` reports non-fatal advice warnings as `warning[NAME]: ...` (and
+carries them in `--json` and the LSP without changing the exit code):
+
+- `hungarian_unit`: flags scalar (`int`, `float`, or list/optional of them)
+  fields, parameters, `let`, and `const` names ending in `_ms`, `_sec`,
+  `_secs`, `_s`, `_px`, `_rad`, `_deg`, `_hz`, `_bytes`, `_cents`, `_bps`, or
+  `_pct`. Skips `@blood` foreign declarations, `extern service`, and structs
+  or fields marked `@json`, `@wire`, `@serde`, `@rename`, `@repr`, `@ts`, or
+  `@proto`.
+- `stringly_state`: flags comparing the same `str` local or field path against
+  3 or more distinct name-shaped literals (length >= 2, ASCII letter start,
+  letters/digits/`_`/`-`) via `==`, `!=`, or `match`.
+- `loop_call`: flags calling a function inside a loop with an outer-bound
+  collection argument for a parameter that the callee directly or transitively
+  iterates or indexes in a loop (list literals and loop-local values are
+  excluded), as well as indexing or slicing an outer `str` inside a loop by a
+  loop-varying position. Mark a function, `impl` method, or subscript with
+  `@scans` to acknowledge the walk.
+
+To silence a warning for one file, put `//# allow: code1 code2` (blank- or
+comma-separated) at the top of the file. An unknown code emits
+`warning[unknown_lint]`.
+
 ## 8. Evidence (measured on this machine)
 
 - Baseline on branch `lina`: `blood check lina/` ok; `blood test lina/`
