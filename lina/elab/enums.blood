@@ -170,7 +170,7 @@ priv fn variant_struct_text(mut o: Out, m: lina.syntax.Module, c: lina.check.Che
     let n: u64 = 0
     for f in fields {
         if n > 0 { s.push(", ") }
-        let val = expr(mut o, m, c, f.value, true, depth)
+        let (val, _w) = isolated_expr_text(mut o, m, c, f.value, true, depth, false)
         s.push("${ident(f.name)}: $val")
         n += 1
     }
@@ -178,7 +178,7 @@ priv fn variant_struct_text(mut o: Out, m: lina.syntax.Module, c: lina.check.Che
         if !names(fields, fd.name) {
             if variant_field_default(m, ename, vname, fd.name) is .Some(def_id) {
                 if n > 0 { s.push(", ") }
-                let val = expr(mut o, m, c, def_id, true, depth)
+                let (val, _w) = isolated_expr_text(mut o, m, c, def_id, true, depth, false)
                 s.push("${ident(fd.name)}: $val")
                 n += 1
             }
@@ -752,17 +752,7 @@ priv fn arm_body_text(mut o: Out, m: lina.syntax.Module, c: lina.check.Checked, 
     if be.kind is .Block(b) && c.coerce[body.raw] == .None {
         return block(mut o, m, c, b, tail, depth)
     }
-    let outer = std.mem.take(mut o.pre)
-    let line = tail_text(mut o, m, c, body, tail, depth + 1)
-    let s = line.clone()
-    if o.pre.len() > 0 {
-        let wrapped = "{\n"
-        flush(mut o, mut wrapped, line, depth + 1)
-        wrapped.push(pad(depth))
-        wrapped.push("}")
-        s = wrapped
-    }
-    o.pre = outer
+    let (s, _w) = isolated_tail_text(mut o, m, c, body, tail, depth)
     s
 }
 
@@ -798,8 +788,14 @@ priv fn float_match_text(mut o: Out, m: lina.syntax.Module, c: lina.check.Checke
         let cond = float_pat_cond(m, c, tmp, arm.pat)
         let cond_text = cond.clone()
         if arm.guard is .Some(g) {
-            let gt = expr(mut o, m, c, g, false, depth)
-            cond_text = if cond == "true" { gt } else { "($cond && $gt)" }
+            let (gt, wrapped) = isolated_expr_text(mut o, m, c, g, false, depth, false)
+            cond_text = if cond == "true" {
+                gt
+            } else if wrapped {
+                "(if $cond $gt else { false })"
+            } else {
+                "($cond && $gt)"
+            }
         }
         if arm.pat is .Bind { name, .. } {
             let body = arm_body_text(mut o, m, c, arm.body, tail, depth)
@@ -1126,7 +1122,6 @@ priv fn match_text(mut o: Out, m: lina.syntax.Module, c: lina.check.Checked, id:
     }
     let borrow_scrut = !move_scrut && !use_guards && can_borrow_match(m, c, scrutinee, arms, tail != .Discard)
     let scrut = expr(mut o, m, c, scrutinee, !(move_scrut || borrow_scrut), depth)
-    let head = if move_scrut { "match move $scrut" } else { "match $scrut" }
     let narrowed_arms: Vec<u32> = match c.narrow_match_arms.lookup(id.raw) {
         .Some(xs) => xs
         .None => []
@@ -1135,25 +1130,178 @@ priv fn match_text(mut o: Out, m: lina.syntax.Module, c: lina.check.Checked, id:
         .Name(sn) => .Some(ident(sn))
         _ => .None
     }
-    let s = "$head {\n"
+    match_arms_text(mut o, m, c, id, move scrut, scrut_ty, scrut_ident, move_scrut, arms, narrowed_arms, use_guards, tail, depth)
+}
+
+priv struct EmittedArm {
+    pat_text: str
+    is_irref: bool
+    pat_guards: Vec<str>
+    guard_pre: Vec<str>
+    guard_text: Option<str>
+    body_expr: lina.syntax.ExprId
+}
+
+priv fn is_irrefutable_pat(c: lina.check.Checked, scrut_ty: lina.check.Ty, pat: lina.syntax.Pat) -> bool {
+    if pat is .Wild(_) { return true }
+    if pat is .Bind { name, .. } {
+        if name.len() > 0 && name.byte(0) >= 'A' && name.byte(0) <= 'Z' { return false }
+        if scrut_ty is .AnyErr(set_id) && find_any_err_named_ty(c, set_id, name) is .Some(_) { return false }
+        return true
+    }
+    false
+}
+
+priv fn emit_effectful_guard_match(
+    mut o: Out,
+    m: lina.syntax.Module,
+    c: lina.check.Checked,
+    id: lina.syntax.ExprId,
+    move scrut: str,
+    scrut_ty: lina.check.Ty,
+    move emitted_arms: Vec<EmittedArm>,
+    tail: Tail,
+    depth: u64,
+) -> str {
+    let ret_ty = c.expr_ty[id.raw].clone()
+    let is_unit = tail == .Discard || ret_ty is .Unit
+    o.next += 1
+    let scrut_var = "lina_s${o.next}"
+    o.next += 1
+    let res_var = "lina_res${o.next}"
+    let clone_scrut = !is_copy(c, scrut_ty, 0)
+    let scrut_clone = "$scrut_var.clone()"
+    let p0 = pad(depth)
+    let p1 = pad(depth + 1)
+    let p2 = pad(depth + 2)
+    let p3 = pad(depth + 3)
+    let s = "{\n"
+    s.push("${p1}let $scrut_var = $scrut\n")
+    if is_unit {
+        s.push("${p1}let $res_var: bool = false\n")
+    } else {
+        s.push("${p1}let $res_var: Option<${ty_text(c, ret_ty)}> = Option.None\n")
+    }
+    let last_idx = emitted_arms.len() - 1
+    let has_tail_fallback = emitted_arms.len() > 0 && emitted_arms[last_idx].is_irref && emitted_arms[last_idx].pat_guards.len() == 0 && emitted_arms[last_idx].guard_text is .None
+    let limit = if has_tail_fallback { last_idx } else { emitted_arms.len() }
+    for idx in 0..limit {
+        let arm = emitted_arms[idx]
+        let arm_body = arm_body_text(mut o, m, c, arm.body_expr, tail, depth + 3)
+        let assign_line = if is_unit {
+            "$res_var = true\n${p3}$arm_body"
+        } else {
+            "$res_var = Option.Some($arm_body)"
+        }
+        let cond_guard = if arm.guard_text is .Some(gt) {
+            let gp = ""
+            for line in arm.guard_pre {
+                gp.push("${p3}$line\n")
+            }
+            "${gp}${p3}if ($gt) {\n${p3}    $assign_line\n${p3}}"
+        } else {
+            "${p3}$assign_line"
+        }
+        let pat_str = arm.pat_text.clone()
+        if arm.pat_guards.len() > 0 {
+            pat_str.push(" if ")
+            for i in 0..arm.pat_guards.len() {
+                if i > 0 { pat_str.push(" && ") }
+                pat_str.push(arm.pat_guards[i])
+            }
+        }
+        let use_scrut = if clone_scrut && idx + 1 < emitted_arms.len() { scrut_clone } else { scrut_var }
+        let wrap_open = if idx == 0 { "" } else if is_unit { "${p1}if !$res_var {\n" } else { "${p1}if $res_var is .None {\n" }
+        let wrap_close = if idx == 0 { "" } else { "${p1}}\n" }
+        let mp = if idx == 0 { p1 } else { p2 }
+        let is_wildcard = arm.is_irref && arm.pat_guards.len() == 0
+        s.push(wrap_open)
+        s.push("${mp}match $use_scrut {\n")
+        s.push("${mp}    $pat_str => {\n")
+        s.push("$cond_guard\n")
+        s.push("${mp}    }\n")
+        if !is_wildcard {
+            s.push("${mp}    _ => ()\n")
+        }
+        s.push("${mp}}\n")
+        s.push(wrap_close)
+    }
+    if has_tail_fallback {
+        let fb = arm_body_text(mut o, m, c, emitted_arms[last_idx].body_expr, tail, depth + 2)
+        if is_unit {
+            s.push("${p1}if !$res_var { $fb }\n")
+        } else {
+            o.next += 1
+            let vname = "lina_v${o.next}"
+            s.push("${p1}match $res_var { .Some($vname) => $vname, .None => $fb }\n")
+        }
+    } else if !is_unit {
+        o.next += 1
+        let vname = "lina_v${o.next}"
+        s.push("${p1}match $res_var { .Some($vname) => $vname, .None => lina.rt.lina_panic<${ty_text(c, ret_ty)}>(\"no matching arm\") }\n")
+    }
+    s.push("${p0}}")
+    s
+}
+
+/// Emits a `match` expression with pattern narrowing and optional effectful guards.
+priv fn match_arms_text(
+    mut o: Out,
+    m: lina.syntax.Module,
+    c: lina.check.Checked,
+    id: lina.syntax.ExprId,
+    move scrut: str,
+    scrut_ty: lina.check.Ty,
+    scrut_ident: Option<str>,
+    move_scrut: bool,
+    arms: [lina.syntax.MatchArm],
+    narrowed_arms: Vec<u32>,
+    use_guards: bool,
+    tail: Tail,
+    depth: u64,
+) -> str {
+    let emitted_arms: Vec<EmittedArm> = []
+    let needs_effectful = false
     for arm_idx in 0..arms.len() {
         let arm = arms[arm_idx]
         if c.dead_arms.lookup(arm.body.raw) is .Some(_) { continue }
-        s.push(pad(depth + 1))
-        let guards: Vec<str> = []
-        if scrut_ty is .AnyErr(set_id) {
-            s.push(any_err_pat_text_guarded(mut o, m, c, arm.pat, set_id, scrut_ident, use_guards, mut guards))
+        let pat_guards: Vec<str> = []
+        let pat_str = if scrut_ty is .AnyErr(set_id) {
+            any_err_pat_text_guarded(mut o, m, c, arm.pat, set_id, scrut_ident, use_guards, mut pat_guards)
         } else if narrowed_arms.contains(arm_idx.to_u32()) && arm.pat is .Bind { name, .. } {
-            s.push(".Some(${ident(name)})")
+            ".Some(${ident(name)})"
         } else {
-            s.push(pat_text_guarded(mut o, m, c, arm.pat, scrut_ty, use_guards, mut guards))
+            pat_text_guarded(mut o, m, c, arm.pat, scrut_ty, use_guards, mut pat_guards)
         }
+        let guard_pre: Vec<str> = []
+        let guard_text: Option<str> = .None
         if arm.guard is .Some(g) {
             let outer = std.mem.take(mut o.pre)
-            let gt = expr(mut o, m, c, g, false, depth + 1)
+            let gt = expr(mut o, m, c, g, false, depth + 2)
+            guard_pre = std.mem.take(mut o.pre)
             o.pre = outer
-            guards.push(gt)
+            if guard_pre.len() > 0 { needs_effectful = true }
+            guard_text = .Some(gt)
         }
+        emitted_arms.push(EmittedArm {
+            pat_text: pat_str,
+            is_irref: is_irrefutable_pat(c, scrut_ty, arm.pat),
+            pat_guards,
+            guard_pre,
+            guard_text,
+            body_expr: arm.body,
+        })
+    }
+    if needs_effectful {
+        return emit_effectful_guard_match(mut o, m, c, id, move scrut, scrut_ty, move emitted_arms, tail, depth)
+    }
+    let head = if move_scrut { "match move $scrut" } else { "match $scrut" }
+    let s = "$head {\n"
+    for arm in move emitted_arms {
+        s.push(pad(depth + 1))
+        s.push(arm.pat_text)
+        let guards = arm.pat_guards
+        if arm.guard_text is .Some(gt) { guards.push(gt.clone()) }
         if guards.len() > 0 {
             s.push(" if ")
             for i in 0..guards.len() {
@@ -1162,7 +1310,7 @@ priv fn match_text(mut o: Out, m: lina.syntax.Module, c: lina.check.Checked, id:
             }
         }
         s.push(" => ")
-        s.push(arm_body_text(mut o, m, c, arm.body, tail, depth + 1))
+        s.push(arm_body_text(mut o, m, c, arm.body_expr, tail, depth + 1))
         s.push("\n")
     }
     let rest_arm = selective_rest_arm(o, c, id, scrut_ty)
