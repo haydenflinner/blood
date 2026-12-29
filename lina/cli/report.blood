@@ -15,6 +15,10 @@ pub struct CheckFailure {
     pub right: Option<str>
     /// Trap reason when the check trapped instead of failing an assertion.
     pub trap: Option<str>
+    /// Lina′ `file:line:col` where the trap occurred, recovered from `Emitted.line_table`.
+    pub trap_location: Option<str> = .None
+    /// Extra detail after the trap location, e.g. `index 5 out of bounds for len 3`.
+    pub trap_detail: Option<str> = .None
 }
 
 /// Outcome parsed from a `blood test` run on one generated package.
@@ -175,6 +179,132 @@ priv fn parse_trap_reason(line: str) -> Option<str> {
     }
 }
 
+/// Parses `<digits>` starting at `pos`, returning `(value, end_pos)`.
+priv fn parse_digits_at(s: str, pos: u64) -> Option<(u64, u64)> {
+    let end = pos
+    while end < s.len() && is_digit(s.byte(end)) { end += 1 }
+    if end == pos { return .None }
+    let parsed: Option<u64> = try std.num.parse_u64(s[pos..end])
+    let .Some(v) = parsed else { return .None }
+    .Some((v, end))
+}
+
+/// Looks up `gen_line` in `line_table` or `test_line_table` based on `gen_path`.
+priv fn map_generated_loc(
+    gen_path: str,
+    gen_line: u64,
+    ns: str,
+    file: str,
+    line_table: [lina.elab.LineEntry],
+    test_line_table: [lina.elab.LineEntry],
+) -> Option<str> {
+    let code_name = "$ns.blood"
+    let tests_name = "${ns}_tests.blood"
+    let is_code = gen_path == code_name || gen_path.ends_with("/$code_name")
+    let is_tests = gen_path == tests_name || gen_path.ends_with("/$tests_name")
+    let entry: Option<lina.elab.LineEntry> = if is_code {
+        lina.elab.lookup_line(line_table, gen_line)
+    } else if is_tests {
+        lina.elab.lookup_line(test_line_table, gen_line)
+    } else {
+        .None
+    }
+    let .Some(e) = entry else { return .None }
+    .Some("$file:${e.line}:${e.col}")
+}
+
+/// Extracts `(trap_location, trap_detail)` from a `blood trap:` line, mapping any
+/// generated `<ns>.blood:<line>` or `<ns>_tests.blood:<line>` back to `file:line:col`.
+priv fn parse_trap_site(
+    line: str,
+    ns: str,
+    file: str,
+    line_table: [lina.elab.LineEntry],
+    test_line_table: [lina.elab.LineEntry],
+) -> (Option<str>, Option<str>) {
+    let marker = " at "
+    let found = try line.find(marker)
+    let .Ok(at) = found else { return (.None, .None) }
+    let rest = line[at + marker.len()..]
+    let colon = try rest.find(":")
+    let .Ok(ci) = colon else { return (.None, .None) }
+    let gen_path = rest[0..ci]
+    let .Some((gen_line, after_line)) = parse_digits_at(rest, ci + 1) else {
+        return (.None, .None)
+    }
+    let detail: Option<str> = if after_line + 2 <= rest.len() && rest[after_line..after_line + 2] == ": " {
+        let d = rest[after_line + 2..].trim()
+        if d.len() > 0 { .Some(d) } else { .None }
+    } else {
+        .None
+    }
+    let mapped = map_generated_loc(gen_path, gen_line, ns, file, line_table, test_line_table)
+    (mapped, detail)
+}
+
+/// Rewrites occurrences of `<dir>/<ns>.blood:<line>` or `<ns>.blood:<line>` (and `*_tests.blood`)
+/// in `text` to `file:line:col` using the emitted line tables.
+pub fn rewrite_trap_locations(
+    text: str,
+    ns: str,
+    file: str,
+    line_table: [lina.elab.LineEntry],
+    test_line_table: [lina.elab.LineEntry],
+) -> str {
+    if text.len() == 0 || (line_table.len() == 0 && test_line_table.len() == 0) {
+        return text.clone()
+    }
+    let out = ""
+    let pos: u64 = 0
+    let n = text.len()
+    let needles: Vec<str> = ["${ns}_tests.blood:", "$ns.blood:"]
+    while pos < n {
+        let best_at: u64 = n
+        let best_len: u64 = 0
+        let best_is_tests = false
+        for k in 0..needles.len() {
+            let nd = needles[k]
+            let found = try text.find_from(nd, pos)
+            if found is .Ok(at) && at < best_at {
+                best_at = at
+                best_len = nd.len()
+                best_is_tests = k == 0
+            }
+        }
+        if best_at == n {
+            out.push(text[pos..])
+            break
+        }
+        // Walk back over any directory prefix attached to the filename token.
+        let tok_start = best_at
+        while tok_start > pos {
+            let b = text.byte(tok_start - 1)
+            if b == ' ' || b == '\t' || b == '\n' || b == '(' || b == '[' || b == '"' {
+                break
+            }
+            tok_start -= 1
+        }
+        let line_start = best_at + best_len
+        let parsed_line = parse_digits_at(text, line_start)
+        if parsed_line is .Some((gen_line, after_line)) {
+            let table_hit = if best_is_tests {
+                lina.elab.lookup_line(test_line_table, gen_line)
+            } else {
+                lina.elab.lookup_line(line_table, gen_line)
+            }
+            if table_hit is .Some(entry) {
+                out.push(text[pos..tok_start])
+                out.push("$file:${entry.line}:${entry.col}")
+                pos = after_line
+                continue
+            }
+        }
+        out.push(text[pos..line_start])
+        pos = line_start
+    }
+    out
+}
+
 /// True when `text` looks like Blood refusing to compile or load generated code.
 pub fn is_blood_refusal(text: str) -> bool {
     text.contains("[check] rejected ")
@@ -223,9 +353,19 @@ priv fn extract_test_refusal(lines: [str]) -> Option<str> {
 }
 
 /// Parses `blood test` stdout/stderr for generated namespace `ns`, mapping each
-/// `check N` test back to `file` and `sites[N - 1]`.
+/// `check N` test back to `file` and `sites[N - 1]`, and mapping trap locations through
+/// `line_table` and `test_line_table`.
 /// Blood writes passing summaries to stdout and failure/refusal output to stderr.
-pub fn parse_blood_test(ns: str, file: str, sites: [lina.elab.CheckSite], exit_code: u8, stdout: str, stderr: str) -> TestReport {
+pub fn parse_blood_test(
+    ns: str,
+    file: str,
+    sites: [lina.elab.CheckSite],
+    line_table: [lina.elab.LineEntry],
+    test_line_table: [lina.elab.LineEntry],
+    exit_code: u8,
+    stdout: str,
+    stderr: str,
+) -> TestReport {
     let combined = ""
     if stdout.len() > 0 { combined.push(stdout) }
     if stderr.len() > 0 {
@@ -267,6 +407,8 @@ pub fn parse_blood_test(ns: str, file: str, sites: [lina.elab.CheckSite], exit_c
         if parse_header_line(l, ns, file, sites) is .Some((check_idx, location, source)) {
             let is_fail = false
             let trap: Option<str> = .None
+            let trap_location: Option<str> = .None
+            let trap_detail: Option<str> = .None
             let left: Option<str> = .None
             let right: Option<str> = .None
             let j = i + 1
@@ -277,7 +419,12 @@ pub fn parse_blood_test(ns: str, file: str, sites: [lina.elab.CheckSite], exit_c
                 }
                 if next.starts_with("  fail ") {
                     is_fail = true
-                    if parse_trap_reason(next) is .Some(r) { trap = .Some(r) }
+                    if parse_trap_reason(next) is .Some(r) {
+                        trap = .Some(r)
+                        let (loc, det) = parse_trap_site(next, ns, file, line_table, test_line_table)
+                        trap_location = loc
+                        trap_detail = det
+                    }
                 } else if is_fail && left.is_none() && trap.is_none() {
                     if !next.starts_with("  rerun:") && next.trim().len() > 0 {
                         if split_neq(next) is .Some((lv, rv)) {
@@ -289,7 +436,7 @@ pub fn parse_blood_test(ns: str, file: str, sites: [lina.elab.CheckSite], exit_c
                 j += 1
             }
             if is_fail {
-                failures.push(CheckFailure { index: check_idx, location, source, left, right, trap })
+                failures.push(CheckFailure { index: check_idx, location, source, left, right, trap, trap_location, trap_detail })
             }
             i = j
         } else {
@@ -329,7 +476,14 @@ pub fn format_test_report(report: TestReport, file: str, elapsed_ns: u64, gen_di
                 out.push("${f.location}: check failed\n")
                 out.push("  ${f.source}\n")
                 if f.trap is .Some(t) {
-                    out.push("  trap: $t\n")
+                    out.push("  trap: $t")
+                    if f.trap_location is .Some(loc) {
+                        out.push(" at $loc")
+                    }
+                    if f.trap_detail is .Some(det) {
+                        out.push(": $det")
+                    }
+                    out.push("\n")
                 }
                 if f.left is .Some(lv) {
                     out.push("  left: $lv\n")
