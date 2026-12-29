@@ -13,10 +13,30 @@ pub enum EffectArgSource {
     WithPlace(u32)
 }
 
+/// Which built-in effect a `with` binding installs (when not shadowed by a user `pact`).
+@derive(Copy, Eq, Show)
+pub enum BuiltinFx {
+    Clock
+    Random
+}
+
+/// Where a built-in `Clock` or `Random` handler comes from at a call site.
+@derive(Copy, Eq, Show)
+pub enum BuiltinFxSource {
+    /// Forward the enclosing function's hidden built-in handler parameter.
+    Param
+    /// Use the local created by `with Clock = Clock::fixed(...)` / `with Random = Random::seeded(...)`.
+    WithLocal(u32)
+    /// Default at top level, `main`, or `check`: use the system clock / OS RNG.
+    System
+}
+
 /// Checked metadata for one binding in a `with P = h { ... }` expression.
 pub struct WithBindingInfo {
     pub pact: u32
-    /// Unique local variable suffix for emitted `let lina_fx_<slot_id> = ...`.
+    /// Built-in effect (`Clock` or `Random`) when this binding is not a user pact.
+    pub builtin_fx: Option<BuiltinFx> = .None
+    /// Unique local variable suffix for emitted `let lina_fx_w<slot_id> = ...`.
     pub slot_id: u32
     pub lent: bool = false
     /// `ExprId.raw` of the inner place expression when `lent` is true (or `WithPlace` when `place_direct`).
@@ -65,13 +85,61 @@ priv struct EffectEdge {
     with_site: Option<(u32, u64)> = .None
 }
 
+/// Records one call edge for transitive propagation of built-in `Clock` and `Random`.
+@derive(Copy)
+priv struct BuiltinFxEdge {
+    caller_fn: Option<u32>
+    callee: u32
+    call_id: u32
+    clock_src: BuiltinFxSource
+    random_src: BuiltinFxSource
+}
+
+/// Returns the current built-in `Clock` handler source at this point in checking.
+priv fn current_clock_source(c: Checker) -> BuiltinFxSource {
+    let n = c.active_clock.len()
+    if n > 0 { return .WithLocal(c.active_clock[n - 1]) }
+    if c.in_fn { .Param } else { .System }
+}
+
+/// Returns the current built-in `Random` handler source at this point in checking.
+priv fn current_random_source(c: Checker) -> BuiltinFxSource {
+    let n = c.active_random.len()
+    if n > 0 { return .WithLocal(c.active_random[n - 1]) }
+    if c.in_fn { .Param } else { .System }
+}
+
+/// Records a direct call to `time::now_ms()`.
+priv fn note_builtin_clock_use(mut c: Checker, id: lina.syntax.ExprId) {
+    let src = current_clock_source(c)
+    c.out.call_clock_src.insert(id.raw, src)
+    if src is .Param {
+        if c.fn_idx is .Some(cf) && cf.to_u64() < c.out.fn_uses_clock.len() {
+            c.out.fn_uses_clock[cf.to_u64()] = true
+        }
+    }
+}
+
+/// Records a direct call to `int::random(len)`.
+priv fn note_builtin_random_use(mut c: Checker, id: lina.syntax.ExprId) {
+    let src = current_random_source(c)
+    c.out.call_random_src.insert(id.raw, src)
+    if src is .Param {
+        if c.fn_idx is .Some(cf) && cf.to_u64() < c.out.fn_uses_random.len() {
+            c.out.fn_uses_random[cf.to_u64()] = true
+        }
+    }
+}
+
 /// Resolves `needs { P, Q }` on a function declaration into pact indices in `Checked.fn_effect_needs`.
+/// Built-in `Clock` and `Random` are accepted when no user pact shadows them.
 /// Unknown names are refused naming the unknown pact (`lina.fx.fn-needs`).
 priv fn resolve_fn_effect_needs(mut c: Checker, def: lina.syntax.FnDef) -> (Vec<u32>, Vec<bool>) {
     let pacts: Vec<u32> = []
     let muts: Vec<bool> = []
     for name in def.needs {
         let .Some(p_idx) = find_pact(c, name) else {
+            if name == "Clock" || name == "Random" { continue }
             report(mut c, def.span, "no pact is named `$name` here (cannot list it in `needs`)")
             continue
         }
@@ -146,6 +214,13 @@ priv fn missing_effect_msg(c: Checker, callee_name: str, pact_name: str) -> str 
 /// Checks that every pact in `callee`'s `needs { ... }` has a handler in scope at `id`,
 /// and records the handler sources in `Checked.call_effect_args` (`lina.fx.pact-effect`).
 priv fn check_call_effects(mut c: Checker, at: lina.syntax.Span, id: lina.syntax.ExprId, callee: u32) {
+    c.builtin_fx_edges.push(BuiltinFxEdge {
+        caller_fn: if c.in_fn { c.fn_idx } else { .None }
+        callee
+        call_id: id.raw
+        clock_src: current_clock_source(c)
+        random_src: current_random_source(c)
+    })
     let ci = callee.to_u64()
     if ci >= c.out.fn_effect_needs.len() || c.out.fn_effect_needs[ci].len() == 0 { return }
     let callee_name = c.out.fns[callee].name.clone()
@@ -248,9 +323,38 @@ priv fn check_with(
 ) -> Ty {
     let infos: Vec<WithBindingInfo> = []
     let pending: Vec<ActiveEffect> = []
+    let pushed_clock: u64 = 0
+    let pushed_random: u64 = 0
     for bi in 0..bindings.len() {
         let b = bindings[bi]
-        let .Some(p_idx) = find_pact(c, b.name) else {
+        let p_opt = find_pact(c, b.name)
+        if p_opt is .None && (b.name == "Clock" || b.name == "Random") {
+            let bfx: BuiltinFx = if b.name == "Clock" { .Clock } else { .Random }
+            let want_builtin: Builtin = if bfx == .Clock { .ClockFixed } else { .RandomSeeded }
+            let _ = infer(mut c, m, b.value, .None)
+            if !(c.out.target[b.value.raw] is .Builtin(got_b) && got_b == want_builtin) {
+                let ctor = if bfx == .Clock { "Clock::fixed(ms)" } else { "Random::seeded(seed)" }
+                report(mut c, b.span, "expected `$ctor` as the `${b.name}` handler")
+            }
+            c.with_seq += 1
+            let slot_id = c.with_seq
+            infos.push(WithBindingInfo {
+                pact: 0
+                builtin_fx: .Some(bfx)
+                slot_id
+                owned: true
+                span: b.span
+            })
+            if bfx == .Clock {
+                c.active_clock.push(slot_id)
+                pushed_clock += 1
+            } else {
+                c.active_random.push(slot_id)
+                pushed_random += 1
+            }
+            continue
+        }
+        let .Some(p_idx) = p_opt else {
             let _ = infer(mut c, m, b.value, .None)
             report(mut c, b.span, "no pact is named `${b.name}` here")
             continue
@@ -341,12 +445,91 @@ priv fn check_with(
     }
     let body_ty = infer_block(mut c, m, body, hint)
     c.active_effects.truncate(saved)
+    let c_len = c.active_clock.len()
+    if pushed_clock <= c_len { c.active_clock.truncate(c_len - pushed_clock) }
+    let r_len = c.active_random.len()
+    if pushed_random <= r_len { c.active_random.truncate(r_len - pushed_random) }
     body_ty
 }
 
-/// Propagates `inout self` handler requirements across call edges and checks that every
-/// `with` binding whose region calls an `inout self` method is lent with `&` or owned.
+/// Checks `time::now_ms()`, `Clock::fixed(ms)`, and `Random::seeded(seed)`.
+priv fn try_check_builtin_fx_call(
+    mut c: Checker,
+    m: lina.syntax.Module,
+    at: lina.syntax.Span,
+    id: lina.syntax.ExprId,
+    owner: str,
+    name: str,
+    args: [lina.syntax.Arg],
+) -> Option<Ty> {
+    if owner == "time" && name == "now_ms" {
+        c.out.target[id.raw] = .Builtin(.TimeNowMs)
+        if args.len() != 0 {
+            report(mut c, at, "`time::now_ms` takes 0 arguments, found ${args.len()}")
+            for a in args { let _ = infer(mut c, m, a.value, .None) }
+        }
+        note_builtin_clock_use(mut c, id)
+        return .Some(.Int)
+    }
+    if owner == "Clock" && name == "fixed" && find_pact(c, "Clock") is .None {
+        c.out.target[id.raw] = .Builtin(.ClockFixed)
+        if args.len() != 1 {
+            report(mut c, at, "`Clock::fixed` takes 1 argument, found ${args.len()}")
+            for a in args { let _ = infer(mut c, m, a.value, .None) }
+        } else {
+            expect(mut c, m, args[0].value, .Int)
+        }
+        return .Some(.Unit)
+    }
+    if owner == "Random" && name == "seeded" && find_pact(c, "Random") is .None {
+        c.out.target[id.raw] = .Builtin(.RandomSeeded)
+        if args.len() != 1 {
+            report(mut c, at, "`Random::seeded` takes 1 argument, found ${args.len()}")
+            for a in args { let _ = infer(mut c, m, a.value, .None) }
+        } else {
+            expect(mut c, m, args[0].value, .Int)
+        }
+        return .Some(.Unit)
+    }
+    .None
+}
+
+/// Propagates `inout self` handler requirements and built-in `Clock`/`Random` across call edges,
+/// and checks that every `with` binding whose region calls an `inout self` method is lent with `&` or owned.
 priv fn finalize_effects(mut c: Checker) {
+    let b_edges = std.mem.take(mut c.builtin_fx_edges)
+    let b_changed = true
+    while b_changed {
+        b_changed = false
+        for e in b_edges {
+            let ci = e.callee.to_u64()
+            if ci < c.out.fn_uses_clock.len() && c.out.fn_uses_clock[ci] {
+                if e.clock_src is .Param {
+                    if e.caller_fn is .Some(cf) && cf.to_u64() < c.out.fn_uses_clock.len() && !c.out.fn_uses_clock[cf.to_u64()] {
+                        c.out.fn_uses_clock[cf.to_u64()] = true
+                        b_changed = true
+                    }
+                }
+            }
+            if ci < c.out.fn_uses_random.len() && c.out.fn_uses_random[ci] {
+                if e.random_src is .Param {
+                    if e.caller_fn is .Some(cf) && cf.to_u64() < c.out.fn_uses_random.len() && !c.out.fn_uses_random[cf.to_u64()] {
+                        c.out.fn_uses_random[cf.to_u64()] = true
+                        b_changed = true
+                    }
+                }
+            }
+        }
+    }
+    for e in b_edges {
+        let ci = e.callee.to_u64()
+        if ci < c.out.fn_uses_clock.len() && c.out.fn_uses_clock[ci] {
+            c.out.call_clock_src.insert(e.call_id, e.clock_src)
+        }
+        if ci < c.out.fn_uses_random.len() && c.out.fn_uses_random[ci] {
+            c.out.call_random_src.insert(e.call_id, e.random_src)
+        }
+    }
     let edges = std.mem.take(mut c.effect_edges)
     let changed = true
     while changed {
@@ -383,6 +566,7 @@ priv fn finalize_effects(mut c: Checker) {
     for k in keys {
         if c.out.with_bindings.lookup(k) is .Some(list) {
             for wb in list {
+                if wb.builtin_fx is .Some(_) { continue }
                 if wb.mut_used && !wb.lent && !wb.owned {
                     let pname = c.out.pacts[wb.pact].name.clone()
                     let already = false
