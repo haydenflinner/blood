@@ -1,0 +1,156 @@
+namespace vm
+
+// Typed errors. A text error is a Text value turned into an Error (tag 0). An enum or
+// struct error is packed as one slot holding the raised value, tagged with its place in the
+// program's closed error list (`Checked.raised_types`, from 1) and carrying its shown text,
+// so a text-only `catch`, `f"{e}"` and an uncaught report still read a message.
+
+/// The tag a raised error of type `t` travels with: 0 for text, else its place in
+/// `Checked.raised_types` counted from 1. A single variant travels as its whole enum.
+priv fn error_tag(c: lina.check.Checked, at: lina.syntax.Span, t: lina.check.Ty) -> i64 fails { Refusal } {
+    if t is .Str { return 0 }
+    let whole: lina.check.Ty = if t is .EnumVariant(e, _) { .Enum(e) } else { t.clone() }
+    for i in 0..c.raised_types.len() {
+        if c.raised_types[i] == whole { return i.to_i64() + 1 }
+    }
+    fail unsupported(at, "error type `${c.show_ty(t)}` outside the program's error list")
+}
+
+/// Lowers the value of `raise inner` to an Error value (not yet propagated).
+priv fn raise_error(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, inner: lina.syntax.ExprId) -> Place fails { Refusal } {
+    let at = m.expr(inner).span
+    let t = c.unwrap_refined(c.expr_ty[inner.raw])
+    if t is .AnyErr(_) {
+        // A caught mixed error is still the Error value it was raised as.
+        let x = expression(mut b, m, c, inner)?
+        return unary(mut b, .Raise, x)?
+    }
+    if lina.check.normalize_err_ty(c, t) is .Some(norm) && !(norm is .Str) {
+        let x = expression(mut b, m, c, inner)?
+        return typed_error(mut b, c, at, norm, x)?
+    }
+    let text = raised_text(mut b, m, c, inner)?
+    unary(mut b, .Raise, text)?
+}
+
+/// Packs enum or struct value `x` of error type `t` into an Error value.
+priv fn typed_error(mut b: Builder, c: lina.check.Checked, at: lina.syntax.Span, t: lina.check.Ty, x: Place) -> Place fails { Refusal } {
+    let tag = error_tag(c, at, t)?
+    let shown = unary(mut b, .Show, x)?
+    let d = reserve(mut b)?
+    put(mut b, .RaiseTyped, d.start, x.start, shown.start, false, 1, tag.to_f64())
+    d
+}
+
+/// The value a `catch |e|` binder (`catch_raw` is the `catch`) gets from caught Error `err`:
+/// the text for `str`, the raised value for one enum or struct type, and the Error itself for
+/// a mixed set (its patterns test the tag).
+priv fn caught_value(mut b: Builder, c: lina.check.Checked, catch_raw: u32, err: Place) -> Place fails { Refusal } {
+    let bty = c.catch_binder_ty.lookup(catch_raw) ?? .Str
+    if bty is .Str { return unary(mut b, .Recover, err)? }
+    if bty is .AnyErr(_) { return snapshot(mut b, err)? }
+    payload_of(mut b, err)?
+}
+
+/// The raised enum or struct value inside typed Error `err`.
+priv fn payload_of(mut b: Builder, err: Place) -> Place fails { Refusal } {
+    let zero = literal(mut b, 0)?
+    let d = reserve(mut b)?
+    put(mut b, .Index, d.start, err.start, zero.start)
+    d
+}
+
+/// Tests caught mixed Error `value` (set `set_id`) against `pat`, binding what it names.
+priv fn any_err_pattern(
+    mut b: Builder,
+    m: lina.syntax.Module,
+    c: lina.check.Checked,
+    scope: lina.syntax.Span,
+    pat: lina.syntax.Pat,
+    value: Place,
+    mut reject: Vec<u64>,
+) fails { Refusal } {
+    if pat is .Wild(_) { return }
+    if pat is .Bind { name, .. } && !(c.err_pat_member.lookup(scope_key(m, pat)) is .Some(_)) {
+        let local = snapshot(mut b, value)?
+        bind_body(mut b, m, c, scope, name, local)
+        return
+    }
+    let .Some(member) = c.err_pat_member.lookup(scope_key(m, pat)) else {
+        fail unsupported(scope, "this pattern on a caught error of several types")
+    }
+    let tag = error_tag(c, scope, member)?
+    let actual = unary(mut b, .Tag, value)?
+    let expected = literal(mut b, tag)?
+    let ok = binary(mut b, .Eq, actual, expected, false, scope)?
+    reject.push(branch(mut b, .Unless, ok.start))
+    let inner: Place = if member is .Str { unary(mut b, .Recover, value)? } else { payload_of(mut b, value)? }
+    match pat {
+        .TypedBind { name, .. } => {
+            if name != "_" { bind_body(mut b, m, c, scope, name, inner) }
+        }
+        .Lit(_) => pattern(mut b, m, c, scope, pat, .Str, inner, mut reject)?
+        .Path { .. } | .Variant { .. } | .Struct { .. } => pattern(mut b, m, c, scope, pat, member, inner, mut reject)?
+        .Bind { name, .. } => {
+            // A bare variant name (`Timeout`) tests the variant; a type name narrows nothing
+            // the VM can rebind, so it is refused.
+            if enum_has_variant(c, member, name) {
+                pattern(mut b, m, c, scope, pat, member, inner, mut reject)?
+            } else {
+                fail unsupported(scope, "narrowing a caught error by its type name (bind it with `name: Type`)")
+            }
+        }
+        _ => fail unsupported(scope, "this pattern on a caught error of several types")
+    }
+}
+
+/// The key `Checked.err_pat_member` stores a caught-error pattern under: its start offset.
+priv fn scope_key(m: lina.syntax.Module, pat: lina.syntax.Pat) -> u32 {
+    lina.check.err_pat_key(m, pat)
+}
+
+/// True when `t` is an enum with a variant named `name`.
+priv fn enum_has_variant(c: lina.check.Checked, t: lina.check.Ty, name: str) -> bool {
+    let .Enum(e) = t else { return false }
+    for v in c.enums[e].variants {
+        if v.name == name { return true }
+    }
+    false
+}
+
+/// After the arms of selective `catch` handler `match` `id` (scrutinee of type `ty` in `x`),
+/// re-raises an error no arm matched.
+priv fn selective_rest(mut b: Builder, c: lina.check.Checked, id: lina.syntax.ExprId, at: lina.syntax.Span, ty: lina.check.Ty, x: Place) fails { Refusal } {
+    let rest = c.catch_residual.lookup(id.raw) ?? []
+    if rest.len() == 0 { return }
+    let err = if ty is .AnyErr(_) || ty is .Str {
+        unary(mut b, .Raise, x)?
+    } else {
+        typed_error(mut b, c, at, ty, x)?
+    }
+    propagate(mut b, err)
+}
+
+/// A caught error converted to its message text (`ErrToStr` coercions).
+priv fn error_text(mut b: Builder, ty: lina.check.Ty, x: Place) -> Place fails { Refusal } {
+    if ty is .Str { return x }
+    unary(mut b, .Show, x)?
+}
+
+/// `value is T` on a mixed caught error: its tag names `T`, and with `variant`, the raised
+/// enum is that variant.
+priv fn error_is(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, value: lina.syntax.ExprId, at: lina.syntax.Span, t: lina.check.Ty, variant: Option<u32>) -> Place fails { Refusal } {
+    let x = expression(mut b, m, c, value)?
+    let actual = unary(mut b, .Tag, x)?
+    let expected = literal(mut b, error_tag(c, at, t)?)?
+    let d = binary(mut b, .Eq, actual, expected, false, at)?
+    let .Some(v) = variant else { return d }
+    let skip = branch(mut b, .Unless, d.start)
+    let inner = payload_of(mut b, x)?
+    let vtag = unary(mut b, .Tag, inner)?
+    let want = literal(mut b, v.to_i64())?
+    let same = binary(mut b, .Eq, vtag, want, false, at)?
+    copy_into(mut b, d, same)?
+    patch(mut b, skip)
+    d
+}
