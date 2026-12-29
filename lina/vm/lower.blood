@@ -199,10 +199,33 @@ priv fn bind_narrow(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked
     }
 }
 
-priv fn collect_column(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, iter: lina.syntax.ExprId, body: lina.syntax.ExprId, at: lina.syntax.Span) -> Place fails { Refusal } {
+priv fn collect_column(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, iter: lina.syntax.ExprId, body: lina.syntax.ExprId, guard: Option<lina.syntax.ExprId>, at: lina.syntax.Span) -> Place fails { Refusal } {
     // Only reads of this binder and literal broadcasts are effect-free.
-    if m.expr(iter).kind is .Range { .. } { return for_loop(mut b, m, c, iter, .Collect(body), .None, false, at)? }
+    if m.expr(iter).kind is .Range { .. } { return for_loop(mut b, m, c, iter, .Collect(body), guard, false, at)? }
     let signed = c.expr_ty[iter.raw] is .List(.Int) && c.expr_ty[body.raw] is .Int
+    if guard is .Some(g) {
+        // A strict comparison can replace the broadcast column with its
+        // mask. Keep the input column intact so selected zeroes survive.
+        if (signed || c.expr_ty[iter.raw] is .List(.Float)) && c.target[body.raw] is .Local(slot)
+            && m.expr(g).kind is .Binary { op, lhs, rhs } && (op is .Lt || op is .Gt) {
+            let slots = c.loop_binders.get(at.start) ?? fail unsupported(at, "loop binder")
+            let left = c.target[lhs.raw] is .Local(x) && x == slot
+            let right = c.target[rhs.raw] is .Local(y) && y == slot
+            let k = if left { rhs } else { lhs }
+            let numeric = m.expr(k).kind is .Int(_) || (!signed && m.expr(k).kind is .Float(_))
+            if slot == slots[0] && (left || right) && numeric {
+                let input = expression(mut b, m, c, iter)?
+                let cutoff = expression(mut b, m, c, k)?
+                let first = left == (op is .Lt)
+                let inst = Instruction { op: .Less, dst: 1, a: if first { 0 } else { 1 }, b: if first { 1 } else { 0 } }
+                let words = encode_program([inst]) ?? fail unsupported(at, "mask instruction")
+                let d = reserve(mut b)?
+                put(mut b, .Keep, d.start, input.start, words[0].to_i64(), !signed, cutoff.start)
+                return d
+            }
+        }
+        return for_loop(mut b, m, c, iter, .Collect(body), guard, false, at)?
+    }
     if (signed || c.expr_ty[iter.raw] is .List(.Float)) && m.expr(body).kind is .Binary { op, lhs, rhs } {
         let slots = c.loop_binders.get(at.start) ?? fail unsupported(at, "loop binder")
         let left = c.target[lhs.raw] is .Local(x) && x == slots[0]
@@ -447,6 +470,18 @@ priv fn pattern(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, sc
     reject.push(branch(mut b, .Unless, test_value.start))
 }
 
+priv fn bounds(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, p: Place, index: lina.syntax.ExprId) -> (Place, Place) fails { Refusal } {
+    let e = m.expr(index)
+    let .Range { start, end, inclusive } = e.kind else { fail unsupported(e.span, "slice range") }
+    let lo = if start is .Some(x) { expression(mut b, m, c, x)? } else { literal(mut b, 0)? }
+    let hi = if end is .Some(x) { expression(mut b, m, c, x)? } else { unary(mut b, .Length, p)? }
+    if inclusive {
+        let one = literal(mut b, 1)?
+        hi = binary(mut b, .Add, hi, one, false, e.span)?
+    }
+    (lo, hi)
+}
+
 priv fn raw_expr(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, id: lina.syntax.ExprId) -> Place fails { Refusal } {
     let e = m.expr(id)
     let at = e.span
@@ -664,6 +699,22 @@ priv fn raw_expr(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, i
         .Block(inner) => block(mut b, m, c, inner)? ?? unit
         .Call { callee, args } => match target {
             .Fn(_) | .PactMethod(_, _) => call(mut b, m, c, target, .None, args, at)?
+            .LibCall(mi, fi) => {
+                let module_info = c.lib_mods[mi]
+                let name = module_info.fns[fi].name
+                if module_info.path != "std::vm" { fail unsupported(at, "library module") }
+                if name == "options" {
+                    let .Struct(owner) = c.expr_ty[id.raw] else { fail unsupported(at, "vm options") }
+                    let empty = literal(mut b, 0, 0.0, false, 0)?
+                    return pack_values(mut b, Vec.filled(c.structs[owner].fields.len(), empty), 0, owner.to_i64() + 1)?
+                }
+                if (name != "run_source" && name != "run_file") { fail unsupported(at, "child options") }
+                let src = expression(mut b, m, c, args[0].value)?
+                let opts = if args.len() > 1 { expression(mut b, m, c, args[1].value)?.start } else { -1 }
+                let result = reserve(mut b)?
+                put(mut b, .Child, result.start, src.start, opts, name == "run_file")
+                result
+            }
             .Ui => ui_call(mut b, m, c, callee, args, at)?
             .CallValue => call(mut b, m, c, target, .Some(callee), args, at)?
             .Builtin(.SysArgs) | .Builtin(.SysStdin) => {
@@ -708,16 +759,22 @@ priv fn raw_expr(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, i
                     || !(op.params[3].ty is .Span(.Float)) || op.params[2].inout || !op.params[3].inout
                     || !(op.ret is .Num(.I32)) { fail unsupported(at, "plugin signature") }
                 let .Unary { op: .Borrow, operand } = m.expr(args[3].value).kind else { fail unsupported(at, "plugin borrow") }
-                if !(m.expr(operand).kind is .Name(_)) && !(m.expr(operand).kind is .Field { .. }) { fail unsupported(at, "plugin expects a whole column") }
                 let inputs = reserve(mut b, 3)?
                 for i in 0..3 {
                     let arg = expression(mut b, m, c, args[i].value)?
                     put(mut b, .Copy, inputs.start + i.to_i64(), arg.start)
                 }
-                let data = expression(mut b, m, c, operand)?
                 let status = reserve(mut b)?
-                put(mut b, .Service, status.start, inputs.start, data.start)
-                write_back(mut b, data)
+                if m.expr(operand).kind is .Index { base, index } && m.expr(index).kind is .Range { .. } {
+                    let data = expression(mut b, m, c, base)?
+                    let (lo, hi) = bounds(mut b, m, c, data, index)?
+                    put(mut b, .Service, status.start, inputs.start, data.start, true, lo.start, hi.start.to_f64())
+                    write_back(mut b, data)
+                } else {
+                    let data = expression(mut b, m, c, operand)?
+                    put(mut b, .Service, status.start, inputs.start, data.start)
+                    write_back(mut b, data)
+                }
                 return status
             }
             if target is .Fn(_) || target is .PactMethod(_, _) { return call(mut b, m, c, target, .Some(recv), args, at)? }
@@ -821,6 +878,7 @@ priv fn raw_expr(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, i
                 .Struct(index) | .GenericStruct { idx: index, .. } => index
                 _ => fail unsupported(at, "record type")
             }
+            if owner.to_u64() >= b.structs.len() { fail unsupported(at, "library record literal") }
             let .Some(src) = base else {
                 let .Struct(def) = m.items[b.structs[owner]] else { fail unsupported(at, "struct definition") }
                 return record(mut b, m, c, def.fields, fields, 0, owner.to_i64() + 1)?
@@ -858,13 +916,8 @@ priv fn raw_expr(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, i
         }
         .Index { base, index } => {
             let p = expression(mut b, m, c, base)?
-            if m.expr(index).kind is .Range { start, end, inclusive } {
-                let lo = if start is .Some(x) { expression(mut b, m, c, x)? } else { literal(mut b, 0)? }
-                let hi = if end is .Some(x) { expression(mut b, m, c, x)? } else { unary(mut b, .Length, p)? }
-                if inclusive {
-                    let one = literal(mut b, 1)?
-                    hi = binary(mut b, .Add, hi, one, false, at)?
-                }
+            if m.expr(index).kind is .Range { .. } {
+                let (lo, hi) = bounds(mut b, m, c, p, index)?
                 let d = reserve(mut b)?
                 put(mut b, .Slice, d.start, p.start, lo.start, false, hi.start)
                 return d
@@ -956,8 +1009,8 @@ priv fn raw_expr(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, i
             p
         }
         .For { binders, iter, body, skip_null, guard, is_collect } => {
-            if is_collect && guard.is_none() && !skip_null && binders.len() == 1 {
-                return collect_column(mut b, m, c, iter, body, at)?
+            if is_collect && !skip_null && binders.len() == 1 {
+                return collect_column(mut b, m, c, iter, body, guard, at)?
             }
             let action = if is_collect { Body.Collect(body) } else { Body.Evaluate(body) }
             for_loop(mut b, m, c, iter, action, guard, skip_null, at)?
@@ -1284,6 +1337,13 @@ priv fn lower(m: lina.syntax.Module, c: lina.check.Checked) -> Builder fails { R
         b.owner = if f.to_u64() < c.fns.len() { c.fns[f].name.clone() } else { "" }
         let result = if f.to_u64() < c.fns.len() {
             let .Fn(def) = m.items[b.functions[f]] else { fail Refusal { at: 0, reason: "function definition" } }
+            // Imported TS functions may have dummy bodies for static checking.
+            // Running those bodies would fabricate host results.
+            for attr in def.attrs {
+                if attr.name == "ts" && !attr.args.is_empty() && attr.args[0] == "import" {
+                    fail unsupported(attr.span, "host import ${def.name} needs a plugin binding")
+                }
+            }
             for param in c.fns[f].params {
                 let slot = reserve(mut b)?
                 b.locals[param.slot] = .Some(slot)

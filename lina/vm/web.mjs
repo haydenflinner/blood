@@ -55,6 +55,50 @@ assert.deepEqual(reported.events[0], {kind: "print", text: "42", value: 42})
 assert.equal(reported.events[1].name, "1 == 2")
 assert.equal(reported.events[2].ok, true)
 
+const child = source.report(`use std::vm;
+let child = vm::run_source("check 1 + 1 == 3")
+check !child.ok
+check child.checks[0].label == "1 + 1 == 3"
+check child.checks_failed == 1
+check child.ops_used > 0`)
+assert.equal(child.ok, true)
+assert.equal(child.checks_passed, 4)
+
+const borrowed = `extern service Host {
+    fn invoke(h: u64, op: u32, req: span<u8>, inout data: span<float>) -> i32 = "lina_plugin"
+}
+fn patch(inout xs: span<float>) -> i32 {
+    let bytes: [u8] = [1, 10, 20, 3]
+    Host.invoke(18446744073709551615u64, 4294967295u32, bytes[1..3], &xs[1..2])
+}
+fn update(xs: [float]) -> [float] {
+    let status = patch(&xs)
+    if status != 0i32 { return [] }
+    xs
+}
+let original = [2.0, 3.0, 4.0]
+let updated = update(original)
+check original[1] == 3.0
+check updated.len() == 3 && updated[0] == 2.0 && updated[1] == 7.0 && updated[2] == 4.0`
+let visits = 0
+const hosted = load(bytes, (id, method, data, request) => {
+    visits++
+    assert.equal(id, (1n << 64n) - 1n)
+    assert.equal(method, 0xffffffff)
+    assert.deepEqual([...request], [10,20])
+    assert.deepEqual([...data], [3])
+    assert.throws(() => hosted("check true"), /reenter/)
+    data[0] = 7
+    return 0
+})
+assert.equal(hosted.check(borrowed).ok, true)
+assert.equal(visits, 0)
+assert.equal(hosted(borrowed).ok, true)
+assert.equal(visits, 1)
+assert.equal(source(borrowed).ok, false)
+assert.equal(hosted(`use std::vm; let result = vm::run_source(${JSON.stringify(borrowed)})\ncheck !result.ok`).ok, true)
+assert.equal(visits, 1)
+
 // Vary the actual editor text. Include parsing, checking, lowering, model
 // updates, view construction and the host's UTF-8 decode in every sample.
 for (const [name, checks] of [["roster",10], ["collect",15], ["iteration",17], ["enum_methods",15], ["tuples",21], ["dict_members",26], ["expr_eval",8], ["closures",8], ["dicts",21], ["fallible",14], ["ui-counter",5], ["ui-timer",6], ["ui-crud",11], ["ui-todo",14], ["ui-temperature",12], ["ui-flight",22], ["ui-circles",19], ["ui-cells",23]]) {

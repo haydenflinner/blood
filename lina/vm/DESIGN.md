@@ -31,6 +31,56 @@ clang -O2 -I"$out/native" lina/vm/native.c "$out/native/vm.a" -o "$out/columns"
 "$out/columns"
 ```
 
+## Using the runner in a host
+
+The build also produces a relocatable `$out/runner/` with the native
+executable for the build machine, `vm.wasm`, `runner.mjs` and this guide.
+Keep the two web files together. In a browser the runner can load its own
+module, or the host can pass its existing Wasm loader's bytes to `load`.
+
+```js
+import { openRunner } from "./runner.mjs"
+const run = await openRunner((handle, method, column, request) => {
+    if (handle !== 1n || method !== 1 || column.length !== 0) return 1
+    frame.textContent = new TextDecoder().decode(request)
+    return 0
+})
+const checked = run.check(source)
+if (checked.ok) console.log(run.report(source))
+```
+
+`run.check` parses, type-checks and lowers without invoking plugins.
+`run.report` returns the summary with an `events` array for prints and
+checks. `run(source)` returns the short `{ ok, message }` display result.
+`load(bytes, dispatch, capacity)` defaults to denied capabilities and
+1 MiB of result space. A result that does not fit throws without replay.
+Keep one instance per execution thread. A synchronous dispatch cannot
+reenter the instance.
+
+DSA's `tools/lina` accepts a per-command override. Point it at the absolute
+runner path for standalone scripts. These commands leave the default
+compiler untouched.
+
+```sh
+exe="$out/runner/lina-vm"
+cd "$DSA"
+LINA_BIN="$exe" tools/lina check --json host/web/memex/journalrules.lina
+LINA_BIN="$exe" tools/lina run --json host/web/memex/journalrules.lina
+"$exe" run -e 'use std::sys; print(sys::arg(1) ?? "missing");' -- hello
+printf 'check 1 == 1\n' | "$exe" run --json -
+```
+
+`run` preserves program stdout and routes `sys::eprint` to stderr.
+The bare file mode also prints a check count. JSON mode emits a line
+for each print or check and a final result. Printed scalar values carry
+JSON types. Other values keep their display text. VM diagnostic codes,
+operation counts and spans can differ from Rust Lina. A failed check,
+compile refusal, fault, nonzero exit or clipped CLI output fails the run.
+Check mode covers one file and does not resolve a project dependency graph.
+The runner does not implement TS generation, project builds, JavaScript
+imports, or unrestricted filesystem and process APIs. Keep using the host
+toolchain for those jobs.
+
 ## Execution
 
 Both targets parse and check the entire input on each edit. The browser
@@ -44,17 +94,19 @@ Explicit method implementations on concrete structs can dispatch through
 a pact bound.
 
 `vm.lina` owns execution. A register carries a scalar or a handle into
-the evaluation's row arena. Copies share rows, and writes allocate new
-rows along the modified path. This preserves nested value semantics and
-iteration snapshots. Rows live until evaluation ends. Repeated appends
-can use quadratic space. The limits of 256 active calls, 65,536 registers,
+the evaluation's row arena. Appends grow a private row in place until
+a copy, call or store publishes its handle. Subsequent writes allocate
+new rows along the modified path. This preserves nested value semantics
+and iteration snapshots. Rows live until evaluation ends. Repeatedly
+publishing a list between appends can still take quadratic space.
+The limits of 256 active calls, 65,536 registers,
 65,536 rows and a million instructions do not bound total allocation or
 frontend work. Use trusted inputs.
 
 Top-level checks observe the final world. Failed predicates are recorded
 without stopping execution. Index and checked arithmetic faults in a
-top-level check resume at its world restore. The CLI reports the first
-failed location. Other runtime faults can still stop a run.
+top-level check resume at its world restore. The CLI reports failed
+locations. Other runtime faults can still stop a run.
 
 The native runner accepts a directory of Lina spec files. Use the same
 directory with both commands to compare agreement with the spec.
@@ -64,22 +116,34 @@ directory with both commands to compare agreement with the spec.
 LINA_HOME="$PWD/lina" blood run lina.tools.conformance.main -- "$spec"
 ```
 
-The VM uses `lina.tools.conformance.parse_cases` and reports every case it
-cannot satisfy, including undecidable ones. The original six-file corpus
-gave 110/126 agreements in both runners. Thirteen cases need the
-`std::vm::run_source` source API or runner helpers, two expect different
-`absolve` semantics, and one expects runtime rejection of a mutation that
-the checker rejects. Matching counts do not establish identical diagnostics
-or full language parity. Unsupported forms include general higher-order
-builtins, some patterns, generic and default pact methods, and most
-fixed-width operations in interpreted source.
+The VM shares `lina.tools.conformance.parse_cases` with the AOT runner.
+It also executes the 13 child and runner checks that the AOT classifier
+cannot decide, using the runner's actual declarations up to its first
+check. With the original six-file suite the VM agrees on 123 of 126.
+The two cases at errors.test.lina lines 35 and 36 expect historical
+`absolve` behavior. Lina′ treats it as `catch`. The case at
+strings.test.lina line 70 expects a runtime failure for a mutation of
+a constant that Lina′ rejects during checking. Neither runner counts
+these three as successes.
+
+`use std::vm;` enables `vm::run_source`, `vm::options` and `vm::run_file`.
+Each child gets fresh globals, registers, rows, arguments and captured
+streams. Children charge their parent's remaining instruction budget.
+The default depth is eight and the output limit is 1 MiB. Options can
+lower the limits, supply arguments and input, or disable top-level checks.
+A child cannot invoke plugins, open a file, grant itself effects, or
+terminate the host via `sys::exit`. File requests return an effect
+diagnostic. Check records retain the first failure of a repeated site.
+Structured template metadata, return-value JSON, generic default pact
+methods and some source-level fixed-width operations remain incomplete.
 
 ## ABI and host boundary
 
 `lina_source(utf8, byte_count, output, capacity)` returns the signed UTF-8
 result length, negative for diagnostics and zero for invalid UTF-8 or
-insufficient space. The exported column functions are
-`lina_execute` (f64), `lina_execute_f32` and `lina_execute_u8`. Each takes
+insufficient space. `lina_report(utf8, byte_count, check_only, output, capacity)`
+uses the same convention and emits JSON Lines. The exported column functions are
+`lina_execute` (f64), `lina_execute_f32`, `lina_execute_i64` and `lina_execute_u8`. Each takes
 `(code, word_count, columns, data, cell_count)` with disjoint borrowed arrays.
 Supply 1–256 initialized columns of equal length. Element (c, r) is at
 `c * rows + r`. A little-endian u32 holds opcode, destination, A and B
@@ -98,24 +162,30 @@ in increasing byte order.
 Every operand except plugin identifiers must index a column, including B
 for unary reductions. Exact column aliases work. All instructions are
 validated before execution. Status 0 means success, −1 invalid shape,
-−2 invalid program, −3 host refusal, and −4 invalid gather index, byte
-arithmetic overflow or byte division by zero. Data-dependent errors leave
+−2 invalid program, −3 host refusal, and −4 invalid gather index, integer
+arithmetic overflow or integer division by zero. Data-dependent errors leave
 prior instructions committed. Native callers also check
 `blood_last_trap_code()`.
 
-Numeric kernels use f64x2, f32x4 and u8x16, with scalar tails. Narrow
-selection and reduction operations widen into f64 scratch columns and
-convert back, retaining low bits for byte reductions. Comparison, selection,
-gather and byte division use scalar lane operations. The checker lacks
-signed i64x2. Float collects with two reads of the binder or a binder and
-literal broadcast lower to add, subtract, multiply or divide instructions.
-More complex bodies, filters and ranges use register loops.
+Numeric kernels use f64x2, f32x4 and u8x16 with scalar tails. Less-than
+uses SIMD comparison masks and select. Narrow reductions, filters and
+gathers widen into f64 scratch columns and convert back, retaining low
+bits for byte reductions. Compaction, gather and integer division are
+scalar. Signed i64 uses exact checked scalar arithmetic throughout.
+Blood 0.0.26 lacks the signed i64x2 operations needed by Lina′.
+Float and integer collects with two reads of the binder or one read
+and a literal broadcast lower to add, subtract, multiply or divide.
+Strict comparisons of a binder with a numeric literal in an identity
+collect produce a mask and compact matching lanes in order. Other filters,
+ranges and more complex bodies use register loops.
 
 The sole Wasm import and native host symbol is
 `lina_plugin(u64 handle, u32 method, const u8 *request, size_t bytes,
 double *column, size_t rows) -> i32`. The host owns handles and capability
 checks. Do not retain pointers or reenter with overlapping buffers. The VM
-accepts this exact extern signature with a whole mutable list or field.
+accepts this extern signature with a mutable list or span, including
+a checked subspan of an inout parameter. The VM packs arena values into
+borrowed contiguous buffers and writes back only the affected cells.
 The native and JS demo hosts allow (7, 255) with an empty request to
 increment the first cell and (1, 1) with an empty column to deliver a UTF-8
 view outline. Unknown operations return a nonzero status. Wasm i64 handles
@@ -124,13 +194,14 @@ arrive in JavaScript as BigInt.
 ## Live view proof
 
 Select `ui-counter` and edit the starting name. The frame panel receives
-the updated heading and control labels from `ui::Face.view`. The counter,
-timer and CRUD examples run their existing click, input, drag and toggle
-checks using VM closures. The host receives text, with no executable
+the updated heading and control labels from `ui::Face.view`. Counter, Temperature Converter, Flight Booker, Timer, CRUD, Circle
+Drawer and Cells run their existing checks using VM closures, as does
+the additional todo example. The host receives text, with no executable
 callbacks. The demo has no native widget renderer or continuous tick driver.
 
 `web.mjs` measures first source execution from resident Wasm bytes and
 100 warm runs. For the UI examples it alternates source edits and records
 the time to the host's decoded frame separately from full evaluation
-including checks. Measurements exclude fetch, DOM layout and paint. A
+including checks. Pass extra standalone .lina paths after vm.wasm to
+measure their full JSON reports in the same harness. Measurements exclude fetch, DOM layout and paint. A
 new instance in the same process may reuse engine compilation work.

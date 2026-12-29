@@ -1,9 +1,11 @@
 // Shared browser and Node embedding. The module owns parsing through execution.
 export function load(bytes, dispatch = () => 1, capacity = 1 << 20) {
     const module = new WebAssembly.Module(bytes)
+    let active = false
     function lina_plugin(id, method, request, size, ptr, rows) {
         const data = new Float64Array(vm.memory.buffer, ptr >>> 0, rows)
-        return dispatch(BigInt.asUintN(64, id), method >>> 0, data, new Uint8Array(vm.memory.buffer, request >>> 0, size))
+        const result = dispatch(BigInt.asUintN(64, id), method >>> 0, data, new Uint8Array(vm.memory.buffer, request >>> 0, size))
+        return Number.isInteger(result) && result === (result | 0) ? result : 1
     }
     const vm = new WebAssembly.Instance(module, { env: { lina_plugin } }).exports
     vm.__wasm_call_ctors?.()
@@ -12,10 +14,12 @@ export function load(bytes, dispatch = () => 1, capacity = 1 << 20) {
     const out = vm.blood_alloc(capacity, 16) >>> 0
     if (!out) throw Error("Output allocation failed")
     function invoke(source, mode) {
+        if (active) throw Error("A plugin cannot reenter its VM")
         const text = encoder.encode(source)
         const size = Math.max(1, text.length)
         const ptr = vm.blood_alloc(size, 16) >>> 0
         if (!ptr) throw Error("Input allocation failed")
+        active = true
         try {
             new Uint8Array(vm.memory.buffer, ptr, text.length).set(text)
             const n = mode === "text"
@@ -28,6 +32,7 @@ export function load(bytes, dispatch = () => 1, capacity = 1 << 20) {
             const summary = records.pop()
             return { ...summary, events: records }
         } finally {
+            active = false
             vm.blood_free(ptr, size)
         }
     }
