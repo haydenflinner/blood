@@ -1,0 +1,455 @@
+/// Pure-Blood SQLite host handle table backed by `pkg/bsqlite`.
+///
+/// `pkg/sql/sqlite`'s `Pool` is package-private and its `Open`/`Memory` layers are scoped to a
+/// `provide` block, so flat `std::Sqlite` handles (with `open`, `open_rw`, `memory`, `from_bytes`,
+/// and explicit `close`) wrap `bsqlite.Database` — the same pure-Blood engine `pkg/sql/sqlite`
+/// builds on.
+///
+/// Threaded through functions reaching `lina.sysx.sqlite.*` as `mut lina_db: lina.sysx.sqlite.Hub`.
+namespace lina.sysx.sqlite
+
+// Tagged SQL cell across the `@blood` boundary: `(tag, int_val, float_val, text_val)`.
+// `tag`: `0` = Null, `1` = Int, `2` = Float, `3` = Text, `4` = Blob (RFC 4648 base64).
+// Row entry: `(column_name, tag, int_val, float_val, text_val)`.
+
+priv struct SqliteEntry {
+    conn: bsqlite.Database
+    read_only: bool
+    path: str
+}
+
+/// Per-program SQLite connection table addressed by integer handle ids.
+pub struct Hub {
+    priv entries: Vec<Option<SqliteEntry>>
+}
+
+pub fn Hub.new() -> Hub {
+    Hub { entries: [] }
+}
+
+/// Closes every open SQLite handle and consumes `hub`.
+pub fn Hub.close(move hub: Hub) needs { std.sys.Fs } {
+    for slot in move hub.entries {
+        match move slot {
+            .Some(SqliteEntry { conn, read_only: _, path: _ }) => bsqlite.Database.close(move conn)
+            .None => ()
+        }
+    }
+}
+
+priv fn take_entry(mut hub: Hub, idx: u64) -> Option<SqliteEntry> {
+    std.mem.replace(mut hub.entries.items[idx], .None)
+}
+
+priv fn put_entry(mut hub: Hub, idx: u64, move entry: SqliteEntry) needs { std.sys.Fs } {
+    let prev = std.mem.replace(mut hub.entries.items[idx], .Some(move entry))
+    match move prev {
+        .Some(SqliteEntry { conn, read_only: _, path: _ }) => bsqlite.Database.close(move conn)
+        .None => ()
+    }
+}
+
+priv fn insert_entry(mut hub: Hub, move conn: bsqlite.Database, read_only: bool, path: str) -> i64 {
+    let id = (hub.entries.len() + 1u64).to_i64()
+    hub.entries.push(.Some(SqliteEntry { conn: move conn, read_only, path: path.clone() }))
+    id
+}
+
+priv fn slot_of(hub: Hub, id: i64) -> Result<u64, str> {
+    if id < 1i64 { return .Err("sqlite: handle $id is closed") }
+    let idx = (id - 1i64).to_u64()
+    if idx >= hub.entries.len() || hub.entries[idx] is .None {
+        return .Err("sqlite: handle $id is closed")
+    }
+    .Ok(idx)
+}
+
+priv fn base64_encode(bytes: [u8]) -> str {
+    let alpha = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    let out = ""
+    let i: u64 = 0
+    let n = bytes.len()
+    while i < n {
+        let b0 = bytes[i].to_u32()
+        let has1 = i + 1u64 < n
+        let has2 = i + 2u64 < n
+        let b1 = if has1 { bytes[i + 1u64].to_u32() } else { 0u32 }
+        let b2 = if has2 { bytes[i + 2u64].to_u32() } else { 0u32 }
+        let triple = (b0 << 16u32) | (b1 << 8u32) | b2
+        let c0 = ((triple >> 18u32) & 63u32).to_u64()
+        let c1 = ((triple >> 12u32) & 63u32).to_u64()
+        let c2 = ((triple >> 6u32) & 63u32).to_u64()
+        let c3 = (triple & 63u32).to_u64()
+        out.push(alpha[c0..c0 + 1u64])
+        out.push(alpha[c1..c1 + 1u64])
+        if has1 { out.push(alpha[c2..c2 + 1u64]) } else { out.push("=") }
+        if has2 { out.push(alpha[c3..c3 + 1u64]) } else { out.push("=") }
+        i += 3u64
+    }
+    out
+}
+
+priv fn b64_val(b: u8) -> i64 {
+    if b >= 'A' && b <= 'Z' { return (b - 'A').to_i64() }
+    if b >= 'a' && b <= 'z' { return (b - 'a').to_i64() + 26i64 }
+    if b >= '0' && b <= '9' { return (b - '0').to_i64() + 52i64 }
+    if b == '+' { return 62i64 }
+    if b == '/' { return 63i64 }
+    -1i64
+}
+
+priv fn base64_decode(s: str) -> Result<Vec<u8>, str> {
+    let clean: Vec<u8> = []
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == ' ' || b == '\n' || b == '\r' || b == '\t' { continue }
+        clean.push(b)
+    }
+    if clean.len() % 4u64 != 0u64 {
+        return .Err("sqlite: invalid base64 length")
+    }
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < clean.len() {
+        let c0 = clean[i]
+        let c1 = clean[i + 1u64]
+        let c2 = clean[i + 2u64]
+        let c3 = clean[i + 3u64]
+        let v0 = b64_val(c0)
+        let v1 = b64_val(c1)
+        if v0 < 0i64 || v1 < 0i64 { return .Err("sqlite: invalid base64 character") }
+        let p2 = c2 == '='
+        let p3 = c3 == '='
+        if p2 && !p3 { return .Err("sqlite: invalid base64 padding") }
+        let v2 = if p2 { 0i64 } else { b64_val(c2) }
+        let v3 = if p3 { 0i64 } else { b64_val(c3) }
+        if (!p2 && v2 < 0i64) || (!p3 && v3 < 0i64) { return .Err("sqlite: invalid base64 character") }
+        let triple = (v0 << 18i64) | (v1 << 12i64) | (v2 << 6i64) | v3
+        out.push(((triple >> 16i64) & 255i64).to_u8())
+        if !p2 { out.push(((triple >> 8i64) & 255i64).to_u8()) }
+        if !p3 { out.push((triple & 255i64).to_u8()) }
+        if (p2 || p3) && i + 4u64 < clean.len() {
+            return .Err("sqlite: trailing data after base64 padding")
+        }
+        i += 4u64
+    }
+    .Ok(move out)
+}
+
+priv fn raw_to_owned(params: [(i64, i64, f64, str)]) -> Result<Vec<bsqlite.OwnedVal>, str> {
+    let out: Vec<bsqlite.OwnedVal> = []
+    for p in params {
+        match p.0 {
+            0i64 => out.push(.Null)
+            1i64 => out.push(.Int(p.1))
+            2i64 => {
+                if !std.f64.is_finite(p.2) {
+                    return .Err("SQLite requires a finite float parameter")
+                }
+                out.push(.Real(p.2))
+            }
+            3i64 => {
+                let bytes: Vec<u8> = []
+                for i in 0..p.3.len() { bytes.push(p.3.byte(i)) }
+                out.push(.Text(move bytes))
+            }
+            4i64 => {
+                let bytes = match base64_decode(p.3) {
+                    .Ok(b) => move b
+                    .Err(e) => return .Err(e)
+                }
+                out.push(.Blob(move bytes))
+            }
+            other => return .Err("sqlite: unknown parameter tag $other")
+        }
+    }
+    .Ok(move out)
+}
+
+priv fn owned_to_raw(v: bsqlite.OwnedVal) -> (i64, i64, f64, str) {
+    match v {
+        .Null => (0i64, 0i64, 0.0f64, "")
+        .Int(i) => (1i64, i, 0.0f64, "")
+        .Real(f) => (2i64, 0i64, f, "")
+        .Text(bytes) => {
+            let s = std.text.from_utf8_lossy(bytes.view_of())
+            (3i64, 0i64, 0.0f64, s)
+        }
+        .Blob(bytes) => (4i64, 0i64, 0.0f64, base64_encode(bytes.view_of()))
+    }
+}
+
+priv fn quote_ident(name: str) -> str {
+    let out = "\""
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b == '"' {
+            out.push("\"\"")
+        } else {
+            out.push(name[i..i + 1u64])
+        }
+    }
+    out.push("\"")
+    out
+}
+
+priv fn rowset_to_raw(rs: bsqlite.RowSet) -> Vec<Vec<(str, i64, i64, f64, str)>> {
+    let out: Vec<Vec<(str, i64, i64, f64, str)>> = []
+    let ncols = rs.columns.len()
+    for row in rs.rows {
+        let rec: Vec<(str, i64, i64, f64, str)> = []
+        for ci in 0..ncols {
+            let col_name = rs.columns[ci].name.clone()
+            let raw = match row.vals.get_view(ci) {
+                .Some(cell) => owned_to_raw(cell)
+                .None => (0i64, 0i64, 0.0f64, "")
+            }
+            rec.push((col_name, raw.0, raw.1, raw.2, raw.3))
+        }
+        out.push(move rec)
+    }
+    out
+}
+
+priv fn stamp_clock(mut db: bsqlite.Database) needs { std.sys.Clock } {
+    db.set_clock_wall_ns(std.sys.Clock.wall().ns)
+}
+
+/// Opens a SQLite database file read-only (WAL-safe).
+pub fn sqlite_open(mut hub: Hub, path: str) -> Result<i64, str> needs { std.sys.Fs, std.sys.Clock } {
+    let db = match (try bsqlite.Database.open(path)) {
+        .Ok(d) => move d
+        .Err(e) => return .Err("sqlite open '$path': $e")
+    }
+    stamp_clock(mut db)
+    .Ok(insert_entry(mut hub, move db, true, path))
+}
+
+/// Opens (or creates) a SQLite database file read-write.
+pub fn sqlite_open_rw(mut hub: Hub, path: str) -> Result<i64, str> needs { std.sys.Fs, std.sys.Clock } {
+    let db = match (try bsqlite.Database.open_rw(path)) {
+        .Ok(d) => move d
+        .Err(e) => return .Err("sqlite open_rw '$path': $e")
+    }
+    stamp_clock(mut db)
+    .Ok(insert_entry(mut hub, move db, false, path))
+}
+
+/// Opens a fresh, isolated, read-write in-memory SQLite database.
+pub fn sqlite_memory(mut hub: Hub) -> Result<i64, str> needs { std.sys.Fs, std.sys.Clock } {
+    let db = match (try bsqlite.Database.open_memory_rw()) {
+        .Ok(d) => move d
+        .Err(e) => return .Err("sqlite memory: $e")
+    }
+    stamp_clock(mut db)
+    .Ok(insert_entry(mut hub, move db, false, ":memory:"))
+}
+
+/// Deserializes a base64-encoded SQLite database image into a read-only in-memory handle.
+pub fn sqlite_from_bytes(mut hub: Hub, b64: str) -> Result<i64, str> needs { std.sys.Fs, std.sys.Clock } {
+    let bytes = match base64_decode(b64) {
+        .Ok(b) => move b
+        .Err(e) => return .Err(e)
+    }
+    let db = match (try bsqlite.Database.open_memory(bytes.view_of(), .Reader)) {
+        .Ok(d) => move d
+        .Err(e) => return .Err("sqlite from_bytes: $e")
+    }
+    stamp_clock(mut db)
+    .Ok(insert_entry(mut hub, move db, true, ":bytes:"))
+}
+
+/// Runs a parameterized query and returns all rows as `(column_name, tag, int, float, text)` tuples.
+pub fn sqlite_query(mut hub: Hub, id: i64, sql: str, params: [(i64, i64, f64, str)]) -> Result<Vec<Vec<(str, i64, i64, f64, str)>>, str> needs { std.sys.Fs, std.sys.Clock } {
+    let idx = match slot_of(hub, id) {
+        .Ok(i) => i
+        .Err(e) => return .Err(e)
+    }
+    let bound = match raw_to_owned(params) {
+        .Ok(b) => move b
+        .Err(e) => return .Err(e)
+    }
+    let .Some(entry) = take_entry(mut hub, idx) else { return .Err("sqlite: handle $id is closed") }
+    stamp_clock(mut entry.conn)
+    let res = try entry.conn.query_params(sql, bound.view_of())
+    put_entry(mut hub, idx, move entry)
+    match res {
+        .Ok(rs) => .Ok(rowset_to_raw(rs))
+        .Err(e) => .Err("sqlite query error: $e")
+    }
+}
+
+/// Runs a parameterized query and returns the first row, or `None` when no rows match.
+pub fn sqlite_query_one(mut hub: Hub, id: i64, sql: str, params: [(i64, i64, f64, str)]) -> Result<Option<Vec<(str, i64, i64, f64, str)>>, str> needs { std.sys.Fs, std.sys.Clock } {
+    let rows = match sqlite_query(mut hub, id, sql, params) {
+        .Ok(r) => move r
+        .Err(e) => return .Err(e)
+    }
+    if rows.len() == 0u64 {
+        .Ok(.None)
+    } else {
+        .Ok(.Some(rows[0u64].clone()))
+    }
+}
+
+/// Runs a parameterized query and returns the first cell of the first row (or Null if empty).
+pub fn sqlite_scalar(mut hub: Hub, id: i64, sql: str, params: [(i64, i64, f64, str)]) -> Result<(i64, i64, f64, str), str> needs { std.sys.Fs, std.sys.Clock } {
+    let rows = match sqlite_query(mut hub, id, sql, params) {
+        .Ok(r) => move r
+        .Err(e) => return .Err(e)
+    }
+    if rows.len() == 0u64 || rows[0u64].len() == 0u64 {
+        return .Ok((0i64, 0i64, 0.0f64, ""))
+    }
+    let c = rows[0u64][0u64]
+    .Ok((c.1, c.2, c.3, c.4.clone()))
+}
+
+/// Executes one parameterized write statement and returns the number of changed rows.
+pub fn sqlite_exec(mut hub: Hub, id: i64, sql: str, params: [(i64, i64, f64, str)]) -> Result<i64, str> needs { std.sys.Fs, std.sys.Clock } {
+    let idx = match slot_of(hub, id) {
+        .Ok(i) => i
+        .Err(e) => return .Err(e)
+    }
+    let bound = match raw_to_owned(params) {
+        .Ok(b) => move b
+        .Err(e) => return .Err(e)
+    }
+    let .Some(entry) = take_entry(mut hub, idx) else { return .Err("sqlite: handle $id is closed") }
+    if entry.read_only {
+        put_entry(mut hub, idx, move entry)
+        return .Err("sqlite: exec denied on read-only connection (use Sqlite::open_rw or Sqlite::memory)")
+    }
+    stamp_clock(mut entry.conn)
+    let res = try entry.conn.exec_params(sql, bound.view_of())
+    put_entry(mut hub, idx, move entry)
+    match res {
+        .Ok(n) => .Ok(n)
+        .Err(e) => .Err("sqlite exec error: $e")
+    }
+}
+
+/// Executes one or more semicolon-separated SQL statements.
+pub fn sqlite_exec_batch(mut hub: Hub, id: i64, sql: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Clock } {
+    let idx = match slot_of(hub, id) {
+        .Ok(i) => i
+        .Err(e) => return .Err(e)
+    }
+    let .Some(entry) = take_entry(mut hub, idx) else { return .Err("sqlite: handle $id is closed") }
+    if entry.read_only {
+        put_entry(mut hub, idx, move entry)
+        return .Err("sqlite: exec_batch denied on read-only connection (use Sqlite::open_rw or Sqlite::memory)")
+    }
+    stamp_clock(mut entry.conn)
+    let res = try entry.conn.exec(sql)
+    put_entry(mut hub, idx, move entry)
+    match res {
+        .Ok(_) => .Ok(())
+        .Err(e) => .Err("sqlite exec_batch error: $e")
+    }
+}
+
+/// Returns `(name, kind, sql)` for every object in `sqlite_master`.
+pub fn sqlite_tables(mut hub: Hub, id: i64) -> Result<Vec<(str, str, str)>, str> needs { std.sys.Fs, std.sys.Clock } {
+    let rows = match sqlite_query(mut hub, id, "SELECT name, type, COALESCE(sql, '') FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' ORDER BY type, name", []) {
+        .Ok(r) => move r
+        .Err(e) => return .Err(e)
+    }
+    let out: Vec<(str, str, str)> = []
+    for r in rows {
+        if r.len() >= 3u64 {
+            out.push((r[0u64].4.clone(), r[1u64].4.clone(), r[2u64].4.clone()))
+        }
+    }
+    .Ok(move out)
+}
+
+/// Returns `(cid, name, col_type, notnull, dflt, pk)` from `PRAGMA table_info(table)`.
+pub fn sqlite_schema(mut hub: Hub, id: i64, table: str) -> Result<Vec<(i64, str, str, bool, Option<str>, i64)>, str> needs { std.sys.Fs, std.sys.Clock } {
+    let rows = match sqlite_query(mut hub, id, "PRAGMA table_info(${quote_ident(table)})", []) {
+        .Ok(r) => move r
+        .Err(e) => return .Err(e)
+    }
+    let out: Vec<(i64, str, str, bool, Option<str>, i64)> = []
+    for r in rows {
+        if r.len() >= 6u64 {
+            let dflt: Option<str> = if r[4u64].1 == 0i64 { .None } else { .Some(r[4u64].4.clone()) }
+            out.push((r[0u64].2, r[1u64].4.clone(), r[2u64].4.clone(), r[3u64].2 != 0i64, dflt, r[5u64].2))
+        }
+    }
+    .Ok(move out)
+}
+
+/// Returns index metadata `(seq, name, unique, origin, partial, columns)` from `PRAGMA index_list`.
+pub fn sqlite_indexes(mut hub: Hub, id: i64, table: str) -> Result<Vec<(i64, str, bool, str, bool, Vec<str>)>, str> needs { std.sys.Fs, std.sys.Clock } {
+    let rows = match sqlite_query(mut hub, id, "PRAGMA index_list(${quote_ident(table)})", []) {
+        .Ok(r) => move r
+        .Err(e) => return .Err(e)
+    }
+    let out: Vec<(i64, str, bool, str, bool, Vec<str>)> = []
+    for r in rows {
+        if r.len() >= 5u64 {
+            let idx_name = r[1u64].4.clone()
+            let cols: Vec<str> = []
+            if sqlite_query(mut hub, id, "PRAGMA index_info(${quote_ident(idx_name)})", []) is .Ok(crows) {
+                for cr in crows {
+                    if cr.len() >= 3u64 && cr[2u64].1 == 3i64 {
+                        cols.push(cr[2u64].4.clone())
+                    }
+                }
+            }
+            out.push((r[0u64].2, idx_name, r[2u64].2 != 0i64, r[3u64].4.clone(), r[4u64].2 != 0i64, move cols))
+        }
+    }
+    .Ok(move out)
+}
+
+/// Returns foreign-key metadata `(id, seq, table, from, to, on_update, on_delete)`.
+pub fn sqlite_foreign_keys(mut hub: Hub, id: i64, table: str) -> Result<Vec<(i64, i64, str, str, str, str, str)>, str> needs { std.sys.Fs, std.sys.Clock } {
+    let rows = match sqlite_query(mut hub, id, "PRAGMA foreign_key_list(${quote_ident(table)})", []) {
+        .Ok(r) => move r
+        .Err(e) => return .Err(e)
+    }
+    let out: Vec<(i64, i64, str, str, str, str, str)> = []
+    for r in rows {
+        if r.len() >= 7u64 {
+            out.push((r[0u64].2, r[1u64].2, r[2u64].4.clone(), r[3u64].4.clone(), r[4u64].4.clone(), r[5u64].4.clone(), r[6u64].4.clone()))
+        }
+    }
+    .Ok(move out)
+}
+
+/// Serialization is not yet exposed by `pkg/bsqlite`'s safe `Database` API.
+pub fn sqlite_to_bytes(mut _hub: Hub, _id: i64) -> Result<str, str> {
+    .Err("sqlite: to_bytes is not supported yet (pkg/bsqlite does not export a safe byte snapshot method on Database)")
+}
+
+/// Returns `true` when handle `id` was opened read-only (or is closed).
+pub fn sqlite_is_read_only(mut hub: Hub, id: i64) -> bool {
+    let .Ok(idx) = slot_of(hub, id) else { return true }
+    match hub.entries[idx] {
+        .Some(e) => e.read_only
+        .None => true
+    }
+}
+
+/// Returns the database path (or `":memory:"`, `":bytes:"`, `"<closed>"`).
+pub fn sqlite_path(mut hub: Hub, id: i64) -> str {
+    let .Ok(idx) = slot_of(hub, id) else { return "<closed>" }
+    match hub.entries[idx] {
+        .Some(e) => e.path.clone()
+        .None => "<closed>"
+    }
+}
+
+/// Closes handle `id` and releases its underlying `bsqlite.Database`.
+pub fn sqlite_close(mut hub: Hub, id: i64) needs { std.sys.Fs } {
+    if id < 1i64 { return }
+    let idx = (id - 1i64).to_u64()
+    if idx >= hub.entries.len() { return }
+    let slot = take_entry(mut hub, idx)
+    match move slot {
+        .Some(SqliteEntry { conn, read_only: _, path: _ }) => bsqlite.Database.close(move conn)
+        .None => ()
+    }
+}
