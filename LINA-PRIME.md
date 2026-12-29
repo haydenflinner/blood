@@ -274,6 +274,16 @@ Language:
     `use std::regex;`).
   - `tools/lib/pyjson.lina:339` and `:424` (calls mutate a parameter across an
     aliasing or non-place site that `lina migrate` notes and leaves unchanged).
+  - `tools/memex-usage/refresh-usage.lina:1578` and `:1664` (`let models =
+    days[day]!` copies the inner dict, so the writes to `models[r.model]`
+    never reach the outer one; write the copies back: `days[day] = models;`
+    and, at `:1578`, `sess.days = days; live[sid] = sess;`. `lina check` does
+    not refuse these yet: the copy is read again in the same statement, and
+    one of them is inside a closure body).
+  - `tools/memex-usage/refresh-usage.lina:1664` (`let models = by_day[day]!`
+    copies the inner dict, so the writes to `models[r.model]` never reach
+    `by_day`; add `by_day[day] = models;` after the write. `lina check` does
+    not refuse this one: the copy is read again in the same statement).
 - **`for inout x in xs` changes the items in place.** In a plain
   `for b in blocks`, `b` is the loop's own copy, so `b.gen = gen` is refused
   as a lost change (Lina writes through to the list). `for inout b in blocks
@@ -360,6 +370,11 @@ Library:
   is a plain id; using a closed one returns an error value.
 - A `Path` fits a `str` or `str?` parameter of a std kit function, and only
   there.
+- `archive::zstd_compress` takes a level as in Lina and does not use it:
+  Blood's encoder has one setting. The output is a valid zstd frame of a
+  different size.
+- `list.each(f)` gives the list of results, as `map` does, and its lambda
+  may change the variables it captures.
 - `str.sed` returns `str`. Raw bytes across `fs`, `bytes`, `crypto`, `http`, `net`, and `process` use `bytes::Bytes` (and `[int]` coerces to `bytes::Bytes` on std kit calls).
 - Killing a whole process group is not available: the granular host surface
   has no call for a negative pid, and this work does not widen it.
