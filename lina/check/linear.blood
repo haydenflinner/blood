@@ -1,0 +1,323 @@
+namespace lina.check
+
+/// Checks linear struct and linear enum consumption rules.
+///
+/// Enforced today:
+/// - A local or non-`inout` parameter of a `linear struct` or `linear enum` type that is never
+///   referenced (matched, returned, passed on, or destructured) is refused.
+/// - A linear value explicitly discarded by `let _ = expr` or a bare expression statement `expr;`
+///   is refused.
+///
+/// Not enforced yet:
+/// - Path-sensitive exact single-use flow checking across branches (rejecting double-consumption
+///   or consumption on only one branch of an `if` / `match`).
+/// - Field-projection consumption checks and linear values stored inside containers.
+priv fn is_linear_ty(out: Checked, ty: Ty) -> bool {
+    let u = out.unwrap_refined(ty)
+    match u {
+        .Struct(s) => s.to_u64() < out.structs.len() && out.structs[s].linear
+        .GenericStruct { idx, .. } => idx.to_u64() < out.structs.len() && out.structs[idx].linear
+        .Enum(e) => e.to_u64() < out.enums.len() && out.enums[e].linear
+        .GenericEnum { idx, .. } => idx.to_u64() < out.enums.len() && out.enums[idx].linear
+        _ => false
+    }
+}
+
+priv fn mark_used_expr(m: lina.syntax.Module, c: Checked, id: lina.syntax.ExprId, mut used: Set<u32>) {
+    if id.raw.to_u64() < c.target.len() {
+        if c.target[id.raw] is .Local(slot) {
+            let _ = used.insert(slot)
+        }
+    }
+    let e = m.expr(id)
+    match e.kind {
+        .Quantity { number, .. } => mark_used_expr(m, c, number, mut used)
+        .Field { base, .. } | .OptionalField { base, .. } => mark_used_expr(m, c, base, mut used)
+        .Index { base, index } | .OptionalIndex { base, index } => {
+            mark_used_expr(m, c, base, mut used)
+            mark_used_expr(m, c, index, mut used)
+        }
+        .Call { callee, args } | .GenericCall { callee, args, .. } | .OptionalCall { callee, args } => {
+            mark_used_expr(m, c, callee, mut used)
+            for a in args { mark_used_expr(m, c, a.value, mut used) }
+        }
+        .MethodCall { recv, args, .. } | .GenericMethodCall { recv, args, .. } => {
+            mark_used_expr(m, c, recv, mut used)
+            for a in args { mark_used_expr(m, c, a.value, mut used) }
+        }
+        .Unary { operand, .. } | .Try(operand) | .Unwrap(operand) | .Raise(operand)
+        | .Collect(operand) | .Norm(operand) | .Await(operand) | .Is { value: operand, .. }
+        | .PrefixGlyph { operand, .. } | .PostfixGlyph { operand, .. } => {
+            mark_used_expr(m, c, operand, mut used)
+        }
+        .Binary { lhs, rhs, .. } | .NamedOp { lhs, rhs, .. } => {
+            mark_used_expr(m, c, lhs, mut used)
+            mark_used_expr(m, c, rhs, mut used)
+        }
+        .ChainCmp { first, steps } => {
+            mark_used_expr(m, c, first, mut used)
+            for st in steps { mark_used_expr(m, c, st.rhs, mut used) }
+        }
+        .If { cond, then, otherwise } => {
+            mark_used_expr(m, c, cond, mut used)
+            mark_used_block(m, c, then, mut used)
+            if otherwise is .Some(o) { mark_used_expr(m, c, o, mut used) }
+        }
+        .IfLet { value, then, otherwise, .. } => {
+            mark_used_expr(m, c, value, mut used)
+            mark_used_block(m, c, then, mut used)
+            if otherwise is .Some(o) { mark_used_expr(m, c, o, mut used) }
+        }
+        .Block(b) | .Loop(b) => mark_used_block(m, c, b, mut used)
+        .StructLit { fields, base, .. } | .PathStructLit { fields, base, .. } => {
+            for f in fields { mark_used_expr(m, c, f.value, mut used) }
+            if base is .Some(b) { mark_used_expr(m, c, b, mut used) }
+        }
+        .ListLit(elems) | .SetLit(elems) | .Tuple(elems) => {
+            for el in elems { mark_used_expr(m, c, el, mut used) }
+        }
+        .MapLit(entries) => {
+            for en in entries {
+                mark_used_expr(m, c, en.key, mut used)
+                mark_used_expr(m, c, en.value, mut used)
+            }
+        }
+        .Return(v) | .Break(v) => {
+            if v is .Some(x) { mark_used_expr(m, c, x, mut used) }
+        }
+        .FStr(parts) => {
+            for p in parts {
+                match p {
+                    .Hole(x) | .HoleSpec { expr: x, .. } => mark_used_expr(m, c, x, mut used)
+                    _ => {}
+                }
+            }
+        }
+        .TStr { holes, .. } => {
+            for h in holes { mark_used_expr(m, c, h.expr, mut used) }
+        }
+        .Lambda { body, .. } | .TypedLambda { body, .. } => mark_used_expr(m, c, body, mut used)
+        .Match { scrutinee, arms, .. } => {
+            mark_used_expr(m, c, scrutinee, mut used)
+            for a in arms {
+                if a.guard is .Some(g) { mark_used_expr(m, c, g, mut used) }
+                mark_used_expr(m, c, a.body, mut used)
+            }
+        }
+        .Range { start, end, .. } => {
+            if start is .Some(s) { mark_used_expr(m, c, s, mut used) }
+            if end is .Some(en) { mark_used_expr(m, c, en, mut used) }
+        }
+        .Catch { body, handler, .. } | .Absolve { body, handler } => {
+            mark_used_expr(m, c, body, mut used)
+            mark_used_expr(m, c, handler, mut used)
+        }
+        .With { bindings, body } => {
+            for b in bindings { mark_used_expr(m, c, b.value, mut used) }
+            mark_used_block(m, c, body, mut used)
+        }
+        .WhileLet { value, body, .. } => {
+            mark_used_expr(m, c, value, mut used)
+            mark_used_block(m, c, body, mut used)
+        }
+        .While { cond, body } => {
+            mark_used_expr(m, c, cond, mut used)
+            mark_used_block(m, c, body, mut used)
+        }
+        .For { iter, body, guard, .. } => {
+            mark_used_expr(m, c, iter, mut used)
+            if guard is .Some(g) { mark_used_expr(m, c, g, mut used) }
+            mark_used_expr(m, c, body, mut used)
+        }
+        _ => {}
+    }
+}
+
+priv fn mark_used_stmt(
+    mut chk: Checker,
+    m: lina.syntax.Module,
+    sid: lina.syntax.StmtId,
+    mut used: Set<u32>,
+    mut linear_lets: Vec<(u32, str, Ty, lina.syntax.Span)>,
+    is_last_stmt: bool,
+    has_tail: bool,
+) {
+    let st = m.stmt(sid)
+    match st.kind {
+        .Let { name, value, otherwise, .. } => {
+            mark_used_expr(m, chk.out, value, mut used)
+            if otherwise is .Some(b) { mark_used_block(m, chk.out, b, mut used) }
+            if name == "_" && value.raw.to_u64() < chk.out.expr_ty.len() {
+                let vty = chk.out.expr_ty[value.raw].clone()
+                if is_linear_ty(chk.out, vty) {
+                    let shown = chk.out.show_ty(vty)
+                    report(mut chk, st.span, "linear value of type `$shown` is discarded without being consumed; match it, return it, or pass it on")
+                }
+            } else if sid.raw.to_u64() < chk.out.let_slot.len() {
+                if chk.out.let_slot[sid.raw] is .Some(slot) {
+                    let ty = chk.out.locals[slot].ty.clone()
+                    if is_linear_ty(chk.out, ty) {
+                        linear_lets.push((slot, name.clone(), ty, st.span))
+                    }
+                }
+            }
+        }
+        .LetPat { pat, value, otherwise, .. } => {
+            mark_used_expr(m, chk.out, value, mut used)
+            if otherwise is .Some(b) { mark_used_block(m, chk.out, b, mut used) }
+            if pat is .Wild(_) && value.raw.to_u64() < chk.out.expr_ty.len() {
+                let vty = chk.out.expr_ty[value.raw].clone()
+                if is_linear_ty(chk.out, vty) {
+                    let shown = chk.out.show_ty(vty)
+                    report(mut chk, st.span, "linear value of type `$shown` is discarded without being consumed; match it, return it, or pass it on")
+                }
+            }
+        }
+        .Assign { target, value, .. } => {
+            mark_used_expr(m, chk.out, target, mut used)
+            mark_used_expr(m, chk.out, value, mut used)
+        }
+        .Expr(e) => {
+            mark_used_expr(m, chk.out, e, mut used)
+            let discarded = has_tail || !is_last_stmt
+            if discarded && e.raw.to_u64() < chk.out.expr_ty.len() {
+                let ety = chk.out.expr_ty[e.raw].clone()
+                if is_linear_ty(chk.out, ety) {
+                    let shown = chk.out.show_ty(ety)
+                    report(mut chk, st.span, "linear value of type `$shown` is discarded without being consumed; match it, return it, or pass it on")
+                }
+            }
+        }
+        .Check(e) | .Collect(e) | .Raise(e) | .Yield(e) => {
+            mark_used_expr(m, chk.out, e, mut used)
+        }
+        .Return(v) | .Break(v) => {
+            if v is .Some(e) { mark_used_expr(m, chk.out, e, mut used) }
+        }
+        .For { iter, body, guard, .. } => {
+            mark_used_expr(m, chk.out, iter, mut used)
+            if guard is .Some(g) { mark_used_expr(m, chk.out, g, mut used) }
+            mark_used_block(m, chk.out, body, mut used)
+        }
+        .ForCollect { iter, body, guard, .. } => {
+            mark_used_expr(m, chk.out, iter, mut used)
+            if guard is .Some(g) { mark_used_expr(m, chk.out, g, mut used) }
+            mark_used_expr(m, chk.out, body, mut used)
+        }
+        .While { cond, body } => {
+            mark_used_expr(m, chk.out, cond, mut used)
+            mark_used_block(m, chk.out, body, mut used)
+        }
+        .WhileLet { value, body, .. } => {
+            mark_used_expr(m, chk.out, value, mut used)
+            mark_used_block(m, chk.out, body, mut used)
+        }
+        .Loop(b) => mark_used_block(m, chk.out, b, mut used)
+        _ => {}
+    }
+}
+
+priv fn mark_used_block(m: lina.syntax.Module, c: Checked, bid: lina.syntax.BlockId, mut used: Set<u32>) {
+    let b = m.block(bid)
+    for sid in b.stmts {
+        let st = m.stmt(sid)
+        match st.kind {
+            .Let { value, otherwise, .. } | .LetPat { value, otherwise, .. } => {
+                mark_used_expr(m, c, value, mut used)
+                if otherwise is .Some(ob) { mark_used_block(m, c, ob, mut used) }
+            }
+            .Assign { target, value, .. } => {
+                mark_used_expr(m, c, target, mut used)
+                mark_used_expr(m, c, value, mut used)
+            }
+            .Expr(e) | .Check(e) | .Collect(e) | .Raise(e) | .Yield(e) => {
+                mark_used_expr(m, c, e, mut used)
+            }
+            .Return(v) | .Break(v) => {
+                if v is .Some(e) { mark_used_expr(m, c, e, mut used) }
+            }
+            .For { iter, body, guard, .. } => {
+                mark_used_expr(m, c, iter, mut used)
+                if guard is .Some(g) { mark_used_expr(m, c, g, mut used) }
+                mark_used_block(m, c, body, mut used)
+            }
+            .ForCollect { iter, body, guard, .. } => {
+                mark_used_expr(m, c, iter, mut used)
+                if guard is .Some(g) { mark_used_expr(m, c, g, mut used) }
+                mark_used_expr(m, c, body, mut used)
+            }
+            .While { cond, body } => {
+                mark_used_expr(m, c, cond, mut used)
+                mark_used_block(m, c, body, mut used)
+            }
+            .WhileLet { value, body, .. } => {
+                mark_used_expr(m, c, value, mut used)
+                mark_used_block(m, c, body, mut used)
+            }
+            .Loop(lb) => mark_used_block(m, c, lb, mut used)
+            _ => {}
+        }
+    }
+    if b.tail is .Some(t) {
+        mark_used_expr(m, c, t, mut used)
+    }
+}
+
+priv fn check_linear_block_top(
+    mut c: Checker,
+    m: lina.syntax.Module,
+    bid: lina.syntax.BlockId,
+    mut used: Set<u32>,
+    mut linear_lets: Vec<(u32, str, Ty, lina.syntax.Span)>,
+) {
+    let b = m.block(bid)
+    let has_tail = b.tail is .Some(_)
+    let n = b.stmts.len()
+    for i in 0..n {
+        mark_used_stmt(mut c, m, b.stmts[i], mut used, mut linear_lets, i + 1 == n, has_tail)
+    }
+    if b.tail is .Some(t) {
+        mark_used_expr(m, c.out, t, mut used)
+    }
+}
+
+priv fn check_linear_uses(mut c: Checker, m: lina.syntax.Module) {
+    let any_linear = for s in c.out.structs {
+        if s.linear { break true }
+    } else {
+        for e in c.out.enums {
+            if e.linear { break true }
+        } else {
+            false
+        }
+    }
+    if !any_linear { return }
+
+    let fn_idx: u64 = 0
+    for item in m.items {
+        if item is .Fn(def) {
+            if fn_idx >= c.out.fns.len() { break }
+            let finfo = c.out.fns[fn_idx]
+            if def.has_body {
+                let used: Set<u32> = Set.new()
+                let linear_lets: Vec<(u32, str, Ty, lina.syntax.Span)> = []
+                for pi in 0..finfo.params.len() {
+                    let p = finfo.params[pi]
+                    if !p.inout && is_linear_ty(c.out, p.ty) {
+                        let pspan = if pi < def.params.len() { def.params[pi].span } else { def.span }
+                        linear_lets.push((p.slot, p.name.clone(), p.ty.clone(), pspan))
+                    }
+                }
+                check_linear_block_top(mut c, m, def.body, mut used, mut linear_lets)
+                for ll in linear_lets {
+                    let (slot, name, ty, span) = ll
+                    if !used.contains(slot) {
+                        let shown = c.out.show_ty(ty)
+                        report(mut c, span, "linear value `$name` of type `$shown` is never consumed; match it, return it, or pass it on")
+                    }
+                }
+            }
+            fn_idx += 1
+        }
+    }
+}
