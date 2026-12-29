@@ -1,15 +1,72 @@
-# Lina′ column VM
+# Lina′ source and column VM
 
-`vm.lina` assembles typed instructions, checks a complete bytecode stream and
-executes it over caller-owned columns. This slice starts at the instruction
-API. A future Lina′ frontend pass can lower checked expressions to that API.
-The VM has no source parser, heap objects, persistent state or built-in I/O.
+## Run
 
-## Wire format and execution
+From the repository root with Blood 0.0.26, Clang and wasm-ld on PATH,
+use a fresh build directory outside the checkout. Node runs the Wasm
+integration tests. Any static HTTP server can serve the page.
 
-One little-endian u32 per instruction, bytes in order below. Length is the
-instruction count. Empty programs succeed. All columns are initialized by
-the host. A destination can equal either source.
+```sh
+out=$(mktemp -d)
+blood run lina.vm.build.main -- "$out"
+"$out/lina-vm" lina/vm/counter.lina
+"$out/lina-vm" --bench lina/vm/counter.lina
+node lina/vm/web.mjs "$out/page/vm.wasm"
+http-server "$out/page" -a 127.0.0.1 -p 8080
+```
+
+Open http://127.0.0.1:8080/ and change `advance(start, 5)` to
+`advance(start, 6)`. The first check fails. Change its expected value
+to 8 and all six checks pass. Switching examples retains edits in the tab.
+
+The builder elaborates `vm.lina` once via `lina.syntax`, `lina.check` and
+`lina.elab`. It stages two Blood workspaces so the native plugin and Wasm
+linker flags stay separate. It runs the VM checks, builds the CLI and emits
+`wasm32-unknown-unknown --emit cdylib` with default SIMD128. No generated
+files go into the checkout. To exercise the C embedding separately, run
+
+```sh
+(cd "$out/native" && blood build vm --emit staticlib --emit-header vm.h -o vm.a)
+clang -O2 -I"$out/native" lina/vm/native.c "$out/native/vm.a" -o "$out/columns"
+"$out/columns"
+```
+
+## Execution
+
+Both targets parse and check the entire source on each run. `lower.blood`
+uses the checker's resolved slots, coercions, unit scales, definition spans
+and world analysis. It inlines direct calls into a register tape with
+patched branches and return continuations. Each check sees the final
+top-level state with mutations from other checks rolled back. Compile-time
+refusals precede all host calls.
+
+`vm.lina` runs the tape. Integers and boolean flags use i64 registers.
+Floats and supported quantities use f64 registers. Records and fixed-size
+lists occupy consecutive registers. Bindings and ordinary arguments get
+value copies. Checked `inout` bindings and fields share the caller's registers.
+The VM supports numeric print, scalar checks, `if`, `while`, single-binder
+range and list loops, list indexing, updates and simple list collects.
+A pure `for x in xs collect x * x` or `x + x` on a float list becomes a
+packed column instruction. Other scalar list collects run an indexed loop.
+
+This subset excludes recursion, generic calls, methods on user types,
+nested aggregates, strings, optionals, growing lists, filtered and range
+collects, and general UI or system calls. Unsupported reached syntax is
+refused during lowering. Execution has a million-step fuel limit, 65,536
+registers and 64 nested calls. Use trusted examples. These limits do not
+bound frontend work or sandbox plugins.
+
+## ABI and host boundary
+
+`lina_source(utf8, byte_count, output, capacity)` returns the signed UTF-8
+result length, negative for diagnostics and zero for invalid UTF-8 or
+insufficient space. The browser retains its module and output buffer.
+There is no cached source, AST or bytecode between runs.
+
+`lina_execute(code, word_count, columns, data, cell_count)` borrows disjoint
+u32 and f64 arrays. Code is immutable. Supply 1–256 initialized columns of
+equal length. Element (c, r) is at `c * rows + r`. One little-endian u32
+per instruction, with bytes in the order below.
 
 | Opcode | Destination | A | B | Effect |
 | --- | --- | --- | --- | --- |
@@ -17,88 +74,53 @@ the host. A destination can equal either source.
 | 2 | d | x | y | d = x × y |
 | 3 | d | plugin | method | call once with mutable column d |
 
-`lina_execute(code, word_count, columns, data, cell_count)` takes disjoint
-u32 and f64 arrays. Allow 1–256 columns of equal length, including empty
-columns. Element (c, r) is at `c * rows + r`. The Lina′ interpreter issues
-one request per pair and one scalar request for an odd tail. The Blood
-binding uses `std.simd.f64x2` unaligned loads and stores. The generic
-callback borrows the original word slice. Neither pass materializes a list.
+Lina′ validates the whole stream before writes. Source-level column ops
+take a fresh copy of the input, operate in place and write back to new
+registers. The raw ABI allows exact aliases. `bridge.blood` loads both
+operands before storing an f64x2 result and handles a scalar tail. Return
+0 on success, −1 on shape errors, −2 on bad code and −3 on host failure
+without rollback. Native embedders check `blood_last_trap_code()` immediately.
 
-Return 0 on success, −1 for frame shape, −2 for invalid opcode or column
-before any effects, −3 on host failure (stop without rollback). Keep code
-immutable throughout. On native, check `blood_last_trap_code()` immediately
-as an ABI trap can also return zero.
+The sole import is `lina_plugin(u32 id, u32 method, double *column, size_t rows)
+-> i32`, supplied by the native linker or Wasm `env`. The VM recognizes
+`@plugin(id, method)` on a checked `([float]) -> [float]` function. The
+ordinary AOT build runs its reference body. The VM calls the host instead.
+Both demo hosts implement (7, 255) by incrementing the first cell and
+deny other calls. Hosts own capability checks and external resources.
+Do not retain pointers or reenter with overlapping buffers.
 
-## Plugin boundary
+## Latency receipt
 
-The sole extern service imports `lina_plugin(u32 id, u32 method, double *column,
-size_t rows) -> i32` from the native linker or Wasm `env`. Zero means success.
-Hosts own the registry, capability checks, handles and resources. Reject
-unknown calls. Lend only the named column for the synchronous call, never
-retain its pointer or reenter with overlapping buffers. Plugins are trusted.
-The fixtures implement (7, 255) by incrementing the first cell. No engines
-are linked. Arbitrary binary payloads and async completion remain open.
+Apple M3 Max, macOS arm64, Blood 0.0.26, frontend at `830bfed5b`.
+`counter.lina` prints 7 and 56.0 and passes six checks. Each VM measurement
+includes parsing, checking, lowering, execution and formatting. Warm samples
+average the next 100 evaluations of the same text. Medians across 21 fresh
+processes, or seven for headless Chrome.
 
-## Build and verify
+| Source runner | First result | Warm evaluation |
+| --- | ---: | ---: |
+| Native, text in memory | 0.191 ms | 34 µs |
+| Chrome 159, resident module bytes | 11.6 ms | 129 µs |
+| Node 26.12.1, resident module bytes | 14.807 ms | 176 µs |
 
-Run in a subshell at the repository root with Blood 0.0.26, Clang, wasm-ld,
-WABT, llvm-objdump and Node. The last native instruction check targets ARM64.
-`lina test` stages the unmodified elaboration and runtime in a fresh workspace.
-Use the Wasm linker flag only after native tests and archive creation.
+Wasm cold includes compilation and instantiation, excluding fetch, browser
+launch and paint. The 1,456,484-byte module includes the frontend. Both
+`wasm2wat` and `llvm-objdump` show two-lane floating add and multiply.
 
-```sh
-(
-set -eu
-src="$PWD/lina/vm"
-out=$(mktemp -d)
-blood build lina.cli.main -o "$out/lina"
-export LINA_OUT="$out/ws"
-"$out/lina" test "$src/vm.lina"
-echo "$LINA_OUT"
-cd "$LINA_OUT"
-cp "$src/bridge.blood" gen/vm/
-for link in '' 'common: Link { ld_flags: ["--allow-undefined"] }'; do
-    printf 'Package { name: "vm", src: ".", deps: [Dep { name: "lina.rt" }], ffi: Ffi { symbols: ["lina_execute", "lina_plugin"], %s } }\n' "$link" > gen/vm/package.blood
-    if [ -z "$link" ]; then
-        blood check gen/vm
-        blood lint gen/vm
-        blood test gen/vm
-        blood build vm --emit staticlib --emit-header vm.h -o vm.a
-    else
-        blood build vm --target wasm32-unknown-unknown --emit cdylib -o vm.wasm
-    fi
-done
-clang -O2 -Wall -Wextra -Werror -I. "$src/native.c" vm.a -o native
-./native
-node "$src/web.mjs" vm.wasm
-wasm2wat vm.wasm | grep -E 'import |f64x2\.(add|mul)'
-llvm-objdump -d vm.a | grep -E 'f(add|mul)\.2d'
-wc -c native vm.wasm
-)
-```
+Node `execFileSync` through CLI exit measured 3.042 ms median for the VM
+including file I/O. The existing `lina build` path through `blood build`
+plus launching the result took 763.7 ms on the first run in a fresh
+`LINA_OUT`, then 14.795 ms median across seven unchanged rebuilds. Launching
+the already-built binary alone took 2.201 ms median. The AOT executable
+prints the same numbers and runs its checks separately via `lina test`.
 
-## Measurements and frontend gaps
+## Frontend feedback
 
-Apple M3 Max, macOS arm64, Node 26.12.1, release builds, 4,451-byte Wasm.
-Medians across 21 fresh processes for `sample()` on 1,025 rows (add, in-place
-multiply and one plugin call). Each warm sample averages 10,000 executions
-including validation and status checks after 1,000 warmups.
-
-| Host | Cold | First call only | Warm call |
-| --- | ---: | ---: | ---: |
-| Native | 2.611 ms | 3 µs | 2.113 µs |
-| Wasm | 0.532 ms | 104 µs | 2.667 µs |
-
-Native cold times Node `execFileSync` of `./native --once` through result
-verification and exit. Wasm cold starts with resident bytes and includes
-compile, instantiate, allocation, initialization and first call. These
-exclude source compilation and browser rendering. Native process startup
-still exceeds 1 ms.
-
-At `751137d77`, `inout` is explicitly refused, `[u8]` has unknown element type,
-`simd<float, 2>` fails parsing, and `extern service` fails parsing.
-`@export("run") fn run() {}` checks but emits a plain function. Lina′ needs
-borrowed numeric slices, SIMD intrinsics and non-UI import/export support.
-Until then `bridge.blood` supplies these operations, and `emit` represents
-unsigned words in Lina′ ints. Both hosts use the exact words checked by
-`sample()`.
+`inout` and `array::new_filled` now handle column writeback and register
+allocation in Lina′. An `inout [float]` still emits `mut Vec<f64>`, so raw
+host slices require Blood. `[u8]`, `simd<float, 2>` and `extern service`
+still fail the probes. `@export("run") fn run() {}` checks but emits an
+ordinary function. A direct checked module interface, borrowed buffers,
+SIMD operations and non-UI import/export support would let more of the
+binding and lowering move to Lina′. The checker exposes loop bindings via
+use-site definition spans. Direct binder slots would remove a scan per loop.

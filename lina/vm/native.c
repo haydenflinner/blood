@@ -32,7 +32,7 @@ static int32_t run(const uint32_t *code, size_t count, size_t n) {
 }
 
 int main(int argc, char **argv) {
-    // Golden output of sample() in vm.lina.
+    // Golden assembly checked in vm.lina.
     const uint32_t code[] = {16777729, 131586, 4278649347};
     for (size_t i = 0; i < rows; ++i) {
         data[i] = (double)i - 3.5;

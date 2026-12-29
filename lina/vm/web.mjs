@@ -1,10 +1,12 @@
 // Headless Wasm host. The timer starts with module bytes already in memory.
 import assert from "node:assert/strict"
 import { readFileSync } from "node:fs"
+import { dirname, join } from "node:path"
+import { load, plugin } from "./runner.mjs"
 
 const bytes = readFileSync(process.argv[2])
 const rows = 1025
-const program = [16777729, 131586, 4278649347] // sample() in vm.lina
+const program = [16777729, 131586, 4278649347] // golden assembly in vm.lina
 let calls = 0
 let lastLength
 function lina_plugin(id, method, ptr, n) {
@@ -15,6 +17,33 @@ function lina_plugin(id, method, ptr, n) {
     return 0
 }
 
+const page = dirname(process.argv[2])
+const example = name => readFileSync(join(page, name + ".lina"), "utf8")
+const counter = example("counter")
+let dispatched = 0
+const cold = performance.now()
+const source = load(bytes, (...args) => {
+    dispatched++
+    return plugin(...args)
+})
+const first = source(counter)
+const elapsed = performance.now() - cold
+assert.deepEqual(first, { ok: true, message: "7\n56.0\nok: 6 checks\n" })
+assert.equal(dispatched, 1)
+const begin = performance.now()
+for (let i = 0; i < 100; i++) assert.equal(source(counter).message, first.message)
+const average = (performance.now() - begin) * 10
+assert.equal(dispatched, 101)
+console.log(`source cold ${elapsed.toFixed(3)} ms, warm ${average.toFixed(3)} us`)
+for (const [name, n] of [["timer",7], ["countdown",7], ["units",8], ["kinematics",6]]) {
+    assert.deepEqual(source(example(name)), { ok: true, message: `ok: ${n} checks\n` })
+}
+for (const bad of ["let =", "check 2", "check false", "print(1 ~/ 0)", "print([1][-1])"]) {
+    assert.equal(source(bad).ok, false)
+}
+assert.deepEqual(source(counter), first)
+
+// Measure the raw column interface separately on an already compiled module.
 const start = performance.now()
 const module = new WebAssembly.Module(bytes)
 const vm = new WebAssembly.Instance(module, { env: { lina_plugin } }).exports
@@ -81,4 +110,4 @@ for (let n = 0; n <= 17; n++) {
 }
 vm.blood_free(frame, 24 * rows)
 vm.blood_free(pc, 12)
-console.log(`wasm cold ${(done - start).toFixed(3)} ms, first ${((done - ready) * 1000).toFixed(3)} us, warm ${mean.toFixed(3)} us`)
+console.log(`column setup ${(done - start).toFixed(3)} ms, first ${((done - ready) * 1000).toFixed(3)} us, warm ${mean.toFixed(3)} us`)
