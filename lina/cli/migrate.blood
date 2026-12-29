@@ -407,6 +407,215 @@ priv fn walk_hoist_block(m: lina.syntax.Module, bid: lina.syntax.BlockId, mut ta
 
 /// Maps each hoistable call expression's `span.start` to its enclosing statement's `span.start`,
 /// and (when inside a single-expression `match` arm) to that arm's body `(start, end)` span.
+priv struct AssignTargetCall {
+    stmt_start: u32
+    call_start: u32
+    call_end: u32
+    target_root: str
+}
+
+priv struct PendingAssignCallHoist {
+    bi: u64
+    stmt_start: u32
+    call_start: u32
+    call_end: u32
+    arg_inserts: Vec<u32> = []
+}
+
+priv fn assign_target_root_name(m: lina.syntax.Module, id: lina.syntax.ExprId) -> str {
+    let cur = id
+    while true {
+        match m.expr(cur).kind {
+            .Field { base, .. } | .OptionalField { base, .. }
+            | .Index { base, .. } | .OptionalIndex { base, .. }
+            | .Unwrap(base) | .Try(base) => cur = base
+            .Name(nm) => return nm.clone()
+            _ => return ""
+        }
+    }
+    ""
+}
+
+priv fn walk_assign_target_calls(
+    m: lina.syntax.Module,
+    id: lina.syntax.ExprId,
+    stmt_start: u32,
+    target_root: str,
+    mut out: Map<u32, AssignTargetCall>,
+) {
+    let e = m.expr(id)
+    match e.kind {
+        .Call { callee, args } | .GenericCall { callee, args, .. } | .OptionalCall { callee, args } => {
+            out.insert(e.span.start, AssignTargetCall { stmt_start, call_start: e.span.start, call_end: e.span.end, target_root: target_root.clone() })
+            walk_assign_target_calls(m, callee, stmt_start, target_root, mut out)
+            for a in args { walk_assign_target_calls(m, a.value, stmt_start, target_root, mut out) }
+        }
+        .MethodCall { recv, args, .. } | .GenericMethodCall { recv, args, .. } => {
+            out.insert(e.span.start, AssignTargetCall { stmt_start, call_start: e.span.start, call_end: e.span.end, target_root: target_root.clone() })
+            walk_assign_target_calls(m, recv, stmt_start, target_root, mut out)
+            for a in args { walk_assign_target_calls(m, a.value, stmt_start, target_root, mut out) }
+        }
+        .Field { base, .. } | .OptionalField { base, .. }
+        | .Unary { operand: base, .. } | .Try(base) | .Unwrap(base) | .Raise(base)
+        | .Collect(base) | .Norm(base) | .Await(base) | .Is { value: base, .. }
+        | .PrefixGlyph { operand: base, .. } | .PostfixGlyph { operand: base, .. }
+        | .Quantity { number: base, .. } => {
+            walk_assign_target_calls(m, base, stmt_start, target_root, mut out)
+        }
+        .Index { base, index } | .OptionalIndex { base, index } => {
+            walk_assign_target_calls(m, base, stmt_start, target_root, mut out)
+            walk_assign_target_calls(m, index, stmt_start, target_root, mut out)
+        }
+        .Binary { lhs, rhs, .. } | .NamedOp { lhs, rhs, .. } => {
+            walk_assign_target_calls(m, lhs, stmt_start, target_root, mut out)
+            walk_assign_target_calls(m, rhs, stmt_start, target_root, mut out)
+        }
+        .ChainCmp { first, steps } => {
+            walk_assign_target_calls(m, first, stmt_start, target_root, mut out)
+            for st in steps { walk_assign_target_calls(m, st.rhs, stmt_start, target_root, mut out) }
+        }
+        .FStr(parts) => {
+            for p in parts {
+                match p {
+                    .Hole(h) | .HoleSpec { expr: h, .. } => walk_assign_target_calls(m, h, stmt_start, target_root, mut out)
+                    _ => {}
+                }
+            }
+        }
+        .TStr { holes, .. } => {
+            for h in holes { walk_assign_target_calls(m, h.expr, stmt_start, target_root, mut out) }
+        }
+        .Tuple(items) | .ListLit(items) | .SetLit(items) => {
+            for el in items { walk_assign_target_calls(m, el, stmt_start, target_root, mut out) }
+        }
+        _ => {}
+    }
+}
+
+priv fn collect_assign_target_expr(m: lina.syntax.Module, id: lina.syntax.ExprId, mut out: Map<u32, AssignTargetCall>) {
+    match m.expr(id).kind {
+        .Block(b) | .Loop(b) => collect_assign_target_block(m, b, mut out)
+        .If { cond, then, otherwise } => {
+            collect_assign_target_expr(m, cond, mut out)
+            collect_assign_target_block(m, then, mut out)
+            if otherwise is .Some(o) { collect_assign_target_expr(m, o, mut out) }
+        }
+        .IfLet { value, then, otherwise, .. } => {
+            collect_assign_target_expr(m, value, mut out)
+            collect_assign_target_block(m, then, mut out)
+            if otherwise is .Some(o) { collect_assign_target_expr(m, o, mut out) }
+        }
+        .While { cond, body } => {
+            collect_assign_target_expr(m, cond, mut out)
+            collect_assign_target_block(m, body, mut out)
+        }
+        .WhileLet { value, body, .. } => {
+            collect_assign_target_expr(m, value, mut out)
+            collect_assign_target_block(m, body, mut out)
+        }
+        .For { body, .. } => collect_assign_target_expr(m, body, mut out)
+        .Match { scrutinee, arms, .. } => {
+            collect_assign_target_expr(m, scrutinee, mut out)
+            for arm in arms { collect_assign_target_expr(m, arm.body, mut out) }
+        }
+        .Lambda { body, .. } | .TypedLambda { body, .. } => collect_assign_target_expr(m, body, mut out)
+        .With { body, .. } => collect_assign_target_block(m, body, mut out)
+        _ => {}
+    }
+}
+
+priv fn collect_assign_target_stmt(m: lina.syntax.Module, sid: lina.syntax.StmtId, mut out: Map<u32, AssignTargetCall>) {
+    let st = m.stmt(sid)
+    match st.kind {
+        .Assign { target, value, .. } => {
+            let root = assign_target_root_name(m, target)
+            if root.len() > 0 && !(m.expr(target).kind is .Name(_)) {
+                walk_assign_target_calls(m, target, st.span.start, root, mut out)
+            }
+            collect_assign_target_expr(m, value, mut out)
+        }
+        .Let { value, otherwise, .. } | .LetPat { value, otherwise, .. } => {
+            collect_assign_target_expr(m, value, mut out)
+            if otherwise is .Some(b) { collect_assign_target_block(m, b, mut out) }
+        }
+        .Expr(e) | .Check(e) | .Collect(e) | .Raise(e) | .Yield(e) => collect_assign_target_expr(m, e, mut out)
+        .While { cond, body } => {
+            collect_assign_target_expr(m, cond, mut out)
+            collect_assign_target_block(m, body, mut out)
+        }
+        .WhileLet { value, body, .. } => {
+            collect_assign_target_expr(m, value, mut out)
+            collect_assign_target_block(m, body, mut out)
+        }
+        .Loop(b) => collect_assign_target_block(m, b, mut out)
+        .For { body, .. } => collect_assign_target_block(m, body, mut out)
+        .ForCollect { body, .. } => collect_assign_target_expr(m, body, mut out)
+        _ => {}
+    }
+}
+
+priv fn collect_assign_target_block(m: lina.syntax.Module, bid: lina.syntax.BlockId, mut out: Map<u32, AssignTargetCall>) {
+    let b = m.block(bid)
+    for sid in b.stmts { collect_assign_target_stmt(m, sid, mut out) }
+    if b.tail is .Some(t) { collect_assign_target_expr(m, t, mut out) }
+}
+
+priv fn build_assign_target_calls(m: lina.syntax.Module) -> Map<u32, AssignTargetCall> {
+    let out: Map<u32, AssignTargetCall> = Map.new()
+    for item in m.items {
+        match item {
+            .Fn(def) if def.has_body => collect_assign_target_block(m, def.body, mut out)
+            .Stmt(sid) => collect_assign_target_stmt(m, sid, mut out)
+            _ => {}
+        }
+    }
+    out
+}
+
+priv fn apply_assign_call_hoists(mut buckets: Vec<FileEditBucket>, hoists: [PendingAssignCallHoist], mut tmp_counter: u64) {
+    for h in hoists {
+        let bi = h.bi
+        let text = buckets[bi].text
+        let ss = h.stmt_start.to_u64()
+        let c0 = h.call_start.to_u64()
+        let c1 = h.call_end.to_u64()
+        if ss > text.len() || c0 >= c1 || c1 > text.len() { continue }
+        let line_start = ss
+        while line_start > 0 && text.byte(line_start - 1) != '\n' { line_start -= 1 }
+        if c0 < line_start { continue }
+        let indent_end = line_start
+        while indent_end < text.len() && (text.byte(indent_end) == ' ' || text.byte(indent_end) == '\t') {
+            indent_end += 1
+        }
+        let indent = text[line_start..indent_end].clone()
+        let inner_edits: Vec<TextEdit> = []
+        for pos in h.arg_inserts {
+            inner_edits.push(TextEdit { start: (pos.to_u64() - c0).to_u32(), end: (pos.to_u64() - c0).to_u32(), replacement: "&" })
+        }
+        let raw_call = text[c0..c1].clone()
+        let call_text = apply_text_edits(raw_call, inner_edits)
+        tmp_counter += 1
+        let tmp_name = "lina_key_$tmp_counter"
+        while text.contains(tmp_name) {
+            tmp_counter += 1
+            tmp_name = "lina_key_$tmp_counter"
+        }
+        let before = text[indent_end..ss]
+        let decl = if before.contains("{") || before.contains("}") {
+            "let $tmp_name = $call_text; "
+        } else {
+            let nl = if text.contains("\r\n") { "\r\n" } else { "\n" }
+            "${indent}let $tmp_name = $call_text;$nl"
+        }
+        let decl_pos = if before.contains("{") || before.contains("}") { h.stmt_start } else { line_start.to_u32() }
+        if !has_span_overlap(buckets[bi].edits, h.call_start, h.call_end) {
+            buckets[bi].edits.push(TextEdit { start: decl_pos, end: decl_pos, replacement: decl })
+            buckets[bi].edits.push(TextEdit { start: h.call_start, end: h.call_end, replacement: tmp_name })
+            buckets[bi].calls_rewritten += h.arg_inserts.len()
+        }
+    }
+}
+
 priv fn build_hoist_targets(m: lina.syntax.Module) -> (Map<u32, u32>, Map<u32, (u32, u32)>) {
     let targets: Map<u32, u32> = Map.new()
     let arm_map: Map<u32, (u32, u32)> = Map.new()
@@ -878,6 +1087,9 @@ pub fn migrate_program(prog: lina.load.LoadedProgram, skip_dir: Option<str> = .N
     let sm = prog.source_map
     let rep = lina.check.analyze_sharing(prog.module)
     let (hoist_targets, arm_targets) = build_hoist_targets(prog.module)
+    let assign_target_calls = build_assign_target_calls(prog.module)
+    let pending_assign_hoists: Vec<PendingAssignCallHoist> = []
+    let pending_assign_idx: Map<u32, u64> = Map.new()
     let buckets: Vec<FileEditBucket> = []
     let idx_map: Map<str, u64> = Map.new()
     let warnings: Vec<str> = []
@@ -931,12 +1143,39 @@ pub fn migrate_program(prog: lina.load.LoadedProgram, skip_dir: Option<str> = .N
         }
         let s = arg_loc.span.start.to_u64()
         if s < arg_loc.text.len() && arg_loc.text.byte(s) == '&' { continue }
+        if assign_target_calls.lookup(cs.at.start) is .Some(atc) && cs.arg_root_name == atc.target_root {
+            let st_loc = sm.locate(lina.syntax.Span { start: atc.stmt_start, end: atc.stmt_start })
+            let c_loc = sm.locate(lina.syntax.Span { start: atc.call_start, end: atc.call_end })
+            if st_loc.file == arg_loc.file && c_loc.file == arg_loc.file {
+                match pending_assign_idx.lookup(c_loc.span.start) {
+                    .Some(hi) => {
+                        let dup = false
+                        for p0 in pending_assign_hoists[hi].arg_inserts {
+                            if p0 == arg_loc.span.start { dup = true }
+                        }
+                        if !dup { pending_assign_hoists[hi].arg_inserts.push(arg_loc.span.start) }
+                    }
+                    .None => {
+                        pending_assign_idx.insert(c_loc.span.start, pending_assign_hoists.len())
+                        pending_assign_hoists.push(PendingAssignCallHoist {
+                            bi
+                            stmt_start: st_loc.span.start
+                            call_start: c_loc.span.start
+                            call_end: c_loc.span.end
+                            arg_inserts: [arg_loc.span.start]
+                        })
+                    }
+                }
+                continue
+            }
+        }
         if !has_edit(buckets[bi].edits, arg_loc.span.start, arg_loc.span.start, "&") {
             buckets[bi].edits.push(TextEdit { start: arg_loc.span.start, end: arg_loc.span.start, replacement: "&" })
             buckets[bi].calls_rewritten += 1
         }
     }
 
+    apply_assign_call_hoists(mut buckets, pending_assign_hoists, mut tmp_counter)
     collect_fn_value_wraps(prog.module, rep, sm, skip_dir, mut buckets, mut idx_map)
     collect_elem_write_rewrites(prog.module, sm, skip_dir, mut buckets, mut idx_map, mut warnings)
 
