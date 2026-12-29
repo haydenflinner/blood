@@ -77,7 +77,7 @@ JSON types. Other values keep their display text. VM diagnostic codes,
 operation counts and spans can differ from Rust Lina. A failed check,
 compile refusal, fault, nonzero exit or clipped CLI output fails the run.
 For a longer run, `run --budget OPS` sets an explicit positive instruction
-limit for that evaluation, including any child evaluations. The default is
+limit for that evaluation, including any child evaluations. The native CLI defaults to 150 million operations. The embedded APIs default to
 one million. Capture, row and frame limits still apply.
 Check mode covers one file and does not resolve a project dependency graph.
 The runner does not implement TS generation, project builds, JavaScript
@@ -105,8 +105,8 @@ parameters releases its temporary rows. Top-level checks also reclaim
 their temporary rows after world restoration. Other rows live until
 evaluation ends. Repeatedly
 publishing a list between appends can still take quadratic space.
-The limits of 256 active calls, 65,536 registers,
-65,536 rows and a million instructions do not bound total allocation or
+The limits of 256 active calls, 1,048,576 registers,
+1,048,576 rows and the instruction budget do not bound total allocation or
 frontend work. Use trusted inputs.
 
 Top-level checks observe the final world. Failed predicates are recorded
