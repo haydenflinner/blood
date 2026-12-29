@@ -116,14 +116,14 @@ priv fn sig_row_fillable(deps: blood.Sigs, ix: TypeInterner, ru: u64, arity: u64
         let sib = ix.sibling_defaults[ru]
         let kind_ok = match kind {
             SigFillKind.Trait => sib.kind is SigSiblingKind.Trait
-            SigFillKind.Nominal => sib.kind is SigSiblingKind.Struct | SigSiblingKind.Enum
+            SigFillKind.Nominal => sib.kind is SigSiblingKind.Struct | SigSiblingKind.Enum | SigSiblingKind.Alias
         }
         return sig_sibling_allows_fill(ix, ru) && kind_ok && arity < sib.defaults.len() && sib.defaults[arity] is Option.Some
     }
     let sig = deps.sig_view(ru)
     let kind_ok = match kind {
         SigFillKind.Trait => sig.node is blood.SigNode.Trait
-        SigFillKind.Nominal => sig.node is blood.SigNode.Struct | blood.SigNode.Enum
+        SigFillKind.Nominal => sig.node is blood.SigNode.Struct | blood.SigNode.Enum | blood.SigNode.Alias
     }
     kind_ok && arity < sig.generics.len() && sig.generics[arity].default is Option.Some
 }
@@ -452,6 +452,7 @@ priv fn sig_node_has_closure(sc: ClosureScope, home: ClosureHome, node: blood.Si
             .No
         }
         .Refined { base } => sig_ty_has_closure_step(sc, home, base, depth, mut seen, mut memo)
+        .Alias { target } => sig_ty_has_closure_step(sc, home, target, depth, mut seen, mut memo)
         .Fn | .Const | .Test | .Service | .Layer | .Trait | .Impl | .Bundle => .No
     }
 }
@@ -532,6 +533,72 @@ priv fn sig_ty_forbid_closure_at(deps: blood.Sigs, table: blood.Types, id: blood
     }
 }
 
+/// The row `slot`'s first hop lands on, when it is a `SigNode.Alias` whose written arity is
+/// `arity`. `.None` keeps the `Named` node: a self path, a non-alias row, or an arity mismatch
+/// (`sig_wf` then reports the argument count against the alias's own parameters).
+pub fn sig_alias_row(deps: blood.Sigs, slot: Option<u16>, arity: u64) -> Option<u32> {
+    let Option.Some(s) = slot else { return Option.None }
+    if s.to_u64() >= deps.slot.len() { return Option.None }
+    let row = deps.slot[s.to_u64()]
+    if row.to_u64() >= deps.sig_count() { return Option.None }
+    let sig = deps.sig_view(row.to_u64())
+    if sig.node is blood.SigNode.Alias { .. } && sig.generics.len() == arity {
+        Option.Some(row)
+    } else {
+        Option.None
+    }
+}
+
+/// Expand `slot`'s alias row to the id of its `target` imported into `table`, substituting the
+/// `args` (already default-filled) for the alias's own parameters and rebasing paths so the
+/// sealed table never names the alias itself.
+priv fn sig_alias_expand(
+    deps: blood.Sigs,
+    slot: Option<u16>,
+    move args: Vec<blood.TyId>,
+    mut table: blood.Types,
+    mut ix: TypeInterner,
+) -> blood.TyId fails { blood.Unsupported } {
+    let Option.Some(s) = slot else { fail sig_gap(blood.Construct.Malformed) }
+    let row = deps.slot[s.to_u64()].to_u64()
+    if row >= deps.sig_count() { fail sig_gap(blood.Construct.UnsignedDep) }
+    let sig = deps.sig_view(row)
+    let blood.SigNode.Alias { target, .. } = sig.node else { fail sig_gap(blood.Construct.Malformed) }
+    let prefix = ty_ix_slot_path_opt(mut ix, slot)
+    let binds: Vec<Option<blood.TyId>> = [Option.Some { value: a } for a in args]
+    let spec = TyImportSpec { params: TyParamMap.Subst { binds }, self_map: TySelfMap.Keep, paths: TyPathMap.Rebase, bounds: TyImportBounds.Strict, at: blood.Site.Whole }
+    sig_type_import(deps, prefix, sig.types, target, spec, mut table, mut ix)? ?? fail sig_gap(blood.Construct.Malformed)
+}
+
+/// Whether `root`'s subtree in `types` names the enclosing declaration (`Named`/`Variant` with an
+/// empty non-forwarded slot). Used to refuse a `type` alias that would expand to itself.
+pub fn sig_ty_has_self_slot(types: blood.Types, root: blood.TyId) -> bool {
+    let n = types.nodes.len()
+    let ridx = blood.Ordinal.index(root)
+    if ridx >= n { return false }
+    let root_node = types.nodes[ridx]
+    if root_node is blood.TyNode.Named { slot, .. } | blood.TyNode.Variant { slot, .. } && is_self_slot(slot) { return true }
+    if blood.ty_child_at(root_node, 0) is Option.None { return false }
+    let seen = Vec.filled<bool>(n, false)
+    let work: Vec<blood.TyId> = [root]
+    let wi: u64 = 0
+    while wi < work.len() {
+        let k = blood.Ordinal.index(work[wi])
+        wi += 1
+        if k >= n { return false }
+        if seen[k] { continue }
+        seen[k] = true
+        let node = types.nodes[k]
+        if node is blood.TyNode.Named { slot, .. } | blood.TyNode.Variant { slot, .. } && is_self_slot(slot) { return true }
+        let cj: u64 = 0
+        while blood.ty_child_at(node, cj) is Option.Some(child) {
+            work.push(child)
+            cj += 1
+        }
+    }
+    false
+}
+
 /// Leaf `std.meta.TyNode` fast path: resolves directly without allocating or touching `visit_buf`.
 priv fn sig_type_leaf_node(d: blood.Def, deps: blood.Sigs, ty: std.meta.Ty, mut table: blood.Types, mut ix: TypeInterner) -> Option<blood.TyId> fails { blood.Unsupported } {
     let node: blood.TyNode = match d.types[ty.id] {
@@ -544,6 +611,9 @@ priv fn sig_type_leaf_node(d: blood.Def, deps: blood.Sigs, ty: std.meta.Ty, mut 
             let slot = sig_type_slot_of(d, deps, def)?
             let empty: Vec<blood.TyId> = []
             let filled = sig_fill_named_slot_args(deps, slot, move empty, mut table, mut ix)?
+            if sig_alias_row(deps, slot, filled.len()) is Option.Some(_) {
+                return Option.Some(sig_alias_expand(deps, slot, move filled, mut table, mut ix)?)
+            }
             blood.TyNode.Named { slot: ty_ix_slot_path_opt(mut ix, slot), args: filled }
         }
         std.meta.TyNode.Variant { target, variant } => sig_type_variant_ix(d, deps, target, variant, mut ix)?
@@ -574,6 +644,11 @@ priv fn sig_type_walk_ix(d: blood.Def, deps: blood.Sigs, t: std.meta.Ty, mut tab
             let slot = sig_type_slot_of(d, deps, def)?
             let resolved_args = sig_type_items_ix(d, deps, args, mut table, mut ix, epoch)?
             let filled = sig_fill_named_slot_args(deps, slot, move resolved_args, mut table, mut ix)?
+            if sig_alias_row(deps, slot, filled.len()) is Option.Some(_) {
+                let expanded = sig_alias_expand(deps, slot, move filled, mut table, mut ix)?
+                ix.visit_buf[t.id] = SigVisitSlot { epoch, visit: SigTypeVisit.Done { id: expanded } }
+                return expanded
+            }
             blood.TyNode.Named { slot: ty_ix_slot_path_opt(mut ix, slot), args: filled }
         }
         std.meta.TyNode.Tuple { items } => blood.TyNode.Tuple { items: sig_type_items_ix(d, deps, items, mut table, mut ix, epoch)? }
