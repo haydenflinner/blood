@@ -166,13 +166,298 @@ priv fn finalize_local_closures(mut c: Checker) {
             report(mut c, at, "a closure shares what it captures and may run after this call returns, so it cannot capture `inout` parameter `$n`: copy `$n` into a local and write it back before the call returns")
         }
     }
-    // Report escaping closures that change a captured variable.
+}
+
+/// True when `ty` is a function type whose enum contains at least one stateful escaping closure.
+pub fn fn_type_is_mut(c: Checked, ty: Ty) -> bool {
+    for i in 0..c.fn_types.len() {
+        if c.fn_types[i] == ty {
+            return i < c.fn_type_mutates.len() && c.fn_type_mutates[i]
+        }
+    }
+    false
+}
+
+priv fn span_within(inner: lina.syntax.Span, outer: lina.syntax.Span) -> bool {
+    inner.start >= outer.start && inner.end <= outer.end
+}
+
+priv fn closures_nested(m: lina.syntax.Module, a: ClosureInfo, b: ClosureInfo) -> bool {
+    if a.named is .Some(_) || b.named is .Some(_) { return false }
+    let a_sp = m.expr(lina.syntax.ExprId { raw: a.expr }).span
+    let b_sp = m.expr(lina.syntax.ExprId { raw: b.expr }).span
+    (a.expr != b.expr) && (span_within(a_sp, b_sp) || span_within(b_sp, a_sp))
+}
+
+priv fn closure_state_place_ok(c: Checker, m: lina.syntax.Module, id: lina.syntax.ExprId) -> (bool, Option<u32>, Option<u32>) {
+    let at = id
+    loop {
+        match m.expr(at).kind {
+            .Field { base, .. } => at = base
+            .Index { base, .. } => {
+                if c.out.unwrap_refined(c.out.expr_ty[base.raw]) is .Dict(_, _) {
+                    return (false, .None, .None)
+                }
+                at = base
+            }
+            _ => break
+        }
+    }
+    match c.out.target[at.raw] {
+        .Local(slot) => (true, .Some(slot), .None)
+        .Global(g) => {
+            if c.out.globals[g].is_const { (false, .None, .None) } else { (true, .None, .Some(g)) }
+        }
+        _ => (false, .None, .None)
+    }
+}
+
+/// Checks if a local `slot` is referenced inside `block` when a loop encloses `cl_sp`.
+priv fn expr_has_local_in_span(m: lina.syntax.Module, c: Checked, id: lina.syntax.ExprId, slot: u32, excl: lina.syntax.Span) -> bool {
+    let e = m.expr(id)
+    if span_within(e.span, excl) { return false }
+    match e.kind {
+        .Name(_) => c.target[id.raw] is .Local(s) && s == slot
+        .Quantity { number, .. } => expr_has_local_in_span(m, c, number, slot, excl)
+        .Field { base, .. } | .OptionalField { base, .. } => expr_has_local_in_span(m, c, base, slot, excl)
+        .Index { base, index } | .OptionalIndex { base, index } => {
+            expr_has_local_in_span(m, c, base, slot, excl) || expr_has_local_in_span(m, c, index, slot, excl)
+        }
+        .Call { callee, args } | .GenericCall { callee, args, .. } | .OptionalCall { callee, args } => {
+            if expr_has_local_in_span(m, c, callee, slot, excl) { return true }
+            for a in args { if expr_has_local_in_span(m, c, a.value, slot, excl) { return true } }
+            false
+        }
+        .MethodCall { recv, args, .. } | .GenericMethodCall { recv, args, .. } => {
+            if expr_has_local_in_span(m, c, recv, slot, excl) { return true }
+            for a in args { if expr_has_local_in_span(m, c, a.value, slot, excl) { return true } }
+            false
+        }
+        .Unary { operand, .. } | .Try(operand) | .Unwrap(operand) | .Raise(operand) | .Collect(operand) | .Norm(operand) | .Is { value: operand, .. } => {
+            expr_has_local_in_span(m, c, operand, slot, excl)
+        }
+        .Binary { lhs, rhs, .. } | .NamedOp { lhs, rhs, .. } => {
+            expr_has_local_in_span(m, c, lhs, slot, excl) || expr_has_local_in_span(m, c, rhs, slot, excl)
+        }
+        .If { cond, then, otherwise } => {
+            expr_has_local_in_span(m, c, cond, slot, excl)
+                || block_has_local_in_span(m, c, then, slot, excl)
+                || (otherwise is .Some(o) && expr_has_local_in_span(m, c, o, slot, excl))
+        }
+        .IfLet { value, then, otherwise, .. } => {
+            expr_has_local_in_span(m, c, value, slot, excl)
+                || block_has_local_in_span(m, c, then, slot, excl)
+                || (otherwise is .Some(o) && expr_has_local_in_span(m, c, o, slot, excl))
+        }
+        .Block(b) | .Loop(b) => block_has_local_in_span(m, c, b, slot, excl)
+        .While { cond, body } => expr_has_local_in_span(m, c, cond, slot, excl) || block_has_local_in_span(m, c, body, slot, excl)
+        .WhileLet { value, body, .. } => expr_has_local_in_span(m, c, value, slot, excl) || block_has_local_in_span(m, c, body, slot, excl)
+        .For { iter, guard, body, .. } => {
+            expr_has_local_in_span(m, c, iter, slot, excl)
+                || (guard is .Some(g) && expr_has_local_in_span(m, c, g, slot, excl))
+                || expr_has_local_in_span(m, c, body, slot, excl)
+        }
+        .Match { scrutinee, arms } => {
+            if expr_has_local_in_span(m, c, scrutinee, slot, excl) { return true }
+            for arm in arms {
+                if arm.guard is .Some(g) && expr_has_local_in_span(m, c, g, slot, excl) { return true }
+                if expr_has_local_in_span(m, c, arm.body, slot, excl) { return true }
+            }
+            false
+        }
+        .Lambda { body, .. } | .TypedLambda { body, .. } => expr_has_local_in_span(m, c, body, slot, excl)
+        .Catch { body, handler, .. } | .Absolve { body, handler } => {
+            expr_has_local_in_span(m, c, body, slot, excl) || expr_has_local_in_span(m, c, handler, slot, excl)
+        }
+        .With { bindings, body } => {
+            for b in bindings { if expr_has_local_in_span(m, c, b.value, slot, excl) { return true } }
+            block_has_local_in_span(m, c, body, slot, excl)
+        }
+        .ListLit(items) | .Tuple(items) | .SetLit(items) => {
+            for it in items { if expr_has_local_in_span(m, c, it, slot, excl) { return true } }
+            false
+        }
+        .MapLit(entries) => {
+            for en in entries {
+                if expr_has_local_in_span(m, c, en.key, slot, excl) || expr_has_local_in_span(m, c, en.value, slot, excl) {
+                    return true
+                }
+            }
+            false
+        }
+        .StructLit { fields, base, .. } | .PathStructLit { fields, base, .. } => {
+            for f in fields { if expr_has_local_in_span(m, c, f.value, slot, excl) { return true } }
+            base is .Some(b) && expr_has_local_in_span(m, c, b, slot, excl)
+        }
+        .Return(v) | .Break(v) => v is .Some(inner) && expr_has_local_in_span(m, c, inner, slot, excl)
+        _ => false
+    }
+}
+
+priv fn stmt_has_local_in_span(m: lina.syntax.Module, c: Checked, sid: lina.syntax.StmtId, slot: u32, excl: lina.syntax.Span) -> bool {
+    let st = m.stmt(sid)
+    if span_within(st.span, excl) { return false }
+    match st.kind {
+        .Let { value, otherwise, .. } | .LetPat { value, otherwise, .. } => {
+            expr_has_local_in_span(m, c, value, slot, excl)
+                || (otherwise is .Some(b) && block_has_local_in_span(m, c, b, slot, excl))
+        }
+        .Assign { target, value, .. } => {
+            expr_has_local_in_span(m, c, target, slot, excl) || expr_has_local_in_span(m, c, value, slot, excl)
+        }
+        .Expr(e) | .Check(e) | .Collect(e) | .Raise(e) | .Yield(e) => expr_has_local_in_span(m, c, e, slot, excl)
+        .Return(v) | .Break(v) => v is .Some(e) && expr_has_local_in_span(m, c, e, slot, excl)
+        .While { cond, body } => expr_has_local_in_span(m, c, cond, slot, excl) || block_has_local_in_span(m, c, body, slot, excl)
+        .WhileLet { value, body, .. } => expr_has_local_in_span(m, c, value, slot, excl) || block_has_local_in_span(m, c, body, slot, excl)
+        .Loop(b) => block_has_local_in_span(m, c, b, slot, excl)
+        .For { iter, guard, body, .. } => {
+            expr_has_local_in_span(m, c, iter, slot, excl)
+                || (guard is .Some(g) && expr_has_local_in_span(m, c, g, slot, excl))
+                || block_has_local_in_span(m, c, body, slot, excl)
+        }
+        .ForCollect { iter, guard, body, .. } => {
+            expr_has_local_in_span(m, c, iter, slot, excl)
+                || (guard is .Some(g) && expr_has_local_in_span(m, c, g, slot, excl))
+                || expr_has_local_in_span(m, c, body, slot, excl)
+        }
+        _ => false
+    }
+}
+
+priv fn block_has_local_in_span(m: lina.syntax.Module, c: Checked, bid: lina.syntax.BlockId, slot: u32, excl: lina.syntax.Span) -> bool {
+    let b = m.block(bid)
+    for sid in b.stmts { if stmt_has_local_in_span(m, c, sid, slot, excl) { return true } }
+    b.tail is .Some(t) && expr_has_local_in_span(m, c, t, slot, excl)
+}
+
+/// Computes `Checked.fn_type_mutates`, enforces no shared mutable captures across escaping
+/// closures or outer reads/writes after capture, and checks stateful `.CallValue` places.
+priv fn finalize_stateful_closures(mut c: Checker, m: lina.syntax.Module) {
+    let nc = c.out.closures.len()
+    let nt = c.out.fn_types.len()
+    let ft_mut = Vec.filled(nt, false)
+    if nc == 0 || nt == 0 {
+        c.out.fn_type_mutates = ft_mut
+        return
+    }
     for k in 0..nc {
         if !c.out.closures[k].local && c.out.closures[k].changes.len() > 0 {
-            let slot = c.out.closures[k].changes[0]
-            let name = c.out.locals[slot].name.clone()
-            let at = c.out.closures[k].first_change ?? lina.syntax.Span { start: 0, end: 0 }
-            report(mut c, at, "a closure holds its own copy of `$name`, so changing it here would not change the original: call it only by name, or return the new value instead")
+            let ti = c.out.closures[k].ty.to_u64()
+            if ti < nt { ft_mut[ti] = true }
+        }
+    }
+    c.out.fn_type_mutates = ft_mut
+
+    // Also propagate mutations when an escaping closure calls a stateful closure captured from outside.
+    let changed = true
+    while changed {
+        changed = false
+        for site in c.fn_type_call_sites {
+            let (call_raw, callee_raw, _) = site
+            if c.out.local_calls.lookup(call_raw) is .Some(_) { continue }
+            let callee_id = lina.syntax.ExprId { raw: callee_raw }
+            if !fn_type_is_mut(c.out, c.out.expr_ty[callee_raw]) { continue }
+            let (ok, rl, _) = closure_state_place_ok(c, m, callee_id)
+            if !ok { continue }
+            let .Some(slot) = rl else { continue }
+            let csp = m.expr(callee_id).span
+            for k in 0..nc {
+                if c.out.closures[k].local || c.out.closures[k].named is .Some(_) { continue }
+                let ksp = m.expr(lina.syntax.ExprId { raw: c.out.closures[k].expr }).span
+                if slot < c.out.closures[k].floor && span_within(csp, ksp) {
+                    if !c.out.closures[k].changes.contains(slot) {
+                        c.out.closures[k].changes.push(slot)
+                        if c.out.closures[k].first_change is .None {
+                            c.out.closures[k].first_change = .Some(csp)
+                        }
+                        let ti = c.out.closures[k].ty.to_u64()
+                        if ti < nt && !c.out.fn_type_mutates[ti] {
+                            c.out.fn_type_mutates[ti] = true
+                        }
+                        changed = true
+                    }
+                }
+            }
+        }
+    }
+
+    // 1. Refuse two distinct escaping closures changing the same local variable.
+    let reported_shared: Vec<u32> = []
+    for i in 0..nc {
+        if c.out.closures[i].local || c.out.closures[i].changes.len() == 0 { continue }
+        for slot in c.out.closures[i].changes {
+            if reported_shared.contains(slot) { continue }
+            for j in (i + 1)..nc {
+                if c.out.closures[j].local || !c.out.closures[j].changes.contains(slot) { continue }
+                if closures_nested(m, c.out.closures[i], c.out.closures[j]) { continue }
+                reported_shared.push(slot)
+                let name = c.out.locals[slot].name.clone()
+                let at = c.out.closures[j].first_change ?? m.expr(lina.syntax.ExprId { raw: c.out.closures[j].expr }).span
+                report(mut c, at, "two closures both change `$name`, so they would hold separate copies of it: use a struct with an `inout` method, or call them only by name")
+                break
+            }
+        }
+    }
+
+    // 2. Refuse reading or writing a local after creating an escaping closure that changes it.
+    let reported_after: Vec<u32> = []
+    for k in 0..nc {
+        if c.out.closures[k].local || c.out.closures[k].named is .Some(_) || c.out.closures[k].changes.len() == 0 { continue }
+        let cl_sp = m.expr(lina.syntax.ExprId { raw: c.out.closures[k].expr }).span
+        for slot in c.out.closures[k].changes {
+            if reported_shared.contains(slot) || reported_after.contains(slot) { continue }
+            let found_after: Option<lina.syntax.Span> = .None
+            for raw in 0..m.exprs.len() {
+                if !(c.out.target[raw] is .Local(s) && s == slot) { continue }
+                let sp = m.exprs[raw].span
+                if span_within(sp, cl_sp) { continue }
+                if sp.start >= cl_sp.end {
+                    found_after = .Some(sp)
+                    break
+                }
+            }
+            if found_after is .None {
+                // Also catch a loop enclosing the closure that uses the outer local.
+                let def_sp = c.out.def_span.get_cloned(c.out.closures[k].expr)
+                for sid in 0..m.stmts.len() {
+                    let st = m.stmts[sid]
+                    if !span_within(cl_sp, st.span) { continue }
+                    match st.kind {
+                        .Loop(b) | .While { body: b, .. } | .WhileLet { body: b, .. } | .For { body: b, .. } => {
+                            let _ = def_sp
+                            if block_has_local_in_span(m, c.out, b, slot, cl_sp) {
+                                found_after = .Some(cl_sp)
+                                break
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if found_after is .Some(use_sp) {
+                reported_after.push(slot)
+                let name = c.out.locals[slot].name.clone()
+                report(mut c, use_sp, "`$name` is changed by a closure and also used later here, so the closure would hold its own copy of `$name`: read the value before creating the closure, or call the closure only by name")
+            }
+        }
+    }
+
+    // 3. Validate every stateful .CallValue call site has a mutable place callee.
+    for site in c.fn_type_call_sites {
+        let (call_raw, callee_raw, at) = site
+        if c.out.local_calls.lookup(call_raw) is .Some(_) { continue }
+        let callee_id = lina.syntax.ExprId { raw: callee_raw }
+        if c.out.target[callee_raw] is .Local(slot) && is_callback_param(c.out, slot) { continue }
+        if !fn_type_is_mut(c.out, c.out.expr_ty[callee_raw]) { continue }
+        let (ok, rl, _) = closure_state_place_ok(c, m, callee_id)
+        if !ok {
+            report(mut c, at, "this closure changes its own state, so call it from a variable, field, or list element instead of a temporary")
+            continue
+        }
+        if rl is .Some(_) {
+            mark_mutated(mut c, m, callee_id)
+        } else {
+            c.out.has_top_mutation = true
         }
     }
 }
