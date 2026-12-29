@@ -1,0 +1,263 @@
+// One instruction per little-endian u32. Plugin operands are an id and a method.
+enum Op {
+    Add
+    Multiply
+    Plugin
+}
+
+struct Instruction {
+    op: Op
+    dst: int
+    a: int
+    b: int
+}
+
+fn byte_fits(n: int) -> bool {
+    n >= 0 && n <= 255
+}
+
+fn emit(program: [Instruction]) -> [int]? {
+    let words: [int] = []
+    for inst in program {
+        if !byte_fits(inst.dst) || !byte_fits(inst.a) || !byte_fits(inst.b) {
+            return null
+        }
+        let tag = match inst.op {
+            Add => 1
+            Multiply => 2
+            Plugin => 3
+        }
+        words.add(tag | (inst.dst << 8) | (inst.a << 16) | (inst.b << 24))
+    }
+    words
+}
+
+fn decode(word: int, columns: int) -> Instruction? {
+    if word < 0 || word > 4294967295 { return null }
+    let tag = word & 255
+    let dst = (word >> 8) & 255
+    let a = (word >> 16) & 255
+    let b = word >> 24
+    if dst >= columns || tag < 1 || tag > 3 { return null }
+    if tag != 3 && (a >= columns || b >= columns) { return null }
+    let op = if tag == 1 { Op::Add } else if tag == 2 { Op::Multiply } else { Op::Plugin }
+    Instruction { op: op, dst: dst, a: a, b: b }
+}
+
+// The host lends stable code and a flat frame for the duration of both passes.
+// Numeric requests cover two rows, or one at the tail. Plugins see the whole column.
+fn execute<T>(host: T, count: int, columns: int, cells: int,
+              read: (T, int) -> int,
+              apply: (T, Op, int, int, int, int) -> int) -> int {
+    if columns < 1 || columns > 256 || cells < 0 || cells % columns != 0 || count < 0 {
+        return -1
+    }
+    let rows = cells ~/ columns
+    for pc in 0..count {
+        if decode(read(host, pc), columns) == null { return -2 }
+    }
+    for pc in 0..count {
+        let inst = decode(read(host, pc), columns) ?? return -2
+        let dst = inst.dst * rows
+        if inst.op is Plugin {
+            if apply(host, inst.op, dst, inst.a, inst.b, rows) != 0 { return -3 }
+        } else {
+            let left = inst.a * rows
+            let right = inst.b * rows
+            let i = 0
+            while i < rows {
+                let width = if rows - i >= 2 { 2 } else { 1 }
+                if apply(host, inst.op, dst + i, left + i, right + i, width) != 0 { return -3 }
+                i += width
+            }
+        }
+    }
+    0
+}
+
+check {
+    let words = emit([
+        Instruction { op: Op::Add, dst: 2, a: 0, b: 1 },
+        Instruction { op: Op::Multiply, dst: 2, a: 2, b: 0 },
+        Instruction { op: Op::Plugin, dst: 2, a: 7, b: 255 }
+    ]) ?? []
+    words == [16777729, 131586, 4278649347]
+}
+check emit([Instruction { op: Op::Add, dst: -1, a: 0, b: 1 }]) == null
+check emit([Instruction { op: Op::Plugin, dst: 0, a: 256, b: 1 }]) == null
+check decode(0, 1) == null
+check decode(4, 1) == null
+check decode(4294967296, 1) == null
+check decode(257, 1) == null
+check decode(65537, 1) == null
+check decode(16777217, 1) == null
+check decode(4294967295 - 252, 256) == Instruction { op: Op::Plugin, dst: 255, a: 255, b: 255 }
+
+// Reject any unexpected offsets, including plugin ids mistakenly scaled as columns.
+check {
+    let words = [16777729, 131586, 4278649347]
+    execute(words, words.len(), 3, 9, |xs, pc| xs[pc],
+        |_xs, op, dst, a, b, width| {
+            let i = dst - 6
+            let pair = (i == 0 && width == 2) || (i == 2 && width == 1)
+            let ok = match op {
+                Plugin => dst == 6 && a == 7 && b == 255 && width == 3
+                Add => pair && a == i && b == 3 + i
+                Multiply => pair && a == dst && b == i
+            }
+            if ok { 0 } else { 1 }
+        }) == 0
+}
+
+// Internal register bytecode. Only the checked lowering pass constructs this tape.
+// The separate whole and real banks preserve all 64 bits of an int.
+enum Code {
+    Literal
+    Copy
+    Widen
+    Add
+    Sub
+    Mul
+    Div
+    Rem
+    Min
+    Max
+    Equal
+    Less
+    LessEqual
+    Not
+    Jump
+    Unless
+    Index
+    Store
+    Abs
+    ListEqual
+    Column
+    Print
+    Assert
+}
+
+struct Step {
+    kind: Code
+    dst: int
+    a: int
+    b: int
+    count: int
+    number: float
+    real: bool
+}
+
+fn flag(value: bool) -> int {
+    if value { 1 } else { 0 }
+}
+
+fn write_column(inout bank: [float], dst: int, values: [float]) {
+    for i in 0..values.len() { bank[dst+i] = values[i] }
+}
+
+// Column calls lend a read-only window and return a fresh column, as required
+// by Lina′ value semantics. A failed host request produces no new value.
+fn interpret<T>(host: T, tape: [Step], cells: int,
+                checked: (T, Code, int, int) -> int?,
+                column: (T, Step, [float]) -> [float]?,
+                output: (T, int, float, bool) -> int) -> int {
+    let whole = array::new_filled(0, cells)
+    let real = array::new_filled(0.0, cells)
+    let pc = 0
+    let passed = 0
+    let fuel = 1000000
+    while pc < tape.len() {
+        if fuel == 0 { return -4 }
+        fuel -= 1
+        let s = tape[pc]
+        pc += 1
+        let d = s.dst
+        let a = s.a
+        let b = s.b
+        if !s.real && (s.kind is Add || s.kind is Sub || s.kind is Mul || s.kind is Div || s.kind is Rem) {
+            let n = checked(host, s.kind, whole[a], whole[b]) ?? return -6
+            whole[d] = n
+            continue
+        }
+        match s.kind {
+            Literal => {
+                whole[d] = a
+                real[d] = s.number
+            }
+            Copy => {
+                for i in 0..s.count {
+                    whole[d+i] = whole[a+i]
+                    real[d+i] = real[a+i]
+                }
+            }
+            Widen => { real[d] = whole[a].to_float() }
+            Add => {
+                real[d] = real[a] + real[b]
+            }
+            Sub => {
+                real[d] = real[a] - real[b]
+            }
+            Mul => {
+                real[d] = real[a] * real[b]
+            }
+            Div => {
+                real[d] = real[a] / real[b]
+            }
+            Rem => { return -6 }
+            Min => {
+                if s.real { real[d] = real[a].min(real[b]) } else { whole[d] = whole[a].min(whole[b]) }
+            }
+            Max => {
+                if s.real { real[d] = real[a].max(real[b]) } else { whole[d] = whole[a].max(whole[b]) }
+            }
+            Equal => {
+                whole[d] = if s.real { flag(real[a] == real[b]) } else { flag(whole[a] == whole[b]) }
+            }
+            Less => {
+                whole[d] = if s.real { flag(real[a] < real[b]) } else { flag(whole[a] < whole[b]) }
+            }
+            LessEqual => {
+                whole[d] = if s.real { flag(real[a] <= real[b]) } else { flag(whole[a] <= whole[b]) }
+            }
+            Not => { whole[d] = flag(whole[a] == 0) }
+            Jump => { pc = d }
+            Unless => { if whole[a] == 0 { pc = d } }
+            Index => {
+                let index = whole[b]
+                if index < 0 || index >= s.count { return -2 }
+                whole[d] = whole[a + index]
+                real[d] = real[a + index]
+            }
+            Store => {
+                let index = whole[b]
+                if index < 0 || index >= s.count { return -2 }
+                whole[d + index] = whole[a]
+                real[d + index] = real[a]
+            }
+            Abs => { real[d] = real[a].abs() }
+            ListEqual => {
+                whole[d] = 1
+                for i in 0..s.count {
+                    let same = if s.real { real[a+i] == real[b+i] } else { whole[a+i] == whole[b+i] }
+                    if !same {
+                        whole[d] = 0
+                        break
+                    }
+                }
+            }
+            Column => {
+                let values = column(host, s, real) ?? return -3
+                write_column(&real, d, values)
+            }
+            Print => {
+                if output(host, whole[a], real[a], s.real) != 0 { return -5 }
+            }
+            Assert => {
+                // Assert carries its source byte offset in the unused destination.
+                if whole[a] == 0 { return -7 - d }
+                passed += 1
+            }
+        }
+    }
+    passed
+}

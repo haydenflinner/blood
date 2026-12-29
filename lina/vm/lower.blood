@@ -1,0 +1,522 @@
+namespace vm
+
+// Scalar registers, contiguous record fields or a fixed-length list.
+@derive(Copy)
+priv struct Place {
+    priv start: i64
+    priv size: i64 = 1
+}
+
+priv struct Refusal {
+    priv at: u32
+    priv reason: str
+}
+
+priv struct Builder {
+    priv tape: Vec<Step> = []
+    priv cells: i64 = 0
+    priv globals: Vec<Place> = []
+    priv locals: Vec<Option<Place>>
+    priv functions: Vec<u64> = []
+    priv active: Vec<u32> = []
+    priv exits: Vec<u64> = []
+    priv result: Option<Place> = .None
+}
+
+priv fn unsupported(at: lina.syntax.Span, reason: str) -> Refusal {
+    Refusal { at: at.start, reason: reason.clone() }
+}
+
+priv fn reserve(mut b: Builder, size: i64 = 1) -> Place fails { Refusal } {
+    if size > 65536 - b.cells {
+        fail Refusal { at: 0, reason: "register limit" }
+    }
+    let p = Place { start: b.cells, size }
+    b.cells += size
+    p
+}
+
+priv fn put(mut b: Builder, kind: Code, dst: i64, a: i64 = 0, rhs: i64 = 0, real: bool = false, count: i64 = 1, number: f64 = 0.0) {
+    b.tape.push(Step { kind, dst, a, b: rhs, count, number, real })
+}
+
+priv fn literal(mut b: Builder, n: i64, value: f64 = 0.0) -> Place fails { Refusal } {
+    let p = reserve(mut b)?
+    put(mut b, .Literal, p.start, n, 0, false, 1, value)
+    p
+}
+
+priv fn copy_into(mut b: Builder, dst: Place, src: Place) fails { Refusal } {
+    if dst.size != src.size { fail Refusal { at: 0, reason: "variable-width assignment" } }
+    put(mut b, .Copy, dst.start, src.start, 0, false, src.size)
+}
+
+priv fn snapshot(mut b: Builder, src: Place) -> Place fails { Refusal } {
+    let p = reserve(mut b, src.size)?
+    copy_into(mut b, p, src)?
+    p
+}
+
+priv fn branch(mut b: Builder, kind: Code, condition: i64 = 0) -> u64 {
+    let pc = b.tape.len()
+    put(mut b, kind, 0, condition)
+    pc
+}
+
+priv fn patch(mut b: Builder, pc: u64) {
+    let end = b.tape.len().to_i64()
+    b.tape[pc].dst = end
+}
+
+priv fn scalar(t: lina.check.Ty) -> bool {
+    t is .Bool || t is .Int || t.dim().is_some()
+}
+
+priv fn floating(c: lina.check.Checked, id: lina.syntax.ExprId) -> bool {
+    c.expr_ty[id.raw].dim().is_some() || c.coerce[id.raw] is .IntToFloat
+}
+
+priv fn binary(mut b: Builder, op: lina.syntax.BinOp, x: Place, y: Place, real: bool, at: lina.syntax.Span) -> Place fails { Refusal } {
+    let k: Code = match op {
+        .Add => .Add
+        .Sub => .Sub
+        .Mul => .Mul
+        .Div | .IntDiv | .FloorDiv => .Div
+        .Rem if !real => .Rem
+        .Lt | .Gt => .Less
+        .Le | .Ge => .LessEqual
+        .Eq | .Ne => .Equal
+        _ => fail unsupported(at, "binary operator")
+    }
+    let d = reserve(mut b)?
+    if op is .Gt || op is .Ge {
+        put(mut b, k, d.start, y.start, x.start, real)
+    } else {
+        put(mut b, k, d.start, x.start, y.start, real)
+    }
+    if op is .Ne { put(mut b, .Not, d.start, d.start) }
+    d
+}
+
+priv fn field(c: lina.check.Checked, owner: u32, base: Place, name: str, at: lina.syntax.Span) -> Place fails { Refusal } {
+    for i in 0..c.structs[owner].fields.len() {
+        if c.structs[owner].fields[i].name == name {
+            return Place { start: base.start + i.to_i64() }
+        }
+    }
+    fail unsupported(at, "record field")
+}
+
+priv fn column(mut b: Builder, op: Op, a: i64, method: i64, input: Place, at: lina.syntax.Span) -> Place fails { Refusal } {
+    let .Some(words) = emit([Instruction { op, dst: 0, a, b: method }]) else {
+        fail unsupported(at, "plugin id and method must fit in bytes")
+    }
+    let d = reserve(mut b, input.size)?
+    put(mut b, .Column, d.start, input.start, words[0], false, d.size)
+    d
+}
+
+// The checker records the whole loop span as the definition of each binder.
+priv fn bind_loop(mut b: Builder, c: lina.check.Checked, at: lina.syntax.Span, p: Place) {
+    for i in 0..c.target.len() {
+        if c.target[i] is .Local(slot) && c.def_span.lookup(i.to_u32()) == .Some(at) {
+            b.locals[slot] = .Some(p)
+        }
+    }
+}
+
+priv fn collect_column(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, iter: lina.syntax.ExprId, body: lina.syntax.ExprId, at: lina.syntax.Span) -> Place fails { Refusal } {
+    // Only vectorize a pure pair of reads of this exact loop binder.
+    if c.expr_ty[iter.raw] is .List(.Float) && m.expr(body).kind is .Binary { op, lhs, rhs } {
+        if (op is .Add || op is .Mul) && c.def_span.lookup(lhs.raw) == .Some(at) && c.def_span.lookup(rhs.raw) == .Some(at) {
+            let input = expression(mut b, m, c, iter)?
+            return column(mut b, if op is .Add { Op.Add } else { Op.Multiply }, 0, 0, input, at)?
+        }
+    }
+    if !(c.expr_ty[iter.raw] is .List(_)) || m.expr(iter).kind is .Range { .. } || !scalar(c.expr_ty[body.raw]) {
+        fail unsupported(at, "collect expects a fixed-width list and scalar body")
+    }
+    for_loop(mut b, m, c, iter, .Collect(body), at)?
+}
+
+priv fn leave(mut b: Builder, value: Place) fails { Refusal } {
+    if b.result is .None { b.result = .Some(reserve(mut b, value.size)?) }
+    let dst = b.result ?? value
+    copy_into(mut b, dst, value)?
+}
+
+// Direct calls specialize to the argument widths. Explicit returns jump to
+// the same continuation as the tail expression.
+priv fn call(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, f: u32, args: [lina.syntax.Arg], at: lina.syntax.Span) -> Place fails { Refusal } {
+    let .Fn(def) = m.items[b.functions[f]] else { fail unsupported(at, "call target") }
+    if b.active.contains(f) || b.active.len() >= 64 { fail unsupported(at, "recursive or deep call") }
+    if args.len() != c.fns[f].params.len() || !def.type_params.is_empty() || !c.fn_wheres[f].is_empty() || !def.ensures_clauses.is_empty() || !def.needs.is_empty() {
+        fail unsupported(at, "expected direct call without defaults, generics, effects or contracts")
+    }
+    let inputs: Vec<Place> = []
+    for arg in args {
+        if arg.name.is_some() { fail unsupported(at, "named argument") }
+        if c.fns[f].params[inputs.len()].inout {
+            let .Unary { op: .Borrow, operand } = m.expr(arg.value).kind else { fail unsupported(at, "inout argument") }
+            if !(m.expr(operand).kind is .Name(_)) && !(m.expr(operand).kind is .Field { .. }) {
+                fail unsupported(at, "inout expects a binding or field")
+            }
+            // The checker already validated that all argument places are disjoint.
+            inputs.push(expression(mut b, m, c, operand)?)
+        } else {
+            let p = expression(mut b, m, c, arg.value)?
+            inputs.push(snapshot(mut b, p)?)
+        }
+    }
+    for attr in def.attrs {
+        if attr.name == "plugin" {
+            if attr.args.len() != 2 || inputs.len() != 1 || !(c.fns[f].params[0].ty is .List(.Float)) || !(c.fns[f].ret is .List(.Float)) {
+                fail unsupported(attr.span, "expected @plugin(id, method) on ([float]) -> [float]")
+            }
+            let id = std.num.parse_i64(attr.args[0]) ?? -1
+            let method = std.num.parse_i64(attr.args[1]) ?? -1
+            return column(mut b, .Plugin, id, method, inputs[0], attr.span)?
+        }
+    }
+    for i in 0..inputs.len() { b.locals[c.fns[f].params[i].slot] = .Some(inputs[i]) }
+    let previous = b.result
+    b.result = .None
+    let mark = b.exits.len()
+    b.active.push(f)
+    let tail = block(mut b, m, c, def.body)?
+    if tail is .Some(value) { leave(mut b, value)? }
+    for i in mark..b.exits.len() {
+        let pc = b.exits[i]
+        patch(mut b, pc)
+    }
+    b.exits.truncate(mark)
+    let _ = b.active.pop() ?? f
+    let result = b.result ?? Place { start: 0, size: 0 }
+    b.result = previous
+    result
+}
+
+priv fn expression(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, id: lina.syntax.ExprId) -> Place fails { Refusal } {
+    if b.tape.len() >= 65536 { fail unsupported(m.expr(id).span, "instruction limit") }
+    let p = raw_expr(mut b, m, c, id)?
+    match c.coerce[id.raw] {
+        .None => p
+        .IntToFloat => {
+            let d = reserve(mut b)?
+            put(mut b, .Widen, d.start, p.start)
+            d
+        }
+        _ => fail unsupported(m.expr(id).span, "coercion")
+    }
+}
+
+priv fn raw_expr(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, id: lina.syntax.ExprId) -> Place fails { Refusal } {
+    let e = m.expr(id)
+    let at = e.span
+    let unit = Place { start: 0, size: 0 }
+    match e.kind {
+        .Int(n) => literal(mut b, n)?
+        .Float(n) => literal(mut b, 0, n)?
+        .Bool(v) => literal(mut b, if v { 1 } else { 0 })?
+        .Quantity { number, .. } => {
+            let .Unit(scale) = c.target[id.raw] else { fail unsupported(at, "unit") }
+            if !floating(c, id) { fail unsupported(at, "integer quantity") }
+            let n = match m.expr(number).kind {
+                .Int(i) => i.to_f64()
+                .Float(x) => x
+                _ => fail unsupported(at, "quantity literal")
+            }
+            literal(mut b, 0, n * scale)?
+        }
+        .Name(_) => match c.target[id.raw] {
+            .Global(g) if g.to_u64() < b.globals.len() => b.globals[g]
+            .Local(slot) => b.locals[slot] ?? fail unsupported(at, "unbound local")
+            .Unit(scale) => literal(mut b, 0, scale)?
+            _ => fail unsupported(at, "name or forward global")
+        }
+        .Unary { op, operand } => {
+            let x = expression(mut b, m, c, operand)?
+            let d = literal(mut b, 0)?
+            match op {
+                .Not => put(mut b, .Not, d.start, x.start)
+                .Neg => put(mut b, .Sub, d.start, d.start, x.start, floating(c, operand))
+                _ => fail unsupported(at, "unary operator")
+            }
+            d
+        }
+        .Binary { op, lhs, rhs } => {
+            if (op is .Eq || op is .Ne) && c.expr_ty[lhs.raw] is .List(elem) && scalar(elem) {
+                let x = expression(mut b, m, c, lhs)?
+                let y = expression(mut b, m, c, rhs)?
+                let d = literal(mut b, 0)?
+                if x.size == y.size { put(mut b, .ListEqual, d.start, x.start, y.start, elem.dim().is_some(), x.size) }
+                if op is .Ne { put(mut b, .Not, d.start, d.start) }
+                return d
+            }
+            if !scalar(c.expr_ty[lhs.raw]) || !scalar(c.expr_ty[rhs.raw]) {
+                fail unsupported(at, "non-scalar binary operator")
+            }
+            let first = expression(mut b, m, c, lhs)?
+            let x = if c.world.has_world { snapshot(mut b, first)? } else { first }
+            if op is .And || op is .Or {
+                let d = snapshot(mut b, x)?
+                if op is .Or { put(mut b, .Not, d.start, x.start) }
+                let done = branch(mut b, .Unless, d.start)
+                let y = expression(mut b, m, c, rhs)?
+                if op is .Or { put(mut b, .Not, d.start, y.start) } else { copy_into(mut b, d, y)? }
+                patch(mut b, done)
+                if op is .Or { put(mut b, .Not, d.start, d.start) }
+                return d
+            }
+            let y = expression(mut b, m, c, rhs)?
+            binary(mut b, op, x, y, floating(c, lhs), at)?
+        }
+        .If { cond, then, otherwise } => {
+            let test_value = expression(mut b, m, c, cond)?
+            let no = branch(mut b, .Unless, test_value.start)
+            let yes = block(mut b, m, c, then)?
+            let d = if yes is .Some(p) { snapshot(mut b, p)? } else { unit }
+            let done = branch(mut b, .Jump)
+            patch(mut b, no)
+            if otherwise is .Some(other) {
+                let p = expression(mut b, m, c, other)?
+                if !(c.expr_ty[id.raw] is .Unit) { copy_into(mut b, d, p)? }
+            }
+            patch(mut b, done)
+            d
+        }
+        .Block(inner) => block(mut b, m, c, inner)? ?? unit
+        .Call { args, .. } => match c.target[id.raw] {
+            .Fn(f) => call(mut b, m, c, f, args, at)?
+            .Builtin(.Print) if args.len() == 1 => {
+                let arg = args[0].value
+                if !c.expr_ty[arg.raw].is_int_like() && !floating(c, arg) { fail unsupported(at, "print expects a number") }
+                let x = expression(mut b, m, c, arg)?
+                put(mut b, .Print, 0, x.start, 0, floating(c, arg))
+                unit
+            }
+            _ => fail unsupported(at, "call")
+        }
+        .MethodCall { recv, name, args } => {
+            let p = expression(mut b, m, c, recv)?
+            if name == "len" && c.expr_ty[recv.raw] is .List(_) { return literal(mut b, p.size)? }
+            let d = reserve(mut b)?
+            if c.target[id.raw] is .Builtin(.To) {
+                let scale = expression(mut b, m, c, args[0].value)?
+                put(mut b, .Div, d.start, p.start, scale.start, true)
+            } else if c.target[id.raw] is .Member && name == "abs" && floating(c, recv) {
+                put(mut b, .Abs, d.start, p.start)
+            } else if c.target[id.raw] is .Member && (name == "min" || name == "max") && args.len() == 1 {
+                let q = expression(mut b, m, c, args[0].value)?
+                put(mut b, if name == "min" { Code.Min } else { Code.Max }, d.start, p.start, q.start, floating(c, recv))
+            } else {
+                fail unsupported(at, "method $name")
+            }
+            d
+        }
+        .StructLit { fields, base: .None, .. } => {
+            let .Struct(owner) = c.expr_ty[id.raw] else { fail unsupported(at, "record type") }
+            if fields.len() != c.structs[owner].fields.len() { fail unsupported(at, "default field") }
+            let p = reserve(mut b, fields.len().to_i64())?
+            for f in fields {
+                if !scalar(c.expr_ty[f.value.raw]) { fail unsupported(f.span, "non-scalar field") }
+                let dst = field(c, owner, p, f.name, at)?
+                let x = expression(mut b, m, c, f.value)?
+                copy_into(mut b, dst, x)?
+            }
+            p
+        }
+        .Field { base, name } => {
+            let .Struct(owner) = c.expr_ty[base.raw] else { fail unsupported(at, "field") }
+            field(c, owner, expression(mut b, m, c, base)?, name, at)?
+        }
+        .ListLit(items) => {
+            let p = reserve(mut b, items.len().to_i64())?
+            for i in 0..items.len() {
+                if !scalar(c.expr_ty[items[i].raw]) { fail unsupported(at, "non-scalar list") }
+                let x = expression(mut b, m, c, items[i])?
+                copy_into(mut b, Place { start: p.start + i.to_i64() }, x)?
+            }
+            p
+        }
+        .Index { base, index } => {
+            if !(c.expr_ty[base.raw] is .List(_)) { fail unsupported(at, "index type") }
+            let p = expression(mut b, m, c, base)?
+            let i = expression(mut b, m, c, index)?
+            let d = reserve(mut b)?
+            put(mut b, .Index, d.start, p.start, i.start, false, p.size)
+            d
+        }
+        .For { binders, iter, body, skip_null: false, guard: .None, is_collect: true } if binders.len() == 1 =>
+            collect_column(mut b, m, c, iter, body, at)?
+        _ => fail unsupported(at, "expression")
+    }
+}
+
+priv fn block(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, id: lina.syntax.BlockId) -> Option<Place> fails { Refusal } {
+    let body = m.block(id)
+    for s in body.stmts { statement(mut b, m, c, s)? }
+    if body.tail is .Some(t) { return .Some(expression(mut b, m, c, t)?) }
+    .None
+}
+
+@derive(Copy)
+priv enum Body {
+    Collect(lina.syntax.ExprId)
+    Statements(lina.syntax.BlockId)
+}
+
+priv fn for_loop(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, iter: lina.syntax.ExprId, body: Body, at: lina.syntax.Span) -> Place fails { Refusal } {
+    let i = literal(mut b, 0)?
+    let limit = reserve(mut b)?
+    let items: Option<Place> = .None
+    let inclusive = false
+    if m.expr(iter).kind is .Range { start: .Some(lo), end: .Some(hi), inclusive: inc } {
+        let start = expression(mut b, m, c, lo)?
+        copy_into(mut b, i, start)?
+        let end = expression(mut b, m, c, hi)?
+        copy_into(mut b, limit, end)?
+        inclusive = inc
+    } else if c.expr_ty[iter.raw] is .List(_) {
+        let src = expression(mut b, m, c, iter)?
+        items = .Some(snapshot(mut b, src)?)
+        put(mut b, .Literal, limit.start, src.size)
+    } else {
+        fail unsupported(at, "for expects a bounded range or list")
+    }
+    let one = literal(mut b, 1)?
+    let cond = reserve(mut b)?
+    let top = b.tape.len().to_i64()
+    put(mut b, if inclusive { Code.LessEqual } else { Code.Less }, cond.start, i.start, limit.start)
+    let done = branch(mut b, .Unless, cond.start)
+    let value = reserve(mut b)?
+    if items is .Some(p) {
+        put(mut b, .Index, value.start, p.start, i.start, false, p.size)
+    } else { copy_into(mut b, value, i)? }
+    bind_loop(mut b, c, at, value)
+    let result = match body {
+        .Statements(id) => {
+            let _ = block(mut b, m, c, id)?
+            Place { start: 0, size: 0 }
+        }
+        .Collect(id) => {
+            let .Some(list) = items else { fail unsupported(at, "range collect") }
+            let dst = reserve(mut b, list.size)?
+            let x = expression(mut b, m, c, id)?
+            put(mut b, .Store, dst.start, x.start, i.start, false, dst.size)
+            dst
+        }
+    }
+    let last: Option<u64> = .None
+    if inclusive {
+        put(mut b, .Less, cond.start, i.start, limit.start)
+        last = .Some(branch(mut b, .Unless, cond.start))
+    }
+    put(mut b, .Add, i.start, i.start, one.start)
+    put(mut b, .Jump, top)
+    if last is .Some(pc) { patch(mut b, pc) }
+    patch(mut b, done)
+    result
+}
+
+priv fn statement(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, id: lina.syntax.StmtId) fails { Refusal } {
+    let s = m.stmt(id)
+    match s.kind {
+        .Let { value, unwrap: false, .. } => {
+            let .Some(slot) = c.let_slot[id.raw] else { fail unsupported(s.span, "local binding") }
+            let p = expression(mut b, m, c, value)?
+            let local = snapshot(mut b, p)?
+            b.locals[slot] = .Some(local)
+        }
+        .Assign { target, op, value } => {
+            if m.expr(target).kind is .Index { base, index } && m.expr(base).kind is .Name(_) && c.expr_ty[base.raw] is .List(_) {
+                let list = expression(mut b, m, c, base)?
+                let i = expression(mut b, m, c, index)?
+                let x = expression(mut b, m, c, value)?
+                let result = x
+                if op is .Some(bin) {
+                    let before = reserve(mut b)?
+                    put(mut b, .Index, before.start, list.start, i.start, false, list.size)
+                    result = binary(mut b, bin, before, x, floating(c, target), s.span)?
+                }
+                put(mut b, .Store, list.start, result.start, i.start, false, list.size)
+                return
+            }
+            if !(m.expr(target).kind is .Name(_)) && !(m.expr(target).kind is .Field { .. }) {
+                fail unsupported(s.span, "assignment target")
+            }
+            let p = expression(mut b, m, c, target)?
+            let x = expression(mut b, m, c, value)?
+            if op is .Some(bin) {
+                if !scalar(c.expr_ty[target.raw]) { fail unsupported(s.span, "compound assignment") }
+                let y = binary(mut b, bin, p, x, floating(c, target), s.span)?
+                copy_into(mut b, p, y)?
+            } else { copy_into(mut b, p, x)? }
+        }
+        .Expr(e) => { let _ = expression(mut b, m, c, e)? }
+        .Check(e) => {
+            let p = expression(mut b, m, c, e)?
+            put(mut b, .Assert, s.span.start.to_i64(), p.start)
+        }
+        .Return(.Some(e)) if !b.active.is_empty() => {
+            let x = expression(mut b, m, c, e)?
+            leave(mut b, x)?
+            let exit = branch(mut b, .Jump)
+            b.exits.push(exit)
+        }
+        .While { cond, body } => {
+            let top = b.tape.len().to_i64()
+            let condition = expression(mut b, m, c, cond)?
+            let done = branch(mut b, .Unless, condition.start)
+            let _ = block(mut b, m, c, body)?
+            put(mut b, .Jump, top)
+            patch(mut b, done)
+        }
+        .For { binders, iter, body, skip_null: false, guard: .None } if binders.len() == 1 && !c.for_stmt_collect.contains(id.raw) => {
+            let _ = for_loop(mut b, m, c, iter, .Statements(body), s.span)?
+        }
+        _ => fail unsupported(s.span, "statement")
+    }
+}
+
+priv fn lower(m: lina.syntax.Module, c: lina.check.Checked) -> Builder fails { Refusal } {
+    let b = Builder { locals: Vec.filled(c.locals.len(), .None) }
+    for i in 0..m.items.len() {
+        if m.items[i] is .Fn(_) { b.functions.push(i) }
+    }
+    for item in m.items {
+        let init: Option<lina.syntax.ExprId> = .None
+        match item {
+            .Const(def) => init = .Some(def.value)
+            .Stmt(s) => match m.stmt(s).kind {
+                .Let { value, unwrap: false, .. } => init = .Some(value)
+                .Check(_) => {}
+                _ => statement(mut b, m, c, s)?
+            }
+            .Struct(_) | .Fn(_) | .TypeAlias(_) => {}
+            _ => fail Refusal { at: 0, reason: "module item" }
+        }
+        if init is .Some(id) {
+            let p = expression(mut b, m, c, id)?
+            let value = snapshot(mut b, p)?
+            b.globals.push(value)
+        }
+    }
+    // Lina′ checks observe the final world, including later top-level assignments.
+    let saved: Vec<(Place, Place)> = []
+    if c.world.has_world {
+        for i in 0..b.globals.len() {
+            if c.world.mutated_global[i] {
+                let target = b.globals[i]
+                saved.push((target, snapshot(mut b, target)?))
+            }
+        }
+    }
+    for item in m.items {
+        if item is .Stmt(s) && m.stmt(s).kind is .Check(_) {
+            statement(mut b, m, c, s)?
+            for pair in saved { copy_into(mut b, pair.0, pair.1)? }
+        }
+    }
+    b
+}
