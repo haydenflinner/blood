@@ -890,3 +890,382 @@ test "named calls fill omitted slots and keep the method receiver" {
         assert evaluate(text)? == "ok: 3 checks\n"
     }
 }
+
+@derive(Copy)
+priv struct LoopbackWsStop {
+    priv done: bool = false
+}
+
+priv struct LoopbackWsServer {
+    priv listener: std.os.Fd
+    priv max_conns: u64
+    priv stop: std.sync.Shared<std.sync.Mutex<LoopbackWsStop>>
+}
+
+priv fn ws_test_header_end(buf: [u8]) -> Option<u64> {
+    if buf.len() < 4 { return .None }
+    for i in 0..(buf.len() - 3) {
+        if buf[i] == 13u8 && buf[i + 1] == 10u8 && buf[i + 2] == 13u8 && buf[i + 3] == 10u8 {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn ws_test_client_key(head: str) -> Option<str> {
+    for line in head.split("\r\n") {
+        let lower = std.text.ascii_lower_str(line)
+        if lower.starts_with("sec-websocket-key:") {
+            return .Some(line[18..line.len()].trim())
+        }
+    }
+    .None
+}
+
+priv fn ws_test_serve_conn(move conn: std.os.Fd, stop: std.sync.Shared<std.sync.Mutex<LoopbackWsStop>>) needs { std.sys.Net, std.sys.Clock } {
+    defer std.sys.Net.close_quiet(move conn)
+    std.sys.Net.set_nonblocking(conn, true) ?? ()
+    let deadline_ms = (std.sys.Clock.wall().ns / 1_000_000i64) + 10_000i64
+    let raw: Vec<u8> = []
+    let chunk = std.bytes.Bytes.new()
+    let head_end: Option<u64> = .None
+    while head_end is .None {
+        if std.sync.Shared.with_mutex(stop, { mut s => s.done }) || raw.len() >= 16384 { return }
+        chunk.clear()
+        match (try std.sys.Net.recv_upto(conn, mut chunk, 4096u64)) {
+            .Ok(0u64) => return
+            .Ok(_) => {
+                raw.push_bytes(chunk.view_of())
+                head_end = ws_test_header_end(raw.view_of())
+            }
+            .Err(std.sys.IoError { kind: .WouldBlock, .. }) => {
+                if (std.sys.Clock.wall().ns / 1_000_000i64) >= deadline_ms { return }
+                std.sys.Clock.sleep(std.time.millis(1i64))
+            }
+            .Err(_) => return
+        }
+    }
+    let .Some(hend) = head_end else { return }
+    let .Some(ws_key) = ws_test_client_key(std.text.from_utf8_lossy(raw[0..hend])) else { return }
+    let accept = http.websocket_accept_key(ws_key)
+    if accept.is_empty() { return }
+    let reply = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: $accept\r\n\r\n"
+    if (try std.sys.Net.send(conn, std.bytes.of_str(reply))) is .Err(_) { return }
+    let rx: Vec<u8> = if hend + 4 < raw.len() { raw.slice(hend + 4, raw.len()) } else { [] }
+    loop {
+        if std.sync.Shared.with_mutex(stop, { mut s => s.done }) { return }
+        match http.ws_decode_frame(rx.view_of(), 65536u64) {
+            .Frame { frame, consumed } => {
+                rx = rx.slice(consumed, rx.len())
+                if frame.opcode == http.WS_OPCODE_TEXT {
+                    let msg = std.text.from_utf8_lossy(frame.payload.view_of())
+                    if msg.starts_with("ping-then:") {
+                        let ping = http.ws_encode_frame(true, http.WS_OPCODE_PING, [112u8], .None)
+                        if (try std.sys.Net.send(conn, ping.view_of())) is .Err(_) { return }
+                        let body = std.bytes.of_str(msg[10..msg.len()])
+                        let text_frame = http.ws_encode_frame(true, http.WS_OPCODE_TEXT, body.view_of(), .None)
+                        if (try std.sys.Net.send(conn, text_frame.view_of())) is .Err(_) { return }
+                    } else if msg == "close-me" {
+                        let close_frame = http.ws_encode_frame(true, http.WS_OPCODE_CLOSE, [3u8, 232u8], .None)
+                        std.sys.Net.send(conn, close_frame.view_of()) ?? ()
+                        return
+                    } else {
+                        let echo = http.ws_encode_frame(true, http.WS_OPCODE_TEXT, frame.payload.view_of(), .None)
+                        if (try std.sys.Net.send(conn, echo.view_of())) is .Err(_) { return }
+                    }
+                } else if frame.opcode == http.WS_OPCODE_BINARY {
+                    let echo = http.ws_encode_frame(true, http.WS_OPCODE_BINARY, frame.payload.view_of(), .None)
+                    if (try std.sys.Net.send(conn, echo.view_of())) is .Err(_) { return }
+                } else if frame.opcode == http.WS_OPCODE_PING {
+                    let pong = http.ws_encode_frame(true, http.WS_OPCODE_PONG, frame.payload.view_of(), .None)
+                    if (try std.sys.Net.send(conn, pong.view_of())) is .Err(_) { return }
+                } else if frame.opcode == http.WS_OPCODE_PONG {
+                    continue
+                } else if frame.opcode == http.WS_OPCODE_CLOSE {
+                    let close_frame = http.ws_encode_frame(true, http.WS_OPCODE_CLOSE, [3u8, 232u8], .None)
+                    std.sys.Net.send(conn, close_frame.view_of()) ?? ()
+                    return
+                } else {
+                    return
+                }
+            }
+            .Incomplete => {
+                chunk.clear()
+                match (try std.sys.Net.recv_upto(conn, mut chunk, 4096u64)) {
+                    .Ok(0u64) => return
+                    .Ok(_) => rx.push_bytes(chunk.view_of())
+                    .Err(std.sys.IoError { kind: .WouldBlock, .. }) => {
+                        if (std.sys.Clock.wall().ns / 1_000_000i64) >= deadline_ms { return }
+                        std.sys.Clock.sleep(std.time.millis(1i64))
+                    }
+                    .Err(_) => return
+                }
+            }
+            .TooLarge { .. } | .Malformed => return
+        }
+    }
+}
+
+priv fn ws_test_worker(move srv: LoopbackWsServer) needs { std.sys.Net, std.sys.Clock } {
+    let handled: u64 = 0
+    while handled < srv.max_conns {
+        if std.sync.Shared.with_mutex(srv.stop, { mut s => s.done }) { break }
+        match (try std.sys.Net.accept(srv.listener)) {
+            .Ok(conn) => {
+                if std.sync.Shared.with_mutex(srv.stop, { mut s => s.done }) {
+                    std.sys.Net.close_quiet(move conn)
+                    break
+                }
+                ws_test_serve_conn(move conn, srv.stop)
+                handled += 1
+            }
+            .Err(_) => break
+        }
+    }
+    std.sys.Net.close_quiet(move srv.listener)
+    std.sync.Shared.release_mutex(move srv.stop)
+}
+
+test "std::sqlite executes memory and temp file DBs, coerced params, transactions, schema, errors, and close" {
+    provide { std.sys.Host, std.sys.Threads.Live, Plugins } {
+        let src = """
+            use std::Path;
+            use std::bytes;
+            use std::sqlite::SqlValue;
+
+            fn exec_err(db: Sqlite, sql: str) -> str {
+                let _ = db.exec(sql) absolve |e| { return e };
+                ""
+            }
+
+            fn query_err(db: Sqlite, sql: str) -> str {
+                let _ = db.query(sql) absolve |e| { return e };
+                ""
+            }
+
+            check {
+                let db = Sqlite::memory()!;
+                db.exec_batch("
+                    CREATE TABLE users(id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE, score REAL, active INTEGER, note TEXT, raw BLOB);
+                    CREATE TABLE posts(id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, title TEXT DEFAULT 'draft');
+                ")!;
+                let missing_note: str? = null;
+                let present_note: str? = "founder";
+                let raw = bytes::from_list([0, 1, 2, 255])!;
+                let c1 = db.exec("INSERT INTO users VALUES(?, ?, ?, ?, ?, ?)", (1, "ada", 9.5, true, missing_note, raw))!;
+                let c2 = db.exec(
+                    "INSERT INTO users VALUES(?, ?, ?, ?, ?, ?)",
+                    [SqlValue::Int(2), SqlValue::Text("grace"), SqlValue::Float(8.25), SqlValue::Int(0), SqlValue::Text("admiral"), SqlValue::Blob(raw.to_base64())],
+                )!;
+                let _ = db.exec("INSERT INTO posts(id, user_id) VALUES(?, ?)", (100, 1))!;
+
+                // Rolled-back transaction discards writes; committed transaction persists them.
+                db.exec_batch("BEGIN")!;
+                let _ = db.exec("INSERT INTO users VALUES(?, ?, ?, ?, ?, ?)", (3, "rolled_back", 1.0, false, missing_note, raw))!;
+                db.exec_batch("ROLLBACK")!;
+
+                db.exec_batch("BEGIN")!;
+                let _ = db.exec("INSERT INTO users VALUES(?, ?, ?, ?, ?, ?)", (4, "alan", 10.0, true, present_note, raw))!;
+                db.exec_batch("COMMIT")!;
+
+                let pair = (1, true);
+                let ids = [4];
+                let ada_name = db.scalar("SELECT name FROM users WHERE id = ? AND active = ?", pair)!.str_or("");
+                let alan_note = db.scalar("SELECT note FROM users WHERE id = ?", ids)!.str_or("");
+                let named_param = db.scalar(params = ["grace"], sql = "SELECT score FROM users WHERE name = ?")!.float_or(0.0);
+                let all_rows = db.query("SELECT id, name, note, raw FROM users ORDER BY id", ())!;
+                let hit = db.query_one("SELECT name FROM users WHERE id = ?", (2,))!;
+                let miss = db.query_one("SELECT name FROM users WHERE id = ?", (99,))!;
+                let empty_scalar = db.scalar("SELECT name FROM users WHERE id = ?", [99])!;
+
+                let tbls = db.tables()!;
+                let cols = db.schema("posts")!;
+                let idxs = db.indexes("users")!;
+                let fks = db.foreign_keys("posts")!;
+
+                let dup = exec_err(db, "INSERT INTO users(id, name) VALUES(99, 'ada')");
+                let bad_sql = query_err(db, "SELECT FROM");
+                let no_snap = db.to_bytes() absolve |e| e;
+
+                db.close();
+                let after_close_path = db.path();
+                let after_close_ro = db.is_read_only();
+                let after_close_err = query_err(db, "SELECT 1");
+
+                c1 == 1
+                    && c2 == 1
+                    && ada_name == "ada"
+                    && alan_note == "founder"
+                    && named_param == 8.25
+                    && all_rows.len() == 3
+                    && all_rows[0]["note"]!.is_null()
+                    && (all_rows[0]["raw"]!.as_hex() ?? "") == "000102ff"
+                    && (all_rows[0]["raw"]!.blob_len() ?? -1) == 4
+                    && hit!["name"]!.str_or("") == "grace"
+                    && miss == null
+                    && empty_scalar.is_null()
+                    && tbls.len() == 2
+                    && cols.len() == 3
+                    && idxs.len() == 1
+                    && idxs[0].unique
+                    && fks.len() == 1
+                    && fks[0].table == "users"
+                    && dup.contains("sqlite exec error")
+                    && bad_sql.contains("sqlite query error")
+                    && no_snap.contains("to_bytes")
+                    && after_close_path == "<closed>"
+                    && after_close_ro
+                    && after_close_err.contains("closed")
+            }
+
+            check {
+                let tmp = Path::mkdtemp("lina-vm-sq-")!;
+                let db_path = tmp / "store.db";
+                let rw = Sqlite::open_rw(db_path)!;
+                let rw_ro = rw.is_read_only();
+                rw.exec_batch("CREATE TABLE kv(k TEXT PRIMARY KEY, v INTEGER); BEGIN; INSERT INTO kv VALUES('x', 77); COMMIT;")!;
+                rw.close();
+
+                let ro = Sqlite::open(db_path)!;
+                let ro_flag = ro.is_read_only();
+                let got = ro.scalar("SELECT v FROM kv WHERE k = ?", ["x"])!.int_or(0);
+                let ro_write_err = exec_err(ro, "INSERT INTO kv VALUES('y', 1)");
+                ro.close();
+
+                let snap = Sqlite::from_bytes(db_path.read_base64()!)!;
+                let snap_got = snap.scalar("SELECT v FROM kv WHERE k = ?", ("x",))!.int_or(0);
+                let snap_path = snap.path();
+                snap.close();
+
+                let bad_b64 = "";
+                let _ = Sqlite::from_bytes("%%%") absolve |e| {
+                    bad_b64 = e;
+                    Sqlite::memory()!
+                };
+                tmp.remove()!;
+
+                !rw_ro
+                    && ro_flag
+                    && got == 77
+                    && ro_write_err.contains("read-only")
+                    && snap_got == 77
+                    && snap_path == ":bytes:"
+                    && bad_b64.contains("base64")
+            }
+            """
+        let settings = defaults()
+        settings.args.push("<sqlite-test>")
+        let (_, out) = run_native_source("<sqlite-test>", src, .Some("std"), 20_000_000, settings)
+        assert out.fault.is_none() && out.failed.is_empty() && out.passed == 2
+    }
+}
+
+test "std::ws connects over loopback, exchanges text and binary, times out on idle deadline, and closes cleanly" {
+    provide { std.sys.Host, std.sys.Threads.Live, Plugins } {
+        let bind_addr = std.sys.SocketAddr.parse_ip("127.0.0.1", 0u16)?
+        let listener = std.sys.Net.listen(bind_addr, std.sys.ListenOptions {})?
+        let port = std.sys.Net.local_port(listener) catch {
+            e => {
+                std.sys.Net.close_quiet(move listener)
+                fail e
+            }
+        }
+        let stop = std.sync.Shared.new(std.sync.Mutex.new(LoopbackWsStop {}))
+        let worker_stop = std.sync.Shared.share(stop)
+        let srv = LoopbackWsServer { listener: move listener, max_conns: 2, stop: move worker_stop }
+        let spawned = std.sys.Thread.spawn(move srv, { move s => ws_test_worker(move s) })
+        let thread = match move spawned {
+            .Ok(t) => t
+            .Err(err) => {
+                let std.sys.Thread.SpawnError { arg: lost, .. } = move err
+                std.sys.Net.close_quiet(move lost.listener)
+                std.sync.Shared.release_mutex(move lost.stop)
+                std.sync.Shared.release_mutex(move stop)
+                assert false
+                return
+            }
+        }
+        let src = """
+            use std::bytes;
+            use std::sys;
+            use std::ws;
+
+            fn bad_connect(url: str) -> str {
+                let c = ws::connect(url, 100) absolve |e| { return e };
+                ws::close(c) absolve |_| {};
+                ""
+            }
+
+            fn bad_binary(c: WsConn, b64: str) -> str {
+                ws::send_binary(c, b64) absolve |e| { return e };
+                ""
+            }
+
+            fn bad_send(c: WsConn, msg: str) -> str {
+                ws::send_text(c, msg) absolve |e| { return e };
+                ""
+            }
+
+            check {
+                let url = sys::arg(1) ?? "";
+                let scheme_err = bad_connect("http://127.0.0.1:1/");
+                let unknown_open = ws::is_open(WsConn { id: 404 });
+
+                let conn = ws::connect(url, 2000)!;
+                let was_open = ws::is_open(conn);
+                ws::send_text(conn, "ping-then:{\\"id\\":7,\\"method\\":\\"Runtime.evaluate\\"}")!;
+                let msg = ws::recv(conn, 2000)! ?? "";
+
+                let payload = bytes::from_list([0, 1, 2, 254, 255])!;
+                ws::send_binary(conn, payload.to_base64())!;
+                let echoed_b64 = ws::recv(conn, 2000)! ?? "";
+                let bin_match = bytes::from_base64(echoed_b64)!.to_list() == [0, 1, 2, 254, 255];
+                let b64_err = bad_binary(conn, "not-valid-base64!");
+
+                let idle_res = ws::recv(conn, 40)!;
+                let open_after_idle = ws::is_open(conn);
+                ws::send_text(conn, "still-alive")!;
+                let alive = ws::recv(conn, 2000)! ?? "";
+
+                ws::close(conn)!;
+                ws::close(conn)!;
+                let open_after_close = ws::is_open(conn);
+                let send_after_close = bad_send(conn, "too-late");
+
+                let c2 = ws::connect(url, 2000)!;
+                ws::send_text(c2, "close-me")!;
+                let peer_closed = ws::recv(c2, 2000) absolve |e| e;
+                let open_after_peer = ws::is_open(c2);
+
+                scheme_err.contains("ws:// or wss://")
+                    && !unknown_open
+                    && was_open
+                    && msg == "{\\"id\\":7,\\"method\\":\\"Runtime.evaluate\\"}"
+                    && bin_match
+                    && b64_err.contains("base64")
+                    && idle_res == null
+                    && open_after_idle
+                    && alive == "still-alive"
+                    && !open_after_close
+                    && send_after_close.contains("closed or unknown")
+                    && (peer_closed ?? "").contains("closed by peer")
+                    && !open_after_peer
+            }
+            """
+        let settings = defaults()
+        settings.args.push("<ws-test>")
+        settings.args.push("ws://127.0.0.1:$port/cdp")
+        let (_, out) = run_native_source("<ws-test>", src, .Some("std"), 10_000_000, settings)
+        std.sync.Shared.with_mutex(stop, { mut s => s.done = true })
+        if out.fault.is_some() || !out.failed.is_empty() {
+            if (try std.sys.SocketAddr.parse_ip("127.0.0.1", port)) is .Ok(wake_addr) {
+                if (try std.sys.Net.connect(wake_addr, .None)) is .Ok(wake_fd) {
+                    std.sys.Net.close_quiet(move wake_fd)
+                }
+            }
+        }
+        std.sys.Thread.join(move thread)
+        std.sync.Shared.release_mutex(move stop)
+        assert out.fault.is_none() && out.failed.is_empty() && out.passed == 1
+    }
+}
