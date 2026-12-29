@@ -626,6 +626,327 @@ priv fn try_rewrite_for_elem(
     false
 }
 
+/// Returns the dotted place path string (e.g. `"j.tabs"`), or `.None` if not a plain place path.
+priv fn place_path_key(m: lina.syntax.Module, id: lina.syntax.ExprId) -> Option<str> {
+    let rev: Vec<str> = []
+    let at = id
+    loop {
+        match m.expr(at).kind {
+            .Name(n) => {
+                rev.push(n.clone())
+                break
+            }
+            .Field { base, name } => {
+                rev.push(name.clone())
+                at = base
+            }
+            _ => return .None
+        }
+    }
+    let out = ""
+    let i = rev.len()
+    while i > 0 {
+        i -= 1
+        if out.len() > 0 { out.push(".") }
+        out.push(rev[i])
+    }
+    .Some(out)
+}
+
+/// True when `cand` equals `target` or is a dot-prefix of `target` (e.g. `"j"` prefixes `"j.tabs"`).
+priv fn path_matches_or_prefixes(cand: str, target: str) -> bool {
+    cand == target || (target.starts_with(cand) && target.len() > cand.len() && target.byte(cand.len()) == '.')
+}
+
+/// True when `cand` equals `target`, prefixes `target`, or extends `target`.
+priv fn path_overlaps(cand: str, target: str) -> bool {
+    path_matches_or_prefixes(cand, target) || path_matches_or_prefixes(target, cand)
+}
+
+priv fn expr_mutates_path(m: lina.syntax.Module, id: lina.syntax.ExprId, target_path: str, idx_roots: Set<str>) -> bool {
+    match m.expr(id).kind {
+        .Unary { op: .Borrow, operand } => {
+            if place_path_key(m, operand) is .Some(pk) && path_overlaps(pk, target_path) { return true }
+            if place_root_name(m, operand) is .Some(rn) && idx_roots.contains(rn) { return true }
+            expr_mutates_path(m, operand, target_path, idx_roots)
+        }
+        .MethodCall { recv, name, args } | .GenericMethodCall { recv, name, args, .. } => {
+            if is_len_mut_method(name) {
+                if place_path_key(m, recv) is .Some(pk) && path_overlaps(pk, target_path) { return true }
+                if place_root_name(m, recv) is .Some(rn) && idx_roots.contains(rn) { return true }
+            }
+            if expr_mutates_path(m, recv, target_path, idx_roots) { return true }
+            for a in args { if expr_mutates_path(m, a.value, target_path, idx_roots) { return true } }
+            false
+        }
+        .Call { callee, args } | .GenericCall { callee, args, .. } | .OptionalCall { callee, args } => {
+            if expr_mutates_path(m, callee, target_path, idx_roots) { return true }
+            for a in args { if expr_mutates_path(m, a.value, target_path, idx_roots) { return true } }
+            false
+        }
+        .Field { base, .. } | .OptionalField { base, .. } | .Unary { operand: base, .. }
+        | .Try(base) | .Unwrap(base) | .Raise(base) | .Collect(base) | .Norm(base)
+        | .Is { value: base, .. } => expr_mutates_path(m, base, target_path, idx_roots)
+        .Index { base, index } | .OptionalIndex { base, index } => {
+            expr_mutates_path(m, base, target_path, idx_roots) || expr_mutates_path(m, index, target_path, idx_roots)
+        }
+        .Binary { lhs, rhs, .. } | .NamedOp { lhs, rhs, .. } => {
+            expr_mutates_path(m, lhs, target_path, idx_roots) || expr_mutates_path(m, rhs, target_path, idx_roots)
+        }
+        .If { cond, then, otherwise } => {
+            expr_mutates_path(m, cond, target_path, idx_roots)
+                || block_mutates_path(m, then, target_path, idx_roots)
+                || (otherwise is .Some(o) && expr_mutates_path(m, o, target_path, idx_roots))
+        }
+        .IfLet { value, then, otherwise, .. } => {
+            expr_mutates_path(m, value, target_path, idx_roots)
+                || block_mutates_path(m, then, target_path, idx_roots)
+                || (otherwise is .Some(o) && expr_mutates_path(m, o, target_path, idx_roots))
+        }
+        .Block(b) | .Loop(b) => block_mutates_path(m, b, target_path, idx_roots)
+        .While { cond, body } => expr_mutates_path(m, cond, target_path, idx_roots) || block_mutates_path(m, body, target_path, idx_roots)
+        .WhileLet { value, body, .. } => expr_mutates_path(m, value, target_path, idx_roots) || block_mutates_path(m, body, target_path, idx_roots)
+        .For { iter, guard, body, .. } => {
+            expr_mutates_path(m, iter, target_path, idx_roots)
+                || (guard is .Some(g) && expr_mutates_path(m, g, target_path, idx_roots))
+                || expr_mutates_path(m, body, target_path, idx_roots)
+        }
+        .Match { scrutinee, arms } => {
+            if expr_mutates_path(m, scrutinee, target_path, idx_roots) { return true }
+            for arm in arms {
+                if arm.guard is .Some(g) && expr_mutates_path(m, g, target_path, idx_roots) { return true }
+                if expr_mutates_path(m, arm.body, target_path, idx_roots) { return true }
+            }
+            false
+        }
+        .Catch { body, handler, .. } | .Absolve { body, handler } => {
+            expr_mutates_path(m, body, target_path, idx_roots) || expr_mutates_path(m, handler, target_path, idx_roots)
+        }
+        .Lambda { body, .. } | .TypedLambda { body, .. } => expr_mutates_path(m, body, target_path, idx_roots)
+        .ListLit(items) | .Tuple(items) | .SetLit(items) => {
+            for it in items { if expr_mutates_path(m, it, target_path, idx_roots) { return true } }
+            false
+        }
+        .MapLit(entries) => {
+            for en in entries {
+                if expr_mutates_path(m, en.key, target_path, idx_roots) || expr_mutates_path(m, en.value, target_path, idx_roots) {
+                    return true
+                }
+            }
+            false
+        }
+        .StructLit { fields, base, .. } | .PathStructLit { fields, base, .. } => {
+            for f in fields { if expr_mutates_path(m, f.value, target_path, idx_roots) { return true } }
+            base is .Some(b) && expr_mutates_path(m, b, target_path, idx_roots)
+        }
+        .Return(v) | .Break(v) => v is .Some(inner) && expr_mutates_path(m, inner, target_path, idx_roots)
+        _ => false
+    }
+}
+
+priv fn stmt_mutates_path(m: lina.syntax.Module, sid: lina.syntax.StmtId, target_path: str, idx_roots: Set<str>) -> bool {
+    match m.stmt(sid).kind {
+        .Let { value, otherwise, .. } | .LetPat { value, otherwise, .. } => {
+            expr_mutates_path(m, value, target_path, idx_roots)
+                || (otherwise is .Some(b) && block_mutates_path(m, b, target_path, idx_roots))
+        }
+        .Assign { target, value, .. } => {
+            if place_path_key(m, target) is .Some(pk) && path_matches_or_prefixes(pk, target_path) {
+                return true
+            }
+            if m.expr(target).kind is .Name(tn) && idx_roots.contains(tn) { return true }
+            expr_mutates_path(m, target, target_path, idx_roots) || expr_mutates_path(m, value, target_path, idx_roots)
+        }
+        .Expr(e) | .Check(e) | .Collect(e) | .Raise(e) | .Yield(e) => expr_mutates_path(m, e, target_path, idx_roots)
+        .Return(v) | .Break(v) => v is .Some(e) && expr_mutates_path(m, e, target_path, idx_roots)
+        .While { cond, body } => expr_mutates_path(m, cond, target_path, idx_roots) || block_mutates_path(m, body, target_path, idx_roots)
+        .WhileLet { value, body, .. } => expr_mutates_path(m, value, target_path, idx_roots) || block_mutates_path(m, body, target_path, idx_roots)
+        .Loop(b) => block_mutates_path(m, b, target_path, idx_roots)
+        .For { iter, guard, body, .. } => {
+            expr_mutates_path(m, iter, target_path, idx_roots)
+                || (guard is .Some(g) && expr_mutates_path(m, g, target_path, idx_roots))
+                || block_mutates_path(m, body, target_path, idx_roots)
+        }
+        .ForCollect { iter, guard, body, .. } => {
+            expr_mutates_path(m, iter, target_path, idx_roots)
+                || (guard is .Some(g) && expr_mutates_path(m, g, target_path, idx_roots))
+                || expr_mutates_path(m, body, target_path, idx_roots)
+        }
+        _ => false
+    }
+}
+
+priv fn block_mutates_path(m: lina.syntax.Module, bid: lina.syntax.BlockId, target_path: str, idx_roots: Set<str>) -> bool {
+    let b = m.block(bid)
+    for sid in b.stmts { if stmt_mutates_path(m, sid, target_path, idx_roots) { return true } }
+    b.tail is .Some(t) && expr_mutates_path(m, t, target_path, idx_roots)
+}
+
+priv fn block_has_early_return(m: lina.syntax.Module, bid: lina.syntax.BlockId) -> bool {
+    let b = m.block(bid)
+    for sid in b.stmts {
+        if stmt_has_early_return(m, sid) { return true }
+    }
+    b.tail is .Some(t) && expr_has_early_return(m, t)
+}
+
+priv fn stmt_has_early_return(m: lina.syntax.Module, sid: lina.syntax.StmtId) -> bool {
+    match m.stmt(sid).kind {
+        .Return(_) => true
+        .Let { value, otherwise, .. } | .LetPat { value, otherwise, .. } => {
+            expr_has_early_return(m, value) || (otherwise is .Some(b) && block_has_early_return(m, b))
+        }
+        .Assign { target, value, .. } => expr_has_early_return(m, target) || expr_has_early_return(m, value)
+        .Expr(e) | .Check(e) | .Collect(e) | .Raise(e) | .Yield(e) => expr_has_early_return(m, e)
+        .While { cond, body } => expr_has_early_return(m, cond) || block_has_early_return(m, body)
+        .WhileLet { value, body, .. } => expr_has_early_return(m, value) || block_has_early_return(m, body)
+        .Loop(b) => block_has_early_return(m, b)
+        .For { iter, guard, body, .. } => {
+            expr_has_early_return(m, iter) || (guard is .Some(g) && expr_has_early_return(m, g)) || block_has_early_return(m, body)
+        }
+        _ => false
+    }
+}
+
+priv fn expr_has_early_return(m: lina.syntax.Module, id: lina.syntax.ExprId) -> bool {
+    match m.expr(id).kind {
+        .Return(_) => true
+        .Lambda { .. } | .TypedLambda { .. } => false
+        .Block(b) | .Loop(b) => block_has_early_return(m, b)
+        .If { cond, then, otherwise } => {
+            expr_has_early_return(m, cond) || block_has_early_return(m, then)
+                || (otherwise is .Some(o) && expr_has_early_return(m, o))
+        }
+        .IfLet { value, then, otherwise, .. } => {
+            expr_has_early_return(m, value) || block_has_early_return(m, then)
+                || (otherwise is .Some(o) && expr_has_early_return(m, o))
+        }
+        .Match { scrutinee, arms } => {
+            if expr_has_early_return(m, scrutinee) { return true }
+            for arm in arms {
+                if arm.guard is .Some(g) && expr_has_early_return(m, g) { return true }
+                if expr_has_early_return(m, arm.body) { return true }
+            }
+            false
+        }
+        _ => false
+    }
+}
+
+priv fn block_ends_with_writeback(m: lina.syntax.Module, bid: lina.syntax.BlockId, dict_key: str, val_name: str) -> bool {
+    let b = m.block(bid)
+    if b.stmts.len() == 0 { return false }
+    let last = b.stmts[b.stmts.len() - 1]
+    match m.stmt(last).kind {
+        .Assign { target, op: .None, value } => {
+            m.expr(target).kind is .Index { base, .. }
+                && place_path_key(m, base) == .Some(dict_key.clone())
+                && m.expr(value).kind is .Name(vn) && vn == val_name
+        }
+        _ => false
+    }
+}
+
+priv fn try_rewrite_dict_get_match(
+    m: lina.syntax.Module,
+    checked: lina.check.Checked,
+    sm: lina.load.SourceMap,
+    skip_dir: Option<str>,
+    scrutinee: lina.syntax.ExprId,
+    arms: [lina.syntax.MatchArm],
+    mut buckets: Vec<FileEditBucket>,
+    mut idx_map: Map<str, u64>,
+    mut warnings: Vec<str>,
+) {
+    let .MethodCall { recv, name: "get", args } = m.expr(scrutinee).kind else { return }
+    if args.len() != 1 || !is_place_path(m, recv) || !is_pure_index_expr(m, args[0].value) { return }
+    if !(checked.expr_ty[recv.raw] is .Dict(_, _)) { return }
+    let .Some(dict_key) = place_path_key(m, recv) else { return }
+    let idx_roots: Set<str> = Set.new()
+    collect_index_roots(m, args[0].value, mut idx_roots)
+    let scr_loc = sm.locate(m.expr(scrutinee).span)
+    if should_skip_file(scr_loc.file, skip_dir) { return }
+    let .Some(recv_text) = expr_span_text(sm, m.expr(recv).span, scr_loc.file) else { return }
+    let .Some(key_text) = expr_span_text(sm, m.expr(args[0].value).span, scr_loc.file) else { return }
+    for arm in arms {
+        let name: str = match arm.pat {
+            .Optional { name: n, .. } => n.clone()
+            _ => continue
+        }
+        if name == "_" { continue }
+        let .Block(ab) = m.expr(arm.body).kind else { continue }
+        let scan = ElemUseScan {}
+        scan_elem_block(m, ab, name, false, mut scan)
+        if !scan.has_member_write { continue }
+        if block_ends_with_writeback(m, ab, dict_key, name) { continue }
+        let ab_loc = sm.locate(m.expr(arm.body).span)
+        if ab_loc.file != scr_loc.file { continue }
+        let rebinds = block_rebinds_name(m, ab, name)
+        let mutates_dict = block_mutates_path(m, ab, dict_key, idx_roots)
+        let early_ret = block_has_early_return(m, ab)
+        if !scan.bad_use && !rebinds && !mutates_dict && !early_ret {
+            let end_pos = ab_loc.span.end.to_u64()
+            let start_pos = ab_loc.span.start.to_u64()
+            if end_pos <= start_pos + 1 || end_pos > ab_loc.text.len() || ab_loc.text.byte(start_pos) != '{' || ab_loc.text.byte(end_pos - 1) != '}' { continue }
+            let close_pos = end_pos - 1
+            let is_single_line = for p in start_pos..close_pos {
+                if ab_loc.text.byte(p) == '\n' { break false }
+            } else {
+                true
+            }
+            let bi = ensure_bucket(mut buckets, mut idx_map, ab_loc.file, ab_loc.text)
+            let open_ins = (start_pos + 1).to_u32()
+            let ins_pos = close_pos.to_u32()
+            let mut_name = "${name}_mut"
+            let mn: u64 = 1
+            while ab_loc.text.contains(mut_name) {
+                mn += 1
+                mut_name = "${name}_mut_$mn"
+            }
+            let nl = if ab_loc.text.contains("\r\n") { "\r\n" } else { "\n" }
+            let head_ins = if is_single_line {
+                " let $mut_name = $name;"
+            } else {
+                let ls_open = start_pos
+                while ls_open > 0 && ab_loc.text.byte(ls_open - 1) != '\n' { ls_open -= 1 }
+                let ls_close = close_pos
+                while ls_close > 0 && ab_loc.text.byte(ls_close - 1) != '\n' { ls_close -= 1 }
+                let indent = ab_loc.text[ls_close..close_pos].clone()
+                "$nl$indent    let $mut_name = $name;"
+            }
+            let wb = if is_single_line {
+                " $recv_text[$key_text] = $mut_name; "
+            } else {
+                let ls = close_pos
+                while ls > 0 && ab_loc.text.byte(ls - 1) != '\n' { ls -= 1 }
+                let close_indent = ab_loc.text[ls..close_pos].clone()
+                ins_pos = ls.to_u32()
+                "$close_indent    $recv_text[$key_text] = $mut_name;$nl"
+            }
+            let overlap = has_span_overlap(buckets[bi].edits, open_ins, open_ins)
+                || has_span_overlap(buckets[bi].edits, ins_pos, ins_pos)
+            for u in scan.uses {
+                let ul = sm.locate(u)
+                if ul.file != ab_loc.file || has_span_overlap(buckets[bi].edits, ul.span.start, ul.span.end) {
+                    overlap = true
+                }
+            }
+            if !overlap {
+                buckets[bi].edits.push(TextEdit { start: open_ins, end: open_ins, replacement: head_ins })
+                for u in scan.uses {
+                    let ul = sm.locate(u)
+                    buckets[bi].edits.push(TextEdit { start: ul.span.start, end: ul.span.end, replacement: mut_name.clone() })
+                }
+                buckets[bi].edits.push(TextEdit { start: ins_pos, end: ins_pos, replacement: wb })
+                buckets[bi].calls_rewritten += 1
+            }
+        } else {
+            let line = span_range(ab_loc.text, ab_loc.span).line
+            warnings.push("${ab_loc.file}:$line: dict entry `$name` is changed here and left unchanged")
+        }
+    }
+}
+
 priv fn collect_elem_block(
     m: lina.syntax.Module,
     checked: lina.check.Checked,
@@ -650,37 +971,48 @@ priv fn collect_elem_block(
                 collect_elem_block(m, checked, sm, skip_dir, body, mut buckets, mut idx_map, mut warnings)
             }
             .Let { name: lp, ty: .None, value, unwrap: false, otherwise: .None } => {
-                let path_text_opt: Option<str> = match m.expr(value).kind {
+                let path_text_opt: Option<str> = .None
+                let target_path_opt: Option<str> = .None
+                let idx_roots: Set<str> = Set.new()
+                match m.expr(value).kind {
                     .Index { base, index } if is_place_path(m, base) && is_pure_index_expr(m, index) && checked.expr_ty[base.raw] is .List(_) => {
-                        expr_span_text(sm, m.expr(value).span, loc.file)
+                        path_text_opt = expr_span_text(sm, m.expr(value).span, loc.file)
+                        target_path_opt = place_path_key(m, base)
+                        collect_index_roots(m, index, mut idx_roots)
                     }
                     .Unwrap(inner) => match m.expr(inner).kind {
                         .MethodCall { recv, name: "get", args } if args.len() == 1 && is_place_path(m, recv) && is_pure_index_expr(m, args[0].value) && checked.expr_ty[recv.raw] is .List(_) => {
                             match (expr_span_text(sm, m.expr(recv).span, loc.file), expr_span_text(sm, m.expr(args[0].value).span, loc.file)) {
-                                (.Some(rt), .Some(kt)) => .Some("$rt[$kt]")
-                                _ => .None
+                                (.Some(rt), .Some(kt)) => {
+                                    path_text_opt = .Some("$rt[$kt]")
+                                    target_path_opt = place_path_key(m, recv)
+                                    collect_index_roots(m, args[0].value, mut idx_roots)
+                                }
+                                _ => {}
                             }
                         }
-                        _ => .None
+                        _ => {}
                     }
-                    _ => .None
+                    .Field { .. } if is_place_path(m, value) => {
+                        path_text_opt = expr_span_text(sm, m.expr(value).span, loc.file)
+                        target_path_opt = place_path_key(m, value)
+                    }
+                    _ => {}
                 }
-                if path_text_opt is .Some(path_text) {
+                if path_text_opt is .Some(path_text) && target_path_opt is .Some(target_path) {
                     let scan = ElemUseScan {}
                     let rebinds = false
-                    let roots: Set<str> = Set.new()
-                    collect_index_roots(m, value, mut roots)
                     let mutates_base = false
                     for j in (idx + 1)..b.stmts.len() {
                         let later = b.stmts[j]
                         if stmt_rebinds_name(m, later, lp) { rebinds = true; break }
                         let prev_uses = scan.uses.len()
                         scan_elem_stmt(m, later, lp, false, mut scan)
-                        if scan.uses.len() > prev_uses && stmt_mutates_root_len(m, later, roots) {
+                        let mutates_here = stmt_mutates_path(m, later, target_path, idx_roots)
+                        if mutates_here && scan.uses.len() > prev_uses {
                             mutates_base = true
                         }
-                        if stmt_mutates_root_len(m, later, roots) {
-                            // If a later statement mutates base before any subsequent use of `lp`, stop.
+                        if mutates_here {
                             let after_scan = ElemUseScan {}
                             for k in (j + 1)..b.stmts.len() {
                                 scan_elem_stmt(m, b.stmts[k], lp, false, mut after_scan)
@@ -802,6 +1134,7 @@ priv fn collect_elem_expr(
             collect_elem_expr(m, checked, sm, skip_dir, body, mut buckets, mut idx_map, mut warnings)
         }
         .Match { scrutinee, arms } => {
+            try_rewrite_dict_get_match(m, checked, sm, skip_dir, scrutinee, arms, mut buckets, mut idx_map, mut warnings)
             collect_elem_expr(m, checked, sm, skip_dir, scrutinee, mut buckets, mut idx_map, mut warnings)
             for arm in arms {
                 if arm.guard is .Some(g) { collect_elem_expr(m, checked, sm, skip_dir, g, mut buckets, mut idx_map, mut warnings) }
@@ -826,6 +1159,7 @@ priv fn collect_elem_expr(
 priv fn is_index_alias_value(m: lina.syntax.Module, value: lina.syntax.ExprId) -> bool {
     match m.expr(value).kind {
         .Index { base, index } => is_place_path(m, base) && is_pure_index_expr(m, index)
+        .Field { .. } => is_place_path(m, value)
         .Unwrap(inner) => match m.expr(inner).kind {
             .MethodCall { recv, name: "get", args } => {
                 args.len() == 1 && is_place_path(m, recv) && is_pure_index_expr(m, args[0].value)
@@ -930,6 +1264,17 @@ priv fn has_elem_cand_expr(m: lina.syntax.Module, sm: lina.load.SourceMap, skip_
                 || has_elem_cand_expr(m, sm, skip_dir, body)
         }
         .Match { scrutinee, arms } => {
+            if m.expr(scrutinee).kind is .MethodCall { recv, name: "get", args } && args.len() == 1 && is_place_path(m, recv) && is_pure_index_expr(m, args[0].value) {
+                if !should_skip_file(sm.locate(e.span).file, skip_dir) {
+                    for arm in arms {
+                        if arm.pat is .Optional { name, .. } && name != "_" && m.expr(arm.body).kind is .Block(ab) {
+                            let scan = ElemUseScan {}
+                            scan_elem_block(m, ab, name, false, mut scan)
+                            if scan.has_member_write && !scan.bad_use { return true }
+                        }
+                    }
+                }
+            }
             if has_elem_cand_expr(m, sm, skip_dir, scrutinee) { return true }
             for arm in arms {
                 if arm.guard is .Some(g) && has_elem_cand_expr(m, sm, skip_dir, g) { return true }
