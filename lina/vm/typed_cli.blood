@@ -2,6 +2,15 @@ namespace vm
 
 // Only schema construction and record projection belong to the backend.
 // The checked CLI kit owns parsing, diagnostics, help and process exits.
+priv struct CliLowering {
+    priv prefix: str
+    priv spec_rec: u32
+    priv schema_rec: u32
+    priv parsed_rec: u32
+    priv is_exit: bool
+    priv result: Place
+}
+
 priv fn cli_invoke(mut b: Builder, c: lina.check.Checked, owner: Option<u32>, name: str, inputs: [Place], at: lina.syntax.Span) -> Place fails { Refusal } {
     for i in 0..c.fns.len() {
         let f = c.fns[i]
@@ -50,96 +59,385 @@ priv fn cli_default(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked
     unary(mut b, .Show, value)?
 }
 
+priv fn cli_default_shown(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, v: lina.check.CliValue, id: lina.syntax.ExprId, at: lina.syntax.Span) -> Place fails { Refusal } {
+    match v {
+        .Choice(ei) => {
+            match m.expr(id).kind {
+                .Path { name, .. } | .Name(name) => return text_value(mut b, lina.check.cli_kebab_name(name))?
+                _ => {}
+            }
+            let val = expression(mut b, m, c, id)?
+            let vtag = unary(mut b, .Tag, val)?
+            let out = text_value(mut b, "")?
+            let done: Vec<u64> = []
+            for vi in 0..c.enums[ei].variants.len() {
+                let want = literal(mut b, vi.to_i64())?
+                let ok = binary(mut b, .Eq, vtag, want, false, at)?
+                let next = branch(mut b, .Unless, ok.start)
+                let shown = text_value(mut b, lina.check.cli_kebab_name(c.enums[ei].variants[vi].name))?
+                copy_into(mut b, out, shown)?
+                done.push(branch(mut b, .Jump))
+                patch(mut b, next)
+            }
+            for pc in done { patch(mut b, pc) }
+            out
+        }
+        .Path(_) => {
+            let val = expression(mut b, m, c, id)?
+            if m.expr(id).kind is .Null { return val }
+            let zero = literal(mut b, 0)?
+            project(mut b, val, zero)?
+        }
+        _ => cli_default(mut b, m, c, id)?
+    }
+}
+
+priv fn cli_fail(
+    mut b: Builder,
+    ctx: CliLowering,
+    prog: Place,
+    msg: Place,
+    is_help: bool,
+    at: lina.syntax.Span,
+    mut done: Vec<u64>,
+) fails { Refusal } {
+    if !ctx.is_exit {
+        put(mut b, .Raise, ctx.result.start, msg.start)
+        done.push(branch(mut b, .Jump))
+        return
+    }
+    if is_help {
+        put(mut b, .Print, 0, msg.start, 0, false)
+        let zero = literal(mut b, 0)?
+        let _ = host_call(mut b, "lina.sys.sys_exit", zero)?
+    } else {
+        let sep = text_value(mut b, ": ")?
+        let head = binary(mut b, .Add, prog, sep, false, at)?
+        let line = binary(mut b, .Add, head, msg, false, at)?
+        put(mut b, .Print, 0, line.start, 0, true)
+        let two = literal(mut b, 2)?
+        let _ = host_call(mut b, "lina.sys.sys_exit", two)?
+    }
+}
+
+priv fn cli_schema_items(
+    mut b: Builder,
+    m: lina.syntax.Module,
+    c: lina.check.Checked,
+    ctx: CliLowering,
+    plan: lina.check.CliPlan,
+    key_prefix: str,
+    at: lina.syntax.Span,
+    mut specs: Vec<Place>,
+    mut commands: Vec<Place>,
+) fails { Refusal } {
+    for f in plan.fields {
+        if f.env != "" { fail unsupported(at, "CLI @env field") }
+        let key = "$key_prefix${f.field}"
+        let (v, mode) = match f.shape {
+            .Flatten(sj) => {
+                let inner = c.cli_plans.lookup(sj) ?? fail unsupported(at, "CLI @flatten struct")
+                cli_schema_items(mut b, m, c, ctx, inner, "$key.", at, mut specs, mut commands)?
+                continue
+            }
+            .Command { enum_idx, .. } => {
+                for var in c.enums[enum_idx].variants {
+                    commands.push(text_value(mut b, lina.check.cli_kebab_name(var.name))?)
+                }
+                continue
+            }
+            .One(v) => (v, if f.positional { "Positional" } else if v is .Bool { "Switch" } else { "One" })
+            .Opt(v) => (v, if f.positional { "Positional" } else { "Optional" })
+            .Many(v) => (v, if f.positional { "Positional" } else { "Many" })
+        }
+        let (kind, hint_str) = match v {
+            .Bool => ("Bool", "bool")
+            .Int => ("Int", "int")
+            .Float => ("Float", "float")
+            .Str => ("Str", "str")
+            .Path(_) => ("Str", "path")
+            .Choice(ei) => {
+                let words: Vec<str> = []
+                for var in c.enums[ei].variants { words.push(lina.check.cli_kebab_name(var.name)) }
+                ("Str", std.text.join(words, "|"))
+            }
+            .Quantity(_) => fail unsupported(at, "CLI field type")
+        }
+        let is_list = f.shape is .Many(_)
+        let is_opt = f.shape is .Opt(_)
+        let name = text_value(mut b, key)?
+        let flag = text_value(mut b, f.flag.clone())?
+        let abbr = text_value(mut b, f.short.clone())?
+        let desc = text_value(mut b, f.help.clone())?
+        let mode_tag = cli_variant(mut b, c, "${ctx.prefix}FieldMode", mode, at)?
+        let kind_tag = cli_variant(mut b, c, "${ctx.prefix}ValueKind", kind, at)?
+        let fallback = if mode == "Switch" {
+            if f.default is .Some(d) { cli_default(mut b, m, c, d)? } else { text_value(mut b, "false")? }
+        } else if mode == "One" || (mode == "Positional" && !is_list && !is_opt) {
+            if f.default is .Some(d) { cli_default_shown(mut b, m, c, v, d, at)? } else { literal(mut b, 0, 0.0, false, 0)? }
+        } else {
+            literal(mut b, 0, 0.0, false, 0)?
+        }
+        let repeat = literal(mut b, if is_list { 1 } else { 0 }, 0.0, false, 2)?
+        let empty_list = pack_values(mut b, [])?
+        let env = text_value(mut b, "")?
+        let hint = text_value(mut b, move hint_str)?
+        specs.push(pack_values(mut b, [name, flag, abbr, desc, mode_tag, kind_tag, fallback, repeat, empty_list, env, hint], 0, ctx.spec_rec.to_i64() + 1)?)
+    }
+}
+
+priv fn cli_conv_value(
+    mut b: Builder,
+    c: lina.check.Checked,
+    ctx: CliLowering,
+    v: lina.check.CliValue,
+    raw: Place,
+    label: str,
+    prog: Place,
+    at: lina.syntax.Span,
+    mut done: Vec<u64>,
+) -> Place fails { Refusal } {
+    match v {
+        .Path(si) => pack_values(mut b, [raw], 0, si.to_i64() + 1)?
+        .Choice(ei) => {
+            let out = reserve(mut b)?
+            let choice_done: Vec<u64> = []
+            let words: Vec<str> = []
+            for vi in 0..c.enums[ei].variants.len() {
+                let var = c.enums[ei].variants[vi]
+                words.push(lina.check.cli_kebab_name(var.name))
+                let vname = text_value(mut b, var.name.clone())?
+                let ok = cli_invoke(mut b, c, .None, "${ctx.prefix}spelled", [raw, vname], at)?
+                let next = branch(mut b, .Unless, ok.start)
+                let built = pack_values(mut b, [], 3, vi.to_i64())?
+                copy_into(mut b, out, built)?
+                choice_done.push(branch(mut b, .Jump))
+                patch(mut b, next)
+            }
+            let head = text_value(mut b, "$label: expected ${std.text.join(words, "|")}, got \"")?
+            let tail = text_value(mut b, "\"")?
+            let mid = binary(mut b, .Add, head, raw, false, at)?
+            let msg = binary(mut b, .Add, mid, tail, false, at)?
+            cli_fail(mut b, ctx, prog, msg, false, at, mut done)?
+            for pc in choice_done { patch(mut b, pc) }
+            out
+        }
+        _ => raw
+    }
+}
+
+priv fn cli_build_plan(
+    mut b: Builder,
+    m: lina.syntax.Module,
+    c: lina.check.Checked,
+    ctx: CliLowering,
+    plan: lina.check.CliPlan,
+    key_prefix: str,
+    p: Place,
+    prog: Place,
+    at: lina.syntax.Span,
+    mut done: Vec<u64>,
+    depth: u64 = 0,
+) -> Vec<Place> fails { Refusal } {
+    if depth > 32 { fail unsupported(at, "CLI nesting depth") }
+    let values: Vec<Place> = []
+    for f in plan.fields {
+        if f.env != "" { fail unsupported(at, "CLI @env field") }
+        let key = "$key_prefix${f.field}"
+        match f.shape {
+            .Flatten(sj) => {
+                let inner_plan = c.cli_plans.lookup(sj) ?? fail unsupported(at, "CLI @flatten struct")
+                let inner_vals = cli_build_plan(mut b, m, c, ctx, inner_plan, "$key.", p, prog, at, mut done, depth + 1)?
+                values.push(pack_values(mut b, inner_vals, 0, sj.to_i64() + 1)?)
+            }
+            .Command { enum_idx, optional } => {
+                let p_cmd = field(mut b, c, .Struct(ctx.parsed_rec), p, "command", at)?
+                let p_rest = field(mut b, c, .Struct(ctx.parsed_rec), p, "rest", at)?
+                let cmd_val = reserve(mut b)?
+                let cmd_done: Vec<u64> = []
+                let empty_str = text_value(mut b, "")?
+                let is_empty_cmd = binary(mut b, .Eq, p_cmd, empty_str, false, at)?
+                let not_empty = branch(mut b, .Unless, is_empty_cmd.start)
+                if f.default is .Some(d) {
+                    let dv = expression(mut b, m, c, d)?
+                    copy_into(mut b, cmd_val, dv)?
+                    cmd_done.push(branch(mut b, .Jump))
+                } else if optional {
+                    let nv = literal(mut b, 0, 0.0, false, 0)?
+                    copy_into(mut b, cmd_val, nv)?
+                    cmd_done.push(branch(mut b, .Jump))
+                } else {
+                    let words: Vec<str> = []
+                    for var_i in c.enums[enum_idx].variants { words.push(lina.check.cli_kebab_name(var_i.name)) }
+                    let msg = text_value(mut b, "missing command (${std.text.join(words, "|")})")?
+                    cli_fail(mut b, ctx, prog, msg, false, at, mut done)?
+                }
+                patch(mut b, not_empty)
+                for vi in 0..c.enums[enum_idx].variants.len() {
+                    let v = c.enums[enum_idx].variants[vi]
+                    let w = lina.check.cli_kebab_name(v.name)
+                    let w_val = text_value(mut b, w.clone())?
+                    let matched = binary(mut b, .Eq, p_cmd, w_val, false, at)?
+                    let skip_arm = branch(mut b, .Unless, matched.start)
+                    let sub_prog = reserve(mut b)?
+                    let prog_empty = binary(mut b, .Eq, prog, empty_str, false, at)?
+                    let non_empty_prog = branch(mut b, .Unless, prog_empty.start)
+                    copy_into(mut b, sub_prog, w_val)?
+                    let sub_prog_done = branch(mut b, .Jump)
+                    patch(mut b, non_empty_prog)
+                    let space_w = text_value(mut b, " $w")?
+                    let joined_prog = binary(mut b, .Add, prog, space_w, false, at)?
+                    copy_into(mut b, sub_prog, joined_prog)?
+                    patch(mut b, sub_prog_done)
+
+                    let vplan = c.cli_variant_plans.lookup(lina.check.cli_variant_key(enum_idx, vi.to_u32())) ?? lina.check.CliPlan { fields: [] }
+                    let vspecs: Vec<Place> = []
+                    let vcmds: Vec<Place> = []
+                    cli_schema_items(mut b, m, c, ctx, vplan, "", at, mut vspecs, mut vcmds)?
+                    let vfields_list = pack_values(mut b, vspecs)?
+                    let vcmds_list = pack_values(mut b, vcmds)?
+                    let sub_schema = pack_values(mut b, [sub_prog, empty_str, vfields_list, vcmds_list], 0, ctx.schema_rec.to_i64() + 1)?
+                    let sub_p = cli_invoke(mut b, c, .None, "${ctx.prefix}parse_schema", [sub_schema, p_rest], at)?
+
+                    let sub_ok = field(mut b, c, .Struct(ctx.parsed_rec), sub_p, "ok", at)?
+                    let sub_bad = unary(mut b, .Not, sub_ok)?
+                    let skip_bad = branch(mut b, .Unless, sub_bad.start)
+                    let sub_err = field(mut b, c, .Struct(ctx.parsed_rec), sub_p, "error", at)?
+                    cli_fail(mut b, ctx, prog, sub_err, false, at, mut done)?
+                    patch(mut b, skip_bad)
+
+                    let sub_help = field(mut b, c, .Struct(ctx.parsed_rec), sub_p, "help", at)?
+                    let skip_help = branch(mut b, .Unless, sub_help.start)
+                    let sub_help_text = field(mut b, c, .Struct(ctx.parsed_rec), sub_p, "help_text", at)?
+                    cli_fail(mut b, ctx, prog, sub_help_text, true, at, mut done)?
+                    patch(mut b, skip_help)
+
+                    let vfields = cli_build_plan(mut b, m, c, ctx, vplan, "", sub_p, sub_prog, at, mut done, depth + 1)?
+                    let built = pack_values(mut b, vfields, 3, vi.to_i64())?
+                    copy_into(mut b, cmd_val, built)?
+                    cmd_done.push(branch(mut b, .Jump))
+                    patch(mut b, skip_arm)
+                }
+                for pc in cmd_done { patch(mut b, pc) }
+                values.push(cmd_val)
+            }
+            .One(v) | .Opt(v) | .Many(v) => {
+                if v is .Quantity(_) { fail unsupported(at, "CLI field type") }
+                let label = if f.positional { "<${f.field}>" } else { "--${f.flag}" }
+                let key_val = text_value(mut b, key)?
+                let given = cli_invoke(mut b, c, .Some(ctx.parsed_rec), "given", [p, key_val], at)?
+                let field_out = reserve(mut b)?
+                let not_given = branch(mut b, .Unless, given.start)
+                let suffix = match v {
+                    .Bool => "bool"
+                    .Int => "int"
+                    .Float => "float"
+                    _ => "str"
+                }
+                let needs_conv = v is .Choice(_) || v is .Path(_)
+                let got_val = if f.shape is .Many(_) {
+                    if needs_conv {
+                        let raw_list = cli_invoke(mut b, c, .Some(ctx.parsed_rec), "list_str", [p, key_val], at)?
+                        let items = pack_values(mut b, [])?
+                        let idx = literal(mut b, 0)?
+                        let len = unary(mut b, .Length, raw_list)?
+                        let step_one = literal(mut b, 1)?
+                        let loop_top = b.tape.len().to_i64()
+                        let more = binary(mut b, .Lt, idx, len, false, at)?
+                        let loop_end = branch(mut b, .Unless, more.start)
+                        let word = reserve(mut b)?
+                        put(mut b, .Index, word.start, raw_list.start, idx.start)
+                        let elem = cli_conv_value(mut b, c, ctx, v, word, label, prog, at, mut done)?
+                        put(mut b, .Append, items.start, elem.start)
+                        put(mut b, .Add, idx.start, idx.start, step_one.start)
+                        let back = branch(mut b, .Jump)
+                        b.tape[back].dst = loop_top
+                        patch(mut b, loop_end)
+                        items
+                    } else {
+                        cli_invoke(mut b, c, .Some(ctx.parsed_rec), "list_$suffix", [p, key_val], at)?
+                    }
+                } else if f.shape is .Opt(_) {
+                    if needs_conv {
+                        let raw = cli_invoke(mut b, c, .Some(ctx.parsed_rec), "str", [p, key_val], at)?
+                        cli_conv_value(mut b, c, ctx, v, raw, label, prog, at, mut done)?
+                    } else {
+                        cli_invoke(mut b, c, .Some(ctx.parsed_rec), "opt_$suffix", [p, key_val], at)?
+                    }
+                } else if needs_conv {
+                    let raw = cli_invoke(mut b, c, .Some(ctx.parsed_rec), "str", [p, key_val], at)?
+                    cli_conv_value(mut b, c, ctx, v, raw, label, prog, at, mut done)?
+                } else {
+                    cli_invoke(mut b, c, .Some(ctx.parsed_rec), suffix, [p, key_val], at)?
+                }
+                copy_into(mut b, field_out, got_val)?
+                let field_done = branch(mut b, .Jump)
+                patch(mut b, not_given)
+                let def_val = if f.default is .Some(d) {
+                    expression(mut b, m, c, d)?
+                } else if f.shape is .Opt(_) {
+                    literal(mut b, 0, 0.0, false, 0)?
+                } else if f.shape is .Many(_) {
+                    pack_values(mut b, [])?
+                } else if v is .Bool && !f.positional {
+                    literal(mut b, 0, 0.0, false, 2)?
+                } else {
+                    literal(mut b, 0)?
+                }
+                copy_into(mut b, field_out, def_val)?
+                patch(mut b, field_done)
+                values.push(field_out)
+            }
+        }
+    }
+    values
+}
+
 priv fn typed_cli(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, site: lina.check.CliParseSite, args: [lina.syntax.Arg], at: lina.syntax.Span) -> Place fails { Refusal } {
     if site.to_args { fail unsupported(at, "cli::to_args") }
+    if site.needs_env { fail unsupported(at, "CLI @env field") }
     let owner = site.struct_idx
-    let .Struct(def) = m.items[b.structs[owner]] else { fail unsupported(at, "CLI argument struct") }
     let prefix = for info in c.structs {
         if info.name == "cli::Schema" { break "cli::" }
     } else { "" }
-    let spec = cli_layout(c, "${prefix}FieldSpec", ["field", "flag", "short", "help", "mode", "kind", "default_val", "is_list", "default_list", "env", "hint"], at)?
-    let schema = cli_layout(c, "${prefix}Schema", ["prog", "about", "fields", "commands"], at)?
-    let parsed = cli_record(c, "${prefix}SchemaParsed", at)?
+    let spec_rec = cli_layout(c, "${prefix}FieldSpec", ["field", "flag", "short", "help", "mode", "kind", "default_val", "is_list", "default_list", "env", "hint"], at)?
+    let schema_rec = cli_layout(c, "${prefix}Schema", ["prog", "about", "fields", "commands"], at)?
+    let parsed_rec = cli_record(c, "${prefix}SchemaParsed", at)?
+    let plan = c.cli_plans.lookup(owner) ?? fail unsupported(at, "CLI argument struct")
     let prog = if site.is_exit { expression(mut b, m, c, args[0].value)? } else { text_value(mut b, "")? }
     let about = if site.is_exit { expression(mut b, m, c, args[1].value)? } else { text_value(mut b, "")? }
     let argv = expression(mut b, m, c, args[args.len() - 1].value)?
-    let specs: Vec<Place> = []
-    let getters: Vec<str> = []
-    let names: Vec<Place> = []
-    for i in 0..def.fields.len() {
-        let f = def.fields[i]
-        let ty = c.unwrap_refined(c.structs[owner].fields[i].ty)
-        let many = ty is .List(_)
-        let optional = ty is .Nullable(_)
-        let base = match ty {
-            .List(t) | .Nullable(t) => c.unwrap_refined(t)
-            _ => ty.clone()
-        }
-        let kind = match base {
-            .Int => "Int"
-            .Str => "Str"
-            .Bool => "Bool"
-            .Float => "Float"
-            _ => fail unsupported(f.span, "CLI field type")
-        }
-        let short = ""
-        let help = ""
-        let positional = false
-        for attr in f.attrs {
-            if attr.name == "positional" { positional = true }
-            if attr.name == "env" { fail unsupported(f.span, "CLI @env field") }
-            if attr.args.is_empty() { continue }
-            if attr.name == "short" { short = attr.args[0].clone() }
-            if attr.name == "help" { help = attr.args[0].clone() }
-        }
-        let mode = if positional { "Positional" } else if many { "Many" } else if optional { "Optional" }
-            else if base is .Bool { "Switch" } else { "One" }
-        let getter = if many { "list_" } else if optional { "opt_" } else { "" }
-        getter.push(std.text.lower(kind))
-        getters.push(move getter)
-        let name = text_value(mut b, f.name.clone())?
-        names.push(name)
-        let flag = text_value(mut b, lina.check.cli_flag_name(f.name))?
-        let abbr = text_value(mut b, move short)?
-        let desc = text_value(mut b, move help)?
-        let mode_tag = cli_variant(mut b, c, "${prefix}FieldMode", mode, at)?
-        let kind_tag = cli_variant(mut b, c, "${prefix}ValueKind", kind, at)?
-        let fallback = if !many && f.default is .Some(x) { cli_default(mut b, m, c, x)? }
-            else { literal(mut b, 0, 0.0, false, 0)? }
-        let defaults: Vec<Place> = []
-        if many && f.default is .Some(x) {
-            let .ListLit(items) = m.expr(x).kind else { fail unsupported(f.span, "CLI list default") }
-            for item in items { defaults.push(cli_default(mut b, m, c, item)?) }
-        }
-        let list = pack_values(mut b, defaults)?
-        let repeat = literal(mut b, if many { 1 } else { 0 }, 0.0, false, 2)?
-        let env = text_value(mut b, "")?
-        let hint = text_value(mut b, "")?
-        specs.push(pack_values(mut b, [name, flag, abbr, desc, mode_tag, kind_tag, fallback, repeat, list, env, hint], 0, spec.to_i64() + 1)?)
+    let result = reserve(mut b)?
+    let ctx = CliLowering {
+        prefix: prefix.clone()
+        spec_rec
+        schema_rec
+        parsed_rec
+        is_exit: site.is_exit
+        result
     }
+    let specs: Vec<Place> = []
+    let cmd_words: Vec<Place> = []
+    cli_schema_items(mut b, m, c, ctx, plan, "", at, mut specs, mut cmd_words)?
     let fields = pack_values(mut b, specs)?
-    let commands = pack_values(mut b, [])?
-    let input = pack_values(mut b, [prog, about, fields, commands], 0, schema.to_i64() + 1)?
+    let commands = pack_values(mut b, cmd_words)?
+    let input = pack_values(mut b, [prog, about, fields, commands], 0, schema_rec.to_i64() + 1)?
     let parser = if site.is_exit { "${prefix}parse_schema_or_exit" } else { "${prefix}parse_schema" }
     let p = cli_invoke(mut b, c, .None, parser, [input, argv], at)?
-    let result = reserve(mut b)?
     let done: Vec<u64> = []
     if !site.is_exit {
         for key_name in ["ok", "help"] {
-            let cond = field(mut b, c, .Struct(parsed), p, key_name, at)?
+            let cond = field(mut b, c, .Struct(parsed_rec), p, key_name, at)?
             let bad = if key_name == "ok" { unary(mut b, .Not, cond)? } else { cond }
             let skip = branch(mut b, .Unless, bad.start)
             let key = if key_name == "ok" { "error" } else { "help_text" }
-            let msg = field(mut b, c, .Struct(parsed), p, key, at)?
+            let msg = field(mut b, c, .Struct(parsed_rec), p, key, at)?
             put(mut b, .Raise, result.start, msg.start)
             done.push(branch(mut b, .Jump))
             patch(mut b, skip)
         }
     }
-    let values: Vec<Place> = []
-    for i in 0..names.len() {
-        values.push(cli_invoke(mut b, c, .Some(parsed), getters[i], [p, names[i]], at)?)
-    }
+    let values = cli_build_plan(mut b, m, c, ctx, plan, "", p, prog, at, mut done)?
     let record = pack_values(mut b, values, 0, owner.to_i64() + 1)?
     copy_into(mut b, result, record)?
     for pc in done { patch(mut b, pc) }
