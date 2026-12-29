@@ -1,5 +1,71 @@
 namespace lina.elab
 
+/// Capability bitmask across all concrete impls of method `m_idx` on non-generic pact `p_idx`.
+priv fn pact_method_cap_mask(c: lina.check.Checked, p_idx: u32, m_idx: u32, fn_caps: [u16]) -> u16 {
+    if p_idx.to_u64() >= c.pacts.len() { return 0u16 }
+    let p = c.pacts[p_idx]
+    if p.is_builtin || lina.check.is_builtin_std_trait_pact(c, p_idx) { return 0u16 }
+    if p.type_params.len() > 0 || p.assoc_types.len() > 0 { return 0u16 }
+    let mask: u16 = 0u16
+    for pi in c.pact_impls {
+        if pi.pact != p_idx || pi.is_builtin { continue }
+        if pi.impl_params.len() > 0 { return 0u16 }
+        if m_idx.to_u64() < pi.method_fns.len() {
+            if pi.method_fns[m_idx.to_u64()] is .Some(f_idx) {
+                let fi = f_idx.to_u64()
+                if fi < fn_caps.len() { mask |= fn_caps[fi] }
+            }
+        }
+    }
+    mask
+}
+
+/// Capability bitmask across all methods of non-generic pact `p_idx`.
+priv fn pact_cap_mask(c: lina.check.Checked, p_idx: u32, fn_caps: [u16]) -> u16 {
+    if p_idx.to_u64() >= c.pacts.len() { return 0u16 }
+    let p = c.pacts[p_idx]
+    let mask: u16 = 0u16
+    for m_idx in 0..p.methods.len() {
+        mask |= pact_method_cap_mask(c, p_idx, m_idx.to_u32(), fn_caps)
+    }
+    mask
+}
+
+/// Marks non-generic pacts that have at least one capability-bearing concrete impl method.
+/// Blood traits are strictly pure, so these pacts lower to closed tagged enums and dispatch fns.
+priv fn compute_cap_pacts(c: lina.check.Checked, fn_caps: [u16]) -> Vec<bool> {
+    let flags = Vec.filled(c.pacts.len(), false)
+    for i in 0..c.pacts.len() {
+        if pact_cap_mask(c, i.to_u32(), fn_caps) != 0u16 {
+            flags[i] = true
+        }
+    }
+    flags
+}
+
+priv fn is_cap_pact(cap_pacts: [bool], p_idx: u32) -> bool {
+    let pi = p_idx.to_u64()
+    pi < cap_pacts.len() && cap_pacts[pi]
+}
+
+priv fn copy_cap_pacts(cap_pacts: [bool]) -> Vec<bool> {
+    let out: Vec<bool> = []
+    for b in cap_pacts { out.push(b) }
+    out
+}
+
+priv fn cap_pact_enum_name(c: lina.check.Checked, p_idx: u32) -> str {
+    "LinaPact_${ident(c.pacts[p_idx].name)}"
+}
+
+priv fn cap_pact_dispatch_name(c: lina.check.Checked, p_idx: u32, m_idx: u32) -> str {
+    "LinaPact_${ident(c.pacts[p_idx].name)}_${ident(c.pacts[p_idx].methods[m_idx].name)}"
+}
+
+priv fn cap_pact_impl_fn_name(pi_idx: u32, msig_name: str) -> str {
+    "lina_pact_impl_${pi_idx}_${ident(msig_name)}"
+}
+
 /// True when any method of pact `p_idx` mutates a non-`inout` `self` (so emitted Blood
 /// takes `move r#self: Self` and effect calls must pass a `.clone()`).
 priv fn pact_needs_effect_clone(c: lina.check.Checked, p_idx: u32) -> bool {
@@ -13,21 +79,25 @@ priv fn pact_needs_effect_clone(c: lina.check.Checked, p_idx: u32) -> bool {
 }
 
 /// Emits the Blood generic parameter list `<...>` for function `f`, appending one
-/// bounded `LinaFx<k>: Pact` type parameter for each pact in `c.fn_effect_needs[f]`.
-priv fn fn_type_params_with_effects(c: lina.check.Checked, f: u32, extra_clone: [bool]) -> str {
+/// bounded `LinaFx<k>: Pact` type parameter for each pure pact in `c.fn_effect_needs[f]`.
+/// Capability-bearing pacts use concrete `LinaPact_<P>` enum parameters instead.
+priv fn fn_type_params_with_effects(c: lina.check.Checked, f: u32, extra_clone: [bool], cap_pacts: [bool]) -> str {
     let fi = f.to_u64()
-    let has_eff = fi < c.fn_effect_needs.len() && c.fn_effect_needs[fi].len() > 0
-    if !has_eff {
-        return type_params_text(c, c.fns[f].type_params, extra_clone)
+    let parts: Vec<str> = []
+    if fi < c.fn_effect_needs.len() {
+        let effs = c.fn_effect_needs[fi]
+        let tp_k: u64 = 0
+        for p_idx in effs {
+            if is_cap_pact(cap_pacts, p_idx) { continue }
+            let pname = ident(c.pacts[p_idx].name)
+            let bound = if pact_needs_effect_clone(c, p_idx) { "$pname + std.Clone" } else { pname }
+            parts.push("LinaFx$tp_k: $bound")
+            tp_k += 1
+        }
     }
     let base = type_params_text(c, c.fns[f].type_params, extra_clone)
-    let effs = c.fn_effect_needs[fi]
-    let parts: Vec<str> = []
-    for k in 0..effs.len() {
-        let p_idx = effs[k]
-        let pname = ident(c.pacts[p_idx].name)
-        let bound = if pact_needs_effect_clone(c, p_idx) { "$pname + std.Clone" } else { pname }
-        parts.push("LinaFx$k: $bound")
+    if parts.len() == 0 {
+        return base
     }
     let eff_text = std.text.join(parts, ", ")
     if base.len() == 0 {
@@ -40,17 +110,23 @@ priv fn fn_type_params_with_effects(c: lina.check.Checked, f: u32, extra_clone: 
 /// Emits the hidden Blood handler parameters for `f`'s `needs { ... }` clause
 /// and built-in `Clock` / `Random` effects.
 /// Returns `""` when `f` has no effects.
-priv fn effect_params_decl(c: lina.check.Checked, f: u32) -> str {
+priv fn effect_params_decl(c: lina.check.Checked, f: u32, cap_pacts: [bool]) -> str {
     let fi = f.to_u64()
     let parts: Vec<str> = []
     if fi < c.fn_effect_needs.len() {
         let effs = c.fn_effect_needs[fi]
         let muts = c.fn_effect_mut[fi]
+        let tp_k: u64 = 0
         for k in 0..effs.len() {
             let p_idx = effs[k]
             let is_mut = k < muts.len() && muts[k]
             let prefix = if is_mut { "mut " } else { "" }
-            parts.push("${prefix}lina_fx_$p_idx: LinaFx$k")
+            if is_cap_pact(cap_pacts, p_idx) {
+                parts.push("${prefix}lina_fx_$p_idx: ${cap_pact_enum_name(c, p_idx)}")
+            } else {
+                parts.push("${prefix}lina_fx_$p_idx: LinaFx$tp_k")
+                tp_k += 1
+            }
         }
     }
     if fi < c.fn_uses_clock.len() && c.fn_uses_clock[fi] {
@@ -76,10 +152,18 @@ priv fn effect_source_text(
         .Param(p_idx) => "${prefix}lina_fx_$p_idx"
         .WithLocal(slot_id) => "${prefix}lina_fx_w$slot_id"
         .WithLent(place_raw) => {
+            if o.cap_with_slots.lookup(place_raw) is .Some(slot_id) {
+                return "${prefix}lina_fx_w$slot_id"
+            }
             let place = expr(mut o, m, c, lina.syntax.ExprId { raw: place_raw }, false, depth)
             "${prefix}$place"
         }
-        .WithPlace(place_raw) => expr(mut o, m, c, lina.syntax.ExprId { raw: place_raw }, false, depth)
+        .WithPlace(place_raw) => {
+            if o.cap_with_slots.lookup(place_raw) is .Some(slot_id) {
+                return "${prefix}lina_fx_w$slot_id"
+            }
+            expr(mut o, m, c, lina.syntax.ExprId { raw: place_raw }, false, depth)
+        }
     }
 }
 
@@ -137,7 +221,8 @@ priv fn effect_pass_args(
 }
 
 /// Emits a `with A = a, B = b { body }` expression as a scoped block binding owned
-/// handler expressions to `lina_fx_w<slot_id>` locals.
+/// handler expressions to `lina_fx_w<slot_id>` locals. For capability-bearing pacts,
+/// wraps concrete handlers in `LinaPact_<P>.V<pi_idx>(...)` and writes back lent places.
 priv fn with_expr_text(
     mut o: Out,
     m: lina.syntax.Module,
@@ -150,8 +235,15 @@ priv fn with_expr_text(
 ) -> str {
     let wb_list = c.with_bindings.lookup(id.raw) ?? []
     let has_local = false
+    let has_cap_wb = false
     for wb in wb_list {
-        if !wb.lent && !wb.place_direct { has_local = true }
+        let is_cap = wb.builtin_fx is .None && is_cap_pact(o.cap_pacts, wb.pact)
+        if is_cap {
+            has_cap_wb = true
+            has_local = true
+        } else if !wb.lent && !wb.place_direct {
+            has_local = true
+        }
     }
     if !has_local {
         return block(mut o, m, c, body, tail, depth)
@@ -161,15 +253,75 @@ priv fn with_expr_text(
     let pin = pad(inner_d)
     let s = "{\n"
     let saved_pre = std.mem.take(mut o.pre)
+    let saved_slots: Vec<(u32, Option<u32>)> = []
+    let writebacks: Vec<(u32, u32, str)> = []
     for bi in 0..bindings.len() {
         if bi >= wb_list.len() { continue }
         let wb = wb_list[bi]
+        let is_cap = wb.builtin_fx is .None && is_cap_pact(o.cap_pacts, wb.pact)
+        if is_cap {
+            let ename = cap_pact_enum_name(c, wb.pact)
+            let val_id = if wb.lent || wb.place_direct {
+                lina.syntax.ExprId { raw: wb.place_expr }
+            } else {
+                bindings[bi].value
+            }
+            let hty = c.expr_ty[val_id.raw]
+            if lina.check.find_pact_impl_for_ty(c, wb.pact, hty) is .Some(pi_idx) {
+                if wb.lent {
+                    let place_lhs = expr(mut o, m, c, val_id, false, inner_d)
+                    let is_local_name = m.expr(val_id).kind is .Name(_)
+                    let wrapped_in = if !is_copy(c, hty, 0) && is_local_name {
+                        "move $place_lhs"
+                    } else if !is_copy(c, hty, 0) {
+                        "$place_lhs.clone()"
+                    } else {
+                        place_lhs.clone()
+                    }
+                    flush(mut o, mut s, "let lina_fx_w${wb.slot_id} = $ename.V$pi_idx($wrapped_in)", inner_d)
+                    saved_slots.push((wb.place_expr, o.cap_with_slots.lookup(wb.place_expr)))
+                    o.cap_with_slots.insert(wb.place_expr, wb.slot_id)
+                    writebacks.push((wb.slot_id, pi_idx, place_lhs))
+                } else if wb.place_direct {
+                    let val = expr(mut o, m, c, val_id, false, inner_d)
+                    let wrapped_in = if !is_copy(c, hty, 0) { "$val.clone()" } else { val }
+                    flush(mut o, mut s, "let lina_fx_w${wb.slot_id} = $ename.V$pi_idx($wrapped_in)", inner_d)
+                    saved_slots.push((wb.place_expr, o.cap_with_slots.lookup(wb.place_expr)))
+                    o.cap_with_slots.insert(wb.place_expr, wb.slot_id)
+                } else {
+                    let val = expr(mut o, m, c, val_id, true, inner_d)
+                    flush(mut o, mut s, "let lina_fx_w${wb.slot_id} = $ename.V$pi_idx($val)", inner_d)
+                }
+            } else {
+                let val = expr(mut o, m, c, bindings[bi].value, true, inner_d)
+                flush(mut o, mut s, "let lina_fx_w${wb.slot_id} = $val", inner_d)
+            }
+            continue
+        }
         if wb.lent || wb.place_direct { continue }
         let val = expr(mut o, m, c, bindings[bi].value, true, inner_d)
         flush(mut o, mut s, "let lina_fx_w${wb.slot_id} = $val", inner_d)
     }
     let body_text = block(mut o, m, c, body, tail, inner_d)
-    s.push("${pin}$body_text\n$p}")
+    for entry in saved_slots {
+        if entry.1 is .Some(prev) {
+            o.cap_with_slots.insert(entry.0, prev)
+        } else {
+            let _ = o.cap_with_slots.remove(entry.0)
+        }
+    }
+    if has_cap_wb && writebacks.len() > 0 {
+        s.push("${pin}let lina_wres = $body_text\n")
+        for wb in writebacks {
+            s.push("${pin}${wb.2} = match move lina_fx_w${wb.0} {\n")
+            s.push("${pin}    .V${wb.1}(lina_back) => lina_back\n")
+            s.push("${pin}    _ => lina.rt.lina_panic(\"with handler variant mismatch\")\n")
+            s.push("${pin}}\n")
+        }
+        s.push("${pin}lina_wres\n$p}")
+    } else {
+        s.push("${pin}$body_text\n$p}")
+    }
     o.pre = saved_pre
     s
 }
