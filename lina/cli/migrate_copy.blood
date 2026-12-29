@@ -1,0 +1,850 @@
+namespace lina.cli
+
+priv fn is_place_path(m: lina.syntax.Module, id: lina.syntax.ExprId) -> bool {
+    let at = id
+    loop {
+        match m.expr(at).kind {
+            .Name(_) => return true
+            .Field { base, .. } => at = base
+            _ => return false
+        }
+    }
+}
+
+priv fn place_root_name(m: lina.syntax.Module, id: lina.syntax.ExprId) -> Option<str> {
+    let at = id
+    loop {
+        match m.expr(at).kind {
+            .Name(n) => return .Some(n.clone())
+            .Field { base, .. } => at = base
+            .Index { base, .. } => at = base
+            _ => return .None
+        }
+    }
+}
+
+priv fn is_pure_index_expr(m: lina.syntax.Module, id: lina.syntax.ExprId) -> bool {
+    match m.expr(id).kind {
+        .Int(_) | .Str(_) | .Name(_) => true
+        .Field { base, .. } => is_place_path(m, base)
+        .Unwrap(inner) => is_pure_index_expr(m, inner)
+        .Index { base, index } => is_place_path(m, base) && is_pure_index_expr(m, index)
+        .MethodCall { recv, name, args } => {
+            name == "len" && args.len() == 0 && is_place_path(m, recv)
+        }
+        .Binary { op, lhs, rhs } => {
+            let ok_op = op == .Add || op == .Sub || op == .Mul
+            ok_op && is_pure_index_expr(m, lhs) && is_pure_index_expr(m, rhs)
+        }
+        _ => false
+    }
+}
+
+priv fn collect_index_roots(m: lina.syntax.Module, id: lina.syntax.ExprId, mut roots: Set<str>) {
+    match m.expr(id).kind {
+        .Name(n) => { let _ = roots.insert(n.clone()) }
+        .Field { base, .. } | .Unwrap(base) => collect_index_roots(m, base, mut roots)
+        .Index { base, index } => {
+            collect_index_roots(m, base, mut roots)
+            collect_index_roots(m, index, mut roots)
+        }
+        .MethodCall { recv, args, .. } => {
+            collect_index_roots(m, recv, mut roots)
+            for a in args { collect_index_roots(m, a.value, mut roots) }
+        }
+        .Binary { lhs, rhs, .. } => {
+            collect_index_roots(m, lhs, mut roots)
+            collect_index_roots(m, rhs, mut roots)
+        }
+        _ => {}
+    }
+}
+
+priv fn is_len_mut_method(name: str) -> bool {
+    name == "push" || name == "add" || name == "pop" || name == "remove"
+        || name == "clear" || name == "insert" || name == "retain"
+        || name == "truncate" || name == "extend" || name == "sort_by"
+        || name == "reverse" || name == "swap_remove"
+}
+
+priv fn is_any_mut_method(name: str) -> bool {
+    is_len_mut_method(name) || name == "set" || name == "update"
+}
+
+priv fn has_span_overlap(edits: [TextEdit], start: u32, end: u32) -> bool {
+    for e in edits {
+        if start == end && e.start == e.end {
+            if start == e.start { return true }
+        } else if start < e.end && e.start < end {
+            return true
+        }
+    }
+    false
+}
+
+priv fn expr_span_text(sm: lina.load.SourceMap, span: lina.syntax.Span, file: str) -> Option<str> {
+    let loc = sm.locate(span)
+    if loc.file != file { return .None }
+    let s = loc.span.start.to_u64()
+    let en = loc.span.end.to_u64()
+    if s >= en || en > loc.text.len() { return .None }
+    .Some(loc.text[s..en].clone())
+}
+
+priv fn pat_binds_name(pat: lina.syntax.Pat, target: str) -> bool {
+    match pat {
+        .Bind { name, .. } => name == target
+        .Variant { args, .. } | .Tuple { elems: args, .. } => {
+            for a in args { if pat_binds_name(a, target) { return true } }
+            false
+        }
+        .List { elems, rest, .. } => {
+            for el in elems { if pat_binds_name(el, target) { return true } }
+            rest is .Some(r) && r == target
+        }
+        .Struct { fields, .. } => {
+            for f in fields {
+                if f.pat is .Some(fp) {
+                    if pat_binds_name(fp, target) { return true }
+                } else if f.name == target {
+                    return true
+                }
+            }
+            false
+        }
+        .Or { alts, .. } => {
+            for a in alts { if pat_binds_name(a, target) { return true } }
+            false
+        }
+        _ => false
+    }
+}
+
+priv fn expr_rebinds_name(m: lina.syntax.Module, id: lina.syntax.ExprId, target: str) -> bool {
+    match m.expr(id).kind {
+        .Block(b) | .Loop(b) => block_rebinds_name(m, b, target)
+        .If { cond, then, otherwise } => {
+            expr_rebinds_name(m, cond, target) || block_rebinds_name(m, then, target)
+                || (otherwise is .Some(o) && expr_rebinds_name(m, o, target))
+        }
+        .IfLet { pat, value, then, otherwise, .. } => {
+            expr_rebinds_name(m, value, target) || pat_binds_name(pat, target)
+                || block_rebinds_name(m, then, target)
+                || (otherwise is .Some(o) && expr_rebinds_name(m, o, target))
+        }
+        .While { cond, body } => expr_rebinds_name(m, cond, target) || block_rebinds_name(m, body, target)
+        .WhileLet { pat, value, body } => {
+            expr_rebinds_name(m, value, target) || pat_binds_name(pat, target) || block_rebinds_name(m, body, target)
+        }
+        .For { binders, iter, guard, body, .. } => {
+            for bn in binders { if bn == target { return true } }
+            expr_rebinds_name(m, iter, target)
+                || (guard is .Some(g) && expr_rebinds_name(m, g, target))
+                || expr_rebinds_name(m, body, target)
+        }
+        .Match { scrutinee, arms } => {
+            if expr_rebinds_name(m, scrutinee, target) { return true }
+            for arm in arms {
+                if pat_binds_name(arm.pat, target) { return true }
+                if arm.guard is .Some(g) && expr_rebinds_name(m, g, target) { return true }
+                if expr_rebinds_name(m, arm.body, target) { return true }
+            }
+            false
+        }
+        .Lambda { params, body, .. } => {
+            for p in params { if p == target { return true } }
+            expr_rebinds_name(m, body, target)
+        }
+        .TypedLambda { params, body, .. } => {
+            for p in params { if p.name == target { return true } }
+            expr_rebinds_name(m, body, target)
+        }
+        .Catch { body, binder, handler, .. } => {
+            if binder is .Some(bn) && bn == target { return true }
+            expr_rebinds_name(m, body, target) || expr_rebinds_name(m, handler, target)
+        }
+        .Absolve { body, handler } => expr_rebinds_name(m, body, target) || expr_rebinds_name(m, handler, target)
+        .Call { callee, args } | .GenericCall { callee, args, .. } | .OptionalCall { callee, args } => {
+            if expr_rebinds_name(m, callee, target) { return true }
+            for a in args { if expr_rebinds_name(m, a.value, target) { return true } }
+            false
+        }
+        .MethodCall { recv, args, .. } | .GenericMethodCall { recv, args, .. } => {
+            if expr_rebinds_name(m, recv, target) { return true }
+            for a in args { if expr_rebinds_name(m, a.value, target) { return true } }
+            false
+        }
+        _ => false
+    }
+}
+
+priv fn stmt_rebinds_name(m: lina.syntax.Module, sid: lina.syntax.StmtId, target: str) -> bool {
+    match m.stmt(sid).kind {
+        .Let { name, value, otherwise, .. } => {
+            name == target || expr_rebinds_name(m, value, target)
+                || (otherwise is .Some(b) && block_rebinds_name(m, b, target))
+        }
+        .LetPat { pat, value, otherwise, .. } => {
+            pat_binds_name(pat, target) || expr_rebinds_name(m, value, target)
+                || (otherwise is .Some(b) && block_rebinds_name(m, b, target))
+        }
+        .Assign { target: t, value, .. } => expr_rebinds_name(m, t, target) || expr_rebinds_name(m, value, target)
+        .Expr(e) | .Check(e) | .Collect(e) | .Raise(e) | .Yield(e) => expr_rebinds_name(m, e, target)
+        .Return(v) | .Break(v) => v is .Some(e) && expr_rebinds_name(m, e, target)
+        .While { cond, body } => expr_rebinds_name(m, cond, target) || block_rebinds_name(m, body, target)
+        .WhileLet { pat, value, body } => {
+            pat_binds_name(pat, target) || expr_rebinds_name(m, value, target) || block_rebinds_name(m, body, target)
+        }
+        .Loop(b) => block_rebinds_name(m, b, target)
+        .For { binders, iter, guard, body, .. } => {
+            for bn in binders { if bn == target { return true } }
+            expr_rebinds_name(m, iter, target)
+                || (guard is .Some(g) && expr_rebinds_name(m, g, target))
+                || block_rebinds_name(m, body, target)
+        }
+        .ForCollect { binders, iter, guard, body, .. } => {
+            for bn in binders { if bn == target { return true } }
+            expr_rebinds_name(m, iter, target)
+                || (guard is .Some(g) && expr_rebinds_name(m, g, target))
+                || expr_rebinds_name(m, body, target)
+        }
+        _ => false
+    }
+}
+
+priv fn block_rebinds_name(m: lina.syntax.Module, bid: lina.syntax.BlockId, target: str) -> bool {
+    let b = m.block(bid)
+    for sid in b.stmts { if stmt_rebinds_name(m, sid, target) { return true } }
+    b.tail is .Some(t) && expr_rebinds_name(m, t, target)
+}
+
+/// True when `id` assigns to `roots`, changes the length of `roots`, or lends `roots` as `&...`.
+priv fn expr_mutates_root_len(m: lina.syntax.Module, id: lina.syntax.ExprId, roots: Set<str>) -> bool {
+    match m.expr(id).kind {
+        .Unary { op: .Borrow, operand } => {
+            if place_root_name(m, operand) is .Some(rn) && roots.contains(rn) { return true }
+            expr_mutates_root_len(m, operand, roots)
+        }
+        .MethodCall { recv, name, args } | .GenericMethodCall { recv, name, args, .. } => {
+            if is_len_mut_method(name) && place_root_name(m, recv) is .Some(rn) && roots.contains(rn) {
+                return true
+            }
+            if expr_mutates_root_len(m, recv, roots) { return true }
+            for a in args { if expr_mutates_root_len(m, a.value, roots) { return true } }
+            false
+        }
+        .Call { callee, args } | .GenericCall { callee, args, .. } | .OptionalCall { callee, args } => {
+            if expr_mutates_root_len(m, callee, roots) { return true }
+            for a in args { if expr_mutates_root_len(m, a.value, roots) { return true } }
+            false
+        }
+        .Field { base, .. } | .OptionalField { base, .. } | .Unary { operand: base, .. }
+        | .Try(base) | .Unwrap(base) | .Raise(base) | .Collect(base) | .Norm(base)
+        | .Is { value: base, .. } => expr_mutates_root_len(m, base, roots)
+        .Index { base, index } | .OptionalIndex { base, index } => {
+            expr_mutates_root_len(m, base, roots) || expr_mutates_root_len(m, index, roots)
+        }
+        .Binary { lhs, rhs, .. } | .NamedOp { lhs, rhs, .. } => {
+            expr_mutates_root_len(m, lhs, roots) || expr_mutates_root_len(m, rhs, roots)
+        }
+        .If { cond, then, otherwise } => {
+            expr_mutates_root_len(m, cond, roots) || block_mutates_root_len(m, then, roots)
+                || (otherwise is .Some(o) && expr_mutates_root_len(m, o, roots))
+        }
+        .IfLet { value, then, otherwise, .. } => {
+            expr_mutates_root_len(m, value, roots) || block_mutates_root_len(m, then, roots)
+                || (otherwise is .Some(o) && expr_mutates_root_len(m, o, roots))
+        }
+        .Block(b) | .Loop(b) => block_mutates_root_len(m, b, roots)
+        .While { cond, body } => expr_mutates_root_len(m, cond, roots) || block_mutates_root_len(m, body, roots)
+        .WhileLet { value, body, .. } => expr_mutates_root_len(m, value, roots) || block_mutates_root_len(m, body, roots)
+        .For { iter, guard, body, .. } => {
+            expr_mutates_root_len(m, iter, roots)
+                || (guard is .Some(g) && expr_mutates_root_len(m, g, roots))
+                || expr_mutates_root_len(m, body, roots)
+        }
+        .Match { scrutinee, arms } => {
+            if expr_mutates_root_len(m, scrutinee, roots) { return true }
+            for arm in arms {
+                if arm.guard is .Some(g) && expr_mutates_root_len(m, g, roots) { return true }
+                if expr_mutates_root_len(m, arm.body, roots) { return true }
+            }
+            false
+        }
+        .Catch { body, handler, .. } | .Absolve { body, handler } => {
+            expr_mutates_root_len(m, body, roots) || expr_mutates_root_len(m, handler, roots)
+        }
+        .Lambda { body, .. } | .TypedLambda { body, .. } => expr_mutates_root_len(m, body, roots)
+        .ListLit(items) | .Tuple(items) | .SetLit(items) => {
+            for it in items { if expr_mutates_root_len(m, it, roots) { return true } }
+            false
+        }
+        .MapLit(entries) => {
+            for en in entries {
+                if expr_mutates_root_len(m, en.key, roots) || expr_mutates_root_len(m, en.value, roots) {
+                    return true
+                }
+            }
+            false
+        }
+        .StructLit { fields, base, .. } | .PathStructLit { fields, base, .. } => {
+            for f in fields { if expr_mutates_root_len(m, f.value, roots) { return true } }
+            base is .Some(b) && expr_mutates_root_len(m, b, roots)
+        }
+        .Return(v) | .Break(v) => v is .Some(inner) && expr_mutates_root_len(m, inner, roots)
+        _ => false
+    }
+}
+
+priv fn stmt_mutates_root_len(m: lina.syntax.Module, sid: lina.syntax.StmtId, roots: Set<str>) -> bool {
+    match m.stmt(sid).kind {
+        .Let { value, otherwise, .. } | .LetPat { value, otherwise, .. } => {
+            expr_mutates_root_len(m, value, roots) || (otherwise is .Some(b) && block_mutates_root_len(m, b, roots))
+        }
+        .Assign { target, value, .. } => {
+            if m.expr(target).kind is .Name(tn) && roots.contains(tn) { return true }
+            if is_place_path(m, target) && place_root_name(m, target) is .Some(rn) && roots.contains(rn) {
+                // Assigning to `xs.field` changes the container field (not just an element field).
+                if m.expr(target).kind is .Field { .. } { return true }
+            }
+            expr_mutates_root_len(m, target, roots) || expr_mutates_root_len(m, value, roots)
+        }
+        .Expr(e) | .Check(e) | .Collect(e) | .Raise(e) | .Yield(e) => expr_mutates_root_len(m, e, roots)
+        .Return(v) | .Break(v) => v is .Some(e) && expr_mutates_root_len(m, e, roots)
+        .While { cond, body } => expr_mutates_root_len(m, cond, roots) || block_mutates_root_len(m, body, roots)
+        .WhileLet { value, body, .. } => expr_mutates_root_len(m, value, roots) || block_mutates_root_len(m, body, roots)
+        .Loop(b) => block_mutates_root_len(m, b, roots)
+        .For { iter, guard, body, .. } => {
+            expr_mutates_root_len(m, iter, roots)
+                || (guard is .Some(g) && expr_mutates_root_len(m, g, roots))
+                || block_mutates_root_len(m, body, roots)
+        }
+        .ForCollect { iter, guard, body, .. } => {
+            expr_mutates_root_len(m, iter, roots)
+                || (guard is .Some(g) && expr_mutates_root_len(m, g, roots))
+                || expr_mutates_root_len(m, body, roots)
+        }
+        _ => false
+    }
+}
+
+priv fn block_mutates_root_len(m: lina.syntax.Module, bid: lina.syntax.BlockId, roots: Set<str>) -> bool {
+    let b = m.block(bid)
+    for sid in b.stmts { if stmt_mutates_root_len(m, sid, roots) { return true } }
+    b.tail is .Some(t) && expr_mutates_root_len(m, t, roots)
+}
+
+priv struct ElemUseScan {
+    has_member_write: bool = false
+    bad_use: bool = false
+    uses: Vec<lina.syntax.Span> = []
+}
+
+priv fn scan_elem_expr(m: lina.syntax.Module, id: lina.syntax.ExprId, target: str, is_field_base: bool, in_lambda: bool, mut out: ElemUseScan) {
+    let e = m.expr(id)
+    match e.kind {
+        .Name(n) if n == target => {
+            if in_lambda || !is_field_base {
+                out.bad_use = true
+            }
+            out.uses.push(e.span)
+        }
+        .Field { base, .. } => {
+            scan_elem_expr(m, base, target, true, in_lambda, mut out)
+        }
+        .OptionalField { base, .. } => {
+            scan_elem_expr(m, base, target, true, in_lambda, mut out)
+        }
+        .MethodCall { recv, name, args } | .GenericMethodCall { recv, name, args, .. } => {
+            if is_any_mut_method(name) && place_root_name(m, recv) is .Some(rn) && rn == target {
+                if m.expr(recv).kind is .Field { .. } {
+                    out.has_member_write = true
+                } else {
+                    out.bad_use = true
+                }
+            }
+            scan_elem_expr(m, recv, target, false, in_lambda, mut out)
+            for a in args { scan_elem_expr(m, a.value, target, false, in_lambda, mut out) }
+        }
+        .Call { callee, args } | .GenericCall { callee, args, .. } | .OptionalCall { callee, args } => {
+            scan_elem_expr(m, callee, target, false, in_lambda, mut out)
+            for a in args { scan_elem_expr(m, a.value, target, false, in_lambda, mut out) }
+        }
+        .Unary { op, operand } => {
+            if op == .Borrow && place_root_name(m, operand) is .Some(rn) && rn == target {
+                if m.expr(operand).kind is .Field { .. } {
+                    out.has_member_write = true
+                } else {
+                    out.bad_use = true
+                }
+            }
+            scan_elem_expr(m, operand, target, false, in_lambda, mut out)
+        }
+        .Try(inner) | .Unwrap(inner) | .Raise(inner) | .Collect(inner)
+        | .Norm(inner) | .Await(inner) | .Is { value: inner, .. }
+        | .PrefixGlyph { operand: inner, .. } | .PostfixGlyph { operand: inner, .. }
+        | .Quantity { number: inner, .. } => {
+            scan_elem_expr(m, inner, target, false, in_lambda, mut out)
+        }
+        .Index { base, index } | .OptionalIndex { base, index } => {
+            scan_elem_expr(m, base, target, false, in_lambda, mut out)
+            scan_elem_expr(m, index, target, false, in_lambda, mut out)
+        }
+        .Binary { lhs, rhs, .. } | .NamedOp { lhs, rhs, .. } => {
+            scan_elem_expr(m, lhs, target, false, in_lambda, mut out)
+            scan_elem_expr(m, rhs, target, false, in_lambda, mut out)
+        }
+        .ChainCmp { first, steps } => {
+            scan_elem_expr(m, first, target, false, in_lambda, mut out)
+            for st in steps { scan_elem_expr(m, st.rhs, target, false, in_lambda, mut out) }
+        }
+        .If { cond, then, otherwise } => {
+            scan_elem_expr(m, cond, target, false, in_lambda, mut out)
+            scan_elem_block(m, then, target, in_lambda, mut out)
+            if otherwise is .Some(o) { scan_elem_expr(m, o, target, false, in_lambda, mut out) }
+        }
+        .IfLet { value, then, otherwise, .. } => {
+            scan_elem_expr(m, value, target, false, in_lambda, mut out)
+            scan_elem_block(m, then, target, in_lambda, mut out)
+            if otherwise is .Some(o) { scan_elem_expr(m, o, target, false, in_lambda, mut out) }
+        }
+        .Block(b) | .Loop(b) => scan_elem_block(m, b, target, in_lambda, mut out)
+        .While { cond, body } => {
+            scan_elem_expr(m, cond, target, false, in_lambda, mut out)
+            scan_elem_block(m, body, target, in_lambda, mut out)
+        }
+        .WhileLet { value, body, .. } => {
+            scan_elem_expr(m, value, target, false, in_lambda, mut out)
+            scan_elem_block(m, body, target, in_lambda, mut out)
+        }
+        .For { iter, guard, body, .. } => {
+            scan_elem_expr(m, iter, target, false, in_lambda, mut out)
+            if guard is .Some(g) { scan_elem_expr(m, g, target, false, in_lambda, mut out) }
+            scan_elem_expr(m, body, target, false, in_lambda, mut out)
+        }
+        .Match { scrutinee, arms } => {
+            scan_elem_expr(m, scrutinee, target, false, in_lambda, mut out)
+            for arm in arms {
+                if arm.guard is .Some(g) { scan_elem_expr(m, g, target, false, in_lambda, mut out) }
+                scan_elem_expr(m, arm.body, target, false, in_lambda, mut out)
+            }
+        }
+        .Catch { body, handler, .. } | .Absolve { body, handler } => {
+            scan_elem_expr(m, body, target, false, in_lambda, mut out)
+            scan_elem_expr(m, handler, target, false, in_lambda, mut out)
+        }
+        .Lambda { body, .. } | .TypedLambda { body, .. } => {
+            scan_elem_expr(m, body, target, false, true, mut out)
+        }
+        .StructLit { fields, base, .. } | .PathStructLit { fields, base, .. } => {
+            for f in fields { scan_elem_expr(m, f.value, target, false, in_lambda, mut out) }
+            if base is .Some(b) { scan_elem_expr(m, b, target, false, in_lambda, mut out) }
+        }
+        .ListLit(items) | .Tuple(items) | .SetLit(items) => {
+            for it in items { scan_elem_expr(m, it, target, false, in_lambda, mut out) }
+        }
+        .MapLit(entries) => {
+            for en in entries {
+                scan_elem_expr(m, en.key, target, false, in_lambda, mut out)
+                scan_elem_expr(m, en.value, target, false, in_lambda, mut out)
+            }
+        }
+        .With { bindings, body } => {
+            for b in bindings { scan_elem_expr(m, b.value, target, false, in_lambda, mut out) }
+            scan_elem_block(m, body, target, in_lambda, mut out)
+        }
+        .FStr(parts) => {
+            for p in parts {
+                match p {
+                    .Hole(h) | .HoleSpec { expr: h, .. } => scan_elem_expr(m, h, target, false, in_lambda, mut out)
+                    _ => {}
+                }
+            }
+        }
+        .TStr { holes, .. } => {
+            for h in holes { scan_elem_expr(m, h.expr, target, false, in_lambda, mut out) }
+        }
+        .Return(v) | .Break(v) => {
+            if v is .Some(inner) { scan_elem_expr(m, inner, target, false, in_lambda, mut out) }
+        }
+        .Range { start, end, .. } => {
+            if start is .Some(lo) { scan_elem_expr(m, lo, target, false, in_lambda, mut out) }
+            if end is .Some(hi) { scan_elem_expr(m, hi, target, false, in_lambda, mut out) }
+        }
+        _ => {}
+    }
+}
+
+priv fn scan_elem_stmt(m: lina.syntax.Module, sid: lina.syntax.StmtId, target: str, in_lambda: bool, mut out: ElemUseScan) {
+    match m.stmt(sid).kind {
+        .Let { value, otherwise, .. } | .LetPat { value, otherwise, .. } => {
+            scan_elem_expr(m, value, target, false, in_lambda, mut out)
+            if otherwise is .Some(b) { scan_elem_block(m, b, target, in_lambda, mut out) }
+        }
+        .Assign { target: lhs, value, .. } => {
+            if place_root_name(m, lhs) is .Some(rn) && rn == target {
+                if m.expr(lhs).kind is .Field { .. } || m.expr(lhs).kind is .Index { .. } {
+                    out.has_member_write = true
+                } else {
+                    out.bad_use = true
+                }
+            }
+            scan_elem_expr(m, lhs, target, false, in_lambda, mut out)
+            scan_elem_expr(m, value, target, false, in_lambda, mut out)
+        }
+        .Expr(e) | .Check(e) | .Collect(e) | .Raise(e) | .Yield(e) => scan_elem_expr(m, e, target, false, in_lambda, mut out)
+        .Return(v) | .Break(v) => {
+            if v is .Some(e) { scan_elem_expr(m, e, target, false, in_lambda, mut out) }
+        }
+        .While { cond, body } => {
+            scan_elem_expr(m, cond, target, false, in_lambda, mut out)
+            scan_elem_block(m, body, target, in_lambda, mut out)
+        }
+        .WhileLet { value, body, .. } => {
+            scan_elem_expr(m, value, target, false, in_lambda, mut out)
+            scan_elem_block(m, body, target, in_lambda, mut out)
+        }
+        .Loop(b) => scan_elem_block(m, b, target, in_lambda, mut out)
+        .For { iter, guard, body, .. } => {
+            scan_elem_expr(m, iter, target, false, in_lambda, mut out)
+            if guard is .Some(g) { scan_elem_expr(m, g, target, false, in_lambda, mut out) }
+            scan_elem_block(m, body, target, in_lambda, mut out)
+        }
+        .ForCollect { iter, guard, body, .. } => {
+            scan_elem_expr(m, iter, target, false, in_lambda, mut out)
+            if guard is .Some(g) { scan_elem_expr(m, g, target, false, in_lambda, mut out) }
+            scan_elem_expr(m, body, target, false, in_lambda, mut out)
+        }
+        _ => {}
+    }
+}
+
+priv fn scan_elem_block(m: lina.syntax.Module, bid: lina.syntax.BlockId, target: str, in_lambda: bool, mut out: ElemUseScan) {
+    let b = m.block(bid)
+    for sid in b.stmts { scan_elem_stmt(m, sid, target, in_lambda, mut out) }
+    if b.tail is .Some(t) { scan_elem_expr(m, t, target, false, in_lambda, mut out) }
+}
+
+/// Finds the byte range of `<binder> in <iter>` inside a `for` statement header.
+priv fn find_for_header_range(text: str, stmt_start: u64, iter_end: u64, binder: str) -> Option<(u32, u32)> {
+    if stmt_start >= iter_end || iter_end > text.len() { return .None }
+    let i = stmt_start
+    if i + 3 > iter_end || text[i..i + 3] != "for" { return .None }
+    i += 3
+    while i < iter_end && (text.byte(i) == ' ' || text.byte(i) == '\t') { i += 1 }
+    let b_len = binder.len()
+    if i + b_len > iter_end || text[i..i + b_len] != binder { return .None }
+    .Some((i.to_u32(), iter_end.to_u32()))
+}
+
+/// Computes the byte range to remove for a `let lp = ...` statement.
+priv fn let_stmt_remove_range(text: str, start_v: u32, end_v: u32) -> Option<(u32, u32)> {
+    let s = start_v.to_u64()
+    let en = end_v.to_u64()
+    if s >= en || en > text.len() { return .None }
+    // Extend past optional trailing `;` and horizontal whitespace.
+    let e2 = en
+    while e2 < text.len() && (text.byte(e2) == ' ' || text.byte(e2) == '\t') { e2 += 1 }
+    if e2 < text.len() && text.byte(e2) == ';' { e2 += 1 }
+    while e2 < text.len() && (text.byte(e2) == ' ' || text.byte(e2) == '\t') { e2 += 1 }
+    // If the `let` occupies its own line, delete the whole line including its newline.
+    let ls = s
+    while ls > 0 && (text.byte(ls - 1) == ' ' || text.byte(ls - 1) == '\t') { ls -= 1 }
+    let at_line_start = ls == 0 || text.byte(ls - 1) == '\n'
+    if at_line_start && e2 < text.len() && text.byte(e2) == '\r' && e2 + 1 < text.len() && text.byte(e2 + 1) == '\n' {
+        return .Some((ls.to_u32(), (e2 + 2).to_u32()))
+    }
+    if at_line_start && e2 < text.len() && text.byte(e2) == '\n' {
+        return .Some((ls.to_u32(), (e2 + 1).to_u32()))
+    }
+    .Some((s.to_u32(), e2.to_u32()))
+}
+
+priv fn try_rewrite_for_elem(
+    m: lina.syntax.Module,
+    checked: lina.check.Checked,
+    sm: lina.load.SourceMap,
+    skip_dir: Option<str>,
+    for_span: lina.syntax.Span,
+    binders: [str],
+    iter: lina.syntax.ExprId,
+    body: lina.syntax.BlockId,
+    mut buckets: Vec<FileEditBucket>,
+    mut idx_map: Map<str, u64>,
+    mut warnings: Vec<str>,
+) -> bool {
+    let loc = sm.locate(for_span)
+    if should_skip_file(loc.file, skip_dir) { return false }
+    if !(binders.len() == 1 && binders[0] != "_" && is_place_path(m, iter) && checked.expr_ty[iter.raw] is .List(_)) {
+        return false
+    }
+    let h = binders[0].clone()
+    let scan = ElemUseScan {}
+    scan_elem_block(m, body, h, false, mut scan)
+    if !scan.has_member_write { return false }
+    let root_opt = place_root_name(m, iter)
+    let roots: Set<str> = Set.new()
+    if root_opt is .Some(rn) { let _ = roots.insert(rn) }
+    let rebinds = block_rebinds_name(m, body, h)
+    let changes_len = block_mutates_root_len(m, body, roots)
+    if !scan.bad_use && !rebinds && !changes_len {
+        let iter_loc = sm.locate(m.expr(iter).span)
+        if iter_loc.file == loc.file {
+            let bi = ensure_bucket(mut buckets, mut idx_map, loc.file, loc.text)
+            let iter_s = iter_loc.span.start.to_u64()
+            let iter_e = iter_loc.span.end.to_u64()
+            let iter_text = loc.text[iter_s..iter_e].clone()
+            if find_for_header_range(loc.text, loc.span.start.to_u64(), iter_e, h) is .Some((hs, he)) {
+                let idx_name = "${h}_i"
+                let n: u64 = 1
+                while loc.text.contains(idx_name) {
+                    n += 1
+                    idx_name = "${h}_i_$n"
+                }
+                let overlap = has_span_overlap(buckets[bi].edits, hs, he)
+                for u in scan.uses {
+                    let ul = sm.locate(u)
+                    if ul.file != loc.file || has_span_overlap(buckets[bi].edits, ul.span.start, ul.span.end) {
+                        overlap = true
+                    }
+                }
+                if !overlap {
+                    buckets[bi].edits.push(TextEdit { start: hs, end: he, replacement: "$idx_name in 0..$iter_text.len()" })
+                    for u in scan.uses {
+                        let ul = sm.locate(u)
+                        buckets[bi].edits.push(TextEdit { start: ul.span.start, end: ul.span.end, replacement: "$iter_text[$idx_name]" })
+                    }
+                    buckets[bi].calls_rewritten += 1
+                    return true
+                }
+            }
+        }
+    } else {
+        let line = span_range(loc.text, loc.span).line
+        warnings.push("${loc.file}:$line: loop variable `$h` is changed here and left unchanged")
+    }
+    false
+}
+
+priv fn collect_elem_block(
+    m: lina.syntax.Module,
+    checked: lina.check.Checked,
+    sm: lina.load.SourceMap,
+    skip_dir: Option<str>,
+    bid: lina.syntax.BlockId,
+    mut buckets: Vec<FileEditBucket>,
+    mut idx_map: Map<str, u64>,
+    mut warnings: Vec<str>,
+) {
+    let b = m.block(bid)
+    for idx in 0..b.stmts.len() {
+        let sid = b.stmts[idx]
+        let st = m.stmt(sid)
+        let loc = sm.locate(st.span)
+        if should_skip_file(loc.file, skip_dir) { continue }
+        match st.kind {
+            .For { binders, iter, body, skip_null: false, guard: .None } => {
+                if try_rewrite_for_elem(m, checked, sm, skip_dir, st.span, binders, iter, body, mut buckets, mut idx_map, mut warnings) {
+                    continue
+                }
+                collect_elem_block(m, checked, sm, skip_dir, body, mut buckets, mut idx_map, mut warnings)
+            }
+            .Let { name: lp, ty: .None, value, unwrap: false, otherwise: .None } => {
+                let path_text_opt: Option<str> = match m.expr(value).kind {
+                    .Index { base, index } if is_place_path(m, base) && is_pure_index_expr(m, index) && checked.expr_ty[base.raw] is .List(_) => {
+                        expr_span_text(sm, m.expr(value).span, loc.file)
+                    }
+                    .Unwrap(inner) => match m.expr(inner).kind {
+                        .MethodCall { recv, name: "get", args } if args.len() == 1 && is_place_path(m, recv) && is_pure_index_expr(m, args[0].value) && checked.expr_ty[recv.raw] is .List(_) => {
+                            match (expr_span_text(sm, m.expr(recv).span, loc.file), expr_span_text(sm, m.expr(args[0].value).span, loc.file)) {
+                                (.Some(rt), .Some(kt)) => .Some("$rt[$kt]")
+                                _ => .None
+                            }
+                        }
+                        _ => .None
+                    }
+                    _ => .None
+                }
+                if path_text_opt is .Some(path_text) {
+                    let scan = ElemUseScan {}
+                    let rebinds = false
+                    let roots: Set<str> = Set.new()
+                    collect_index_roots(m, value, mut roots)
+                    let mutates_base = false
+                    for j in (idx + 1)..b.stmts.len() {
+                        let later = b.stmts[j]
+                        if stmt_rebinds_name(m, later, lp) { rebinds = true; break }
+                        let prev_uses = scan.uses.len()
+                        scan_elem_stmt(m, later, lp, false, mut scan)
+                        if scan.uses.len() > prev_uses && stmt_mutates_root_len(m, later, roots) {
+                            mutates_base = true
+                        }
+                        if stmt_mutates_root_len(m, later, roots) {
+                            // If a later statement mutates base before any subsequent use of `lp`, stop.
+                            let after_scan = ElemUseScan {}
+                            for k in (j + 1)..b.stmts.len() {
+                                scan_elem_stmt(m, b.stmts[k], lp, false, mut after_scan)
+                            }
+                            if b.tail is .Some(t) { scan_elem_expr(m, t, lp, false, false, mut after_scan) }
+                            if after_scan.uses.len() > 0 { mutates_base = true }
+                        }
+                    }
+                    if !rebinds && b.tail is .Some(t) {
+                        scan_elem_expr(m, t, lp, false, false, mut scan)
+                    }
+                    if scan.has_member_write {
+                        if !scan.bad_use && !rebinds && !mutates_base {
+                            let bi = ensure_bucket(mut buckets, mut idx_map, loc.file, loc.text)
+                            if let_stmt_remove_range(loc.text, loc.span.start, loc.span.end) is .Some((rs, re)) {
+                                let overlap = has_span_overlap(buckets[bi].edits, rs, re)
+                                for u in scan.uses {
+                                    let ul = sm.locate(u)
+                                    if ul.file != loc.file || has_span_overlap(buckets[bi].edits, ul.span.start, ul.span.end) {
+                                        overlap = true
+                                    }
+                                }
+                                if !overlap {
+                                    buckets[bi].edits.push(TextEdit { start: rs, end: re, replacement: "" })
+                                    for u in scan.uses {
+                                        let ul = sm.locate(u)
+                                        buckets[bi].edits.push(TextEdit { start: ul.span.start, end: ul.span.end, replacement: path_text.clone() })
+                                    }
+                                    buckets[bi].calls_rewritten += 1
+                                }
+                            }
+                        } else {
+                            let line = span_range(loc.text, loc.span).line
+                            warnings.push("${loc.file}:$line: local `$lp` aliases a collection element and is changed here, left unchanged")
+                        }
+                    }
+                }
+                collect_elem_expr(m, checked, sm, skip_dir, value, mut buckets, mut idx_map, mut warnings)
+            }
+            .Let { value, otherwise, .. } | .LetPat { value, otherwise, .. } => {
+                collect_elem_expr(m, checked, sm, skip_dir, value, mut buckets, mut idx_map, mut warnings)
+                if otherwise is .Some(ob) { collect_elem_block(m, checked, sm, skip_dir, ob, mut buckets, mut idx_map, mut warnings) }
+            }
+            .Assign { target, value, .. } => {
+                collect_elem_expr(m, checked, sm, skip_dir, target, mut buckets, mut idx_map, mut warnings)
+                collect_elem_expr(m, checked, sm, skip_dir, value, mut buckets, mut idx_map, mut warnings)
+            }
+            .Expr(e) | .Check(e) | .Collect(e) | .Raise(e) | .Yield(e) => {
+                collect_elem_expr(m, checked, sm, skip_dir, e, mut buckets, mut idx_map, mut warnings)
+            }
+            .Return(v) | .Break(v) => {
+                if v is .Some(e) { collect_elem_expr(m, checked, sm, skip_dir, e, mut buckets, mut idx_map, mut warnings) }
+            }
+            .While { cond, body } => {
+                collect_elem_expr(m, checked, sm, skip_dir, cond, mut buckets, mut idx_map, mut warnings)
+                collect_elem_block(m, checked, sm, skip_dir, body, mut buckets, mut idx_map, mut warnings)
+            }
+            .WhileLet { value, body, .. } => {
+                collect_elem_expr(m, checked, sm, skip_dir, value, mut buckets, mut idx_map, mut warnings)
+                collect_elem_block(m, checked, sm, skip_dir, body, mut buckets, mut idx_map, mut warnings)
+            }
+            .Loop(lb) => collect_elem_block(m, checked, sm, skip_dir, lb, mut buckets, mut idx_map, mut warnings)
+            .For { iter, guard, body, .. } => {
+                collect_elem_expr(m, checked, sm, skip_dir, iter, mut buckets, mut idx_map, mut warnings)
+                if guard is .Some(g) { collect_elem_expr(m, checked, sm, skip_dir, g, mut buckets, mut idx_map, mut warnings) }
+                collect_elem_block(m, checked, sm, skip_dir, body, mut buckets, mut idx_map, mut warnings)
+            }
+            .ForCollect { iter, guard, body, .. } => {
+                collect_elem_expr(m, checked, sm, skip_dir, iter, mut buckets, mut idx_map, mut warnings)
+                if guard is .Some(g) { collect_elem_expr(m, checked, sm, skip_dir, g, mut buckets, mut idx_map, mut warnings) }
+                collect_elem_expr(m, checked, sm, skip_dir, body, mut buckets, mut idx_map, mut warnings)
+            }
+            _ => {}
+        }
+    }
+    if b.tail is .Some(t) {
+        collect_elem_expr(m, checked, sm, skip_dir, t, mut buckets, mut idx_map, mut warnings)
+    }
+}
+
+priv fn collect_elem_expr(
+    m: lina.syntax.Module,
+    checked: lina.check.Checked,
+    sm: lina.load.SourceMap,
+    skip_dir: Option<str>,
+    id: lina.syntax.ExprId,
+    mut buckets: Vec<FileEditBucket>,
+    mut idx_map: Map<str, u64>,
+    mut warnings: Vec<str>,
+) {
+    match m.expr(id).kind {
+        .Block(b) | .Loop(b) => collect_elem_block(m, checked, sm, skip_dir, b, mut buckets, mut idx_map, mut warnings)
+        .If { cond, then, otherwise } => {
+            collect_elem_expr(m, checked, sm, skip_dir, cond, mut buckets, mut idx_map, mut warnings)
+            collect_elem_block(m, checked, sm, skip_dir, then, mut buckets, mut idx_map, mut warnings)
+            if otherwise is .Some(o) { collect_elem_expr(m, checked, sm, skip_dir, o, mut buckets, mut idx_map, mut warnings) }
+        }
+        .IfLet { value, then, otherwise, .. } => {
+            collect_elem_expr(m, checked, sm, skip_dir, value, mut buckets, mut idx_map, mut warnings)
+            collect_elem_block(m, checked, sm, skip_dir, then, mut buckets, mut idx_map, mut warnings)
+            if otherwise is .Some(o) { collect_elem_expr(m, checked, sm, skip_dir, o, mut buckets, mut idx_map, mut warnings) }
+        }
+        .While { cond, body } => {
+            collect_elem_expr(m, checked, sm, skip_dir, cond, mut buckets, mut idx_map, mut warnings)
+            collect_elem_block(m, checked, sm, skip_dir, body, mut buckets, mut idx_map, mut warnings)
+        }
+        .WhileLet { value, body, .. } => {
+            collect_elem_expr(m, checked, sm, skip_dir, value, mut buckets, mut idx_map, mut warnings)
+            collect_elem_block(m, checked, sm, skip_dir, body, mut buckets, mut idx_map, mut warnings)
+        }
+        .For { binders, iter, guard, body, skip_null, is_collect } => {
+            if !skip_null && !is_collect && guard is .None && m.expr(body).kind is .Block(bb) {
+                if try_rewrite_for_elem(m, checked, sm, skip_dir, m.expr(id).span, binders, iter, bb, mut buckets, mut idx_map, mut warnings) {
+                    return
+                }
+            }
+            collect_elem_expr(m, checked, sm, skip_dir, iter, mut buckets, mut idx_map, mut warnings)
+            if guard is .Some(g) { collect_elem_expr(m, checked, sm, skip_dir, g, mut buckets, mut idx_map, mut warnings) }
+            collect_elem_expr(m, checked, sm, skip_dir, body, mut buckets, mut idx_map, mut warnings)
+        }
+        .Match { scrutinee, arms } => {
+            collect_elem_expr(m, checked, sm, skip_dir, scrutinee, mut buckets, mut idx_map, mut warnings)
+            for arm in arms {
+                if arm.guard is .Some(g) { collect_elem_expr(m, checked, sm, skip_dir, g, mut buckets, mut idx_map, mut warnings) }
+                collect_elem_expr(m, checked, sm, skip_dir, arm.body, mut buckets, mut idx_map, mut warnings)
+            }
+        }
+        .Catch { body, handler, .. } | .Absolve { body, handler } => {
+            collect_elem_expr(m, checked, sm, skip_dir, body, mut buckets, mut idx_map, mut warnings)
+            collect_elem_expr(m, checked, sm, skip_dir, handler, mut buckets, mut idx_map, mut warnings)
+        }
+        .Lambda { body, .. } | .TypedLambda { body, .. } => {
+            collect_elem_expr(m, checked, sm, skip_dir, body, mut buckets, mut idx_map, mut warnings)
+        }
+        .With { bindings, body } => {
+            for b in bindings { collect_elem_expr(m, checked, sm, skip_dir, b.value, mut buckets, mut idx_map, mut warnings) }
+            collect_elem_block(m, checked, sm, skip_dir, body, mut buckets, mut idx_map, mut warnings)
+        }
+        _ => {}
+    }
+}
+
+priv fn collect_elem_write_rewrites(
+    m: lina.syntax.Module,
+    sm: lina.load.SourceMap,
+    skip_dir: Option<str>,
+    mut buckets: Vec<FileEditBucket>,
+    mut idx_map: Map<str, u64>,
+    mut warnings: Vec<str>,
+) {
+    let checked = lina.check.check(m)
+    for item in m.items {
+        match item {
+            .Fn(def) if def.has_body => collect_elem_block(m, checked, sm, skip_dir, def.body, mut buckets, mut idx_map, mut warnings)
+            .Stmt(sid) => match m.stmt(sid).kind {
+                .For { binders, iter, body, skip_null: false, guard: .None } => {
+                    if !try_rewrite_for_elem(m, checked, sm, skip_dir, m.stmt(sid).span, binders, iter, body, mut buckets, mut idx_map, mut warnings) {
+                        collect_elem_block(m, checked, sm, skip_dir, body, mut buckets, mut idx_map, mut warnings)
+                    }
+                }
+                .Expr(e) => collect_elem_expr(m, checked, sm, skip_dir, e, mut buckets, mut idx_map, mut warnings)
+                _ => {}
+            }
+            _ => {}
+        }
+    }
+}
