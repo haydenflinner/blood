@@ -74,7 +74,8 @@ priv fn load_program_from_disk(path: str, text: str, std_dir: Option<str>) -> li
 
 /// Result of parsing, checking, and elaborating a program (one file or multi-file).
 priv enum CompileOutcome {
-    Ok { emitted: lina.elab.Emitted, window: lina.elab.WindowOptions = lina.elab.WindowOptions {} }
+    /// `sources` holds the resolved path of every file the program was loaded from.
+    Ok { emitted: lina.elab.Emitted, window: lina.elab.WindowOptions = lina.elab.WindowOptions {}, sources: Vec<str> = [] }
     Refused { refusals: Vec<Refusal>, texts: Vec<str> = [] }
 }
 
@@ -113,6 +114,8 @@ priv fn compile_collect(path: str, text: str, allow_vm_only: bool, ns_override: 
         }
         sources.push(lina.check.SourceFileSpan { base: f.base, end: f.base + f.len, path: abs })
     }
+    let source_paths: Vec<str> = []
+    for s in sources { source_paths.push(s.path.clone()) }
     let c = lina.check.check_with_sources(m, sources)
     if c.diags.len() > 0 {
         let refusals: Vec<Refusal> = []
@@ -133,13 +136,13 @@ priv fn compile_collect(path: str, text: str, allow_vm_only: bool, ns_override: 
     let ns = if ns_override is .Some(n) { n } else { namespace_of(path) }
     let emitted = lina.elab.emit_at(m, c, ns, path, text, root_base)
     let window = lina.elab.app_window_options(m, c)
-    .Ok { emitted, window }
+    .Ok { emitted, window, sources: source_paths }
 }
 
 /// Parses, checks and elaborates `text`, returning its window options as well.
-priv fn compile_with_opts(path: str, text: str, compact: bool) -> Option<(lina.elab.Emitted, lina.elab.WindowOptions)> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+priv fn compile_with_opts(path: str, text: str, compact: bool) -> Option<(lina.elab.Emitted, lina.elab.WindowOptions, Vec<str>)> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     match compile_collect(path, text, false) {
-        .Ok { emitted, window } => .Some((emitted, window))
+        .Ok { emitted, window, sources } => .Some((emitted, window, sources))
         .Refused { refusals, texts } => {
             if texts.len() > 0 {
                 print_mapped_refusals(refusals, texts, compact)
@@ -436,9 +439,79 @@ priv fn exec_test(paths: [str], opts: RunOptions) -> u8 needs { std.sys.Fs, std.
     }
 }
 
+/// The run stamp and the line table file of the program `ns` built in `gen_dir`.
+priv fn stamp_paths(gen_dir: str, ns: str) -> (str, str) {
+    (std.path.join(gen_dir, "$ns.stamp"), std.path.join(gen_dir, "$ns.lines"))
+}
+
+/// The resolved form of `path` that a run stamp records, or `path` itself when it has none.
+priv fn stamp_main_path(path: str) -> str needs { std.sys.Fs } {
+    match (try std.sys.Fs.resolve(path)) {
+        .Ok(r) => lina.check.trim_dir_sep(r)
+        .Err(_) => path.clone()
+    }
+}
+
+/// Runs the program an earlier `lina run` built from `path` when the `lina` binary, the
+/// runtime and every source file are as they were then, without reading the sources again.
+/// `.None` when there is no such program: the caller builds it. A program that shows views
+/// has no stamp.
+priv fn run_if_fresh(path: str, run_args: [str]) -> Option<u8> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process } fails { std.sys.IoError } {
+    let ns = namespace_of(path)
+    let root = workspace_root(std.sys.Env.var("LINA_OUT"), std.sys.Env.var("HOME"))
+    let place = place_of(ns, false, root)
+    let gen_dir = std.path.join(place.root, place.target)
+    let (stamp_path, lines_path) = stamp_paths(gen_dir, ns)
+    let read: Option<str> = try std.sys.Fs.read_text(stamp_path)
+    let .Some(text) = read else { return .None }
+    let .Some(stamp) = parse_run_stamp(text) else { return .None }
+    if stamp.main != stamp_main_path(path) { return .None }
+    let .Some(rt_src) = find_runtime_dir() else { return .None }
+    if stamp.home != rt_src { return .None }
+    if !run_stamp_holds(stamp) { return .None }
+    let bin_path = std.path.join(gen_dir, "$ns.bin")
+    .Some(run_stream_stderr(bin_path, run_args, ns, path, [], [], .Some(lines_path))?)
+}
+
+/// Writes the run stamp of the program just built from `path`, so the next `lina run` of an
+/// unchanged program starts it at once. Nothing is written when a file cannot be read: the
+/// next run then builds as usual.
+priv fn write_run_stamp(
+    path: str,
+    gen_dir: str,
+    rt_src: str,
+    sources: [str],
+    line_table: [lina.elab.LineEntry],
+    test_line_table: [lina.elab.LineEntry],
+) needs { std.sys.Fs, std.sys.Process } {
+    let ns = namespace_of(path)
+    let .Ok(self_given) = try std.sys.Process.self_path() else { return }
+    let names: Vec<str> = [stamp_main_path(self_given)]
+    for s in sources { names.push(s.clone()) }
+    let runtime = runtime_source_files(rt_src)
+    for r in move runtime { names.push(move r) }
+    names.push(std.path.join(gen_dir, "$ns.bin"))
+    let files: Vec<FileStamp> = []
+    for n in names {
+        let .Some(st) = stamp_of(n) else { return }
+        files.push(st)
+    }
+    let stamp = RunStamp { home: rt_src.clone(), main: stamp_main_path(path), files }
+    let (stamp_path, lines_path) = stamp_paths(gen_dir, ns)
+    let lines_done: Option<()> = try std.sys.write_text(lines_path, line_tables_text(line_table, test_line_table))
+    if lines_done is .None { return }
+    // A stamp that cannot be written only means the next run builds again.
+    let stamp_done: Option<()> = try std.sys.write_text(stamp_path, run_stamp_text(stamp))
+    if stamp_done is .None { return }
+}
+
 priv fn exec_run_or_build(path: str, is_build: bool, output: Option<str>, target: Option<str>, emit_opt: Option<str>, run_args: [str], reload: Reload) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process } fails { std.sys.IoError, std.Malformed } {
+    if !is_build {
+        if run_if_fresh(path, run_args)? is .Some(code) { return code }
+    }
     let text = std.sys.Fs.read_text(path)?
-    let .Some((out, win_opts)) = compile_with_opts(path, text, false) else { return 1 }
+    let .Some((out, win_opts, sources)) = compile_with_opts(path, text, false) else { return 1 }
+    let uses_ui = out.uses_ui
     let resolved_target = blood_target(target)
     let kind: Artifact = if is_build { artifact_of(out, resolved_target, emit_opt) } else { .Program }
     if (!is_build || kind == .Program) && !has_main(out.code) {
@@ -487,6 +560,7 @@ priv fn exec_run_or_build(path: str, is_build: bool, output: Option<str>, target
             write_err(bstderr)
             return bcode
         }
+        if !uses_ui { write_run_stamp(path, gen_dir, rt_src, sources, line_table, test_line_table) }
         return run_stream_stderr(bin_path, run_args, ns, path, line_table, test_line_table)?
     }
     let args = blood_args_build(ns, kind, resolved_out, resolved_target)

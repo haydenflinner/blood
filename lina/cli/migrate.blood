@@ -34,25 +34,23 @@ pub fn apply_text_edits(src: str, edits: [TextEdit]) -> str {
     if edits.len() == 0 { return src.clone() }
     let sorted = edits.to_vec()
     sorted.sort_by { a, b =>
-        if a.start > b.start { .Less }
-        else if a.start < b.start { .Greater }
-        else if a.end > b.end { .Less }
-        else if a.end < b.end { .Greater }
+        if a.start < b.start { .Less }
+        else if a.start > b.start { .Greater }
+        else if a.end < b.end { .Less }
+        else if a.end > b.end { .Greater }
         else { .Equal }
     }
-    let out = src.clone()
-    let prev_start: u64 = src.len() + 1
+    let out = ""
+    let cursor: u64 = 0
     for e in sorted {
         let s = e.start.to_u64()
         let en = e.end.to_u64()
-        if s > en || en > src.len() || en > prev_start { continue }
-        let next = ""
-        next.push(out[0..s])
-        next.push(e.replacement)
-        next.push(out[en..])
-        out = next
-        prev_start = s
+        if s > en || en > src.len() || s < cursor { continue }
+        if s > cursor { out.push(src[cursor..s]) }
+        out.push(e.replacement)
+        cursor = en
     }
+    if cursor < src.len() { out.push(src[cursor..]) }
     out
 }
 
@@ -210,22 +208,216 @@ priv fn ensure_bucket(mut buckets: Vec<FileEditBucket>, mut idx_map: Map<str, u6
     i
 }
 
+priv fn is_short_circuit_op(op: lina.syntax.BinOp) -> bool {
+    match op {
+        .And | .Or | .Coalesce => true
+        _ => false
+    }
+}
+
+priv fn walk_hoist_expr(
+    m: lina.syntax.Module,
+    id: lina.syntax.ExprId,
+    stmt_start: u32,
+    mut targets: Map<u32, u32>,
+) {
+    let e = m.expr(id)
+    match e.kind {
+        // Never hoist out of a lambda body or the right side of a short-circuit operator.
+        .Lambda { .. } | .TypedLambda { .. } => {}
+        .Binary { op, lhs, rhs } => {
+            walk_hoist_expr(m, lhs, stmt_start, mut targets)
+            if !is_short_circuit_op(op) {
+                walk_hoist_expr(m, rhs, stmt_start, mut targets)
+            }
+        }
+        // Only hoist from `body` of `catch`/`absolve`, never from `handler` (runs only on error).
+        .Catch { body, handler, .. } | .Absolve { body, handler } => {
+            walk_hoist_expr(m, body, stmt_start, mut targets)
+            if m.expr(handler).kind is .Block(hb) {
+                walk_hoist_block(m, hb, mut targets)
+            }
+        }
+        .Call { callee, args } | .GenericCall { callee, args, .. } | .OptionalCall { callee, args } => {
+            targets.insert(e.span.start, stmt_start)
+            walk_hoist_expr(m, callee, stmt_start, mut targets)
+            for a in args { walk_hoist_expr(m, a.value, stmt_start, mut targets) }
+        }
+        .MethodCall { recv, args, .. } | .GenericMethodCall { recv, args, .. } => {
+            targets.insert(e.span.start, stmt_start)
+            walk_hoist_expr(m, recv, stmt_start, mut targets)
+            for a in args { walk_hoist_expr(m, a.value, stmt_start, mut targets) }
+        }
+        .Quantity { number, .. } => walk_hoist_expr(m, number, stmt_start, mut targets)
+        .Field { base, .. } | .OptionalField { base, .. } => walk_hoist_expr(m, base, stmt_start, mut targets)
+        .Index { base, index } | .OptionalIndex { base, index } => {
+            walk_hoist_expr(m, base, stmt_start, mut targets)
+            walk_hoist_expr(m, index, stmt_start, mut targets)
+        }
+        .Unary { operand, .. } | .Try(operand) | .Unwrap(operand) | .Raise(operand)
+        | .Collect(operand) | .Norm(operand) | .Await(operand) | .Is { value: operand, .. }
+        | .PrefixGlyph { operand, .. } | .PostfixGlyph { operand, .. } => {
+            walk_hoist_expr(m, operand, stmt_start, mut targets)
+        }
+        .NamedOp { lhs, rhs, .. } => {
+            walk_hoist_expr(m, lhs, stmt_start, mut targets)
+            walk_hoist_expr(m, rhs, stmt_start, mut targets)
+        }
+        .ChainCmp { first, steps } => {
+            walk_hoist_expr(m, first, stmt_start, mut targets)
+            for st in steps { walk_hoist_expr(m, st.rhs, stmt_start, mut targets) }
+        }
+        .If { cond, then, otherwise } => {
+            walk_hoist_expr(m, cond, stmt_start, mut targets)
+            walk_hoist_block(m, then, mut targets)
+            if otherwise is .Some(o) {
+                if m.expr(o).kind is .Block(ob) { walk_hoist_block(m, ob, mut targets) }
+            }
+        }
+        .IfLet { value, then, otherwise, .. } => {
+            walk_hoist_expr(m, value, stmt_start, mut targets)
+            walk_hoist_block(m, then, mut targets)
+            if otherwise is .Some(o) {
+                if m.expr(o).kind is .Block(ob) { walk_hoist_block(m, ob, mut targets) }
+            }
+        }
+        .While { cond, body } => {
+            walk_hoist_expr(m, cond, stmt_start, mut targets)
+            walk_hoist_block(m, body, mut targets)
+        }
+        .WhileLet { value, body, .. } => {
+            walk_hoist_expr(m, value, stmt_start, mut targets)
+            walk_hoist_block(m, body, mut targets)
+        }
+        .Loop(b) | .Block(b) => walk_hoist_block(m, b, mut targets)
+        .For { iter, body, .. } => {
+            walk_hoist_expr(m, iter, stmt_start, mut targets)
+            if m.expr(body).kind is .Block(bb) { walk_hoist_block(m, bb, mut targets) }
+        }
+        .Match { scrutinee, arms, .. } => {
+            walk_hoist_expr(m, scrutinee, stmt_start, mut targets)
+            for arm in arms {
+                if m.expr(arm.body).kind is .Block(ab) { walk_hoist_block(m, ab, mut targets) }
+            }
+        }
+        .StructLit { fields, base, .. } | .PathStructLit { fields, base, .. } => {
+            for f in fields { walk_hoist_expr(m, f.value, stmt_start, mut targets) }
+            if base is .Some(b) { walk_hoist_expr(m, b, stmt_start, mut targets) }
+        }
+        .ListLit(items) | .SetLit(items) | .Tuple(items) => {
+            for el in items { walk_hoist_expr(m, el, stmt_start, mut targets) }
+        }
+        .MapLit(entries) => {
+            for en in entries {
+                walk_hoist_expr(m, en.key, stmt_start, mut targets)
+                walk_hoist_expr(m, en.value, stmt_start, mut targets)
+            }
+        }
+        .FStr(parts) => {
+            for p in parts {
+                match p {
+                    .Hole(h) | .HoleSpec { expr: h, .. } => walk_hoist_expr(m, h, stmt_start, mut targets)
+                    _ => {}
+                }
+            }
+        }
+        .TStr { holes, .. } => {
+            for h in holes { walk_hoist_expr(m, h.expr, stmt_start, mut targets) }
+        }
+        .Return(v) | .Break(v) => {
+            if v is .Some(inner) { walk_hoist_expr(m, inner, stmt_start, mut targets) }
+        }
+        .Range { start, end, .. } => {
+            if start is .Some(lo) { walk_hoist_expr(m, lo, stmt_start, mut targets) }
+            if end is .Some(hi) { walk_hoist_expr(m, hi, stmt_start, mut targets) }
+        }
+        .With { bindings, body } => {
+            for b in bindings { walk_hoist_expr(m, b.value, stmt_start, mut targets) }
+            walk_hoist_block(m, body, mut targets)
+        }
+        _ => {}
+    }
+}
+
+priv fn walk_hoist_stmt(m: lina.syntax.Module, sid: lina.syntax.StmtId, mut targets: Map<u32, u32>) {
+    let st = m.stmt(sid)
+    let stmt_start = st.span.start
+    match st.kind {
+        .Let { value, otherwise, .. } | .LetPat { value, otherwise, .. } => {
+            walk_hoist_expr(m, value, stmt_start, mut targets)
+            if otherwise is .Some(b) { walk_hoist_block(m, b, mut targets) }
+        }
+        .Assign { target, value, .. } => {
+            walk_hoist_expr(m, target, stmt_start, mut targets)
+            walk_hoist_expr(m, value, stmt_start, mut targets)
+        }
+        .Expr(e) | .Check(e) | .Collect(e) | .Raise(e) | .Yield(e) => {
+            walk_hoist_expr(m, e, stmt_start, mut targets)
+        }
+        .Return(v) | .Break(v) => {
+            if v is .Some(e) { walk_hoist_expr(m, e, stmt_start, mut targets) }
+        }
+        .While { cond, body } => {
+            walk_hoist_expr(m, cond, stmt_start, mut targets)
+            walk_hoist_block(m, body, mut targets)
+        }
+        .WhileLet { value, body, .. } => {
+            walk_hoist_expr(m, value, stmt_start, mut targets)
+            walk_hoist_block(m, body, mut targets)
+        }
+        .Loop(b) => walk_hoist_block(m, b, mut targets)
+        .For { iter, body, .. } => {
+            walk_hoist_expr(m, iter, stmt_start, mut targets)
+            walk_hoist_block(m, body, mut targets)
+        }
+        .ForCollect { iter, body, .. } => {
+            walk_hoist_expr(m, iter, stmt_start, mut targets)
+            if m.expr(body).kind is .Block(bb) { walk_hoist_block(m, bb, mut targets) }
+        }
+        _ => {}
+    }
+}
+
+priv fn walk_hoist_block(m: lina.syntax.Module, bid: lina.syntax.BlockId, mut targets: Map<u32, u32>) {
+    let b = m.block(bid)
+    for sid in b.stmts {
+        walk_hoist_stmt(m, sid, mut targets)
+    }
+    if b.tail is .Some(t) {
+        let stmt_start = m.expr(t).span.start
+        walk_hoist_expr(m, t, stmt_start, mut targets)
+    }
+}
+
+/// Maps each hoistable call expression's `span.start` to its enclosing statement's `span.start`.
+priv fn build_hoist_targets(m: lina.syntax.Module) -> Map<u32, u32> {
+    let targets: Map<u32, u32> = Map.new()
+    for item in m.items {
+        match item {
+            .Fn(def) => if def.has_body { walk_hoist_block(m, def.body, mut targets) }
+            .Stmt(sid) => walk_hoist_stmt(m, sid, mut targets)
+            _ => {}
+        }
+    }
+    targets
+}
+
 priv fn try_hoist_temp_arg(
     mut buckets: Vec<FileEditBucket>,
     bi: u64,
-    at_start: u32,
+    stmt_start_v: u32,
     arg_start: u32,
     arg_end: u32,
     param_name: str,
     mut tmp_counter: u64,
 ) -> bool {
     let text = buckets[bi].text
-    let cs = at_start.to_u64()
+    let ss = stmt_start_v.to_u64()
     let a0 = arg_start.to_u64()
     let a1 = arg_end.to_u64()
-    if cs > text.len() || a0 > a1 || a1 > text.len() { return false }
-    // Find the start of the line holding the call.
-    let line_start = cs
+    if ss > text.len() || a0 > a1 || a1 > text.len() { return false }
+    // Find the start of the line holding the enclosing statement.
+    let line_start = ss
     while line_start > 0 && text.byte(line_start - 1) != '\n' { line_start -= 1 }
     if a0 < line_start { return false }
     // Capture leading indentation.
@@ -234,21 +426,9 @@ priv fn try_hoist_temp_arg(
         indent_end += 1
     }
     let indent = text[line_start..indent_end].clone()
-    let prefix = std.text.trim(text[indent_end..cs])
-    // Only hoist when the call is a bare statement, a `let` value, a `for` header,
-    // a `while`/`if` condition, a `match` scrutinee, or a `return`.
-    let is_bare_stmt = prefix.len() == 0
-    let is_let_rhs = prefix.starts_with("let ") && prefix.ends_with("=")
-    let is_for_hdr = prefix.starts_with("for ") && (prefix.ends_with(" in") || prefix.contains(" in "))
-    let is_while_cond = prefix == "while" || prefix.starts_with("while ")
-    let is_if_cond = prefix == "if" || prefix.starts_with("if ")
-    let is_match_scrut = prefix == "match" || prefix.starts_with("match ")
-    let is_return_stmt = prefix == "return" || prefix.starts_with("return ")
-    if !is_bare_stmt && !is_let_rhs && !is_for_hdr && !is_while_cond && !is_if_cond && !is_match_scrut && !is_return_stmt {
-        return false
-    }
-    // Skip when the line contains braces before the call (such as `} else if ...`).
-    if prefix.contains("{") || prefix.contains("}") { return false }
+    let before = text[indent_end..ss]
+    // Do not hoist out of a single-line block such as `if true { bump([5]) }`.
+    if before.contains("{") || before.contains("}") { return false }
     // Don't rewrite if this exact span already has an edit.
     for e in buckets[bi].edits {
         if e.start == arg_start && e.end == arg_end { return false }
@@ -275,6 +455,7 @@ priv fn try_hoist_temp_arg(
 pub fn migrate_program(prog: lina.load.LoadedProgram, skip_dir: Option<str> = .None) -> ProgramMigrateResult {
     let sm = prog.source_map
     let rep = lina.check.analyze_sharing(prog.module)
+    let hoist_targets = build_hoist_targets(prog.module)
     let buckets: Vec<FileEditBucket> = []
     let idx_map: Map<str, u64> = Map.new()
     let warnings: Vec<str> = []
@@ -306,8 +487,11 @@ pub fn migrate_program(prog: lina.load.LoadedProgram, skip_dir: Option<str> = .N
         let line = span_range(at_loc.text, at_loc.span).line
         let bi = ensure_bucket(mut buckets, mut idx_map, arg_loc.file, arg_loc.text)
         if !cs.is_place {
-            if arg_loc.file == at_loc.file && try_hoist_temp_arg(mut buckets, bi, at_loc.span.start, arg_loc.span.start, arg_loc.span.end, cs.param_name, mut tmp_counter) {
-                continue
+            if hoist_targets.lookup(cs.at.start) is .Some(stmt_start_v) {
+                let st_loc = sm.locate(lina.syntax.Span { start: stmt_start_v, end: stmt_start_v })
+                if arg_loc.file == st_loc.file && try_hoist_temp_arg(mut buckets, bi, st_loc.span.start, arg_loc.span.start, arg_loc.span.end, cs.param_name, mut tmp_counter) {
+                    continue
+                }
             }
             buckets[bi].non_place_calls += 1
             total_non_place += 1
@@ -469,7 +653,8 @@ pub fn rewrite_hash_comments(src: str) -> (str, u64) {
 }
 
 priv fn load_program_for_migrate(path: str, text: str, std_dir: Option<str>, overlay: Map<str, str>) -> lina.load.LoadedProgram needs { std.sys.Fs } {
-    let loader = lina.load.Loader.new_with_std(path, text, std_dir)
+    let std_kits = list_std_kits(std_dir)
+    let loader = lina.load.Loader.new_with_std_kits(path, text, std_dir, std_kits)
     while loader.next_request() is .Some(req_path) {
         let found: Option<str> = if overlay.lookup(req_path) is .Some(cached) {
             .Some(cached.clone())

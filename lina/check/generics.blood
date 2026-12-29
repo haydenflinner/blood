@@ -124,15 +124,28 @@ priv fn self_owner_name(c: Checker) -> Option<str> {
 }
 
 
-/// Resolves type parameters for a function, putting enclosing `impl<T> Box<T>` parameters
-/// before any method-level parameters so indices align with `StructInfo.type_params`.
-priv fn fn_type_params_for_impl(mut c: Checker, m: lina.syntax.Module, owner: Option<u32>, def_params: [lina.syntax.TypeParam]) -> Vec<TypeParamInfo> {
+/// Resolves type parameters for a function, putting enclosing `impl<T> Box<T>` or
+/// `impl<T> Maybe<T>` parameters before any method-level parameters so indices align
+/// with `StructInfo.type_params` / `EnumInfo.type_params`.
+priv fn fn_type_params_for_impl(
+    mut c: Checker,
+    m: lina.syntax.Module,
+    owner: Option<u32>,
+    enum_owner: Option<u32>,
+    def_params: [lina.syntax.TypeParam],
+) -> Vec<TypeParamInfo> {
     let raw = register_type_params(mut c, def_params)
     if c.resolve_bounds {
         resolve_type_param_bounds(mut c, m, def_params, mut raw)
     }
-    let .Some(o) = owner else { return raw }
-    let owner_n = c.out.structs[o].type_params.len()
+    let owner_params: Vec<TypeParamInfo> = if owner is .Some(o) {
+        c.out.structs[o].type_params.clone()
+    } else if enum_owner is .Some(e) {
+        c.out.enums[e].type_params.clone()
+    } else {
+        return raw
+    }
+    let owner_n = owner_params.len()
     if owner_n == 0 { return raw }
     // `parse_impl` appends `impl_params` after method params; rotate them to the front.
     if raw.len() >= owner_n {
@@ -142,7 +155,7 @@ priv fn fn_type_params_for_impl(mut c: Checker, m: lina.syntax.Module, owner: Op
             let info = raw[i].clone()
             let owner_idx = i - split
             if owner_idx < owner_n {
-                for pb in c.out.structs[o].type_params[owner_idx].pact_bounds {
+                for pb in owner_params[owner_idx].pact_bounds {
                     if !pact_bounds_contains(info.pact_bounds, pb) {
                         info.pact_bounds.push(pb.clone())
                     }
@@ -153,9 +166,9 @@ priv fn fn_type_params_for_impl(mut c: Checker, m: lina.syntax.Module, owner: Op
         for i in 0..split { reordered.push(raw[i].clone()) }
         return reordered
     }
-    // `impl Box { ... }` without explicit `<T>`: inherit the struct's own type parameters.
+    // `impl Box { ... }` / `impl Option { ... }` without explicit `<T>`: inherit the type's own parameters.
     let inherited: Vec<TypeParamInfo> = []
-    for tp in c.out.structs[o].type_params { inherited.push(tp.clone()) }
+    for tp in owner_params { inherited.push(tp.clone()) }
     for mp in raw {
         let dup = false
         for prev in inherited {
@@ -671,28 +684,34 @@ priv fn check_generic_call_with(
         if i < n_tp { subst[i] = .Some(explicit[i].clone()) }
     }
     let min_want = min_args_of(c.out.fns[f].params, skip)
-    if args.len() < min_want || args.len() > want {
-        if min_want == want {
-            report(mut c, at, "`$fname` takes $want argument(s), found ${args.len()}")
-        } else {
-            report(mut c, at, "`$fname` takes $min_want to $want argument(s), found ${args.len()}")
+    let named = has_named_arg(args)
+    let slots: Vec<Option<u64>> = if named {
+        resolve_call_slots(mut c, m, at, fname, c.out.fns[f].params, skip, args)
+    } else {
+        if args.len() < min_want || args.len() > want {
+            if min_want == want {
+                report(mut c, at, "`$fname` takes $want argument(s), found ${args.len()}")
+            } else {
+                report(mut c, at, "`$fname` takes $min_want to $want argument(s), found ${args.len()}")
+            }
         }
+        let seq: Vec<Option<u64>> = []
+        for i in 0..args.len() {
+            seq.push(if i + skip < c.out.fns[f].params.len() { .Some(i + skip) } else { .None })
+        }
+        seq
     }
     let got_tys: Vec<Ty> = Vec.filled(args.len(), .Error)
     let deferred: Vec<bool> = Vec.filled(args.len(), false)
     let conflicted: Vec<bool> = Vec.filled(args.len(), false)
     for i in 0..args.len() {
-        if args[i].name is .Some(_) {
-            report(mut c, m.expr(args[i].value).span, "named arguments are not supported yet")
-        }
         if is_deferred_arg(m, args[i].value) {
             deferred[i] = true
             continue
         }
-        let pat_opt: Option<Ty> = if i + skip < c.out.fns[f].params.len() {
-            .Some(c.out.fns[f].params[i + skip].ty.clone())
-        } else {
-            .None
+        let pat_opt: Option<Ty> = match slots[i] {
+            .Some(slot) => .Some(c.out.fns[f].params[slot].ty.clone())
+            .None => .None
         }
         let is_cb_slot = match pat_opt {
             .Some(pt) => pt is .Fn { .. } && has_param(pt)
@@ -704,20 +723,27 @@ priv fn check_generic_call_with(
         } else {
             .None
         }
-        let is_io_param = i + skip < c.out.fns[f].params.len() && c.out.fns[f].params[i + skip].inout
+        let is_io_param = match slots[i] {
+            .Some(slot) => c.out.fns[f].params[slot].inout
+            .None => false
+        }
         let prev_cb = c.cb_allow_expr
         if is_cb_slot { c.cb_allow_expr = .Some(args[i].value.raw) }
         let got: Ty = if is_io_param {
-            let pname = c.out.fns[f].params[i + skip].name.clone()
-            let (io_got, _) = check_inout_arg(mut c, m, pname, args[i].value, if p_hint is .Some(ph) { ph } else { .Error })
-            io_got
+            if slots[i] is .Some(slot) {
+                let pname = c.out.fns[f].params[slot].name.clone()
+                let (io_got, _) = check_inout_arg(mut c, m, pname, args[i].value, if p_hint is .Some(ph) { ph } else { .Error })
+                io_got
+            } else {
+                .Error
+            }
         } else {
             infer(mut c, m, args[i].value, p_hint)
         }
         c.cb_allow_expr = prev_cb
         got_tys[i] = got.clone()
-        if i + skip < c.out.fns[f].params.len() {
-            let pat = c.out.fns[f].params[i + skip].ty.clone()
+        if slots[i] is .Some(slot) {
+            let pat = c.out.fns[f].params[slot].ty.clone()
             if unify_ty(mut c, m.expr(args[i].value).span, pat, got, mut subst, params, true) {
                 conflicted[i] = true
             }
@@ -729,10 +755,9 @@ priv fn check_generic_call_with(
     }
     for i in 0..args.len() {
         if !deferred[i] { continue }
-        let pat_opt: Option<Ty> = if i + skip < c.out.fns[f].params.len() {
-            .Some(c.out.fns[f].params[i + skip].ty.clone())
-        } else {
-            .None
+        let pat_opt: Option<Ty> = match slots[i] {
+            .Some(slot) => .Some(c.out.fns[f].params[slot].ty.clone())
+            .None => .None
         }
         let got: Ty = .Error
         let arg_kind = m.expr(args[i].value).kind
@@ -764,8 +789,8 @@ priv fn check_generic_call_with(
             got = infer(mut c, m, args[i].value, p_hint)
         }
         got_tys[i] = got.clone()
-        if i + skip < c.out.fns[f].params.len() {
-            let pat = c.out.fns[f].params[i + skip].ty.clone()
+        if slots[i] is .Some(slot) {
+            let pat = c.out.fns[f].params[slot].ty.clone()
             if unify_ty(mut c, m.expr(args[i].value).span, pat, got, mut subst, params, true) {
                 conflicted[i] = true
             }
@@ -783,9 +808,10 @@ priv fn check_generic_call_with(
         }
     }
     for i in 0..args.len() {
-        if i + skip >= c.out.fns[f].params.len() || conflicted[i] { continue }
-        let want_ty = subst_ty(c.out.fns[f].params[i + skip].ty, resolved)
-        if c.out.fns[f].params[i + skip].inout {
+        let .Some(slot) = slots[i] else { continue }
+        if conflicted[i] { continue }
+        let want_ty = subst_ty(c.out.fns[f].params[slot].ty, resolved)
+        if c.out.fns[f].params[slot].inout {
             if !inout_exact_fit(got_tys[i], want_ty) {
                 report_mismatch(mut c, m.expr(args[i].value).span, got_tys[i], want_ty)
             }

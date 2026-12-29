@@ -79,6 +79,12 @@ priv fn is_shared_ty(ty: Ty) -> bool {
     }
 }
 
+priv const AMBIGUOUS_FN: u32 = 0xffffffffu32
+
+priv fn param_key(fn_idx: u32, param_idx: u32) -> u64 {
+    (fn_idx.to_u64() << 32) | param_idx.to_u64()
+}
+
 priv fn add_u32_unique(mut xs: Vec<u32>, v: u32) {
     for x in xs {
         if x == v { return }
@@ -86,18 +92,38 @@ priv fn add_u32_unique(mut xs: Vec<u32>, v: u32) {
     xs.push(v)
 }
 
-priv fn has_u32(xs: [u32], v: u32) -> bool {
-    for x in xs {
-        if x == v { return true }
-    }
-    false
+priv fn has_param_promoted(promoted_set: Set<u64>, fn_idx: u32, param_idx: u32) -> bool {
+    promoted_set.contains(param_key(fn_idx, param_idx))
 }
 
-priv fn has_param_promoted(params: [ParamToInout], fn_idx: u32, param_idx: u32) -> bool {
-    for p in params {
-        if p.fn_idx == fn_idx && p.param_idx == param_idx { return true }
+priv struct FnIndex {
+    free_by_key: Map<str, u32> = Map.new()
+    method_by_key: Map<str, u32> = Map.new()
+    method_has_self_inout: Set<u32> = Set.new()
+}
+
+priv fn build_fn_index(metas: [FnMeta]) -> FnIndex {
+    let idx = FnIndex {}
+    for fm in metas {
+        let key = "${fm.name}:${fm.param_count}"
+        if fm.owner is .None {
+            if idx.free_by_key.lookup(key).is_some() {
+                idx.free_by_key.insert(key, AMBIGUOUS_FN)
+            } else {
+                idx.free_by_key.insert(key, fm.fn_idx)
+            }
+        } else {
+            if fm.param_inout.len() > 0 && fm.param_inout[0] {
+                let _ = idx.method_has_self_inout.insert(fm.fn_idx)
+            }
+            if idx.method_by_key.lookup(key).is_some() {
+                idx.method_by_key.insert(key, AMBIGUOUS_FN)
+            } else {
+                idx.method_by_key.insert(key, fm.fn_idx)
+            }
+        }
     }
-    false
+    idx
 }
 
 priv struct FnMeta {
@@ -146,12 +172,13 @@ priv fn collect_fn_metas(m: lina.syntax.Module) -> Vec<FnMeta> {
     out
 }
 
-priv fn push_promoted_param(mut promoted: Vec<ParamToInout>, metas: [FnMeta], fn_idx: u32, param_idx: u32) -> bool {
+priv fn push_promoted_param(mut promoted: Vec<ParamToInout>, mut promoted_set: Set<u64>, metas: [FnMeta], fn_idx: u32, param_idx: u32) -> bool {
     if fn_idx.to_u64() >= metas.len() { return false }
     let fm = metas[fn_idx]
     if param_idx.to_u64() >= fm.param_count.to_u64() { return false }
     if fm.param_inout[param_idx] { return false }
-    if has_param_promoted(promoted, fn_idx, param_idx) { return false }
+    let pk = param_key(fn_idx, param_idx)
+    if !promoted_set.insert(pk) { return false }
     let pname = fm.param_names[param_idx].clone()
     let is_self = pname == "self"
     promoted.push(ParamToInout {
@@ -168,40 +195,30 @@ priv fn push_promoted_param(mut promoted: Vec<ParamToInout>, metas: [FnMeta], fn
     true
 }
 
-/// Resolves a callee expression in parsed-only mode when unambiguous.
+/// Resolves a callee expression in parsed-only mode when unambiguous (`O(1)` via `FnIndex`).
 priv fn resolve_callee_parsed(
     m: lina.syntax.Module,
-    metas: [FnMeta],
+    fidx: FnIndex,
     callee: lina.syntax.ExprId,
     arg_count: u64,
 ) -> Option<u32> {
     let e = m.expr(callee)
     let .Name(cname) = e.kind else { return .None }
-    let found: Option<u32> = .None
-    for fm in metas {
-        if fm.owner is .None && fm.name == cname && fm.param_count.to_u64() == arg_count {
-            if found is .Some(_) { return .None }
-            found = .Some(fm.fn_idx)
-        }
-    }
-    found
+    let key = "$cname:$arg_count"
+    let .Some(hit) = fidx.free_by_key.lookup(key) else { return .None }
+    if hit == AMBIGUOUS_FN { .None } else { .Some(hit) }
 }
 
-/// Resolves a method call target in parsed-only mode when unambiguous.
+/// Resolves a method call target in parsed-only mode when unambiguous (`O(1)` via `FnIndex`).
 priv fn resolve_method_parsed(
-    metas: [FnMeta],
+    fidx: FnIndex,
     mname: str,
     arg_count: u64,
 ) -> Option<u32> {
-    let found: Option<u32> = .None
     let want_params = arg_count + 1
-    for fm in metas {
-        if fm.owner is .Some(_) && fm.name == mname && fm.param_count.to_u64() == want_params {
-            if found is .Some(_) { return .None }
-            found = .Some(fm.fn_idx)
-        }
-    }
-    found
+    let key = "$mname:$want_params"
+    let .Some(hit) = fidx.method_by_key.lookup(key) else { return .None }
+    if hit == AMBIGUOUS_FN { .None } else { .Some(hit) }
 }
 
 priv fn expr_is_scalar_lit(m: lina.syntax.Module, id: lina.syntax.ExprId) -> bool {
@@ -249,7 +266,6 @@ priv fn wscope_lookup(scopes: [WalkScope], name: str) -> Option<u32> {
 }
 
 priv struct WalkFacts {
-    checked: Option<Checked> = .None
     locals: Vec<WalkLocal> = []
     /// `ExprId.raw -> local_id`
     expr_local: Map<u32, u32> = Map.new()
@@ -259,6 +275,8 @@ priv struct WalkFacts {
     call_fn: Map<u32, u32> = Map.new()
     /// `ExprId.raw -> true` for known mutating member/method calls.
     mut_call: Map<u32, bool> = Map.new()
+    /// `alias_class -> member local_ids`, populated only for classes with >= 2 locals.
+    alias_members: Map<u32, Vec<u32>> = Map.new()
 }
 
 priv fn wf_push_local(
@@ -275,6 +293,13 @@ priv fn wf_push_local(
     let aclass = id
     if alias_of is .Some(orig) && orig.to_u64() < wf.locals.len() {
         aclass = wf.locals[orig].alias_class
+        let members: Vec<u32> = if wf.alias_members.lookup(aclass) is .Some(existing) {
+            existing.clone()
+        } else {
+            [orig]
+        }
+        members.push(id)
+        wf.alias_members.insert(aclass, members)
     }
     wf.locals.push(WalkLocal {
         name: name.clone()
@@ -321,20 +346,20 @@ priv fn wf_bind_pat(pat: lina.syntax.Pat, mut scopes: Vec<WalkScope>, mut wf: Wa
     }
 }
 
-priv fn wf_build_block(m: lina.syntax.Module, metas: [FnMeta], checked_opt: Option<Checked>, id: lina.syntax.BlockId, mut scopes: Vec<WalkScope>, mut wf: WalkFacts) {
+priv fn wf_build_block(m: lina.syntax.Module, fidx: FnIndex, checked_opt: Option<Checked>, id: lina.syntax.BlockId, mut scopes: Vec<WalkScope>, mut wf: WalkFacts) {
     scopes.push(WalkScope {})
     let b = m.block(id)
-    for st in b.stmts { wf_build_stmt(m, metas, checked_opt, st, mut scopes, mut wf) }
-    if b.tail is .Some(t) { wf_build_expr(m, metas, checked_opt, t, mut scopes, mut wf) }
+    for st in b.stmts { wf_build_stmt(m, fidx, checked_opt, st, mut scopes, mut wf) }
+    if b.tail is .Some(t) { wf_build_expr(m, fidx, checked_opt, t, mut scopes, mut wf) }
     scopes.truncate(scopes.len() - 1)
 }
 
-priv fn wf_build_stmt(m: lina.syntax.Module, metas: [FnMeta], checked_opt: Option<Checked>, id: lina.syntax.StmtId, mut scopes: Vec<WalkScope>, mut wf: WalkFacts) {
+priv fn wf_build_stmt(m: lina.syntax.Module, fidx: FnIndex, checked_opt: Option<Checked>, id: lina.syntax.StmtId, mut scopes: Vec<WalkScope>, mut wf: WalkFacts) {
     let st = m.stmt(id)
     match st.kind {
         .Let { name, value, otherwise, .. } => {
-            wf_build_expr(m, metas, checked_opt, value, mut scopes, mut wf)
-            if otherwise is .Some(b) { wf_build_block(m, metas, checked_opt, b, mut scopes, mut wf) }
+            wf_build_expr(m, fidx, checked_opt, value, mut scopes, mut wf)
+            if otherwise is .Some(b) { wf_build_block(m, fidx, checked_opt, b, mut scopes, mut wf) }
             let is_scalar = expr_is_scalar_lit(m, value)
             if checked_opt is .Some(c) && value.raw.to_u64() < c.expr_ty.len() {
                 let vty = c.unwrap_refined(c.expr_ty[value.raw])
@@ -352,13 +377,13 @@ priv fn wf_build_stmt(m: lina.syntax.Module, metas: [FnMeta], checked_opt: Optio
             wf.let_local.insert(id.raw, lid)
         }
         .LetPat { pat, value, otherwise, .. } => {
-            wf_build_expr(m, metas, checked_opt, value, mut scopes, mut wf)
-            if otherwise is .Some(b) { wf_build_block(m, metas, checked_opt, b, mut scopes, mut wf) }
+            wf_build_expr(m, fidx, checked_opt, value, mut scopes, mut wf)
+            if otherwise is .Some(b) { wf_build_block(m, fidx, checked_opt, b, mut scopes, mut wf) }
             wf_bind_pat(pat, mut scopes, mut wf)
         }
         .Assign { target, op, value } => {
-            wf_build_expr(m, metas, checked_opt, target, mut scopes, mut wf)
-            wf_build_expr(m, metas, checked_opt, value, mut scopes, mut wf)
+            wf_build_expr(m, fidx, checked_opt, target, mut scopes, mut wf)
+            wf_build_expr(m, fidx, checked_opt, value, mut scopes, mut wf)
             if op is .None && m.expr(target).kind is .Name(_) {
                 if wf.expr_local.lookup(target.raw) is .Some(lid) {
                     if lid.to_u64() < wf.locals.len() {
@@ -368,48 +393,48 @@ priv fn wf_build_stmt(m: lina.syntax.Module, metas: [FnMeta], checked_opt: Optio
             }
         }
         .Expr(e) | .Check(e) | .Collect(e) | .Raise(e) | .Yield(e) => {
-            wf_build_expr(m, metas, checked_opt, e, mut scopes, mut wf)
+            wf_build_expr(m, fidx, checked_opt, e, mut scopes, mut wf)
         }
         .Return(v) | .Break(v) => {
-            if v is .Some(e) { wf_build_expr(m, metas, checked_opt, e, mut scopes, mut wf) }
+            if v is .Some(e) { wf_build_expr(m, fidx, checked_opt, e, mut scopes, mut wf) }
         }
         .While { cond, body } => {
-            wf_build_expr(m, metas, checked_opt, cond, mut scopes, mut wf)
-            wf_build_block(m, metas, checked_opt, body, mut scopes, mut wf)
+            wf_build_expr(m, fidx, checked_opt, cond, mut scopes, mut wf)
+            wf_build_block(m, fidx, checked_opt, body, mut scopes, mut wf)
         }
         .WhileLet { pat, value, body } => {
-            wf_build_expr(m, metas, checked_opt, value, mut scopes, mut wf)
+            wf_build_expr(m, fidx, checked_opt, value, mut scopes, mut wf)
             scopes.push(WalkScope {})
             wf_bind_pat(pat, mut scopes, mut wf)
-            wf_build_block(m, metas, checked_opt, body, mut scopes, mut wf)
+            wf_build_block(m, fidx, checked_opt, body, mut scopes, mut wf)
             scopes.truncate(scopes.len() - 1)
         }
-        .Loop(b) => wf_build_block(m, metas, checked_opt, b, mut scopes, mut wf)
+        .Loop(b) => wf_build_block(m, fidx, checked_opt, b, mut scopes, mut wf)
         .For { binders, iter, body, guard, .. } => {
-            wf_build_expr(m, metas, checked_opt, iter, mut scopes, mut wf)
+            wf_build_expr(m, fidx, checked_opt, iter, mut scopes, mut wf)
             scopes.push(WalkScope {})
             for bn in binders {
                 let _ = wf_push_local(mut scopes, mut wf, bn.clone(), false, 0, false, .None, st.span)
             }
-            if guard is .Some(g) { wf_build_expr(m, metas, checked_opt, g, mut scopes, mut wf) }
-            wf_build_block(m, metas, checked_opt, body, mut scopes, mut wf)
+            if guard is .Some(g) { wf_build_expr(m, fidx, checked_opt, g, mut scopes, mut wf) }
+            wf_build_block(m, fidx, checked_opt, body, mut scopes, mut wf)
             scopes.truncate(scopes.len() - 1)
         }
         .ForCollect { binders, iter, body, guard, .. } => {
-            wf_build_expr(m, metas, checked_opt, iter, mut scopes, mut wf)
+            wf_build_expr(m, fidx, checked_opt, iter, mut scopes, mut wf)
             scopes.push(WalkScope {})
             for bn in binders {
                 let _ = wf_push_local(mut scopes, mut wf, bn.clone(), false, 0, false, .None, st.span)
             }
-            if guard is .Some(g) { wf_build_expr(m, metas, checked_opt, g, mut scopes, mut wf) }
-            wf_build_expr(m, metas, checked_opt, body, mut scopes, mut wf)
+            if guard is .Some(g) { wf_build_expr(m, fidx, checked_opt, g, mut scopes, mut wf) }
+            wf_build_expr(m, fidx, checked_opt, body, mut scopes, mut wf)
             scopes.truncate(scopes.len() - 1)
         }
         _ => {}
     }
 }
 
-priv fn wf_build_expr(m: lina.syntax.Module, metas: [FnMeta], checked_opt: Option<Checked>, id: lina.syntax.ExprId, mut scopes: Vec<WalkScope>, mut wf: WalkFacts) {
+priv fn wf_build_expr(m: lina.syntax.Module, fidx: FnIndex, checked_opt: Option<Checked>, id: lina.syntax.ExprId, mut scopes: Vec<WalkScope>, mut wf: WalkFacts) {
     let e = m.expr(id)
     match e.kind {
         .Name(name) => {
@@ -417,29 +442,29 @@ priv fn wf_build_expr(m: lina.syntax.Module, metas: [FnMeta], checked_opt: Optio
                 wf.expr_local.insert(id.raw, lid)
             }
         }
-        .Quantity { number, .. } => wf_build_expr(m, metas, checked_opt, number, mut scopes, mut wf)
+        .Quantity { number, .. } => wf_build_expr(m, fidx, checked_opt, number, mut scopes, mut wf)
         .Field { base, .. } | .OptionalField { base, .. } => {
-            wf_build_expr(m, metas, checked_opt, base, mut scopes, mut wf)
+            wf_build_expr(m, fidx, checked_opt, base, mut scopes, mut wf)
         }
         .Index { base, index } | .OptionalIndex { base, index } => {
-            wf_build_expr(m, metas, checked_opt, base, mut scopes, mut wf)
-            wf_build_expr(m, metas, checked_opt, index, mut scopes, mut wf)
+            wf_build_expr(m, fidx, checked_opt, base, mut scopes, mut wf)
+            wf_build_expr(m, fidx, checked_opt, index, mut scopes, mut wf)
         }
         .Call { callee, args } | .GenericCall { callee, args, .. } => {
-            wf_build_expr(m, metas, checked_opt, callee, mut scopes, mut wf)
-            for a in args { wf_build_expr(m, metas, checked_opt, a.value, mut scopes, mut wf) }
+            wf_build_expr(m, fidx, checked_opt, callee, mut scopes, mut wf)
+            for a in args { wf_build_expr(m, fidx, checked_opt, a.value, mut scopes, mut wf) }
             let resolved: Option<u32> = .None
             if checked_opt is .Some(c) && id.raw.to_u64() < c.target.len() {
                 if c.target[id.raw] is .Fn(f) { resolved = .Some(f) }
             }
             if resolved is .None {
-                resolved = resolve_callee_parsed(m, metas, callee, args.len())
+                resolved = resolve_callee_parsed(m, fidx, callee, args.len())
             }
             if resolved is .Some(f) { wf.call_fn.insert(id.raw, f) }
         }
         .MethodCall { recv, name, args } | .GenericMethodCall { recv, name, args, .. } => {
-            wf_build_expr(m, metas, checked_opt, recv, mut scopes, mut wf)
-            for a in args { wf_build_expr(m, metas, checked_opt, a.value, mut scopes, mut wf) }
+            wf_build_expr(m, fidx, checked_opt, recv, mut scopes, mut wf)
+            for a in args { wf_build_expr(m, fidx, checked_opt, a.value, mut scopes, mut wf) }
             let handled = false
             if checked_opt is .Some(c) && id.raw.to_u64() < c.target.len() {
                 match c.target[id.raw] {
@@ -466,9 +491,9 @@ priv fn wf_build_expr(m: lina.syntax.Module, metas: [FnMeta], checked_opt: Optio
             }
             if !handled {
                 if is_mutating_member_name(name) { wf.mut_call.insert(id.raw, true) }
-                if resolve_method_parsed(metas, name, args.len()) is .Some(f) {
+                if resolve_method_parsed(fidx, name, args.len()) is .Some(f) {
                     wf.call_fn.insert(id.raw, f)
-                    if metas[f].param_inout.len() > 0 && metas[f].param_inout[0] {
+                    if fidx.method_has_self_inout.contains(f) {
                         wf.mut_call.insert(id.raw, true)
                     }
                 }
@@ -477,62 +502,62 @@ priv fn wf_build_expr(m: lina.syntax.Module, metas: [FnMeta], checked_opt: Optio
         .Unary { operand, .. } | .Try(operand) | .Unwrap(operand) | .Raise(operand)
         | .Collect(operand) | .Is { value: operand, .. } | .PrefixGlyph { operand, .. }
         | .PostfixGlyph { operand, .. } | .Norm(operand) => {
-            wf_build_expr(m, metas, checked_opt, operand, mut scopes, mut wf)
+            wf_build_expr(m, fidx, checked_opt, operand, mut scopes, mut wf)
         }
         .Binary { lhs, rhs, .. } | .NamedOp { lhs, rhs, .. } => {
-            wf_build_expr(m, metas, checked_opt, lhs, mut scopes, mut wf)
-            wf_build_expr(m, metas, checked_opt, rhs, mut scopes, mut wf)
+            wf_build_expr(m, fidx, checked_opt, lhs, mut scopes, mut wf)
+            wf_build_expr(m, fidx, checked_opt, rhs, mut scopes, mut wf)
         }
         .ChainCmp { first, steps } => {
-            wf_build_expr(m, metas, checked_opt, first, mut scopes, mut wf)
-            for st in steps { wf_build_expr(m, metas, checked_opt, st.rhs, mut scopes, mut wf) }
+            wf_build_expr(m, fidx, checked_opt, first, mut scopes, mut wf)
+            for st in steps { wf_build_expr(m, fidx, checked_opt, st.rhs, mut scopes, mut wf) }
         }
         .If { cond, then, otherwise } => {
-            wf_build_expr(m, metas, checked_opt, cond, mut scopes, mut wf)
-            wf_build_block(m, metas, checked_opt, then, mut scopes, mut wf)
-            if otherwise is .Some(o) { wf_build_expr(m, metas, checked_opt, o, mut scopes, mut wf) }
+            wf_build_expr(m, fidx, checked_opt, cond, mut scopes, mut wf)
+            wf_build_block(m, fidx, checked_opt, then, mut scopes, mut wf)
+            if otherwise is .Some(o) { wf_build_expr(m, fidx, checked_opt, o, mut scopes, mut wf) }
         }
         .IfLet { pat, value, then, otherwise, .. } => {
-            wf_build_expr(m, metas, checked_opt, value, mut scopes, mut wf)
+            wf_build_expr(m, fidx, checked_opt, value, mut scopes, mut wf)
             scopes.push(WalkScope {})
             wf_bind_pat(pat, mut scopes, mut wf)
-            wf_build_block(m, metas, checked_opt, then, mut scopes, mut wf)
+            wf_build_block(m, fidx, checked_opt, then, mut scopes, mut wf)
             scopes.truncate(scopes.len() - 1)
-            if otherwise is .Some(o) { wf_build_expr(m, metas, checked_opt, o, mut scopes, mut wf) }
+            if otherwise is .Some(o) { wf_build_expr(m, fidx, checked_opt, o, mut scopes, mut wf) }
         }
-        .Block(b) | .Loop(b) => wf_build_block(m, metas, checked_opt, b, mut scopes, mut wf)
+        .Block(b) | .Loop(b) => wf_build_block(m, fidx, checked_opt, b, mut scopes, mut wf)
         .While { cond, body } => {
-            wf_build_expr(m, metas, checked_opt, cond, mut scopes, mut wf)
-            wf_build_block(m, metas, checked_opt, body, mut scopes, mut wf)
+            wf_build_expr(m, fidx, checked_opt, cond, mut scopes, mut wf)
+            wf_build_block(m, fidx, checked_opt, body, mut scopes, mut wf)
         }
         .WhileLet { pat, value, body } => {
-            wf_build_expr(m, metas, checked_opt, value, mut scopes, mut wf)
+            wf_build_expr(m, fidx, checked_opt, value, mut scopes, mut wf)
             scopes.push(WalkScope {})
             wf_bind_pat(pat, mut scopes, mut wf)
-            wf_build_block(m, metas, checked_opt, body, mut scopes, mut wf)
+            wf_build_block(m, fidx, checked_opt, body, mut scopes, mut wf)
             scopes.truncate(scopes.len() - 1)
         }
         .For { binders, iter, body, guard, .. } => {
-            wf_build_expr(m, metas, checked_opt, iter, mut scopes, mut wf)
+            wf_build_expr(m, fidx, checked_opt, iter, mut scopes, mut wf)
             scopes.push(WalkScope {})
             for bn in binders {
                 let _ = wf_push_local(mut scopes, mut wf, bn.clone(), false, 0, false, .None, e.span)
             }
-            if guard is .Some(g) { wf_build_expr(m, metas, checked_opt, g, mut scopes, mut wf) }
-            wf_build_expr(m, metas, checked_opt, body, mut scopes, mut wf)
+            if guard is .Some(g) { wf_build_expr(m, fidx, checked_opt, g, mut scopes, mut wf) }
+            wf_build_expr(m, fidx, checked_opt, body, mut scopes, mut wf)
             scopes.truncate(scopes.len() - 1)
         }
         .StructLit { fields, base, .. } | .PathStructLit { fields, base, .. } => {
-            for f in fields { wf_build_expr(m, metas, checked_opt, f.value, mut scopes, mut wf) }
-            if base is .Some(b) { wf_build_expr(m, metas, checked_opt, b, mut scopes, mut wf) }
+            for f in fields { wf_build_expr(m, fidx, checked_opt, f.value, mut scopes, mut wf) }
+            if base is .Some(b) { wf_build_expr(m, fidx, checked_opt, b, mut scopes, mut wf) }
         }
         .ListLit(items) | .Tuple(items) | .SetLit(items) => {
-            for item in items { wf_build_expr(m, metas, checked_opt, item, mut scopes, mut wf) }
+            for item in items { wf_build_expr(m, fidx, checked_opt, item, mut scopes, mut wf) }
         }
         .MapLit(entries) => {
             for en in entries {
-                wf_build_expr(m, metas, checked_opt, en.key, mut scopes, mut wf)
-                wf_build_expr(m, metas, checked_opt, en.value, mut scopes, mut wf)
+                wf_build_expr(m, fidx, checked_opt, en.key, mut scopes, mut wf)
+                wf_build_expr(m, fidx, checked_opt, en.value, mut scopes, mut wf)
             }
         }
         .Lambda { params, body } => {
@@ -540,7 +565,7 @@ priv fn wf_build_expr(m: lina.syntax.Module, metas: [FnMeta], checked_opt: Optio
             for p in params {
                 let _ = wf_push_local(mut scopes, mut wf, p.clone(), false, 0, false, .None, e.span)
             }
-            wf_build_expr(m, metas, checked_opt, body, mut scopes, mut wf)
+            wf_build_expr(m, fidx, checked_opt, body, mut scopes, mut wf)
             scopes.truncate(scopes.len() - 1)
         }
         .TypedLambda { params, body, .. } => {
@@ -548,65 +573,65 @@ priv fn wf_build_expr(m: lina.syntax.Module, metas: [FnMeta], checked_opt: Optio
             for p in params {
                 let _ = wf_push_local(mut scopes, mut wf, p.name.clone(), false, 0, false, .None, p.span)
             }
-            wf_build_expr(m, metas, checked_opt, body, mut scopes, mut wf)
+            wf_build_expr(m, fidx, checked_opt, body, mut scopes, mut wf)
             scopes.truncate(scopes.len() - 1)
         }
         .Match { scrutinee, arms, .. } => {
-            wf_build_expr(m, metas, checked_opt, scrutinee, mut scopes, mut wf)
+            wf_build_expr(m, fidx, checked_opt, scrutinee, mut scopes, mut wf)
             for arm in arms {
                 scopes.push(WalkScope {})
                 wf_bind_pat(arm.pat, mut scopes, mut wf)
-                if arm.guard is .Some(g) { wf_build_expr(m, metas, checked_opt, g, mut scopes, mut wf) }
-                wf_build_expr(m, metas, checked_opt, arm.body, mut scopes, mut wf)
+                if arm.guard is .Some(g) { wf_build_expr(m, fidx, checked_opt, g, mut scopes, mut wf) }
+                wf_build_expr(m, fidx, checked_opt, arm.body, mut scopes, mut wf)
                 scopes.truncate(scopes.len() - 1)
             }
         }
         .With { bindings, body } => {
-            for b in bindings { wf_build_expr(m, metas, checked_opt, b.value, mut scopes, mut wf) }
-            wf_build_block(m, metas, checked_opt, body, mut scopes, mut wf)
+            for b in bindings { wf_build_expr(m, fidx, checked_opt, b.value, mut scopes, mut wf) }
+            wf_build_block(m, fidx, checked_opt, body, mut scopes, mut wf)
         }
         .FStr(parts) => {
             for p in parts {
                 match p {
-                    .Hole(h) => wf_build_expr(m, metas, checked_opt, h, mut scopes, mut wf)
-                    .HoleSpec { expr: h, .. } => wf_build_expr(m, metas, checked_opt, h, mut scopes, mut wf)
+                    .Hole(h) => wf_build_expr(m, fidx, checked_opt, h, mut scopes, mut wf)
+                    .HoleSpec { expr: h, .. } => wf_build_expr(m, fidx, checked_opt, h, mut scopes, mut wf)
                     _ => {}
                 }
             }
         }
         .Return(v) | .Break(v) => {
-            if v is .Some(inner) { wf_build_expr(m, metas, checked_opt, inner, mut scopes, mut wf) }
+            if v is .Some(inner) { wf_build_expr(m, fidx, checked_opt, inner, mut scopes, mut wf) }
         }
         .Catch { body, binder, handler, .. } => {
-            wf_build_expr(m, metas, checked_opt, body, mut scopes, mut wf)
+            wf_build_expr(m, fidx, checked_opt, body, mut scopes, mut wf)
             scopes.push(WalkScope {})
             if binder is .Some(bn) {
                 let _ = wf_push_local(mut scopes, mut wf, bn.clone(), false, 0, false, .None, e.span)
             }
-            wf_build_expr(m, metas, checked_opt, handler, mut scopes, mut wf)
+            wf_build_expr(m, fidx, checked_opt, handler, mut scopes, mut wf)
             scopes.truncate(scopes.len() - 1)
         }
         .Absolve { body, handler } => {
-            wf_build_expr(m, metas, checked_opt, body, mut scopes, mut wf)
-            wf_build_expr(m, metas, checked_opt, handler, mut scopes, mut wf)
+            wf_build_expr(m, fidx, checked_opt, body, mut scopes, mut wf)
+            wf_build_expr(m, fidx, checked_opt, handler, mut scopes, mut wf)
         }
         .Range { start, end, .. } => {
-            if start is .Some(lo) { wf_build_expr(m, metas, checked_opt, lo, mut scopes, mut wf) }
-            if end is .Some(hi) { wf_build_expr(m, metas, checked_opt, hi, mut scopes, mut wf) }
+            if start is .Some(lo) { wf_build_expr(m, fidx, checked_opt, lo, mut scopes, mut wf) }
+            if end is .Some(hi) { wf_build_expr(m, fidx, checked_opt, hi, mut scopes, mut wf) }
         }
         _ => {}
     }
 }
 
 /// True when `id` is a mutable place (local variable, field, or non-dict index of one).
-priv fn arg_is_mutable_place(m: lina.syntax.Module, wf: WalkFacts, id: lina.syntax.ExprId) -> (bool, Option<u32>, str) {
+priv fn arg_is_mutable_place(m: lina.syntax.Module, wf: WalkFacts, checked_opt: Option<Checked>, id: lina.syntax.ExprId) -> (bool, Option<u32>, str) {
     let at = unwrap_borrow(m, id)
     loop {
         let e = m.expr(at)
         match e.kind {
             .Field { base, .. } => at = base
             .Index { base, .. } => {
-                if wf.checked is .Some(c) && base.raw.to_u64() < c.expr_ty.len() {
+                if checked_opt is .Some(c) && base.raw.to_u64() < c.expr_ty.len() {
                     if c.expr_ty[base.raw] is .Dict(_, _) {
                         return (false, .None, "")
                     }
@@ -622,7 +647,7 @@ priv fn arg_is_mutable_place(m: lina.syntax.Module, wf: WalkFacts, id: lina.synt
             return (true, .Some(lid), n.clone())
         }
         // Top-level global variable? Allow check only if not a literal/call.
-        if wf.checked is .Some(c) && at.raw.to_u64() < c.target.len() {
+        if checked_opt is .Some(c) && at.raw.to_u64() < c.target.len() {
             if c.target[at.raw] is .Global(g) && g.to_u64() < c.globals.len() && !c.globals[g].is_const {
                 return (true, .None, n.clone())
             }
@@ -632,15 +657,12 @@ priv fn arg_is_mutable_place(m: lina.syntax.Module, wf: WalkFacts, id: lina.synt
 }
 
 priv struct ShareCtx {
-    wf: WalkFacts
-    metas: Vec<FnMeta>
-    promoted: Vec<ParamToInout>
     caller_fn_idx: Option<u32>
     loop_head: Vec<u32> = []
     loop_exit: Vec<u32> = []
     call_sites: Vec<PromotedCallSite> = []
     alias_sites: Vec<AliasSite> = []
-    seen_calls: Vec<u32> = []
+    seen_calls: Set<u32> = Set.new()
     seen_aliases: Vec<(u32, u32, u32)> = []
     /// New `(fn_idx, param_idx)` discovered by propagating `inout` calls to callers.
     newly_promoted: Vec<(u32, u32)> = []
@@ -653,17 +675,16 @@ priv fn has_seen_alias(seen: [(u32, u32, u32)], at_start: u32, changed: u32, rea
     false
 }
 
-priv fn check_alias_mutation(mut ctx: ShareCtx, at: lina.syntax.Span, changed_id: u32, obs_after: [u32]) {
-    if changed_id.to_u64() >= ctx.wf.locals.len() { return }
-    let cl = ctx.wf.locals[changed_id]
+priv fn check_alias_mutation(mut ctx: ShareCtx, wf: WalkFacts, at: lina.syntax.Span, changed_id: u32, obs_after: [u32]) {
+    if changed_id.to_u64() >= wf.locals.len() { return }
+    let cl = wf.locals[changed_id]
     if cl.is_scalar || cl.reassigned_whole { return }
     let my_class = cl.alias_class
-    let i: u64 = 0
-    while i < ctx.wf.locals.len() {
-        let oid = i.to_u32()
-        if oid != changed_id {
-            let other = ctx.wf.locals[i]
-            if other.alias_class == my_class && !other.is_scalar && !other.reassigned_whole && set_has(obs_after, oid) {
+    let .Some(members) = wf.alias_members.lookup(my_class) else { return }
+    for oid in members {
+        if oid != changed_id && oid.to_u64() < wf.locals.len() {
+            let other = wf.locals[oid]
+            if !other.is_scalar && !other.reassigned_whole && set_has(obs_after, oid) {
                 if !has_seen_alias(ctx.seen_aliases, at.start, changed_id, oid) {
                     ctx.seen_aliases.push((at.start, changed_id, oid))
                     let alias_name = cl.name.clone()
@@ -685,7 +706,6 @@ priv fn check_alias_mutation(mut ctx: ShareCtx, at: lina.syntax.Span, changed_id
                 }
             }
         }
-        i += 1
     }
 }
 
@@ -756,6 +776,10 @@ priv fn block_may_return_name(m: lina.syntax.Module, id: lina.syntax.BlockId, na
 
 priv fn record_promoted_call(
     mut ctx: ShareCtx,
+    wf: WalkFacts,
+    metas: [FnMeta],
+    checked_opt: Option<Checked>,
+    promoted_set: Set<u64>,
     m: lina.syntax.Module,
     call_span: lina.syntax.Span,
     fn_idx: u32,
@@ -764,27 +788,27 @@ priv fn record_promoted_call(
     is_self_recv: bool,
     obs_after: [u32],
 ) {
-    if fn_idx.to_u64() >= ctx.metas.len() { return }
-    let fm = ctx.metas[fn_idx]
+    if fn_idx.to_u64() >= metas.len() { return }
+    let fm = metas[fn_idx]
     let already_inout = param_idx.to_u64() < fm.param_inout.len() && fm.param_inout[param_idx]
-    let promoted_hit = has_param_promoted(ctx.promoted, fn_idx, param_idx)
+    let promoted_hit = has_param_promoted(promoted_set, fn_idx, param_idx)
     if !promoted_hit && !already_inout { return }
     let arg_span = m.expr(arg_expr).span
     let key = arg_span.start
-    if has_u32(ctx.seen_calls, key) { return }
+    if ctx.seen_calls.contains(key) { return }
     let already_borrowed = m.expr(arg_expr).kind is .Unary { op: .Borrow, .. }
     if !promoted_hit && already_borrowed { return }
-    ctx.seen_calls.push(key)
-    let (is_place, root_lid, root_name) = arg_is_mutable_place(m, ctx.wf, arg_expr)
+    let _ = ctx.seen_calls.insert(key)
+    let (is_place, root_lid, root_name) = arg_is_mutable_place(m, wf, checked_opt, arg_expr)
     let read_after = false
     if root_lid is .Some(lid) {
         read_after = set_has(obs_after, lid)
         if promoted_hit {
-            check_alias_mutation(mut ctx, call_span, lid, obs_after)
-            if ctx.wf.locals[lid].is_param {
+            check_alias_mutation(mut ctx, wf, call_span, lid, obs_after)
+            if wf.locals[lid].is_param {
                 if ctx.caller_fn_idx is .Some(cfi) {
-                    let pidx = ctx.wf.locals[lid].param_idx
-                    let should_prop = !read_after || !block_may_return_name(m, ctx.metas[cfi].body, ctx.wf.locals[lid].name)
+                    let pidx = wf.locals[lid].param_idx
+                    let should_prop = !read_after || !block_may_return_name(m, metas[cfi].body, wf.locals[lid].name)
                     if should_prop {
                         ctx.newly_promoted.push((cfi, pidx))
                     }
@@ -809,6 +833,10 @@ priv fn record_promoted_call(
 
 priv fn share_loop_for(
     mut ctx: ShareCtx,
+    wf: WalkFacts,
+    metas: [FnMeta],
+    checked_opt: Option<Checked>,
+    promoted_set: Set<u64>,
     m: lina.syntax.Module,
     body_block: Option<lina.syntax.BlockId>,
     body_expr: Option<lina.syntax.ExprId>,
@@ -824,13 +852,13 @@ priv fn share_loop_for(
     while iter < 16 {
         ctx.loop_head = set_clone(head)
         let before = if body_block is .Some(b) {
-            share_block(mut ctx, m, b, set_clone(head), false)
+            share_block(mut ctx, wf, metas, checked_opt, promoted_set, m, b, set_clone(head), false)
         } else if body_expr is .Some(be) {
-            share_expr(mut ctx, m, be, set_clone(head), false)
+            share_expr(mut ctx, wf, metas, checked_opt, promoted_set, m, be, set_clone(head), false)
         } else {
             set_clone(head)
         }
-        if guard is .Some(g) { before = share_expr(mut ctx, m, g, move before, false) }
+        if guard is .Some(g) { before = share_expr(mut ctx, wf, metas, checked_opt, promoted_set, m, g, move before, false) }
         if set_subset(before, head) { break }
         set_union(mut head, before)
         iter += 1
@@ -838,13 +866,13 @@ priv fn share_loop_for(
     ctx.loop_head = set_clone(head)
     let final_before = if record {
         let b = if body_block is .Some(blk) {
-            share_block(mut ctx, m, blk, set_clone(head), true)
+            share_block(mut ctx, wf, metas, checked_opt, promoted_set, m, blk, set_clone(head), true)
         } else if body_expr is .Some(be) {
-            share_expr(mut ctx, m, be, set_clone(head), true)
+            share_expr(mut ctx, wf, metas, checked_opt, promoted_set, m, be, set_clone(head), true)
         } else {
             set_clone(head)
         }
-        if guard is .Some(g) { b = share_expr(mut ctx, m, g, move b, true) }
+        if guard is .Some(g) { b = share_expr(mut ctx, wf, metas, checked_opt, promoted_set, m, g, move b, true) }
         b
     } else {
         set_clone(head)
@@ -857,6 +885,10 @@ priv fn share_loop_for(
 
 priv fn share_loop_while(
     mut ctx: ShareCtx,
+    wf: WalkFacts,
+    metas: [FnMeta],
+    checked_opt: Option<Checked>,
+    promoted_set: Set<u64>,
     m: lina.syntax.Module,
     cond: lina.syntax.ExprId,
     body: lina.syntax.BlockId,
@@ -870,18 +902,18 @@ priv fn share_loop_while(
     let iter: u64 = 0
     while iter < 16 {
         ctx.loop_head = set_clone(head)
-        let b_in = share_block(mut ctx, m, body, set_clone(head), false)
+        let b_in = share_block(mut ctx, wf, metas, checked_opt, promoted_set, m, body, set_clone(head), false)
         set_union(mut b_in, obs_after)
-        let before_cond = share_expr(mut ctx, m, cond, move b_in, false)
+        let before_cond = share_expr(mut ctx, wf, metas, checked_opt, promoted_set, m, cond, move b_in, false)
         if set_subset(before_cond, head) { break }
         set_union(mut head, before_cond)
         iter += 1
     }
     ctx.loop_head = set_clone(head)
     let out = if record {
-        let b_in = share_block(mut ctx, m, body, set_clone(head), true)
+        let b_in = share_block(mut ctx, wf, metas, checked_opt, promoted_set, m, body, set_clone(head), true)
         set_union(mut b_in, obs_after)
-        share_expr(mut ctx, m, cond, move b_in, true)
+        share_expr(mut ctx, wf, metas, checked_opt, promoted_set, m, cond, move b_in, true)
     } else {
         set_clone(head)
     }
@@ -892,6 +924,10 @@ priv fn share_loop_while(
 
 priv fn share_loop_infinite(
     mut ctx: ShareCtx,
+    wf: WalkFacts,
+    metas: [FnMeta],
+    checked_opt: Option<Checked>,
+    promoted_set: Set<u64>,
     m: lina.syntax.Module,
     body: lina.syntax.BlockId,
     obs_after: [u32],
@@ -904,13 +940,13 @@ priv fn share_loop_infinite(
     let iter: u64 = 0
     while iter < 16 {
         ctx.loop_head = set_clone(head)
-        let b_in = share_block(mut ctx, m, body, set_clone(head), false)
+        let b_in = share_block(mut ctx, wf, metas, checked_opt, promoted_set, m, body, set_clone(head), false)
         if set_subset(b_in, head) { break }
         set_union(mut head, b_in)
         iter += 1
     }
     ctx.loop_head = set_clone(head)
-    let out = if record { share_block(mut ctx, m, body, set_clone(head), true) } else { set_clone(head) }
+    let out = if record { share_block(mut ctx, wf, metas, checked_opt, promoted_set, m, body, set_clone(head), true) } else { set_clone(head) }
     ctx.loop_head = saved_head
     ctx.loop_exit = saved_exit
     out
@@ -1064,99 +1100,109 @@ priv fn share_collect_reads_stmt(m: lina.syntax.Module, wf: WalkFacts, id: lina.
     }
 }
 
-priv fn share_expr(mut ctx: ShareCtx, m: lina.syntax.Module, id: lina.syntax.ExprId, move obs: Vec<u32>, record: bool) -> Vec<u32> {
+priv fn share_expr(
+    mut ctx: ShareCtx,
+    wf: WalkFacts,
+    metas: [FnMeta],
+    checked_opt: Option<Checked>,
+    promoted_set: Set<u64>,
+    m: lina.syntax.Module,
+    id: lina.syntax.ExprId,
+    move obs: Vec<u32>,
+    record: bool,
+) -> Vec<u32> {
     let e = m.expr(id)
     match e.kind {
         .Name(_) => {
-            if ctx.wf.expr_local.lookup(id.raw) is .Some(lid) { set_add(mut obs, lid) }
+            if wf.expr_local.lookup(id.raw) is .Some(lid) { set_add(mut obs, lid) }
             obs
         }
-        .Quantity { number, .. } => share_expr(mut ctx, m, number, move obs, record)
-        .Field { base, .. } | .OptionalField { base, .. } => share_expr(mut ctx, m, base, move obs, record)
+        .Quantity { number, .. } => share_expr(mut ctx, wf, metas, checked_opt, promoted_set, m, number, move obs, record)
+        .Field { base, .. } | .OptionalField { base, .. } => share_expr(mut ctx, wf, metas, checked_opt, promoted_set, m, base, move obs, record)
         .Index { base, index } | .OptionalIndex { base, index } => {
-            let l1 = share_expr(mut ctx, m, index, move obs, record)
-            share_expr(mut ctx, m, base, move l1, record)
+            let l1 = share_expr(mut ctx, wf, metas, checked_opt, promoted_set, m, index, move obs, record)
+            share_expr(mut ctx, wf, metas, checked_opt, promoted_set, m, base, move l1, record)
         }
         .Call { callee, args } | .GenericCall { callee, args, .. } => {
             let cur = obs
-            let target_fn = ctx.wf.call_fn.lookup(id.raw)
+            let target_fn = wf.call_fn.lookup(id.raw)
             let i = args.len()
             while i > 0 {
                 i -= 1
                 if record && target_fn is .Some(f) {
-                    record_promoted_call(mut ctx, m, e.span, f, i.to_u32(), args[i].value, false, cur)
+                    record_promoted_call(mut ctx, wf, metas, checked_opt, promoted_set, m, e.span, f, i.to_u32(), args[i].value, false, cur)
                 }
-                cur = share_expr(mut ctx, m, args[i].value, move cur, record)
+                cur = share_expr(mut ctx, wf, metas, checked_opt, promoted_set, m, args[i].value, move cur, record)
             }
-            share_expr(mut ctx, m, callee, move cur, record)
+            share_expr(mut ctx, wf, metas, checked_opt, promoted_set, m, callee, move cur, record)
         }
         .MethodCall { recv, args, .. } | .GenericMethodCall { recv, args, .. } => {
             let cur = obs
-            let target_fn = ctx.wf.call_fn.lookup(id.raw)
-            if record && ctx.wf.mut_call.lookup(id.raw) is .Some(_) {
+            let target_fn = wf.call_fn.lookup(id.raw)
+            if record && wf.mut_call.lookup(id.raw) is .Some(_) {
                 let root = place_root_expr(m, recv)
-                if ctx.wf.expr_local.lookup(root.raw) is .Some(lid) {
-                    check_alias_mutation(mut ctx, e.span, lid, cur)
+                if wf.expr_local.lookup(root.raw) is .Some(lid) {
+                    check_alias_mutation(mut ctx, wf, e.span, lid, cur)
                 }
             }
             if record && target_fn is .Some(f) {
-                record_promoted_call(mut ctx, m, e.span, f, 0, recv, true, cur)
+                record_promoted_call(mut ctx, wf, metas, checked_opt, promoted_set, m, e.span, f, 0, recv, true, cur)
             }
             let i = args.len()
             while i > 0 {
                 i -= 1
                 if record && target_fn is .Some(f) {
-                    record_promoted_call(mut ctx, m, e.span, f, (i + 1).to_u32(), args[i].value, false, cur)
+                    record_promoted_call(mut ctx, wf, metas, checked_opt, promoted_set, m, e.span, f, (i + 1).to_u32(), args[i].value, false, cur)
                 }
-                cur = share_expr(mut ctx, m, args[i].value, move cur, record)
+                cur = share_expr(mut ctx, wf, metas, checked_opt, promoted_set, m, args[i].value, move cur, record)
             }
-            share_expr(mut ctx, m, recv, move cur, record)
+            share_expr(mut ctx, wf, metas, checked_opt, promoted_set, m, recv, move cur, record)
         }
         .Unary { operand, .. } | .Try(operand) | .Unwrap(operand) | .Raise(operand)
         | .Collect(operand) | .Is { value: operand, .. } | .PrefixGlyph { operand, .. }
         | .PostfixGlyph { operand, .. } | .Norm(operand) => {
-            share_expr(mut ctx, m, operand, move obs, record)
+            share_expr(mut ctx, wf, metas, checked_opt, promoted_set, m, operand, move obs, record)
         }
         .Binary { lhs, rhs, .. } | .NamedOp { lhs, rhs, .. } => {
-            let l1 = share_expr(mut ctx, m, rhs, move obs, record)
-            share_expr(mut ctx, m, lhs, move l1, record)
+            let l1 = share_expr(mut ctx, wf, metas, checked_opt, promoted_set, m, rhs, move obs, record)
+            share_expr(mut ctx, wf, metas, checked_opt, promoted_set, m, lhs, move l1, record)
         }
         .ChainCmp { first, steps } => {
             let cur = obs
             let i = steps.len()
             while i > 0 {
                 i -= 1
-                cur = share_expr(mut ctx, m, steps[i].rhs, move cur, record)
+                cur = share_expr(mut ctx, wf, metas, checked_opt, promoted_set, m, steps[i].rhs, move cur, record)
             }
-            share_expr(mut ctx, m, first, move cur, record)
+            share_expr(mut ctx, wf, metas, checked_opt, promoted_set, m, first, move cur, record)
         }
         .If { cond, then, otherwise } => {
-            let l_then = share_block(mut ctx, m, then, set_clone(obs), record)
+            let l_then = share_block(mut ctx, wf, metas, checked_opt, promoted_set, m, then, set_clone(obs), record)
             let l_else = if otherwise is .Some(o) {
-                share_expr(mut ctx, m, o, set_clone(obs), record)
+                share_expr(mut ctx, wf, metas, checked_opt, promoted_set, m, o, set_clone(obs), record)
             } else {
                 obs
             }
             set_union(mut l_then, l_else)
-            share_expr(mut ctx, m, cond, move l_then, record)
+            share_expr(mut ctx, wf, metas, checked_opt, promoted_set, m, cond, move l_then, record)
         }
         .IfLet { value, then, otherwise, .. } => {
-            let l_then = share_block(mut ctx, m, then, set_clone(obs), record)
+            let l_then = share_block(mut ctx, wf, metas, checked_opt, promoted_set, m, then, set_clone(obs), record)
             let l_else = if otherwise is .Some(o) {
-                share_expr(mut ctx, m, o, set_clone(obs), record)
+                share_expr(mut ctx, wf, metas, checked_opt, promoted_set, m, o, set_clone(obs), record)
             } else {
                 obs
             }
             set_union(mut l_then, l_else)
-            share_expr(mut ctx, m, value, move l_then, record)
+            share_expr(mut ctx, wf, metas, checked_opt, promoted_set, m, value, move l_then, record)
         }
-        .Block(b) => share_block(mut ctx, m, b, move obs, record)
+        .Block(b) => share_block(mut ctx, wf, metas, checked_opt, promoted_set, m, b, move obs, record)
         .StructLit { fields, base, .. } | .PathStructLit { fields, base, .. } => {
-            let cur = if base is .Some(b) { share_expr(mut ctx, m, b, move obs, record) } else { obs }
+            let cur = if base is .Some(b) { share_expr(mut ctx, wf, metas, checked_opt, promoted_set, m, b, move obs, record) } else { obs }
             let i = fields.len()
             while i > 0 {
                 i -= 1
-                cur = share_expr(mut ctx, m, fields[i].value, move cur, record)
+                cur = share_expr(mut ctx, wf, metas, checked_opt, promoted_set, m, fields[i].value, move cur, record)
             }
             cur
         }
@@ -1165,7 +1211,7 @@ priv fn share_expr(mut ctx: ShareCtx, m: lina.syntax.Module, id: lina.syntax.Exp
             let i = items.len()
             while i > 0 {
                 i -= 1
-                cur = share_expr(mut ctx, m, items[i], move cur, record)
+                cur = share_expr(mut ctx, wf, metas, checked_opt, promoted_set, m, items[i], move cur, record)
             }
             cur
         }
@@ -1174,31 +1220,31 @@ priv fn share_expr(mut ctx: ShareCtx, m: lina.syntax.Module, id: lina.syntax.Exp
             let i = entries.len()
             while i > 0 {
                 i -= 1
-                cur = share_expr(mut ctx, m, entries[i].value, move cur, record)
-                cur = share_expr(mut ctx, m, entries[i].key, move cur, record)
+                cur = share_expr(mut ctx, wf, metas, checked_opt, promoted_set, m, entries[i].value, move cur, record)
+                cur = share_expr(mut ctx, wf, metas, checked_opt, promoted_set, m, entries[i].key, move cur, record)
             }
             cur
         }
         .Lambda { body, .. } | .TypedLambda { body, .. } => {
-            let _ = share_expr(mut ctx, m, body, set_clone(obs), record)
-            share_collect_reads_expr(m, ctx.wf, body, mut obs)
+            let _ = share_expr(mut ctx, wf, metas, checked_opt, promoted_set, m, body, set_clone(obs), record)
+            share_collect_reads_expr(m, wf, body, mut obs)
             obs
         }
         .Match { scrutinee, arms, .. } => {
             let arms_obs: Vec<u32> = []
             for arm in arms {
-                let l_arm = share_expr(mut ctx, m, arm.body, set_clone(obs), record)
-                if arm.guard is .Some(g) { l_arm = share_expr(mut ctx, m, g, move l_arm, record) }
+                let l_arm = share_expr(mut ctx, wf, metas, checked_opt, promoted_set, m, arm.body, set_clone(obs), record)
+                if arm.guard is .Some(g) { l_arm = share_expr(mut ctx, wf, metas, checked_opt, promoted_set, m, g, move l_arm, record) }
                 set_union(mut arms_obs, l_arm)
             }
-            share_expr(mut ctx, m, scrutinee, move arms_obs, record)
+            share_expr(mut ctx, wf, metas, checked_opt, promoted_set, m, scrutinee, move arms_obs, record)
         }
         .With { bindings, body } => {
-            let cur = share_block(mut ctx, m, body, move obs, record)
+            let cur = share_block(mut ctx, wf, metas, checked_opt, promoted_set, m, body, move obs, record)
             let i = bindings.len()
             while i > 0 {
                 i -= 1
-                cur = share_expr(mut ctx, m, bindings[i].value, move cur, record)
+                cur = share_expr(mut ctx, wf, metas, checked_opt, promoted_set, m, bindings[i].value, move cur, record)
             }
             cur
         }
@@ -1208,167 +1254,199 @@ priv fn share_expr(mut ctx: ShareCtx, m: lina.syntax.Module, id: lina.syntax.Exp
             while i > 0 {
                 i -= 1
                 match parts[i] {
-                    .Hole(h) => { cur = share_expr(mut ctx, m, h, move cur, record) }
-                    .HoleSpec { expr: h, .. } => { cur = share_expr(mut ctx, m, h, move cur, record) }
+                    .Hole(h) => { cur = share_expr(mut ctx, wf, metas, checked_opt, promoted_set, m, h, move cur, record) }
+                    .HoleSpec { expr: h, .. } => { cur = share_expr(mut ctx, wf, metas, checked_opt, promoted_set, m, h, move cur, record) }
                     _ => {}
                 }
             }
             cur
         }
         .Return(v) => {
-            if v is .Some(inner) { share_expr(mut ctx, m, inner, [], record) } else { [] }
+            if v is .Some(inner) { share_expr(mut ctx, wf, metas, checked_opt, promoted_set, m, inner, [], record) } else { [] }
         }
         .Break(v) => {
             let after = set_clone(ctx.loop_exit)
-            if v is .Some(inner) { share_expr(mut ctx, m, inner, move after, record) } else { after }
+            if v is .Some(inner) { share_expr(mut ctx, wf, metas, checked_opt, promoted_set, m, inner, move after, record) } else { after }
         }
         .Continue => set_clone(ctx.loop_head)
-        .While { cond, body } => share_loop_while(mut ctx, m, cond, body, obs, record)
-        .WhileLet { value, body, .. } => share_loop_while(mut ctx, m, value, body, obs, record)
-        .Loop(b) => share_loop_infinite(mut ctx, m, b, obs, record)
+        .While { cond, body } => share_loop_while(mut ctx, wf, metas, checked_opt, promoted_set, m, cond, body, obs, record)
+        .WhileLet { value, body, .. } => share_loop_while(mut ctx, wf, metas, checked_opt, promoted_set, m, value, body, obs, record)
+        .Loop(b) => share_loop_infinite(mut ctx, wf, metas, checked_opt, promoted_set, m, b, obs, record)
         .For { iter, body, guard, .. } => {
             let be = m.expr(body)
             let l_body = if be.kind is .Block(b) {
-                share_loop_for(mut ctx, m, .Some(b), .None, guard, obs, record)
+                share_loop_for(mut ctx, wf, metas, checked_opt, promoted_set, m, .Some(b), .None, guard, obs, record)
             } else {
-                share_loop_for(mut ctx, m, .None, .Some(body), guard, obs, record)
+                share_loop_for(mut ctx, wf, metas, checked_opt, promoted_set, m, .None, .Some(body), guard, obs, record)
             }
-            share_expr(mut ctx, m, iter, move l_body, record)
+            share_expr(mut ctx, wf, metas, checked_opt, promoted_set, m, iter, move l_body, record)
         }
         .Catch { body, handler, .. } | .Absolve { body, handler } => {
-            let l_h = share_expr(mut ctx, m, handler, set_clone(obs), record)
+            let l_h = share_expr(mut ctx, wf, metas, checked_opt, promoted_set, m, handler, set_clone(obs), record)
             set_union(mut l_h, obs)
-            share_expr(mut ctx, m, body, move l_h, record)
+            share_expr(mut ctx, wf, metas, checked_opt, promoted_set, m, body, move l_h, record)
         }
         .Range { start, end, .. } => {
-            let cur = if end is .Some(hi) { share_expr(mut ctx, m, hi, move obs, record) } else { obs }
-            if start is .Some(lo) { share_expr(mut ctx, m, lo, move cur, record) } else { cur }
+            let cur = if end is .Some(hi) { share_expr(mut ctx, wf, metas, checked_opt, promoted_set, m, hi, move obs, record) } else { obs }
+            if start is .Some(lo) { share_expr(mut ctx, wf, metas, checked_opt, promoted_set, m, lo, move cur, record) } else { cur }
         }
         _ => obs
     }
 }
 
-priv fn share_stmt(mut ctx: ShareCtx, m: lina.syntax.Module, id: lina.syntax.StmtId, move obs: Vec<u32>, record: bool) -> Vec<u32> {
+priv fn share_stmt(
+    mut ctx: ShareCtx,
+    wf: WalkFacts,
+    metas: [FnMeta],
+    checked_opt: Option<Checked>,
+    promoted_set: Set<u64>,
+    m: lina.syntax.Module,
+    id: lina.syntax.StmtId,
+    move obs: Vec<u32>,
+    record: bool,
+) -> Vec<u32> {
     let st = m.stmt(id)
     match st.kind {
         .Let { value, otherwise, .. } | .LetPat { value, otherwise, .. } => {
-            if ctx.wf.let_local.lookup(id.raw) is .Some(lid) { set_remove(mut obs, lid) }
+            if wf.let_local.lookup(id.raw) is .Some(lid) { set_remove(mut obs, lid) }
             let l_after = if otherwise is .Some(b) {
-                let l_else = share_block(mut ctx, m, b, set_clone(obs), record)
+                let l_else = share_block(mut ctx, wf, metas, checked_opt, promoted_set, m, b, set_clone(obs), record)
                 set_union(mut obs, l_else)
                 obs
             } else {
                 obs
             }
-            share_expr(mut ctx, m, value, move l_after, record)
+            share_expr(mut ctx, wf, metas, checked_opt, promoted_set, m, value, move l_after, record)
         }
         .Assign { target, op, value } => {
             let te = m.expr(target)
             let is_place_write = te.kind is .Field { .. } || te.kind is .Index { .. }
             if record && is_place_write {
                 let root = place_root_expr(m, target)
-                if ctx.wf.expr_local.lookup(root.raw) is .Some(lid) {
-                    check_alias_mutation(mut ctx, st.span, lid, obs)
+                if wf.expr_local.lookup(root.raw) is .Some(lid) {
+                    check_alias_mutation(mut ctx, wf, st.span, lid, obs)
                 }
             }
             let cur = obs
             if op is .None && te.kind is .Name(_) {
-                if ctx.wf.expr_local.lookup(target.raw) is .Some(lid) { set_remove(mut cur, lid) }
+                if wf.expr_local.lookup(target.raw) is .Some(lid) { set_remove(mut cur, lid) }
             } else if op is .Some(_) {
-                cur = share_expr(mut ctx, m, target, move cur, record)
+                cur = share_expr(mut ctx, wf, metas, checked_opt, promoted_set, m, target, move cur, record)
             }
-            share_expr(mut ctx, m, value, move cur, record)
+            share_expr(mut ctx, wf, metas, checked_opt, promoted_set, m, value, move cur, record)
         }
-        .Expr(e) | .Check(e) | .Collect(e) | .Yield(e) => share_expr(mut ctx, m, e, move obs, record)
-        .Raise(e) => share_expr(mut ctx, m, e, [], record)
+        .Expr(e) | .Check(e) | .Collect(e) | .Yield(e) => share_expr(mut ctx, wf, metas, checked_opt, promoted_set, m, e, move obs, record)
+        .Raise(e) => share_expr(mut ctx, wf, metas, checked_opt, promoted_set, m, e, [], record)
         .Return(v) => {
-            if v is .Some(e) { share_expr(mut ctx, m, e, [], record) } else { [] }
+            if v is .Some(e) { share_expr(mut ctx, wf, metas, checked_opt, promoted_set, m, e, [], record) } else { [] }
         }
         .Break(v) => {
             let after = set_clone(ctx.loop_exit)
-            if v is .Some(e) { share_expr(mut ctx, m, e, move after, record) } else { after }
+            if v is .Some(e) { share_expr(mut ctx, wf, metas, checked_opt, promoted_set, m, e, move after, record) } else { after }
         }
         .Continue => set_clone(ctx.loop_head)
-        .While { cond, body } => share_loop_while(mut ctx, m, cond, body, obs, record)
-        .WhileLet { value, body, .. } => share_loop_while(mut ctx, m, value, body, obs, record)
-        .Loop(b) => share_loop_infinite(mut ctx, m, b, obs, record)
+        .While { cond, body } => share_loop_while(mut ctx, wf, metas, checked_opt, promoted_set, m, cond, body, obs, record)
+        .WhileLet { value, body, .. } => share_loop_while(mut ctx, wf, metas, checked_opt, promoted_set, m, value, body, obs, record)
+        .Loop(b) => share_loop_infinite(mut ctx, wf, metas, checked_opt, promoted_set, m, b, obs, record)
         .For { iter, body, guard, .. } => {
-            let l_body = share_loop_for(mut ctx, m, .Some(body), .None, guard, obs, record)
-            share_expr(mut ctx, m, iter, move l_body, record)
+            let l_body = share_loop_for(mut ctx, wf, metas, checked_opt, promoted_set, m, .Some(body), .None, guard, obs, record)
+            share_expr(mut ctx, wf, metas, checked_opt, promoted_set, m, iter, move l_body, record)
         }
         .ForCollect { iter, body, guard, .. } => {
-            let l_body = share_loop_for(mut ctx, m, .None, .Some(body), guard, obs, record)
-            share_expr(mut ctx, m, iter, move l_body, record)
+            let l_body = share_loop_for(mut ctx, wf, metas, checked_opt, promoted_set, m, .None, .Some(body), guard, obs, record)
+            share_expr(mut ctx, wf, metas, checked_opt, promoted_set, m, iter, move l_body, record)
         }
         _ => obs
     }
 }
 
-priv fn share_block(mut ctx: ShareCtx, m: lina.syntax.Module, id: lina.syntax.BlockId, move obs: Vec<u32>, record: bool) -> Vec<u32> {
+priv fn share_block(
+    mut ctx: ShareCtx,
+    wf: WalkFacts,
+    metas: [FnMeta],
+    checked_opt: Option<Checked>,
+    promoted_set: Set<u64>,
+    m: lina.syntax.Module,
+    id: lina.syntax.BlockId,
+    move obs: Vec<u32>,
+    record: bool,
+) -> Vec<u32> {
     let b = m.block(id)
-    let cur = if b.tail is .Some(t) { share_expr(mut ctx, m, t, move obs, record) } else { obs }
+    let cur = if b.tail is .Some(t) { share_expr(mut ctx, wf, metas, checked_opt, promoted_set, m, t, move obs, record) } else { obs }
     let i = b.stmts.len()
     while i > 0 {
         i -= 1
-        cur = share_stmt(mut ctx, m, b.stmts[i], move cur, record)
+        cur = share_stmt(mut ctx, wf, metas, checked_opt, promoted_set, m, b.stmts[i], move cur, record)
     }
     cur
+}
+
+priv fn build_all_walk_facts(
+    m: lina.syntax.Module,
+    metas: [FnMeta],
+    fidx: FnIndex,
+    checked_opt: Option<Checked>,
+    top_stmts: [lina.syntax.StmtId],
+) -> (Vec<WalkFacts>, WalkFacts) {
+    let fn_wfs: Vec<WalkFacts> = Vec.with_capacity(metas.len())
+    for fm in metas {
+        let wf = WalkFacts {}
+        if fm.has_body {
+            let scopes: Vec<WalkScope> = [WalkScope {}]
+            for pi in 0..fm.param_count {
+                let is_scalar = false
+                let _ = wf_push_local(mut scopes, mut wf, fm.param_names[pi].clone(), true, pi, is_scalar, .None, fm.param_spans[pi])
+            }
+            wf_build_block(m, fidx, checked_opt, fm.body, mut scopes, mut wf)
+        }
+        fn_wfs.push(move wf)
+    }
+    let top_wf = WalkFacts {}
+    if top_stmts.len() > 0 {
+        let scopes: Vec<WalkScope> = [WalkScope {}]
+        for sid in top_stmts {
+            wf_build_stmt(m, fidx, checked_opt, sid, mut scopes, mut top_wf)
+        }
+    }
+    (fn_wfs, top_wf)
 }
 
 priv fn run_sharing_pass(
     m: lina.syntax.Module,
     metas: [FnMeta],
+    fn_wfs: [WalkFacts],
+    top_wf: WalkFacts,
+    top_stmts: [lina.syntax.StmtId],
     checked_opt: Option<Checked>,
-    promoted: [ParamToInout],
+    promoted_set: Set<u64>,
 ) -> (Vec<PromotedCallSite>, Vec<AliasSite>, Vec<(u32, u32)>) {
     let all_calls: Vec<PromotedCallSite> = []
     let all_aliases: Vec<AliasSite> = []
     let newly: Vec<(u32, u32)> = []
 
-    // Walk every function body.
-    for fm in metas {
+    // Walk every function body reusing its prebuilt `WalkFacts`.
+    for k in 0..metas.len() {
+        let fm = metas[k]
         if !fm.has_body { continue }
-        let wf = WalkFacts { checked: checked_opt.clone() }
-        let scopes: Vec<WalkScope> = [WalkScope {}]
-        for pi in 0..fm.param_count {
-            let is_scalar = false
-            let _ = wf_push_local(mut scopes, mut wf, fm.param_names[pi].clone(), true, pi, is_scalar, .None, fm.param_spans[pi])
-        }
-        wf_build_block(m, metas, checked_opt, fm.body, mut scopes, mut wf)
         let ctx = ShareCtx {
-            wf
-            metas: metas.to_vec()
-            promoted: promoted.to_vec()
             caller_fn_idx: .Some(fm.fn_idx)
         }
-        let _ = share_block(mut ctx, m, fm.body, [], true)
+        let _ = share_block(mut ctx, fn_wfs[k], metas, checked_opt, promoted_set, m, fm.body, [], true)
         for cs in move ctx.call_sites { all_calls.push(move cs) }
         for al in move ctx.alias_sites { all_aliases.push(move al) }
         for np in ctx.newly_promoted { newly.push(np) }
     }
 
-    // Walk top-level statements as a single sequence.
-    let top_stmts: Vec<lina.syntax.StmtId> = []
-    for item in m.items {
-        if item is .Stmt(sid) { top_stmts.push(sid) }
-    }
+    // Walk top-level statements reusing `top_wf`.
     if top_stmts.len() > 0 {
-        let wf = WalkFacts { checked: checked_opt.clone() }
-        let scopes: Vec<WalkScope> = [WalkScope {}]
-        for sid in top_stmts {
-            wf_build_stmt(m, metas, checked_opt, sid, mut scopes, mut wf)
-        }
         let ctx = ShareCtx {
-            wf
-            metas: metas.to_vec()
-            promoted: promoted.to_vec()
             caller_fn_idx: .None
         }
         let obs: Vec<u32> = []
         let i = top_stmts.len()
         while i > 0 {
             i -= 1
-            obs = share_stmt(mut ctx, m, top_stmts[i], move obs, true)
+            obs = share_stmt(mut ctx, top_wf, metas, checked_opt, promoted_set, m, top_stmts[i], move obs, true)
         }
         for cs in move ctx.call_sites { all_calls.push(move cs) }
         for al in move ctx.alias_sites { all_aliases.push(move al) }
@@ -1403,12 +1481,19 @@ pub fn analyze_sharing(m: lina.syntax.Module) -> SharingReport {
     }
     let checked_opt: Option<Checked> = .Some(checked)
     let metas = collect_fn_metas(m)
+    let fidx = build_fn_index(metas)
+    let top_stmts: Vec<lina.syntax.StmtId> = []
+    for item in m.items {
+        if item is .Stmt(sid) { top_stmts.push(sid) }
+    }
+    let (fn_wfs, top_wf) = build_all_walk_facts(m, metas, fidx, checked_opt, top_stmts)
     let lost_fn_idxs: Vec<u32> = []
     let promoted: Vec<ParamToInout> = []
+    let promoted_set: Set<u64> = Set.new()
     for lc in lost_changes {
         add_u32_unique(mut lost_fn_idxs, lc.fn_idx)
         if lc.is_param {
-            let _ = push_promoted_param(mut promoted, metas, lc.fn_idx, lc.param_idx)
+            let _ = push_promoted_param(mut promoted, mut promoted_set, metas, lc.fn_idx, lc.param_idx)
         }
     }
     // Propagate `inout` promotions through same-file callers up to a fixed point.
@@ -1416,12 +1501,12 @@ pub fn analyze_sharing(m: lina.syntax.Module) -> SharingReport {
     let alias_sites: Vec<AliasSite> = []
     let iter: u64 = 0
     while iter < 8 {
-        let (cs, al, newly) = run_sharing_pass(m, metas, checked_opt, promoted)
+        let (cs, al, newly) = run_sharing_pass(m, metas, fn_wfs, top_wf, top_stmts, checked_opt, promoted_set)
         call_sites = cs
         alias_sites = al
         let changed = false
-        for (fidx, pidx) in newly {
-            if push_promoted_param(mut promoted, metas, fidx, pidx) {
+        for (fidx_p, pidx) in newly {
+            if push_promoted_param(mut promoted, mut promoted_set, metas, fidx_p, pidx) {
                 changed = true
             }
         }
