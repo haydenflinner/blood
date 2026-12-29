@@ -175,6 +175,38 @@ for (const [execute, ArrayType] of [[vm.lina_execute_f32, Float32Array], [vm.lin
         }
     }
 }
+// Exercise signed lanes beyond 2^53, both aliases and exact checked errors.
+for (const n of [0,1,2,3,16,17]) {
+    const lanes = new BigInt64Array(vm.memory.buffer, frame, 3*n+1)
+    for (const tag of [1,2,4,5,6,7,8,9,10,11,12,13,14]) {
+        for (const dst of [0,1,2]) {
+            code[0] = tag | (dst << 8) | (1 << 24)
+            lanes.fill(99n)
+            const x = Array.from({length:n}, (_,i) => -9007199254740993n + BigInt(i))
+            const y = x.map((_,i) => tag === 14 ? BigInt(n-1-i) : tag === 13 ? BigInt(i%2) : -2n)
+            lanes.set(x)
+            lanes.set(y,n)
+            const expected = lanes.slice()
+            const sum = x.reduce((a,b) => a+b,0n)
+            const kept = x.filter((_,i) => y[i] !== 0n)
+            for (let i=0; i<n; i++) {
+                const a=x[i], b=y[i]
+                expected[dst*n+i] = [0n,a+b,a*b,0n,a-b,a/(b||1n),a,b,1n,sum,x[0],x[n-1],-2n*sum,kept[i]??0n,x[n-1-i]][tag]
+            }
+            assert.equal(vm.lina_execute_i64(pc,1,3,frame,3*n), 0)
+            assert.deepEqual(lanes,expected,`signed tag ${tag}, destination ${dst}, length ${n}`)
+        }
+    }
+}
+const hi = (1n<<63n)-1n, lo = -hi-1n
+for (const [tag,a,b] of [[1,hi,1n],[1,lo,-1n],[2,lo,-1n],[2,hi,2n],[4,lo,1n],[5,lo,-1n],[5,2n,0n],[9,hi,0n],[12,hi,2n],[14,1n,-1n]]) {
+    const lanes = new BigInt64Array(vm.memory.buffer,frame,6)
+    lanes.set([1n,1n,a,1n,1n,b])
+    const before = lanes.slice()
+    code[0] = tag | (1<<24)
+    assert.equal(vm.lina_execute_i64(pc,1,2,frame,6),-4)
+    assert.deepEqual(lanes,before)
+}
 const bytesView = new Uint8Array(vm.memory.buffer, frame, 51)
 for (const tag of [1,2,4,5]) {
     code[0] = tag | (2 << 8) | (1 << 24)
