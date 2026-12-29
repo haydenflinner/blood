@@ -1,0 +1,635 @@
+namespace lina.check
+
+/// One directed forwarding edge: param `(from_fn, from_param)` is passed as
+/// an argument to param `(to_fn, to_param)`.
+@derive(Copy)
+priv struct CbEdge {
+    from_fn: u64
+    from_param: u64
+    to_fn: u64
+    to_param: u64
+}
+
+priv struct CbScanState {
+    bad: Vec<Vec<bool>>
+    edges: Vec<CbEdge> = []
+    free_by_name: Map<str, u64>
+    method_by_name: Map<str, u64>
+    fn_owner: Vec<Option<u32>>
+    fn_names: Vec<str>
+}
+
+priv fn bind_cb_pat(pat: lina.syntax.Pat, mut shadow: Set<str>) {
+    match pat {
+        .Bind { name, .. } => { let _ = shadow.insert(name.clone()) }
+        .Variant { args, .. } | .Tuple { elems: args, .. } => {
+            for a in args { bind_cb_pat(a, mut shadow) }
+        }
+        .List { elems, rest, .. } => {
+            for el in elems { bind_cb_pat(el, mut shadow) }
+            if rest is .Some(r) { let _ = shadow.insert(r.clone()) }
+        }
+        .Struct { fields, .. } => {
+            for f in fields {
+                if f.pat is .Some(fp) {
+                    bind_cb_pat(fp, mut shadow)
+                } else {
+                    let _ = shadow.insert(f.name.clone())
+                }
+            }
+        }
+        .Or { alts, .. } => {
+            if alts.len() > 0 { bind_cb_pat(alts[0], mut shadow) }
+        }
+        _ => {}
+    }
+}
+
+/// If `name` is an unshadowed parameter of `fi`, marks it disqualified.
+priv fn mark_cb_bad(mut s: CbScanState, fi: u64, pnames: [str], shadow: Set<str>, name: str) {
+    if shadow.contains(name) { return }
+    for k in 0..pnames.len() {
+        if pnames[k] == name {
+            s.bad[fi][k] = true
+        }
+    }
+}
+
+priv fn cb_param_index(pnames: [str], shadow: Set<str>, name: str) -> Option<u64> {
+    if shadow.contains(name) { return .None }
+    for k in 0..pnames.len() {
+        if pnames[k] == name { return .Some(k) }
+    }
+    .None
+}
+
+priv fn scan_cb_block(
+    mut s: CbScanState,
+    m: lina.syntax.Module,
+    fi: u64,
+    pnames: [str],
+    bid: lina.syntax.BlockId,
+    shadow: Set<str>,
+    in_lambda: bool,
+) {
+    let local_sh = shadow.clone()
+    let b = m.block(bid)
+    for sid in b.stmts {
+        scan_cb_stmt(mut s, m, fi, pnames, sid, mut local_sh, in_lambda)
+    }
+    if b.tail is .Some(t) {
+        scan_cb_expr(mut s, m, fi, pnames, t, local_sh, in_lambda)
+    }
+}
+
+priv fn scan_cb_stmt(
+    mut s: CbScanState,
+    m: lina.syntax.Module,
+    fi: u64,
+    pnames: [str],
+    sid: lina.syntax.StmtId,
+    mut shadow: Set<str>,
+    in_lambda: bool,
+) {
+    let st = m.stmt(sid)
+    match st.kind {
+        .Let { name, value, otherwise, .. } => {
+            scan_cb_expr(mut s, m, fi, pnames, value, shadow, in_lambda)
+            if otherwise is .Some(b) { scan_cb_block(mut s, m, fi, pnames, b, shadow, in_lambda) }
+            let _ = shadow.insert(name.clone())
+        }
+        .LetPat { pat, value, otherwise, .. } => {
+            scan_cb_expr(mut s, m, fi, pnames, value, shadow, in_lambda)
+            if otherwise is .Some(b) { scan_cb_block(mut s, m, fi, pnames, b, shadow, in_lambda) }
+            bind_cb_pat(pat, mut shadow)
+        }
+        .Assign { target, value, .. } => {
+            scan_cb_expr(mut s, m, fi, pnames, target, shadow, in_lambda)
+            scan_cb_expr(mut s, m, fi, pnames, value, shadow, in_lambda)
+        }
+        .Expr(e) | .Check(e) | .Collect(e) | .Raise(e) | .Yield(e) => {
+            scan_cb_expr(mut s, m, fi, pnames, e, shadow, in_lambda)
+        }
+        .Return(v) | .Break(v) => {
+            if v is .Some(e) { scan_cb_expr(mut s, m, fi, pnames, e, shadow, in_lambda) }
+        }
+        .While { cond, body } => {
+            scan_cb_expr(mut s, m, fi, pnames, cond, shadow, in_lambda)
+            scan_cb_block(mut s, m, fi, pnames, body, shadow, in_lambda)
+        }
+        .WhileLet { pat, value, body } => {
+            scan_cb_expr(mut s, m, fi, pnames, value, shadow, in_lambda)
+            let lb = shadow.clone()
+            bind_cb_pat(pat, mut lb)
+            scan_cb_block(mut s, m, fi, pnames, body, lb, in_lambda)
+        }
+        .Loop(b) => scan_cb_block(mut s, m, fi, pnames, b, shadow, in_lambda)
+        .For { binders, iter, guard, body, .. } => {
+            scan_cb_expr(mut s, m, fi, pnames, iter, shadow, in_lambda)
+            let lb = shadow.clone()
+            for bn in binders { let _ = lb.insert(bn.clone()) }
+            if guard is .Some(g) { scan_cb_expr(mut s, m, fi, pnames, g, lb, in_lambda) }
+            scan_cb_block(mut s, m, fi, pnames, body, lb, in_lambda)
+        }
+        .ForCollect { binders, iter, guard, body, .. } => {
+            scan_cb_expr(mut s, m, fi, pnames, iter, shadow, in_lambda)
+            let lb = shadow.clone()
+            for bn in binders { let _ = lb.insert(bn.clone()) }
+            if guard is .Some(g) { scan_cb_expr(mut s, m, fi, pnames, g, lb, in_lambda) }
+            scan_cb_expr(mut s, m, fi, pnames, body, lb, in_lambda)
+        }
+        _ => {}
+    }
+}
+
+priv fn scan_cb_call_arg(
+    mut s: CbScanState,
+    m: lina.syntax.Module,
+    fi: u64,
+    pnames: [str],
+    arg: lina.syntax.ExprId,
+    callee_fi: Option<u64>,
+    to_param: u64,
+    shadow: Set<str>,
+    in_lambda: bool,
+) {
+    if !in_lambda && m.expr(arg).kind is .Name(an) {
+        if cb_param_index(pnames, shadow, an) is .Some(from_p) {
+            if callee_fi is .Some(to_fi) {
+                s.edges.push(CbEdge { from_fn: fi, from_param: from_p, to_fn: to_fi, to_param })
+            } else {
+                s.bad[fi][from_p] = true
+            }
+            return
+        }
+    }
+    scan_cb_expr(mut s, m, fi, pnames, arg, shadow, in_lambda)
+}
+
+priv fn scan_cb_expr(
+    mut s: CbScanState,
+    m: lina.syntax.Module,
+    fi: u64,
+    pnames: [str],
+    id: lina.syntax.ExprId,
+    shadow: Set<str>,
+    in_lambda: bool,
+) {
+    let e = m.expr(id)
+    match e.kind {
+        .Name(n) => {
+            mark_cb_bad(mut s, fi, pnames, shadow, n)
+        }
+        .Call { callee, args } | .GenericCall { callee, args, .. } => {
+            let ck = m.expr(callee).kind
+            if ck is .Name(cn) {
+                if cb_param_index(pnames, shadow, cn) is .Some(k) {
+                    // Direct call `p(...)`: allowed outside lambdas; still inspect args.
+                    if in_lambda { s.bad[fi][k] = true }
+                    for a in args {
+                        scan_cb_expr(mut s, m, fi, pnames, a.value, shadow, in_lambda)
+                    }
+                    return
+                }
+                let callee_fi: Option<u64> = if !shadow.contains(cn) { s.free_by_name.lookup(cn) } else { .None }
+                let has_named = for a in args { if a.name is .Some(_) { break true } } else { false }
+                for i in 0..args.len() {
+                    if has_named {
+                        scan_cb_expr(mut s, m, fi, pnames, args[i].value, shadow, in_lambda)
+                    } else {
+                        scan_cb_call_arg(mut s, m, fi, pnames, args[i].value, callee_fi, i, shadow, in_lambda)
+                    }
+                }
+                return
+            }
+            scan_cb_expr(mut s, m, fi, pnames, callee, shadow, in_lambda)
+            for a in args {
+                scan_cb_expr(mut s, m, fi, pnames, a.value, shadow, in_lambda)
+            }
+        }
+        .MethodCall { recv, name, args } | .GenericMethodCall { recv, name, args, .. } => {
+            scan_cb_expr(mut s, m, fi, pnames, recv, shadow, in_lambda)
+            let callee_fi: Option<u64> = match m.expr(recv).kind {
+                .Name(rn) if rn == "self" => {
+                    if s.method_by_name.lookup(name) is .Some(mi) && s.fn_owner[mi] == s.fn_owner[fi] {
+                        .Some(mi)
+                    } else {
+                        .None
+                    }
+                }
+                _ => .None
+            }
+            let has_named = for a in args { if a.name is .Some(_) { break true } } else { false }
+            for i in 0..args.len() {
+                if has_named {
+                    scan_cb_expr(mut s, m, fi, pnames, args[i].value, shadow, in_lambda)
+                } else {
+                    scan_cb_call_arg(mut s, m, fi, pnames, args[i].value, callee_fi, i + 1, shadow, in_lambda)
+                }
+            }
+        }
+        .OptionalCall { callee, args } => {
+            scan_cb_expr(mut s, m, fi, pnames, callee, shadow, in_lambda)
+            for a in args { scan_cb_expr(mut s, m, fi, pnames, a.value, shadow, in_lambda) }
+        }
+        .Absolve { body, handler } => {
+            scan_cb_expr(mut s, m, fi, pnames, body, shadow, in_lambda)
+            let (binder, h_body) = absolve_parts(m, handler)
+            let lb = shadow.clone()
+            if binder is .Some(bn) { let _ = lb.insert(bn) }
+            scan_cb_expr(mut s, m, fi, pnames, h_body, lb, in_lambda)
+        }
+        .Catch { body, binder, handler, .. } => {
+            scan_cb_expr(mut s, m, fi, pnames, body, shadow, in_lambda)
+            let lb = shadow.clone()
+            if binder is .Some(bn) { let _ = lb.insert(bn.clone()) }
+            scan_cb_expr(mut s, m, fi, pnames, handler, lb, in_lambda)
+        }
+        .Lambda { params, body, .. } => {
+            let lb = shadow.clone()
+            for p in params { let _ = lb.insert(p.clone()) }
+            scan_cb_expr(mut s, m, fi, pnames, body, lb, true)
+        }
+        .TypedLambda { params, body, .. } => {
+            let lb = shadow.clone()
+            for p in params { let _ = lb.insert(p.name.clone()) }
+            scan_cb_expr(mut s, m, fi, pnames, body, lb, true)
+        }
+        .Field { base, .. } | .OptionalField { base, .. } | .Quantity { number: base, .. }
+        | .Unary { operand: base, .. } | .Try(base) | .Unwrap(base) | .Raise(base)
+        | .Collect(base) | .Is { value: base, .. } | .PrefixGlyph { operand: base, .. }
+        | .PostfixGlyph { operand: base, .. } | .Norm(base) | .Await(base) => {
+            scan_cb_expr(mut s, m, fi, pnames, base, shadow, in_lambda)
+        }
+        .Index { base, index } | .OptionalIndex { base, index } => {
+            scan_cb_expr(mut s, m, fi, pnames, base, shadow, in_lambda)
+            scan_cb_expr(mut s, m, fi, pnames, index, shadow, in_lambda)
+        }
+        .Binary { lhs, rhs, .. } | .NamedOp { lhs, rhs, .. } => {
+            scan_cb_expr(mut s, m, fi, pnames, lhs, shadow, in_lambda)
+            scan_cb_expr(mut s, m, fi, pnames, rhs, shadow, in_lambda)
+        }
+        .ChainCmp { first, steps } => {
+            scan_cb_expr(mut s, m, fi, pnames, first, shadow, in_lambda)
+            for st in steps { scan_cb_expr(mut s, m, fi, pnames, st.rhs, shadow, in_lambda) }
+        }
+        .If { cond, then, otherwise } => {
+            scan_cb_expr(mut s, m, fi, pnames, cond, shadow, in_lambda)
+            scan_cb_block(mut s, m, fi, pnames, then, shadow, in_lambda)
+            if otherwise is .Some(o) { scan_cb_expr(mut s, m, fi, pnames, o, shadow, in_lambda) }
+        }
+        .IfLet { pat, value, then, otherwise, .. } => {
+            scan_cb_expr(mut s, m, fi, pnames, value, shadow, in_lambda)
+            let lb = shadow.clone()
+            bind_cb_pat(pat, mut lb)
+            scan_cb_block(mut s, m, fi, pnames, then, lb, in_lambda)
+            if otherwise is .Some(o) { scan_cb_expr(mut s, m, fi, pnames, o, shadow, in_lambda) }
+        }
+        .Block(b) | .Loop(b) => scan_cb_block(mut s, m, fi, pnames, b, shadow, in_lambda)
+        .While { cond, body } => {
+            scan_cb_expr(mut s, m, fi, pnames, cond, shadow, in_lambda)
+            scan_cb_block(mut s, m, fi, pnames, body, shadow, in_lambda)
+        }
+        .WhileLet { pat, value, body } => {
+            scan_cb_expr(mut s, m, fi, pnames, value, shadow, in_lambda)
+            let lb = shadow.clone()
+            bind_cb_pat(pat, mut lb)
+            scan_cb_block(mut s, m, fi, pnames, body, lb, in_lambda)
+        }
+        .For { binders, iter, guard, body, .. } => {
+            scan_cb_expr(mut s, m, fi, pnames, iter, shadow, in_lambda)
+            let lb = shadow.clone()
+            for bn in binders { let _ = lb.insert(bn.clone()) }
+            if guard is .Some(g) { scan_cb_expr(mut s, m, fi, pnames, g, lb, in_lambda) }
+            scan_cb_expr(mut s, m, fi, pnames, body, lb, in_lambda)
+        }
+        .Match { scrutinee, arms } => {
+            scan_cb_expr(mut s, m, fi, pnames, scrutinee, shadow, in_lambda)
+            for arm in arms {
+                let lb = shadow.clone()
+                bind_cb_pat(arm.pat, mut lb)
+                if arm.guard is .Some(g) { scan_cb_expr(mut s, m, fi, pnames, g, lb, in_lambda) }
+                scan_cb_expr(mut s, m, fi, pnames, arm.body, lb, in_lambda)
+            }
+        }
+        .StructLit { fields, base, .. } | .PathStructLit { fields, base, .. } => {
+            for f in fields { scan_cb_expr(mut s, m, fi, pnames, f.value, shadow, in_lambda) }
+            if base is .Some(b) { scan_cb_expr(mut s, m, fi, pnames, b, shadow, in_lambda) }
+        }
+        .ListLit(items) | .Tuple(items) | .SetLit(items) => {
+            for it in items { scan_cb_expr(mut s, m, fi, pnames, it, shadow, in_lambda) }
+        }
+        .MapLit(entries) => {
+            for en in entries {
+                scan_cb_expr(mut s, m, fi, pnames, en.key, shadow, in_lambda)
+                scan_cb_expr(mut s, m, fi, pnames, en.value, shadow, in_lambda)
+            }
+        }
+        .With { bindings, body } => {
+            for b in bindings { scan_cb_expr(mut s, m, fi, pnames, b.value, shadow, in_lambda) }
+            scan_cb_block(mut s, m, fi, pnames, body, shadow, in_lambda)
+        }
+        .FStr(parts) => {
+            for p in parts {
+                match p {
+                    .Hole(h) | .HoleSpec { expr: h, .. } => scan_cb_expr(mut s, m, fi, pnames, h, shadow, in_lambda)
+                    _ => {}
+                }
+            }
+        }
+        .TStr { holes, .. } => {
+            for h in holes { scan_cb_expr(mut s, m, fi, pnames, h.expr, shadow, in_lambda) }
+        }
+        .Return(v) | .Break(v) => {
+            if v is .Some(inner) { scan_cb_expr(mut s, m, fi, pnames, inner, shadow, in_lambda) }
+        }
+        .Range { start, end, .. } => {
+            if start is .Some(lo) { scan_cb_expr(mut s, m, fi, pnames, lo, shadow, in_lambda) }
+            if end is .Some(hi) { scan_cb_expr(mut s, m, fi, pnames, hi, shadow, in_lambda) }
+        }
+        _ => {}
+    }
+}
+
+priv fn collect_fn_value_ref_names_expr(m: lina.syntax.Module, id: lina.syntax.ExprId, mut used: Set<str>) {
+    let e = m.expr(id)
+    match e.kind {
+        .Name(n) => { let _ = used.insert(n.clone()) }
+        .Path { name, .. } => { let _ = used.insert(name.clone()) }
+        .Call { callee, args } | .GenericCall { callee, args, .. } | .OptionalCall { callee, args } => {
+            if !(m.expr(callee).kind is .Name(_)) && !(m.expr(callee).kind is .Path { .. }) {
+                collect_fn_value_ref_names_expr(m, callee, mut used)
+            }
+            for a in args { collect_fn_value_ref_names_expr(m, a.value, mut used) }
+        }
+        .MethodCall { recv, args, .. } | .GenericMethodCall { recv, args, .. } => {
+            collect_fn_value_ref_names_expr(m, recv, mut used)
+            for a in args { collect_fn_value_ref_names_expr(m, a.value, mut used) }
+        }
+        .Field { base, .. } | .OptionalField { base, .. } | .Quantity { number: base, .. }
+        | .Unary { operand: base, .. } | .Try(base) | .Unwrap(base) | .Raise(base)
+        | .Collect(base) | .Is { value: base, .. } | .PrefixGlyph { operand: base, .. }
+        | .PostfixGlyph { operand: base, .. } | .Norm(base) | .Await(base) => {
+            collect_fn_value_ref_names_expr(m, base, mut used)
+        }
+        .Index { base, index } | .OptionalIndex { base, index } => {
+            collect_fn_value_ref_names_expr(m, base, mut used)
+            collect_fn_value_ref_names_expr(m, index, mut used)
+        }
+        .Binary { lhs, rhs, .. } | .NamedOp { lhs, rhs, .. } => {
+            collect_fn_value_ref_names_expr(m, lhs, mut used)
+            collect_fn_value_ref_names_expr(m, rhs, mut used)
+        }
+        .ChainCmp { first, steps } => {
+            collect_fn_value_ref_names_expr(m, first, mut used)
+            for st in steps { collect_fn_value_ref_names_expr(m, st.rhs, mut used) }
+        }
+        .If { cond, then, otherwise } => {
+            collect_fn_value_ref_names_expr(m, cond, mut used)
+            collect_fn_value_ref_names_block(m, then, mut used)
+            if otherwise is .Some(o) { collect_fn_value_ref_names_expr(m, o, mut used) }
+        }
+        .IfLet { value, then, otherwise, .. } => {
+            collect_fn_value_ref_names_expr(m, value, mut used)
+            collect_fn_value_ref_names_block(m, then, mut used)
+            if otherwise is .Some(o) { collect_fn_value_ref_names_expr(m, o, mut used) }
+        }
+        .Block(b) | .Loop(b) => collect_fn_value_ref_names_block(m, b, mut used)
+        .While { cond, body } => {
+            collect_fn_value_ref_names_expr(m, cond, mut used)
+            collect_fn_value_ref_names_block(m, body, mut used)
+        }
+        .WhileLet { value, body, .. } => {
+            collect_fn_value_ref_names_expr(m, value, mut used)
+            collect_fn_value_ref_names_block(m, body, mut used)
+        }
+        .For { iter, guard, body, .. } => {
+            collect_fn_value_ref_names_expr(m, iter, mut used)
+            if guard is .Some(g) { collect_fn_value_ref_names_expr(m, g, mut used) }
+            collect_fn_value_ref_names_expr(m, body, mut used)
+        }
+        .Match { scrutinee, arms } => {
+            collect_fn_value_ref_names_expr(m, scrutinee, mut used)
+            for arm in arms {
+                if arm.guard is .Some(g) { collect_fn_value_ref_names_expr(m, g, mut used) }
+                collect_fn_value_ref_names_expr(m, arm.body, mut used)
+            }
+        }
+        .Catch { body, handler, .. } | .Absolve { body, handler } => {
+            collect_fn_value_ref_names_expr(m, body, mut used)
+            collect_fn_value_ref_names_expr(m, handler, mut used)
+        }
+        .Lambda { body, .. } | .TypedLambda { body, .. } => {
+            collect_fn_value_ref_names_expr(m, body, mut used)
+        }
+        .StructLit { fields, base, .. } | .PathStructLit { fields, base, .. } => {
+            for f in fields { collect_fn_value_ref_names_expr(m, f.value, mut used) }
+            if base is .Some(b) { collect_fn_value_ref_names_expr(m, b, mut used) }
+        }
+        .ListLit(items) | .Tuple(items) | .SetLit(items) => {
+            for it in items { collect_fn_value_ref_names_expr(m, it, mut used) }
+        }
+        .MapLit(entries) => {
+            for en in entries {
+                collect_fn_value_ref_names_expr(m, en.key, mut used)
+                collect_fn_value_ref_names_expr(m, en.value, mut used)
+            }
+        }
+        .With { bindings, body } => {
+            for b in bindings { collect_fn_value_ref_names_expr(m, b.value, mut used) }
+            collect_fn_value_ref_names_block(m, body, mut used)
+        }
+        .FStr(parts) => {
+            for p in parts {
+                match p {
+                    .Hole(h) | .HoleSpec { expr: h, .. } => collect_fn_value_ref_names_expr(m, h, mut used)
+                    _ => {}
+                }
+            }
+        }
+        .TStr { holes, .. } => {
+            for h in holes { collect_fn_value_ref_names_expr(m, h.expr, mut used) }
+        }
+        .Return(v) | .Break(v) => {
+            if v is .Some(inner) { collect_fn_value_ref_names_expr(m, inner, mut used) }
+        }
+        .Range { start, end, .. } => {
+            if start is .Some(lo) { collect_fn_value_ref_names_expr(m, lo, mut used) }
+            if end is .Some(hi) { collect_fn_value_ref_names_expr(m, hi, mut used) }
+        }
+        _ => {}
+    }
+}
+
+priv fn collect_fn_value_ref_names_stmt(m: lina.syntax.Module, sid: lina.syntax.StmtId, mut used: Set<str>) {
+    let st = m.stmt(sid)
+    match st.kind {
+        .Let { value, otherwise, .. } | .LetPat { value, otherwise, .. } => {
+            collect_fn_value_ref_names_expr(m, value, mut used)
+            if otherwise is .Some(b) { collect_fn_value_ref_names_block(m, b, mut used) }
+        }
+        .Assign { target, value, .. } => {
+            collect_fn_value_ref_names_expr(m, target, mut used)
+            collect_fn_value_ref_names_expr(m, value, mut used)
+        }
+        .Expr(e) | .Check(e) | .Collect(e) | .Raise(e) | .Yield(e) => {
+            collect_fn_value_ref_names_expr(m, e, mut used)
+        }
+        .Return(v) | .Break(v) => {
+            if v is .Some(e) { collect_fn_value_ref_names_expr(m, e, mut used) }
+        }
+        .While { cond, body } => {
+            collect_fn_value_ref_names_expr(m, cond, mut used)
+            collect_fn_value_ref_names_block(m, body, mut used)
+        }
+        .WhileLet { value, body, .. } => {
+            collect_fn_value_ref_names_expr(m, value, mut used)
+            collect_fn_value_ref_names_block(m, body, mut used)
+        }
+        .Loop(b) => collect_fn_value_ref_names_block(m, b, mut used)
+        .For { iter, guard, body, .. } => {
+            collect_fn_value_ref_names_expr(m, iter, mut used)
+            if guard is .Some(g) { collect_fn_value_ref_names_expr(m, g, mut used) }
+            collect_fn_value_ref_names_block(m, body, mut used)
+        }
+        .ForCollect { iter, guard, body, .. } => {
+            collect_fn_value_ref_names_expr(m, iter, mut used)
+            if guard is .Some(g) { collect_fn_value_ref_names_expr(m, g, mut used) }
+            collect_fn_value_ref_names_expr(m, body, mut used)
+        }
+        _ => {}
+    }
+}
+
+priv fn collect_fn_value_ref_names_block(m: lina.syntax.Module, bid: lina.syntax.BlockId, mut used: Set<str>) {
+    let b = m.block(bid)
+    for sid in b.stmts { collect_fn_value_ref_names_stmt(m, sid, mut used) }
+    if b.tail is .Some(t) { collect_fn_value_ref_names_expr(m, t, mut used) }
+}
+
+/// Computes, for every function in `out.fns`, which parameters are function-typed and
+/// proven to only be called directly (or forwarded to another call-only parameter) inside
+/// their body. Such parameters can be compiled as Blood second-class callbacks (`T -> U`)
+/// without changing how ordinary first-class function values are represented or passed.
+priv fn compute_call_only_params(out: Checked, m: lina.syntax.Module) -> Vec<Vec<bool>> {
+    let nf = out.fns.len()
+    let result: Vec<Vec<bool>> = []
+    let bad: Vec<Vec<bool>> = []
+    let free_by_name: Map<str, u64> = Map.new()
+    let dup_free: Set<str> = Set.new()
+    let method_by_name: Map<str, u64> = Map.new()
+    let dup_method: Set<str> = Set.new()
+    let fn_owner: Vec<Option<u32>> = []
+    let fn_names: Vec<str> = []
+
+    for fi in 0..nf {
+        let f = out.fns[fi]
+        fn_owner.push(f.owner)
+        fn_names.push(f.name.clone())
+        let np = f.params.len()
+        result.push(Vec.filled(np, false))
+        bad.push(Vec.filled(np, true))
+        if f.owner is .None && f.enum_owner is .None {
+            if free_by_name.lookup(f.name) is .Some(_) {
+                let _ = dup_free.insert(f.name.clone())
+            } else {
+                free_by_name.insert(f.name.clone(), fi)
+            }
+        } else if f.owner is .Some(_) {
+            if method_by_name.lookup(f.name) is .Some(_) {
+                let _ = dup_method.insert(f.name.clone())
+            } else {
+                method_by_name.insert(f.name.clone(), fi)
+            }
+        }
+    }
+
+    let used_as_value: Set<str> = Set.new()
+    for item in m.items {
+        match item {
+            .Fn(def) if def.has_body => collect_fn_value_ref_names_block(m, def.body, mut used_as_value)
+            .Stmt(sid) => collect_fn_value_ref_names_stmt(m, sid, mut used_as_value)
+            .Const(def) => collect_fn_value_ref_names_expr(m, def.value, mut used_as_value)
+            _ => {}
+        }
+    }
+
+    let s = CbScanState { bad, free_by_name, method_by_name, fn_owner, fn_names }
+    let fi: u64 = 0
+    for item in m.items {
+        if item is .Fn(def) {
+            if fi < nf {
+                let f = out.fns[fi]
+                let is_unique = if f.owner is .None && f.enum_owner is .None {
+                    !dup_free.contains(f.name)
+                } else if f.owner is .Some(_) {
+                    !dup_method.contains(f.name)
+                } else {
+                    false
+                }
+                let ok_fn = def.has_body && !def.is_async && def.pact is .None
+                    && f.name != "main" && is_unique && !used_as_value.contains(f.name)
+                if ok_fn {
+                    let any_cand = false
+                    let pnames: Vec<str> = []
+                    for k in 0..f.params.len() {
+                        pnames.push(f.params[k].name.clone())
+                        let p = f.params[k]
+                        if p.ty is .Fn { .. } && !p.inout && p.default is .None {
+                            s.bad[fi][k] = false
+                            any_cand = true
+                        }
+                    }
+                    if any_cand {
+                        let shadow: Set<str> = Set.new()
+                        scan_cb_block(mut s, m, fi, pnames, def.body, shadow, false)
+                    }
+                }
+            }
+            fi += 1
+        }
+    }
+
+    for i in 0..nf {
+        for k in 0..result[i].len() {
+            result[i][k] = !s.bad[i][k]
+        }
+    }
+    let changed = true
+    while changed {
+        changed = false
+        for ed in s.edges {
+            if result[ed.from_fn][ed.from_param] && !result[ed.to_fn][ed.to_param] {
+                result[ed.from_fn][ed.from_param] = false
+                changed = true
+            }
+        }
+    }
+    result
+}
+
+priv fn is_call_only_param(c: Checker, f: u32, param_idx: u64) -> bool {
+    let fi = f.to_u64()
+    fi < c.call_only_params.len() && param_idx < c.call_only_params[fi].len() && c.call_only_params[fi][param_idx]
+}
+
+priv fn is_call_only_param_opt(c: Checker, f: u32, slot: Option<u64>) -> bool {
+    match slot {
+        .Some(k) => is_call_only_param(c, f, k)
+        .None => false
+    }
+}
+
+priv fn typed_lambda_has_special_param(m: lina.syntax.Module, id: lina.syntax.ExprId) -> bool {
+    match m.expr(id).kind {
+        .Lambda { is_async, .. } => is_async
+        .TypedLambda { params, is_async, .. } => {
+            if is_async { return true }
+            for p in params {
+                if p.rest || p.optional || p.inout { return true }
+            }
+            false
+        }
+        _ => true
+    }
+}
