@@ -1,0 +1,756 @@
+// `std::parse`: dynamic JSON parsing and serialization through `Value`.
+//
+// Reference: `/Users/wow/code/lina/crates/library/src/std_lib/parse.rs`.
+// Pure Lina′ implementation with RFC 8259 strings, escapes (including UTF-16
+// surrogate pairs), numbers, nested arrays/objects, and strict duplicate-key /
+// compiler-integer validation.
+
+enum Value {
+    Null,
+    Bool(bool),
+    Number(float),
+    String(str),
+    Array([Value]),
+    Object({str: Value}),
+}
+
+impl Value {
+    /// Returns the entries of an `Object`, or `null` for any other kind of value.
+    fn as_dict(self) -> {str: Value}? {
+        match self {
+            Object(d) => d,
+            _ => null,
+        }
+    }
+
+    /// Returns the elements of an `Array`, or `null` for any other kind of value.
+    fn as_array(self) -> [Value]? {
+        match self {
+            Array(a) => a,
+            _ => null,
+        }
+    }
+
+    /// Returns the text of a `String`, or `null` for any other kind of value.
+    fn as_str(self) -> str? {
+        match self {
+            String(s) => s,
+            _ => null,
+        }
+    }
+
+    /// Returns the number in a `Number`, or `null` for any other kind of value.
+    fn as_float(self) -> float? {
+        match self {
+            Number(f) => f,
+            _ => null,
+        }
+    }
+
+    /// Looks `key` up in an `Object`. A missing key or any other kind of value
+    /// returns `Value::Null`.
+    fn get(self, key: str) -> Value {
+        match self {
+            Object(d) => d.get(key) ?? Value::Null,
+            _ => Value::Null,
+        }
+    }
+
+    /// Returns the `i`th element of an `Array`, or `Value::Null` when out of range
+    /// or not an `Array`.
+    fn at(self, i: int) -> Value {
+        match self {
+            Array(a) => {
+                if i < 0 || i >= a.len() {
+                    Value::Null
+                } else {
+                    a[i]
+                }
+            },
+            _ => Value::Null,
+        }
+    }
+
+    /// Returns the text of a `String`, or `default` for any other kind of value.
+    fn str_or(self, default: str) -> str {
+        match self {
+            String(s) => s,
+            _ => default,
+        }
+    }
+
+    /// Returns the number in a `Number`, or `default` for any other kind of value.
+    fn float_or(self, default: float) -> float {
+        match self {
+            Number(f) => f,
+            _ => default,
+        }
+    }
+
+    /// Returns the number in a `Number` truncated to an `int`, or `default` for
+    /// any other kind of value.
+    fn int_or(self, default: int) -> int {
+        match self {
+            Number(f) => f.to_int(),
+            _ => default,
+        }
+    }
+
+    /// Returns the boolean in a `Bool`, or `default` for any other kind of value.
+    fn bool_or(self, default: bool) -> bool {
+        match self {
+            Bool(b) => b,
+            _ => default,
+        }
+    }
+}
+
+struct JsonCursor {
+    bs: [int],
+    pos: int,
+    len: int,
+    strict: bool,
+    integers_only: bool,
+    depth: int,
+}
+
+fn json_err_at(bs: [int], pos: int, msg: str) -> str {
+    let line = 1
+    let col = 1
+    let limit = pos
+    if limit > bs.len() {
+        limit = bs.len()
+    }
+    let i = 0
+    while i < limit {
+        if bs[i] == 10 {
+            line += 1
+            col = 1
+        } else {
+            col += 1
+        }
+        i += 1
+    }
+    f"{msg} at line {line} column {col}"
+}
+
+fn skip_ws(inout c: JsonCursor) {
+    while c.pos < c.len {
+        let b = c.bs[c.pos]
+        if b == 32 || b == 9 || b == 10 || b == 13 {
+            c.pos += 1
+        } else {
+            break
+        }
+    }
+}
+
+fn hex_digit_val(b: int) -> int? {
+    if b >= 48 && b <= 57 {
+        b - 48
+    } else if b >= 65 && b <= 70 {
+        b - 55
+    } else if b >= 97 && b <= 102 {
+        b - 87
+    } else {
+        null
+    }
+}
+
+fn parse_hex4(inout c: JsonCursor) -> int! {
+    if c.pos + 4 > c.len {
+        raise json_err_at(c.bs, c.pos, "EOF while parsing a string")
+    }
+    let acc = 0
+    let i = 0
+    while i < 4 {
+        let d? = hex_digit_val(c.bs[c.pos]) else {
+            raise json_err_at(c.bs, c.pos, "invalid unicode code point")
+        }
+        acc = (acc * 16) + d
+        c.pos += 1
+        i += 1
+    }
+    acc
+}
+
+fn push_utf8_cp(inout out: [int], cp: int) {
+    if cp < 128 {
+        out.add(cp)
+    } else if cp < 2048 {
+        out.add(192 + (cp / 64).to_int())
+        out.add(128 + (cp % 64))
+    } else if cp < 65536 {
+        out.add(224 + (cp / 4096).to_int())
+        out.add(128 + ((cp / 64).to_int() % 64))
+        out.add(128 + (cp % 64))
+    } else {
+        out.add(240 + (cp / 262144).to_int())
+        out.add(128 + ((cp / 4096).to_int() % 64))
+        out.add(128 + ((cp / 64).to_int() % 64))
+        out.add(128 + (cp % 64))
+    }
+}
+
+fn copy_byte_range(src: [int], start: int, end: int, inout dst: [int]) {
+    let i = start
+    while i < end {
+        dst.add(src[i])
+        i += 1
+    }
+}
+
+fn parse_json_str(inout c: JsonCursor) -> str! {
+    // Opening '"' already confirmed by caller.
+    c.pos += 1
+    let start = c.pos
+    let run_start = start
+    let has_esc = false
+    let buf: [int] = []
+    while c.pos < c.len {
+        let b = c.bs[c.pos]
+        if b == 34 {
+            let end = c.pos
+            c.pos += 1
+            if !has_esc {
+                let s? = str::from_bytes(c.bs.slice(start, end)) else {
+                    raise json_err_at(c.bs, start, "invalid UTF-8 in string")
+                }
+                return s
+            }
+            copy_byte_range(c.bs, run_start, end, &buf)
+            let s? = str::from_bytes(buf) else {
+                raise json_err_at(c.bs, start, "invalid UTF-8 in string")
+            }
+            return s
+        } else if b == 92 {
+            if !has_esc {
+                has_esc = true
+            }
+            copy_byte_range(c.bs, run_start, c.pos, &buf)
+            c.pos += 1
+            if c.pos >= c.len {
+                raise json_err_at(c.bs, c.pos, "EOF while parsing a string")
+            }
+            let esc = c.bs[c.pos]
+            c.pos += 1
+            if esc == 34 {
+                buf.add(34)
+            } else if esc == 92 {
+                buf.add(92)
+            } else if esc == 47 {
+                buf.add(47)
+            } else if esc == 98 {
+                buf.add(8)
+            } else if esc == 102 {
+                buf.add(12)
+            } else if esc == 110 {
+                buf.add(10)
+            } else if esc == 114 {
+                buf.add(13)
+            } else if esc == 116 {
+                buf.add(9)
+            } else if esc == 117 {
+                let hi = parse_hex4(&c)?
+                if hi >= 55296 && hi <= 56319 {
+                    if c.pos + 2 > c.len || c.bs[c.pos] != 92 || c.bs[c.pos + 1] != 117 {
+                        raise json_err_at(c.bs, c.pos, "lone leading surrogate in hex escape")
+                    }
+                    c.pos += 2
+                    let lo = parse_hex4(&c)?
+                    if lo < 56320 || lo > 57343 {
+                        raise json_err_at(c.bs, c.pos, "unexpected end of hex escape")
+                    }
+                    let cp = 65536 + ((hi - 55296) * 1024) + (lo - 56320)
+                    push_utf8_cp(&buf, cp)
+                } else if hi >= 56320 && hi <= 57343 {
+                    raise json_err_at(c.bs, c.pos, "lone leading surrogate in hex escape")
+                } else {
+                    push_utf8_cp(&buf, hi)
+                }
+            } else {
+                raise json_err_at(c.bs, c.pos - 1, "invalid escape")
+            }
+            run_start = c.pos
+        } else if b >= 0 && b < 32 {
+            raise json_err_at(c.bs, c.pos, "control character while parsing a string")
+        } else {
+            c.pos += 1
+        }
+    }
+    raise json_err_at(c.bs, c.pos, "EOF while parsing a string")
+}
+
+fn is_digit(b: int) -> bool {
+    b >= 48 && b <= 57
+}
+
+fn parse_json_num(inout c: JsonCursor) -> Value! {
+    let start = c.pos
+    let neg = false
+    if c.pos < c.len && c.bs[c.pos] == 45 {
+        neg = true
+        c.pos += 1
+    }
+    if c.pos >= c.len {
+        raise json_err_at(c.bs, c.pos, "EOF while parsing a value")
+    }
+    let digit_start = c.pos
+    let first = c.bs[c.pos]
+    if !is_digit(first) {
+        raise json_err_at(c.bs, c.pos, "invalid number")
+    }
+    if first == 48 {
+        c.pos += 1
+        if c.pos < c.len && is_digit(c.bs[c.pos]) {
+            raise json_err_at(c.bs, c.pos, "invalid number")
+        }
+    } else {
+        while c.pos < c.len && is_digit(c.bs[c.pos]) {
+            c.pos += 1
+        }
+    }
+    let digit_end = c.pos
+    let is_float = false
+    if c.pos < c.len && c.bs[c.pos] == 46 {
+        is_float = true
+        c.pos += 1
+        if c.pos >= c.len || !is_digit(c.bs[c.pos]) {
+            raise json_err_at(c.bs, c.pos, "invalid number")
+        }
+        while c.pos < c.len && is_digit(c.bs[c.pos]) {
+            c.pos += 1
+        }
+    }
+    if c.pos < c.len && (c.bs[c.pos] == 101 || c.bs[c.pos] == 69) {
+        is_float = true
+        c.pos += 1
+        if c.pos < c.len && (c.bs[c.pos] == 43 || c.bs[c.pos] == 45) {
+            c.pos += 1
+        }
+        if c.pos >= c.len || !is_digit(c.bs[c.pos]) {
+            raise json_err_at(c.bs, c.pos, "invalid number")
+        }
+        while c.pos < c.len && is_digit(c.bs[c.pos]) {
+            c.pos += 1
+        }
+    }
+    if c.strict && c.integers_only && is_float {
+        raise json_err_at(c.bs, start, "non-integer numeric token in compiler JSON")
+    }
+    let ndigits = digit_end - digit_start
+    if !is_float && ndigits <= 18 {
+        let acc = 0
+        let i = digit_start
+        while i < digit_end {
+            acc = (acc * 10) + (c.bs[i] - 48)
+            i += 1
+        }
+        if c.strict && c.integers_only && acc >= 9007199254740992 {
+            raise json_err_at(c.bs, start, "integer outside the exact range of compiler JSON")
+        }
+        let f = acc.to_float()
+        if neg {
+            f = -f
+        }
+        return Value::Number(f)
+    }
+    if c.strict && c.integers_only {
+        raise json_err_at(c.bs, start, "integer outside the exact range of compiler JSON")
+    }
+    let slice_str? = str::from_bytes(c.bs.slice(start, c.pos)) else {
+        raise json_err_at(c.bs, start, "invalid number")
+    }
+    let f? = slice_str.to_float() else {
+        raise json_err_at(c.bs, start, "invalid number")
+    }
+    if !f.is_finite() {
+        raise json_err_at(c.bs, start, "number out of range")
+    }
+    Value::Number(f)
+}
+
+fn match_lit(inout c: JsonCursor, lit: [int]) -> bool {
+    let n = lit.len()
+    if c.pos + n > c.len {
+        return false
+    }
+    let i = 0
+    while i < n {
+        if c.bs[c.pos + i] != lit[i] {
+            return false
+        }
+        i += 1
+    }
+    c.pos += n
+    true
+}
+
+fn parse_json_val(inout c: JsonCursor) -> Value! {
+    skip_ws(&c)
+    if c.pos >= c.len {
+        raise json_err_at(c.bs, c.pos, "EOF while parsing a value")
+    }
+    let b = c.bs[c.pos]
+    if b == 123 {
+        if c.depth >= 128 {
+            raise json_err_at(c.bs, c.pos, "recursion limit exceeded")
+        }
+        c.depth += 1
+        c.pos += 1
+        let obj: {str: Value} = dict::new()
+        skip_ws(&c)
+        if c.pos < c.len && c.bs[c.pos] == 125 {
+            c.pos += 1
+            c.depth -= 1
+            return Value::Object(obj)
+        }
+        while true {
+            skip_ws(&c)
+            if c.pos >= c.len {
+                raise json_err_at(c.bs, c.pos, "EOF while parsing an object")
+            }
+            if c.bs[c.pos] != 34 {
+                raise json_err_at(c.bs, c.pos, "key must be a string")
+            }
+            let key_pos = c.pos
+            let key = parse_json_str(&c)?
+            if c.strict && obj.contains_key(key) {
+                raise json_err_at(c.bs, key_pos, f"duplicate JSON key \"{key}\"")
+            }
+            skip_ws(&c)
+            if c.pos >= c.len {
+                raise json_err_at(c.bs, c.pos, "EOF while parsing an object")
+            }
+            if c.bs[c.pos] != 58 {
+                raise json_err_at(c.bs, c.pos, "expected `:`")
+            }
+            c.pos += 1
+            let val = parse_json_val(&c)?
+            obj[key] = val
+            skip_ws(&c)
+            if c.pos >= c.len {
+                raise json_err_at(c.bs, c.pos, "EOF while parsing an object")
+            }
+            let sep = c.bs[c.pos]
+            if sep == 44 {
+                c.pos += 1
+            } else if sep == 125 {
+                c.pos += 1
+                c.depth -= 1
+                return Value::Object(obj)
+            } else {
+                raise json_err_at(c.bs, c.pos, "expected `,` or `}`")
+            }
+        }
+        raise json_err_at(c.bs, c.pos, "EOF while parsing an object")
+    } else if b == 91 {
+        if c.depth >= 128 {
+            raise json_err_at(c.bs, c.pos, "recursion limit exceeded")
+        }
+        c.depth += 1
+        c.pos += 1
+        let arr: [Value] = []
+        skip_ws(&c)
+        if c.pos < c.len && c.bs[c.pos] == 93 {
+            c.pos += 1
+            c.depth -= 1
+            return Value::Array(arr)
+        }
+        while true {
+            let item = parse_json_val(&c)?
+            arr.add(item)
+            skip_ws(&c)
+            if c.pos >= c.len {
+                raise json_err_at(c.bs, c.pos, "EOF while parsing a list")
+            }
+            let sep = c.bs[c.pos]
+            if sep == 44 {
+                c.pos += 1
+            } else if sep == 93 {
+                c.pos += 1
+                c.depth -= 1
+                return Value::Array(arr)
+            } else {
+                raise json_err_at(c.bs, c.pos, "expected `,` or `]`")
+            }
+        }
+        raise json_err_at(c.bs, c.pos, "EOF while parsing a list")
+    } else if b == 34 {
+        let s = parse_json_str(&c)?
+        Value::String(s)
+    } else if b == 116 {
+        if match_lit(&c, [116, 114, 117, 101]) {
+            Value::Bool(true)
+        } else {
+            raise json_err_at(c.bs, c.pos, "expected value")
+        }
+    } else if b == 102 {
+        if match_lit(&c, [102, 97, 108, 115, 101]) {
+            Value::Bool(false)
+        } else {
+            raise json_err_at(c.bs, c.pos, "expected value")
+        }
+    } else if b == 110 {
+        if match_lit(&c, [110, 117, 108, 108]) {
+            Value::Null
+        } else {
+            raise json_err_at(c.bs, c.pos, "expected value")
+        }
+    } else if b == 45 || is_digit(b) {
+        parse_json_num(&c)?
+    } else {
+        raise json_err_at(c.bs, c.pos, "expected value")
+    }
+}
+
+/// Parses `text` as JSON and returns it as a `Value`.
+/// Fails with a message giving the line and column of the problem.
+fn from_json(text: str) -> Value! {
+    let bs = text.bytes()
+    let c = JsonCursor { bs: bs, pos: 0, len: bs.len(), strict: false, integers_only: false, depth: 0 }
+    let v = parse_json_val(&c)?
+    skip_ws(&c)
+    if c.pos < c.len {
+        raise json_err_at(c.bs, c.pos, "trailing characters")
+    }
+    v
+}
+
+/// Rejects repeated keys in each JSON object, after decoding escapes.
+/// With `integers_only` set, requires integer tokens in `-(2^53 - 1) ..= 2^53 - 1`.
+fn from_json_strict(text: str, integers_only: bool) -> Value! {
+    let bs = text.bytes()
+    let c = JsonCursor { bs: bs, pos: 0, len: bs.len(), strict: true, integers_only: integers_only, depth: 0 }
+    let v = parse_json_val(&c)?
+    skip_ws(&c)
+    if c.pos < c.len {
+        raise json_err_at(c.bs, c.pos, "trailing characters")
+    }
+    v
+}
+
+fn hex_char(n: int) -> str {
+    if n == 0 { "0" }
+    else if n == 1 { "1" }
+    else if n == 2 { "2" }
+    else if n == 3 { "3" }
+    else if n == 4 { "4" }
+    else if n == 5 { "5" }
+    else if n == 6 { "6" }
+    else if n == 7 { "7" }
+    else if n == 8 { "8" }
+    else if n == 9 { "9" }
+    else if n == 10 { "a" }
+    else if n == 11 { "b" }
+    else if n == 12 { "c" }
+    else if n == 13 { "d" }
+    else if n == 14 { "e" }
+    else { "f" }
+}
+
+fn write_json_str(s: str, inout out: str) {
+    out += "\""
+    let bs = s.bytes()
+    let n = bs.len()
+    let run = 0
+    let i = 0
+    while i < n {
+        let b = bs[i]
+        let esc = ""
+        if b == 34 {
+            esc = "\\\""
+        } else if b == 92 {
+            esc = "\\\\"
+        } else if b == 8 {
+            esc = "\\b"
+        } else if b == 12 {
+            esc = "\\f"
+        } else if b == 10 {
+            esc = "\\n"
+        } else if b == 13 {
+            esc = "\\r"
+        } else if b == 9 {
+            esc = "\\t"
+        } else if b >= 0 && b < 32 {
+            let hi = (b / 16).to_int()
+            let lo = b % 16
+            esc = f"\\u00{hex_char(hi)}{hex_char(lo)}"
+        }
+        if esc.len() > 0 {
+            if i > run {
+                let chunk = str::from_bytes(bs.slice(run, i)) ?? ""
+                out += chunk
+            }
+            out += esc
+            run = i + 1
+        }
+        i += 1
+    }
+    if run == 0 {
+        out += s
+    } else if run < n {
+        let chunk = str::from_bytes(bs.slice(run, n)) ?? ""
+        out += chunk
+    }
+    out += "\""
+}
+
+fn write_json_val(v: Value, inout out: str) {
+    match v {
+        Null => { out += "null" },
+        Bool(b) => {
+            if b { out += "true" } else { out += "false" }
+        },
+        Number(f) => {
+            if !f.is_finite() {
+                out += "null"
+            } else if f == f.floor() && f.abs() < 9007199254740992.0 {
+                let n = f.to_int()
+                out += n.to_str()
+            } else {
+                out += f.to_str()
+            }
+        },
+        String(s) => write_json_str(s, &out),
+        Array(a) => {
+            out += "["
+            let i = 0
+            while i < a.len() {
+                if i > 0 {
+                    out += ","
+                }
+                write_json_val(a[i], &out)
+                i += 1
+            }
+            out += "]"
+        },
+        Object(o) => {
+            out += "{"
+            let ks = o.keys().sorted()
+            let i = 0
+            while i < ks.len() {
+                if i > 0 {
+                    out += ","
+                }
+                let k = ks[i]
+                write_json_str(k, &out)
+                out += ":"
+                write_json_val(o.get(k) ?? Value::Null, &out)
+                i += 1
+            }
+            out += "}"
+        },
+    }
+}
+
+/// Returns `value` written as compact JSON with object keys in alphabetical order.
+/// Whole numbers within `±2^53` omit `.0`. `NaN` and infinities write as `null`.
+fn to_json(v: Value) -> str! {
+    let out = ""
+    write_json_val(v, &out)
+    out
+}
+
+// ── checks ────────────────────────────────────────────────────────────────
+
+check (from_json("null")!).str_or("x") == "x"
+check (from_json("true")!).bool_or(false) == true
+check (from_json("false")!).bool_or(true) == false
+check (from_json("42")!).int_or(-1) == 42
+check (from_json("-17")!).int_or(0) == -17
+check (from_json("3.5")!).float_or(0.0) == 3.5
+check (from_json("1e2")!).float_or(0.0) == 100.0
+check (from_json("\"hi\"")!).str_or("?") == "hi"
+check (from_json("12")!).as_str() == null
+check (from_json("\"12\"")!).int_or(0) == 0
+check (from_json("1")!).bool_or(false) == false
+check ((from_json("12")!).as_float() ?? 0.0) == 12.0
+
+// Escapes and Unicode surrogate pairs (😀 = U+1F600 = \uD83D\uDE00)
+check (from_json("\"a\\\"b\\\\c\\/d\\be\\ff\\ng\\rh\\ti\"")!).str_or("") == "a\"b\\c/d\x08e\x0cf\ng\rh\ti"
+check (from_json("\"\\u0041\\u00e9\\uD83D\\uDE00\"")!).str_or("") == "Aé😀"
+check (from_json("\"\\u0000\"")!).str_or("fail").bytes() == [0]
+check (from_json("\"\\u001b\"")!).str_or("fail").bytes() == [27]
+check (from_json("1.25e-2")!).float_or(0.0) == 0.0125
+check (from_json("-0")!).int_or(9) == 0
+check (from_json("{}")!).as_dict() != null
+check (from_json("[]")!).as_array() != null
+
+// Chained get / at / as_dict / as_array
+let nested = from_json("{\"hero\":{\"name\":\"ada\",\"hp\":30}}")!
+check nested.get("hero").get("name").str_or("?") == "ada"
+check nested.get("hero").get("mp").int_or(0) == 0
+check nested.get("nope").get("deeper").str_or("") == ""
+check (from_json("[[1,2],[3,4]]")!).at(1).at(0).int_or(-1) == 3
+check (from_json("[[1,2],[3,4]]")!).at(5).int_or(-1) == -1
+check (from_json("[1,2,3]")!).as_array() != null
+check (from_json("{\"hp\":30}")!).as_dict() != null
+
+// Real payloads from dsa/tools
+let ax_node = from_json("{\"nodeId\":\"1\",\"role\":{\"value\":\"RootWebArea\"},\"name\":{\"value\":\"App\"},\"backendDOMNodeId\":3,\"childIds\":[\"2\",\"4\"]}")!
+check ax_node.get("role").get("value").str_or("") == "RootWebArea"
+check ax_node.get("backendDOMNodeId").int_or(0) == 3
+check (ax_node.get("childIds").as_array() ?? []).len() == 2
+
+let usage_archive = from_json("{\"version\":1,\"closed_days\":{\"bad-date\":{\"calls\":1,\"uncached_in\":10,\"cached_in\":0,\"output\":5},\"2026-12-17\":\"oops\",\"2026-12-18\":{\"calls\":2,\"uncached_in\":-5,\"cached_in\":100,\"output\":25,\"thinking\":10,\"response_out\":15}}}")!
+check usage_archive.get("version").int_or(0) == 1
+check usage_archive.get("closed_days").get("2026-12-18").get("uncached_in").int_or(0) == -5
+check usage_archive.get("closed_days").get("2026-12-17").str_or("") == "oops"
+
+let lsp_caps = from_json("{\"textDocumentSync\":1,\"hoverProvider\":true,\"definitionProvider\":true}")!
+check lsp_caps.get("hoverProvider").bool_or(false)
+check lsp_caps.get("textDocumentSync").int_or(0) == 1
+
+let lsp_rpc = from_json("{\"id\":7,\"method\":\"workspace/configuration\",\"params\":{\"items\":[{},{}]}}")!
+check lsp_rpc.get("id").int_or(0) == 7
+check (lsp_rpc.get("params").get("items").as_array() ?? []).len() == 2
+
+let plan = from_json("{\"name\":\"p\",\"tasks\":[{\"key\":\"a\",\"cmd\":\"true\",\"inputs\":[\"x\"]}],\"want\":[\"a\"]}")!
+check plan.get("tasks").at(0).get("inputs").at(0).str_or("") == "x"
+
+// to_json canonicalization: sorted keys, whole numbers without .0, non-finite -> null
+check (to_json(from_json("{\"b\":2,\"a\":1}")!)!) == "{\"a\":1,\"b\":2}"
+check (to_json(Value::Object({"name": Value::String("ada"), "level": Value::Number(3.0)}))!) == "{\"level\":3,\"name\":\"ada\"}"
+check (to_json(Value::Number(-0.0))!) == "0"
+check (to_json(Value::Number(1.0 / 0.0))!) == "null"
+check (to_json(Value::Number(0.0 / 0.0))!) == "null"
+check (to_json(Value::String("a\"b\\c\n\r\t"))!) == "\"a\\\"b\\\\c\\n\\r\\t\""
+check (to_json(from_json("{\"z\":[true,false,null,1.5,\"ok\"]}")!)!) == "{\"z\":[true,false,null,1.5,\"ok\"]}"
+
+// Strict mode: duplicate keys (including after escape decoding) and integers_only
+check (from_json_strict("{\"a\":1,\"b\":2}", false) catch Value::Null).get("b").int_or(0) == 2
+check (from_json_strict("{\"a\":1,\"a\":2}", false) catch Value::Null).as_dict() == null
+check (from_json_strict("{\"a\":1,\"\\u0061\":2}", false) catch Value::Null).as_dict() == null
+check (from_json_strict("{\"n\":1.5}", true) catch Value::Null).as_dict() == null
+check (from_json_strict("{\"n\":1e2}", true) catch Value::Null).as_dict() == null
+check (from_json_strict("{\"n\":9007199254740991}", true) catch Value::Null).get("n").int_or(0) == 9007199254740991
+check (from_json_strict("{\"n\":9007199254740992}", true) catch Value::Null).as_dict() == null
+check (from_json_strict("{\"n\":-9007199254740991}", true) catch Value::Null).get("n").int_or(0) == -9007199254740991
+check (from_json_strict("{\"n\":-9007199254740992}", true) catch Value::Null).as_dict() == null
+
+// Invalid JSON errors include line and column
+fn err_of(text: str) -> str {
+    let _v = from_json(text) catch |e| {
+        return e
+    }
+    ""
+}
+
+check err_of("{\"a\":\n  1,}").contains("line 2")
+check err_of("01").contains("line 1")
+check err_of("1 2").contains("trailing")
+check err_of("\"unterminated").contains("EOF")
+check err_of("\"\\uD83D\"").contains("surrogate")
+
+fn strict_err_of(text: str, ints_only: bool) -> str {
+    let _v = from_json_strict(text, ints_only) catch |e| {
+        return e
+    }
+    ""
+}
+
+check strict_err_of("{\"a\":1,\"a\":2}", false).contains("duplicate JSON key")
+check strict_err_of("{\"n\":1.5}", true).contains("non-integer numeric token in compiler JSON")
+check strict_err_of("{\"n\":9007199254740992}", true).contains("integer outside the exact range of compiler JSON")
+check err_of("[".repeat(130) + "]".repeat(130)).contains("recursion limit")
