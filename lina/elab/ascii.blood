@@ -1,0 +1,280 @@
+namespace lina.elab
+
+priv struct AsciiScan {
+    uses: Map<u32, u64> = Map.new()
+    in_loop: Set<u32> = Set.new()
+    declared: Set<u32> = Set.new()
+    inout_used: Set<u32> = Set.new()
+}
+
+priv fn ascii_is_str_local(c: lina.check.Checked, slot: u32) -> bool {
+    if slot.to_u64() >= c.locals.len() { return false }
+    if c.locals[slot].inout { return false }
+    c.unwrap_refined(c.locals[slot].ty) is .Str
+}
+
+priv fn ascii_note_use(mut s: AsciiScan, c: lina.check.Checked, base: lina.syntax.ExprId, loop_depth: u64) {
+    if c.target[base.raw] is .Local(slot) && ascii_is_str_local(c, slot) {
+        let prev = s.uses.lookup(slot) ?? 0u64
+        s.uses.insert(slot, prev + 1u64)
+        if loop_depth > 0u64 {
+            let _ = s.in_loop.insert(slot)
+        }
+    }
+}
+
+priv fn ascii_note_inout_arg(mut s: AsciiScan, m: lina.syntax.Module, c: lina.check.Checked, arg: lina.syntax.ExprId) {
+    let inner = if m.expr(arg).kind is .Unary { op: .Borrow, operand } { operand } else { arg }
+    if c.target[inner.raw] is .Local(slot) {
+        let _ = s.inout_used.insert(slot)
+    }
+}
+
+priv fn ascii_scan_expr(mut s: AsciiScan, m: lina.syntax.Module, c: lina.check.Checked, id: lina.syntax.ExprId, loop_depth: u64) {
+    let e = m.expr(id)
+    match e.kind {
+        .Index { base, index } => {
+            if c.opt_chain_fields.lookup(id.raw) is .None && c.unwrap_refined(c.expr_ty[base.raw]) is .Str {
+                ascii_note_use(mut s, c, base, loop_depth)
+            }
+            ascii_scan_expr(mut s, m, c, base, loop_depth)
+            ascii_scan_expr(mut s, m, c, index, loop_depth)
+        }
+        .MethodCall { recv, name, args } => {
+            if c.target[id.raw] is .Member && c.unwrap_refined(c.expr_ty[recv.raw]) is .Str {
+                if name == "len" || name == "slice" || name == "slice_from" {
+                    ascii_note_use(mut s, c, recv, loop_depth)
+                }
+            }
+            if c.target[id.raw] is .Fn(f) {
+                for i in 0..args.len() {
+                    if i + 1 < c.fns[f].params.len() && c.fns[f].params[i + 1].inout {
+                        ascii_note_inout_arg(mut s, m, c, args[i].value)
+                    }
+                }
+            }
+            ascii_scan_expr(mut s, m, c, recv, loop_depth)
+            for a in args { ascii_scan_expr(mut s, m, c, a.value, loop_depth) }
+        }
+        .Call { callee, args } => {
+            let call_fn: Option<u32> = if c.target[callee.raw] is .Fn(f) { .Some(f) } else if c.target[id.raw] is .Fn(f) { .Some(f) } else { .None }
+            if call_fn is .Some(f) {
+                for i in 0..args.len() {
+                    if i < c.fns[f].params.len() && c.fns[f].params[i].inout {
+                        ascii_note_inout_arg(mut s, m, c, args[i].value)
+                    }
+                }
+            }
+            ascii_scan_expr(mut s, m, c, callee, loop_depth)
+            for a in args { ascii_scan_expr(mut s, m, c, a.value, loop_depth) }
+        }
+        .GenericCall { callee, args, .. } => {
+            ascii_scan_expr(mut s, m, c, callee, loop_depth)
+            for a in args { ascii_scan_expr(mut s, m, c, a.value, loop_depth) }
+        }
+        .GenericMethodCall { recv, args, .. } => {
+            ascii_scan_expr(mut s, m, c, recv, loop_depth)
+            for a in args { ascii_scan_expr(mut s, m, c, a.value, loop_depth) }
+        }
+        .Field { base, .. } | .OptionalField { base, .. } => ascii_scan_expr(mut s, m, c, base, loop_depth)
+        .OptionalIndex { base, index } => {
+            ascii_scan_expr(mut s, m, c, base, loop_depth)
+            ascii_scan_expr(mut s, m, c, index, loop_depth)
+        }
+        .Unary { op: .Borrow, operand } => {
+            ascii_note_inout_arg(mut s, m, c, operand)
+            ascii_scan_expr(mut s, m, c, operand, loop_depth)
+        }
+        .Unary { operand, .. } => ascii_scan_expr(mut s, m, c, operand, loop_depth)
+        .Binary { lhs, rhs, .. } => {
+            ascii_scan_expr(mut s, m, c, lhs, loop_depth)
+            ascii_scan_expr(mut s, m, c, rhs, loop_depth)
+        }
+        .ChainCmp { first, steps } => {
+            ascii_scan_expr(mut s, m, c, first, loop_depth)
+            for st in steps { ascii_scan_expr(mut s, m, c, st.rhs, loop_depth) }
+        }
+        .Range { start, end, .. } => {
+            if start is .Some(a) { ascii_scan_expr(mut s, m, c, a, loop_depth) }
+            if end is .Some(b) { ascii_scan_expr(mut s, m, c, b, loop_depth) }
+        }
+        .If { cond, then, otherwise } => {
+            ascii_scan_expr(mut s, m, c, cond, loop_depth)
+            ascii_scan_block(mut s, m, c, then, loop_depth)
+            if otherwise is .Some(o) { ascii_scan_expr(mut s, m, c, o, loop_depth) }
+        }
+        .IfLet { value, then, otherwise, .. } => {
+            ascii_scan_expr(mut s, m, c, value, loop_depth)
+            ascii_scan_block(mut s, m, c, then, loop_depth)
+            if otherwise is .Some(o) { ascii_scan_expr(mut s, m, c, o, loop_depth) }
+        }
+        .Block(b) => ascii_scan_block(mut s, m, c, b, loop_depth)
+        .StructLit { fields, base, .. } => {
+            for f in fields { ascii_scan_expr(mut s, m, c, f.value, loop_depth) }
+            if base is .Some(b) { ascii_scan_expr(mut s, m, c, b, loop_depth) }
+        }
+        .ListLit(items) | .Tuple(items) => {
+            for item in items { ascii_scan_expr(mut s, m, c, item, loop_depth) }
+        }
+        .MapLit(entries) => {
+            for entry in entries {
+                ascii_scan_expr(mut s, m, c, entry.key, loop_depth)
+                ascii_scan_expr(mut s, m, c, entry.value, loop_depth)
+            }
+        }
+        .Try(inner) | .Unwrap(inner) | .Collect(inner) => ascii_scan_expr(mut s, m, c, inner, loop_depth)
+        .Match { scrutinee, arms } => {
+            ascii_scan_expr(mut s, m, c, scrutinee, loop_depth)
+            for arm in arms {
+                if arm.guard is .Some(g) { ascii_scan_expr(mut s, m, c, g, loop_depth) }
+                ascii_scan_expr(mut s, m, c, arm.body, loop_depth)
+            }
+        }
+        .Catch { body, handler, .. } | .Absolve { body, handler } => {
+            ascii_scan_expr(mut s, m, c, body, loop_depth)
+            ascii_scan_expr(mut s, m, c, handler, loop_depth)
+        }
+        .With { bindings, body } => {
+            for b in bindings { ascii_scan_expr(mut s, m, c, b.value, loop_depth) }
+            ascii_scan_block(mut s, m, c, body, loop_depth)
+        }
+        .Return(v) | .Break(v) => {
+            if v is .Some(inner) { ascii_scan_expr(mut s, m, c, inner, loop_depth) }
+        }
+        .While { cond, body } => {
+            ascii_scan_expr(mut s, m, c, cond, loop_depth + 1u64)
+            ascii_scan_block(mut s, m, c, body, loop_depth + 1u64)
+        }
+        .WhileLet { value, body, .. } => {
+            ascii_scan_expr(mut s, m, c, value, loop_depth + 1u64)
+            ascii_scan_block(mut s, m, c, body, loop_depth + 1u64)
+        }
+        .Loop(b) => ascii_scan_block(mut s, m, c, b, loop_depth + 1u64)
+        .For { iter, body, guard, .. } => {
+            ascii_scan_expr(mut s, m, c, iter, loop_depth)
+            if guard is .Some(g) { ascii_scan_expr(mut s, m, c, g, loop_depth + 1u64) }
+            ascii_scan_expr(mut s, m, c, body, loop_depth + 1u64)
+        }
+        .FStr(parts) => {
+            for p in parts {
+                if p is .Hole(h) { ascii_scan_expr(mut s, m, c, h, loop_depth) }
+            }
+        }
+        // Do not descend into closures: companion state lives in the enclosing frame and cannot
+        // be mutably captured by a Blood closure.
+        _ => {}
+    }
+}
+
+priv fn ascii_scan_stmt(mut s: AsciiScan, m: lina.syntax.Module, c: lina.check.Checked, id: lina.syntax.StmtId, loop_depth: u64) {
+    let st = m.stmt(id)
+    match st.kind {
+        .Let { value, otherwise, .. } => {
+            if c.let_slot[id.raw] is .Some(slot) && ascii_is_str_local(c, slot) {
+                let _ = s.declared.insert(slot)
+            }
+            ascii_scan_expr(mut s, m, c, value, loop_depth)
+            if otherwise is .Some(b) { ascii_scan_block(mut s, m, c, b, loop_depth) }
+        }
+        .LetPat { value, otherwise, .. } => {
+            ascii_scan_expr(mut s, m, c, value, loop_depth)
+            if otherwise is .Some(b) { ascii_scan_block(mut s, m, c, b, loop_depth) }
+        }
+        .Assign { target, value, .. } => {
+            ascii_scan_expr(mut s, m, c, target, loop_depth)
+            ascii_scan_expr(mut s, m, c, value, loop_depth)
+        }
+        .Expr(e) | .Check(e) | .Collect(e) => ascii_scan_expr(mut s, m, c, e, loop_depth)
+        .Return(v) | .Break(v) => {
+            if v is .Some(e) { ascii_scan_expr(mut s, m, c, e, loop_depth) }
+        }
+        .While { cond, body } => {
+            ascii_scan_expr(mut s, m, c, cond, loop_depth + 1u64)
+            ascii_scan_block(mut s, m, c, body, loop_depth + 1u64)
+        }
+        .WhileLet { value, body, .. } => {
+            ascii_scan_expr(mut s, m, c, value, loop_depth + 1u64)
+            ascii_scan_block(mut s, m, c, body, loop_depth + 1u64)
+        }
+        .Loop(b) => ascii_scan_block(mut s, m, c, b, loop_depth + 1u64)
+        .For { iter, body, guard, .. } => {
+            ascii_scan_expr(mut s, m, c, iter, loop_depth)
+            if guard is .Some(g) { ascii_scan_expr(mut s, m, c, g, loop_depth + 1u64) }
+            ascii_scan_block(mut s, m, c, body, loop_depth + 1u64)
+        }
+        .ForCollect { iter, body, guard, .. } => {
+            ascii_scan_expr(mut s, m, c, iter, loop_depth)
+            if guard is .Some(g) { ascii_scan_expr(mut s, m, c, g, loop_depth + 1u64) }
+            ascii_scan_expr(mut s, m, c, body, loop_depth + 1u64)
+        }
+        _ => {}
+    }
+}
+
+priv fn ascii_scan_block(mut s: AsciiScan, m: lina.syntax.Module, c: lina.check.Checked, id: lina.syntax.BlockId, loop_depth: u64) {
+    let b = m.block(id)
+    for st in b.stmts {
+        ascii_scan_stmt(mut s, m, c, st, loop_depth)
+    }
+    if b.tail is .Some(t) {
+        ascii_scan_expr(mut s, m, c, t, loop_depth)
+    }
+}
+
+/// Returns local slots (plain `str` parameters and `.Let` locals, excluding `inout` params and
+/// locals passed as `inout`) that should carry a companion `let lina_ascii_<slot>: u64 = 0u64`
+/// ASCII/prefix watermark in the enclosing frame.
+priv fn find_ascii_slots(m: lina.syntax.Module, c: lina.check.Checked, params: [lina.check.ParamInfo], body: lina.syntax.BlockId) -> Vec<u32> {
+    let scan = AsciiScan {}
+    for p in params {
+        if ascii_is_str_local(c, p.slot) {
+            let _ = scan.declared.insert(p.slot)
+        }
+    }
+    ascii_scan_block(mut scan, m, c, body, 0u64)
+    let out: Vec<u32> = []
+    scan.uses.for_each { slot, count =>
+        if scan.declared.contains(slot) && !scan.inout_used.contains(slot) && (count >= 2u64 || scan.in_loop.contains(slot)) {
+            out.push(slot)
+        }
+    }
+    out
+}
+
+priv fn ascii_has_slot(slots: [u32], target: u32) -> bool {
+    for s in slots {
+        if s == target { return true }
+    }
+    false
+}
+
+/// Prepends `let lina_ascii_<slot>: u64 = 0u64` lines right after the opening `{\n` of `body_text`
+/// for each eligible parameter in `params`.
+priv fn prepend_ascii_param_decls(move body_text: str, params: [lina.check.ParamInfo], slots: [u32]) -> str {
+    let decls = ""
+    for p in params {
+        if ascii_has_slot(slots, p.slot) {
+            decls.push("    let lina_ascii_${p.slot}: u64 = 0u64\n")
+        }
+    }
+    if decls.len() == 0 { return body_text }
+    if body_text.starts_with("{\n") {
+        let out = "{\n"
+        out.push(decls)
+        out.push(body_text[2..])
+        out
+    } else {
+        body_text
+    }
+}
+
+/// The companion ASCII/prefix slot for `id`, when `id` is a tracked `str` local or parameter.
+priv fn ascii_slot_of(o: Out, c: lina.check.Checked, id: lina.syntax.ExprId) -> Option<u32> {
+    if o.ascii_slots.len() == 0 { return .None }
+    if o.var_overrides.lookup(id.raw) is .Some(_) { return .None }
+    if c.target[id.raw] is .Local(slot) && o.ascii_slots.contains(slot) {
+        .Some(slot)
+    } else {
+        .None
+    }
+}
