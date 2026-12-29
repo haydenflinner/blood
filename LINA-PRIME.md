@@ -1,0 +1,142 @@
+# Lina′ blueprint (draft for owner check-in, 2026-12-28)
+
+Status: approved by the owner on 2026-12-28 (architecture A, value semantics, M1-M5).
+Supersedes the architecture claims in `PICKUP.md`.
+
+## 1. Recommendation in one paragraph
+
+Lina′ keeps **Lina's surface syntax** (cleaned up) and gets a **new frontend
+written in Blood** under `lina/`: parser, resolver and a Lina′ type checker
+(nullability, units, refinements, pacts, properties, operators, derived
+types). That frontend **elaborates each Lina′ item into ordinary core Blood**
+and hands it to an **unmodified, pinned Blood toolchain** for ownership
+checking, proving, the VM, native code, WASM, the store and incremental
+verdicts. Lina's Rust `compile`, `vm`, `jit`, `wasmgen`, `bcgen`, `plgen` are
+not ported: Blood's backends replace them. The Blood compiler itself is
+changed only where elaboration cannot express something, one small
+upstreamable delta at a time.
+
+## 2. Why not the other two shapes
+
+| Shape | What it means | Verdict |
+|---|---|---|
+| A. Frontend in Blood, elaborate to core Blood (recommended) | Lina′ owns meaning; Blood owns bits | Benchmark already runs when elaborated by hand (see Evidence). Near-zero merge surface against upstream. |
+| B. Evolve Blood's own `syntax`/`check`/`own` into Lina (the `PICKUP.md` premise) | One language, Blood spelling plus deltas | 8 of 19 day-one features are rejected by Blood today and need checker or ownership changes in the files upstream edits most. Upstream landed 5,578 commits in the last 7 days with a zero-back-compat rule; the one 12-file alias delta already in flight was touched by 6 upstream commits in under 7 hours. New syntax also cannot be used inside `compiler/` or `std/` until a seed bump. It would also force Blood spelling (`Option<T>`, `.Some`, `mut`/`move`) on every Lina program. |
+| C. Frontend emits BIR directly (audit 1's pick) | Skip Blood's checker and ownership pass | BIR is an unversioned-for-outsiders internal wire (v32) with a fail-closed ownership verifier. We would rewrite the equivalent of `check` + `own` + `cfg` (about 135k lines of Blood) and lose direct use of `std`/`pkg`. Keep as an escape hatch only. |
+
+`PICKUP.md` is also internally inconsistent: it says "one pipeline, no second
+frontend" and then queues a transliteration of Lina's Rust parser, solver,
+bytecode compiler and VM (about 205k lines) that the one pipeline would never
+call.
+
+## 3. Semantics: what Lina′ changes on purpose
+
+- **Mutable value semantics everywhere.** Today Lina structs and lists are
+  GC-shared references (`let same = account; same.deposit(1)` changes
+  `account`). In Lina′ a binding or parameter is its own value; mutating it
+  never changes anyone else's. In-place mutation of a caller's value stays
+  explicit through `inout`.
+- **How it is paid for.** The elaborator turns a parameter the body mutates
+  into a Blood `move` parameter; the caller moves on last use and clones only
+  when it keeps using the old value. No reference counts at run time. If
+  measurement later shows large retained-and-modified values (undo history),
+  add reference-counted copy-on-write buffers inside the `lina.rt`
+  collections; user code does not change.
+- **Meaning lives in types, bits at run time.** `T?` is `Option<T>`; units and
+  `At<T>` are checked by the Lina′ checker and erased to plain numbers;
+  newtypes erase to their base; refinements become Blood `where` types or a
+  checked constructor returning `T?`.
+
+## 4. Feature mapping (day-one list)
+
+| Lina′ feature | Where it is decided | Elaborates to | Blood change needed |
+|---|---|---|---|
+| By-value mutation (`r.people.add(..); r`) | Lina′ checker + last-use analysis | `move` param, move or `.clone()` at call | none |
+| `T?`, `null`, narrowing, `??`, `let x? = .. else` | Lina′ checker | `Option<T>`, `if x is .Some(v)`, `let .Some(v) = .. else` | none |
+| Postfix `?` on `T?`, bailing out to the state value | Lina′ checker | `let .Some(v) = e else { return r }` | none |
+| `.add` = `.push`, `+= [p]`, `.last`, properties without parens | Lina′ resolver + `lina.rt` | method calls | none |
+| `Selectable<T>` | library (`lina.rt`) | generic struct + methods | none |
+| Derived `Draft<T>` / `Builder<T>` | Lina′ frontend (it sees the struct) | generated `TDraft` struct + `build() -> T?` | none (Blood's own `@derive` cannot emit generic companions) |
+| Units (`10s`, `K`, `px`, `usd/kWh`), `.to(1s)` | Lina′ checker (port `shared/units.rs`) | `f64`/`i64` | none |
+| `At<T>`, `@0s` | Lina′ checker | base number | none |
+| Operators on user types, `[]` | Lina′ checker | method calls | none |
+| `where` refinements | Lina′ checker; Blood prover for intervals | Blood `where` type or checked constructor | none at first |
+| Sum types, `match`, pacts, generics | Lina′ checker | `enum`, `match`, `trait` | none |
+| `f"..{x}.."` | Lina′ parser | Blood interpolation / `lina.rt` format calls | none |
+| `check` lines | Lina′ parser | Blood `test` blocks (cached by receipt) | none |
+| Effects `needs`/`with` | Lina′ checker | `needs`/`provide` layers | none |
+| `ui::Face` | `lina.ui` adapter | Blood `pkg/ui` (`draw`/`on`), native + `pkg/ui/web` | none |
+| Stored capturing closures | not expressible | (named functions and non-capturing lambdas store fine) | **yes, first real compiler delta**, or defunctionalize per module |
+
+## 5. Milestones (each ends in a runnable program, not a layer)
+
+1. **M1 Pure logic with checks.** A Lina′ file with structs, functions,
+   units and `check` lines parses, type-checks and runs its checks through
+   `blood test`. Target program: a timer model (`step`, `progress`, unit
+   arithmetic).
+2. **M2 The owner's `create`.** The 4-line benchmark compiles verbatim:
+   value mutation, `.add`, `?` bailout, `Selectable<T>`, `.last`,
+   `Draft<Person>`. Checks pass; a caller that keeps the old roster sees it
+   unchanged.
+3. **M3 Live UI.** A counter and the CRUD roster as `ui::Face` run natively
+   and as WASM in a browser from one source; record WASM size and
+   edit-to-pixels time.
+4. **M4 Conformance and corpus.** Lina's `spec/conformance/*.test.lina`
+   passes; measure how much existing Lina code depends on shared-reference
+   mutation and write the migration rewrite.
+5. **M5 In-process integration.** `.lina` files become first-class store
+   inputs (no generated files on disk), diagnostics carry Lina′ spans, LSP.
+
+Two tracks from M1 on. Workhorse: write the real target programs and the
+conformance harness against whatever exists, logging each friction point.
+Toolmaker: frontend, elaborator, `lina.rt`. Whichever finds the cleaner
+boundary takes over the other's piece.
+
+## 6. Fork policy
+
+- Pin upstream at the current base (`0d7826d7f`, Blood 0.0.26). Lift
+  deliberately, never track.
+- All Lina′ code lives under `lina/` (ours, no merge surface). `compiler/`,
+  `std/`, `pkg/` stay byte-identical to the pin unless a delta is approved.
+- Push only to `origin` (`haydenflinner/blood`).
+
+## 7. Known risks and open items
+
+- **Lina is large.** The spec has 27 chapters (Datalog, Z-sets, multiple
+  dispatch, macros, child programs, bit syntax). The Rust implementation is
+  345,629 lines with 1,826 tests. Lina′ starts as a core subset and grows by
+  benchmark; some chapters may never carry over.
+- **Scripting feel.** Lina's VM starts instantly; `blood run` on a trivial
+  script takes about 2s here and `blood test` about 1.7s. M1 must measure
+  this before more is built on it.
+- **Editing in the browser.** Blood compiles ahead of time with clang. Demos
+  can be precompiled WASM (as blood-lang.org does), but compiling Lina′
+  inside a browser is unproven: nobody has built Blood's checker or VM for
+  WASM.
+- **Double checking.** Each item is checked by Lina′ and again by Blood. Any
+  Blood diagnostic on generated code is a Lina′ compiler bug and must be
+  reported as one.
+- **Semantic break.** Value semantics changes the meaning of existing Lina
+  programs that mutate through aliases.
+
+## 8. Evidence (measured on this machine)
+
+- Baseline on branch `lina`: `blood check lina/` ok; `blood test lina/`
+  16 passed; `blood check compiler/` ok in 23.6s; dev self-build ok in 43s,
+  about 10 GiB peak memory.
+- WASM: a new package builds to `wasm32-wasip1` in 6.3s cold; hello world is
+  3,152 bytes.
+- Spike: the owner's `create`, elaborated by hand to Blood 0.0.26 with a
+  generated `PersonDraft`, a library `Selectable<T>`, a stored action
+  function and a caller that keeps the old value, compiles and runs (exit 0).
+- Gap probes: 4 of 19 features work as written in Blood, 6 partly, 8 are
+  rejected, 1 (WASM) now verified above.
+- Upstream: 5,578 commits on `upstream/dev` in the last 7 days.
+- Blood UI: `pkg/ui` has native macOS/Linux/Windows/iOS/Android backends and
+  a browser backend (`pkg/ui/web`) with zero WASM imports. Lina's own repo
+  has `ui::Face` with only a terminal renderer.
+
+Full audit reports (scratch, not durable):
+`/private/tmp/claude-501/-Users-wow-code-blood/7fb02228-5545-471d-8df3-09bb82cb41d9/scratchpad/lina-prime/`
+(`w1-blood-architecture.md`, `w2-lina-requirements.md`, `w3-gap-matrix.md`,
+`w4-ui-wasm-host.md`).
