@@ -96,8 +96,8 @@ State on 2026-12-28 (run `lina test lina/examples` for the live answer):
   verbatim; it elaborates to a Blood function that takes the roster by
   `move`, gives it back untouched when the form is incomplete, and passes
   ten checks including the one that the caller's old roster is unchanged.
-- **M3 done for three apps.** `lina/examples/ui/counter.lina`, `timer.lina`
-  and `crud.lina` are Lina′ sources: `impl ui::Face` gives the view, `check`
+- **M3 done for four apps.** `lina/examples/ui/counter.lina`, `timer.lina`,
+  `crud.lina` and `todo.lina` are Lina′ sources: `impl ui::Face` gives the view, `check`
   lines drive it (`ui::click`, `ui::type_text`, `ui::toggle`, `ui::drag`),
   and a top-level `ui::run(title, model)` or `ui::run_ticking(title, model,
   on_tick)` opens the window. `lina build FILE.lina` gives a native binary
@@ -108,12 +108,22 @@ State on 2026-12-28 (run `lina test lina/examples` for the live answer):
   disabled buttons, placeholders, sliders that carry a unit), window size
   and theme on `ui::run`.
 - **M4 in progress.** `lina.tools.conformance` runs Lina's six conformance
-  files for real: 126 cases, 76 agree, 7 disagree, 30 refused, 13 need
-  Lina's own VM. `lina.tools.check_corpus` checks the 217-file Lina corpus
-  (91% parse, 7 files check cleanly; most of the rest name library types
-  such as `Tensor` that Lina′ does not have). The language now has enums
-  with methods, `match` with exhaustiveness, tuples, generics, `T!` with
-  `raise`/`catch`, dicts, type aliases, loops, f-strings and `print`.
+  files for real: 126 cases, 110 agree, 2 disagree (both are checks the
+  Rust implementation itself marks as drift), 1 refused (a constant changed
+  with `push` is caught when compiling instead of when running), 13 need
+  Lina's own VM (`std::vm::run_source`). `lina.tools.check_corpus` checks
+  the 217-file Lina corpus: 91% parse, 15 files check cleanly; most of the
+  rest name library types such as `Tensor` that Lina′ does not have. The
+  language now has enums with methods, `match` with exhaustiveness and
+  patterns, tuples, generics, `T!` with `raise`/`catch`, dicts, type
+  aliases, loops, f-strings, `print`, closures as values, `where` clauses,
+  `opaque` types, `Id<T>`, nullable narrowing, whole-number division and
+  `Percent`. A top-level `check` reads the world the whole top level left
+  (`check.world`).
+- **Edit-to-verdict.** Generated tests are named `check N`, so editing a
+  check line re-runs in 0.1 to 1.6 s instead of 10 s; `--watch` re-checks
+  in about 0.4 s warm; `lina test DIR` runs a folder (42 example files in
+  about 21 s warm).
 
 Where things live: `lina/syntax` (lexer, parser), `lina/check` (types,
 units, nullability, members, closures), `lina/elab` (Blood text),
