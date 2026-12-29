@@ -1,0 +1,138 @@
+namespace lina.vm.build
+
+// Build the native allowlist from the trusted kits, never from the guest.
+// Each supported type has both an exact checker type and a register codec.
+priv fn input(t: lina.check.Ty, v: str) -> Option<(str, str)> {
+    match t {
+        .Int => .Some((".Int", "$v.n"))
+        .Str => .Some((".Str", "$v.text"))
+        .Regex => .Some((".Regex", "lina.sysx.regex.Regex { pattern: $v.text.clone() }"))
+        .Bool => .Some((".Bool", "$v.n != 0"))
+        .Float => .Some((".Float", "$v.x"))
+        .List(.Int) => .Some((".List(.Int)", "int_list(heap, $v)"))
+        .List(.Str) => .Some((".List(.Str)", "string_list(heap, $v)"))
+        .Dict(.Str, .Str) => .Some((".Dict(.Str, .Str)", "string_map(heap, $v)"))
+        .Nullable(inner) => {
+            let .Some((ty, arg)) = input(inner, v) else { return .None }
+            let payload = if inner is .Str { "$arg.clone()" } else { arg.clone() }
+            .Some((".Nullable($ty)", "if missing($v) { .None } else { .Some($payload) }"))
+        }
+        _ => .None
+    }
+}
+
+priv fn output(t: lina.check.Ty, v: str) -> Option<(str, str)> {
+    match t {
+        .Unit => .Some((".Unit", "whole(0)"))
+        .Int => .Some((".Int", "whole($v)"))
+        .Bool => .Some((".Bool", "flag($v)"))
+        .Float => .Some((".Float", "decimal($v)"))
+        .Str => .Some((".Str", "string_value($v)"))
+        .Regex => .Some((".Regex", "string_value($v.pattern)"))
+        .Nullable(.Str) => .Some((".Nullable(.Str)", "optional_string($v)"))
+        .Nullable(inner) => {
+            let .Some((ty, payload)) = output(inner, "present_value") else { return .None }
+            .Some((".Nullable($ty)", "if $v is .Some(present_value) { $payload } else { value(.Missing, 0) }"))
+        }
+        .List(.Str) => .Some((".List(.Str)", "strings_row($v, base, mut rows)"))
+        .List(.Int) => .Some((".List(.Int)", "ints_row($v, base, mut rows)"))
+        .List(inner) => {
+            let .Some((ty, payload)) = output(inner, "item") else { return .None }
+            .Some((".List($ty)", "{\nlet items: Vec<Value> = []\nfor item in $v {\nlet entry = $payload\nitems.push(move entry)\n}\nrow(mut rows, base, move items)\n}"))
+        }
+        .Dict(.Str, .Str) => .Some((".Dict(.Str, .Str)", "map_row($v, base, mut rows)"))
+        .Tuple(elems) => {
+            let types: Vec<str> = []
+            let fields = ""
+            let names: Vec<str> = []
+            for i in 0..elems.len() {
+                let .Some((ty, part)) = output(elems[i], "$v.$i") else { return .None }
+                types.push(ty.clone())
+                fields.push("let field$i = $part\n")
+                names.push("field$i")
+            }
+            .Some((".Tuple([${std.text.join(types, ", ")}])", "{\n${fields}row(mut rows, base, [${std.text.join(names, ", ")}])\n}"))
+        }
+        .Fallible(inner) => {
+            let .Some((ty, part)) = output(inner, "success_value") else { return .None }
+            let payload = if inner is .Unit { "_" } else { "success_value" }
+            .Some((".Fallible($ty)", "match $v {\n.Ok($payload) => $part\n.Err(reason) => host_error(reason)\n}"))
+        }
+        _ => .None
+    }
+}
+
+priv fn adapter(f: lina.check.FnInfo, binding: lina.check.BloodBinding) -> Option<(str, str)> {
+    let path = binding.path
+    if !path.starts_with("lina.sys.") && !path.starts_with("lina.sysx.regex.") && !path.starts_with("lina.sysx.crypto.") { return .None }
+    let args: Vec<str> = []
+    let guards: Vec<str> = ["f.params.len() == ${f.params.len()}", "caps.len() == ${binding.needs.len()}"]
+    guards.push("binding.uses_hub == ${binding.uses_hub}")
+    if binding.uses_hub { args.push("mut hub") }
+    for cap in binding.needs { guards.push("caps.contains(\"$cap\")") }
+    for i in 0..f.params.len() {
+        let .Some((ty, arg)) = input(f.params[i].ty, "args[$i]") else { return .None }
+        guards.push("!f.params[$i].inout && f.params[$i].ty == $ty")
+        args.push(arg.clone())
+    }
+    let .Some((ty, result)) = output(f.ret, "response") else { return .None }
+    guards.push("f.ret == $ty")
+    let condition = std.text.join(guards, " && ")
+    let call = "$path(${std.text.join(args, ", ")})"
+    let assign = if f.ret is .Unit { "" } else { "let response = " }
+    .Some(("\"$path\" => $condition\n", "\"$path\" => {\n$assign$call\n$result\n}\n"))
+}
+
+priv fn bindings() -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, lina.syntax.Error } {
+    let seen: std.Set<str> = std.Set.new()
+    let guards = ""
+    let calls = "\"lina.sysx.regex.re_lit\" => string_value(lina.sysx.regex.re_body_pattern(args[0].text))\n"
+    // These are checked receiver methods, never declarations supplied by the program.
+    for name in ["is_match", "find", "find_all", "captures", "captures_all", "replace", "replace_all", "split", "sed"] {
+        let recv = if name == "sed" { lina.check.Ty.Str } else { lina.check.Ty.Regex }
+        let .Some(member) = lina.check.member_of(recv, name) else { continue }
+        let params: Vec<lina.check.ParamInfo> = [lina.check.ParamInfo { name: "self", ty: recv.clone() }]
+        for shape in member.params { params.push(lina.check.ParamInfo { name: "", ty: shape.under(recv) }) }
+        let info = lina.check.FnInfo { name: name.clone(), owner: .None, params, ret: member.ret.under(recv) }
+        let binding = lina.check.BloodBinding { path: member.function.clone() }
+        if adapter(info, binding) is .Some((_, call)) { calls.push(call) }
+    }
+    let names: Vec<str> = []
+    for entry in std.sys.Fs.list("lina/std")? {
+        if entry.kind is .File && entry.name.ends_with(".lina") { names.push(entry.name.clone()) }
+    }
+    names.sort()
+    for name in names {
+        let src = std.sys.Fs.read_text("lina/std/$name")?
+        if !src.contains("@blood") { continue }
+        let c = lina.check.check(lina.syntax.parse_lib(src)?)
+        for f in c.fns {
+            let .Some(binding) = f.blood_bind else { continue }
+            if !seen.insert(binding.path.clone()) { continue }
+            let .Some((guard, call)) = adapter(f, binding) else { continue }
+            guards.push(guard)
+            calls.push(call)
+        }
+    }
+    """
+    namespace vm
+
+    priv fn valid_binding(binding: lina.check.BloodBinding, f: lina.check.FnInfo) -> bool {
+        let caps = binding.needs
+        match binding.path {
+            $guards
+            _ => false
+        }
+    }
+
+    priv fn dispatch(mut hub: lina.sys.Hub, path: str, args: [Value], heap: [Vec<Value>]) -> Transfer needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Signals } {
+        let rows: Vec<Vec<Value>> = []
+        let base = heap.len().to_i64()
+        let root = match path {
+            $calls
+            _ => host_error("unknown host binding")
+        }
+        Transfer { rows, root, used: 0 }
+    }
+    """
+}

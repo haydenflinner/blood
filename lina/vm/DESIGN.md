@@ -33,8 +33,13 @@ clang -O2 -I"$out/native" lina/vm/native.c "$out/native/vm.a" -o "$out/columns"
 
 ## Using the runner in a host
 
-The build also produces a relocatable `$out/runner/` with the native
-executable for the build machine, `vm.wasm`, `runner.mjs` and this guide.
+The build also produces a relocatable `$out/runner/` with `lina`,
+`lina-vm`, the `std/` kits, `vm.wasm`, `runner.mjs` and this guide.
+Keep the executables and the kits together. The bundled CLI defaults
+to the VM for `lina run`. Select `run --aot` to compile a program with
+Blood or `run --vm` to require the runner. A standalone CLI without a
+sibling runner still uses Blood for plain `run`. A VM refusal never
+retries the program under another engine.
 Keep the two web files together. In a browser the runner can load its own
 module, or the host can pass its existing Wasm loader's bytes to `load`.
 
@@ -58,7 +63,7 @@ Keep one instance per execution thread. A synchronous dispatch cannot
 reenter the instance.
 
 DSA's `tools/lina` accepts a per-command override. Point it at the absolute
-runner path for standalone scripts. These commands leave the default
+runner path for scripts. These commands leave the default
 compiler untouched.
 
 ```sh
@@ -77,12 +82,39 @@ JSON types. Other values keep their display text. VM diagnostic codes,
 operation counts and spans can differ from Rust Lina. A failed check,
 compile refusal, fault, nonzero exit or clipped CLI output fails the run.
 For a longer run, `run --budget OPS` sets an explicit positive instruction
-limit for that evaluation, including any child evaluations. The default is
+limit for that evaluation, including any child evaluations. The native
+CLI defaults to one billion operations. The embedded APIs default to
 one million. Capture, row and frame limits still apply.
-Check mode covers one file and does not resolve a project dependency graph.
-The runner does not implement TS generation, project builds, JavaScript
-imports, or unrestricted filesystem and process APIs. Keep using the host
-toolchain for those jobs.
+
+Native `check` and `run` use `lina.load` to resolve quoted imports and
+standard kits. Check mode lowers reachable functions without invoking them.
+The root script path is `sys::arg(0)`. `sys::args()` contains only the
+arguments after the separator. JavaScript imports need a JS host.
+
+**Run trusted code only.** Native scripts can read and write files, inspect
+the environment, access the network and start processes. The builder emits
+an allowlist of Blood adapters from the checked `@blood` declarations in
+`lina/std`. A reachable bound function must match the registered target,
+parameter and result types, `@hub` usage and exact set of `@needs` capabilities.
+These annotations describe the required host services. The native CLI
+grants them. Neither a child VM nor an embedded source call receives the
+native dispatch callback. The Wasm build excludes `lina.sys` entirely.
+The existing extern service ABI remains available for column and UI calls.
+
+Each native run creates one `lina.sys.Hub` and closes it on return.
+The process, file-lock and TCP kits exchange integer handles through that
+hub. Regex values carry the pattern string. The native adapters use
+`lina.sysx.regex` for matching and `lina.sysx.crypto` for the crypto kit.
+Adding a primitive requires a checked kit declaration and a supported
+argument and result representation in the builder. Rebuild the binary
+when the declarations change.
+
+The JSON instructions use Blood's JSON DOM and writer. The VM supports
+primitive values, optional values, tuples, lists, string-keyed dictionaries
+and plain records. The decoder selects fields by their checked names.
+Generic records, enum variants and path-specific error messages remain
+outside this subset. Encoding refuses nesting beyond 128 and output
+larger than 16 MiB.
 
 ## Execution
 
@@ -105,8 +137,8 @@ parameters releases its temporary rows. Top-level checks also reclaim
 their temporary rows after world restoration. Other rows live until
 evaluation ends. Repeatedly
 publishing a list between appends can still take quadratic space.
-The limits of 256 active calls, 65,536 registers,
-65,536 rows and a million instructions do not bound total allocation or
+The limits of 256 active calls, 1,048,576 registers,
+1,048,576 rows and the instruction budget do not bound total allocation or
 frontend work. Use trusted inputs.
 
 Top-level checks observe the final world. Failed predicates are recorded
