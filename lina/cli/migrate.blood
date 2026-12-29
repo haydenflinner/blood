@@ -161,85 +161,165 @@ pub fn unified_diff(path: str, before: str, after: str) -> str {
     out
 }
 
-/// Computes the span-based `inout` migration for `src` without touching the filesystem.
-pub fn migrate_source(path: str, src: str) -> MigrateResult fails { lina.syntax.Error } {
-    let m = lina.syntax.parse(src)?
-    let rep = lina.check.analyze_sharing(m)
-    let edits: Vec<TextEdit> = []
+/// Outcome of running `lina migrate` on one file of a loaded program.
+pub struct FileMigration {
+    pub path: str
+    pub output: str
+    pub diff: str
+    pub changed: bool
+    pub params_rewritten: u64
+    pub calls_rewritten: u64
+    pub non_place_calls: u64
+}
+
+/// Outcome of running `lina migrate` across every file of a loaded program.
+pub struct ProgramMigrateResult {
+    pub files: Vec<FileMigration>
+    pub non_place_calls: u64
+    pub alias_sites: u64
+    pub warnings: Vec<str>
+}
+
+priv struct FileEditBucket {
+    path: str
+    text: str
+    edits: Vec<TextEdit> = []
+    params_rewritten: u64 = 0
+    calls_rewritten: u64 = 0
+    non_place_calls: u64 = 0
+}
+
+priv fn should_skip_file(path: str, skip_dir: Option<str>) -> bool {
+    if skip_dir is .Some(sd) && sd.len() > 0 {
+        let norm_sd = lina.load.normalize_path(sd)
+        let norm_p = lina.load.normalize_path(path)
+        if norm_p == norm_sd || norm_p.starts_with("$norm_sd/") {
+            return true
+        }
+    }
+    false
+}
+
+priv fn ensure_bucket(mut buckets: Vec<FileEditBucket>, mut idx_map: Map<str, u64>, file: str, text: str) -> u64 {
+    if idx_map.lookup(file) is .Some(i) {
+        return i
+    }
+    let i = buckets.len()
+    idx_map.insert(file.clone(), i)
+    buckets.push(FileEditBucket { path: file.clone(), text: text.clone() })
+    i
+}
+
+/// Computes span-based `inout` migrations across every file of a loaded multi-file program.
+/// Files inside `skip_dir` (such as `lina/std`) are never rewritten.
+pub fn migrate_program(prog: lina.load.LoadedProgram, skip_dir: Option<str> = .None) -> ProgramMigrateResult {
+    let sm = prog.source_map
+    let rep = lina.check.analyze_sharing(prog.module)
+    let buckets: Vec<FileEditBucket> = []
+    let idx_map: Map<str, u64> = Map.new()
     let warnings: Vec<str> = []
-    let params_rewritten: u64 = 0
-    let calls_rewritten: u64 = 0
-    let non_place_calls: u64 = 0
+    let total_non_place: u64 = 0
 
     for p in rep.params_to_inout {
-        let s = p.param_span.start.to_u64()
-        let line = span_range(src, p.param_span).line
+        let loc = sm.locate(p.param_span)
+        if should_skip_file(loc.file, skip_dir) { continue }
+        let line = span_range(loc.text, loc.span).line
         if p.has_default {
-            warnings.push("$path:$line: parameter `${p.param_name}` of `${p.fn_name}` has a default value, left unchanged")
+            warnings.push("${loc.file}:$line: parameter `${p.param_name}` of `${p.fn_name}` has a default value, left unchanged")
             continue
         }
-        if s >= 6 && src[s - 6..s] == "inout " { continue }
-        if !has_edit(edits, p.param_span.start, p.param_span.start, "inout ") {
-            edits.push(TextEdit { start: p.param_span.start, end: p.param_span.start, replacement: "inout " })
-            params_rewritten += 1
+        let s = loc.span.start.to_u64()
+        if s >= 6 && loc.text[s - 6..s] == "inout " { continue }
+        let bi = ensure_bucket(mut buckets, mut idx_map, loc.file, loc.text)
+        if !has_edit(buckets[bi].edits, loc.span.start, loc.span.start, "inout ") {
+            buckets[bi].edits.push(TextEdit { start: loc.span.start, end: loc.span.start, replacement: "inout " })
+            buckets[bi].params_rewritten += 1
         }
     }
 
     for cs in rep.call_sites {
         if cs.is_self_recv || cs.already_borrowed { continue }
-        let line = span_range(src, cs.at).line
+        let arg_loc = sm.locate(cs.arg_span)
+        if should_skip_file(arg_loc.file, skip_dir) { continue }
+        let at_loc = sm.locate(cs.at)
+        let line = span_range(at_loc.text, at_loc.span).line
+        let bi = ensure_bucket(mut buckets, mut idx_map, arg_loc.file, arg_loc.text)
         if !cs.is_place {
-            non_place_calls += 1
-            warnings.push("$path:$line: call to `${cs.fn_name}` passes a non-place argument for `${cs.param_name}`, left unchanged")
+            buckets[bi].non_place_calls += 1
+            total_non_place += 1
+            warnings.push("${at_loc.file}:$line: call to `${cs.fn_name}` passes a non-place argument for `${cs.param_name}`, left unchanged")
             continue
         }
-        let s = cs.arg_span.start.to_u64()
-        if s < src.len() && src.byte(s) == '&' { continue }
-        if !has_edit(edits, cs.arg_span.start, cs.arg_span.start, "&") {
-            edits.push(TextEdit { start: cs.arg_span.start, end: cs.arg_span.start, replacement: "&" })
-            calls_rewritten += 1
+        let s = arg_loc.span.start.to_u64()
+        if s < arg_loc.text.len() && arg_loc.text.byte(s) == '&' { continue }
+        if !has_edit(buckets[bi].edits, arg_loc.span.start, arg_loc.span.start, "&") {
+            buckets[bi].edits.push(TextEdit { start: arg_loc.span.start, end: arg_loc.span.start, replacement: "&" })
+            buckets[bi].calls_rewritten += 1
         }
     }
 
     for al in rep.alias_sites {
-        let line = span_range(src, al.at).line
-        warnings.push("$path:$line: aliasing between `${al.orig_name}` and `${al.alias_name}` (`${al.changed_name}` changed, `${al.read_name}` read afterwards), left unchanged")
+        let loc = sm.locate(al.at)
+        if should_skip_file(loc.file, skip_dir) { continue }
+        let line = span_range(loc.text, loc.span).line
+        warnings.push("${loc.file}:$line: aliasing between `${al.orig_name}` and `${al.alias_name}` (`${al.changed_name}` changed, `${al.read_name}` read afterwards), left unchanged")
     }
 
-    let output = apply_text_edits(src, edits)
-    let changed = output != src
-    let diff = unified_diff(path, src, output)
-    MigrateResult {
-        output
-        diff
-        changed
-        params_rewritten
-        calls_rewritten
-        non_place_calls
+    let files: Vec<FileMigration> = []
+    for b in buckets {
+        let output = apply_text_edits(b.text, b.edits)
+        let changed = output != b.text
+        let diff = unified_diff(b.path, b.text, output)
+        files.push(FileMigration {
+            path: b.path.clone()
+            output
+            diff
+            changed
+            params_rewritten: b.params_rewritten
+            calls_rewritten: b.calls_rewritten
+            non_place_calls: b.non_place_calls
+        })
+    }
+
+    ProgramMigrateResult {
+        files
+        non_place_calls: total_non_place
         alias_sites: rep.alias_sites.len()
         warnings
     }
 }
 
-priv fn exec_migrate(path: str, write: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+priv fn exec_migrate(path: str, write: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
     let src = std.sys.Fs.read_text(path)?
-    let res = match (try migrate_source(path, src)) {
-        .Ok(r) => r
-        .Err(e) => {
-            let line = span_range(src, e.at).line
-            std.sys.Stdio.eprintln("$path:$line: parse error: ${e.message}")
-            return 1
+    let std_dir = find_std_dir()
+    let prog = load_program_from_disk(path, src, std_dir)
+    if prog.diags.len() > 0 {
+        let refusals: Vec<Refusal> = []
+        let texts: Vec<str> = []
+        for d in prog.diags {
+            refusals.push(make_refusal(d.file, d.text, d.at, d.message.clone(), .None))
+            texts.push(d.text.clone())
         }
+        print_mapped_refusals(refusals, texts, false)
+        return 1
     }
+    let res = migrate_program(prog, std_dir)
     for w in res.warnings {
         std.sys.Stdio.eprintln("note: $w")
     }
     if write {
-        if res.changed {
-            std.sys.write_text(path, res.output)?
+        for f in res.files {
+            if f.changed {
+                std.sys.write_text(f.path, f.output)?
+                std.sys.Stdio.write_out("migrated ${f.path}: ${f.params_rewritten} param(s), ${f.calls_rewritten} call site(s)\n")?
+            }
         }
-    } else if res.diff.len() > 0 {
-        std.sys.Stdio.write_out(res.diff)?
+    } else {
+        for f in res.files {
+            if f.diff.len() > 0 {
+                std.sys.Stdio.write_out(f.diff)?
+            }
+        }
     }
     0
 }

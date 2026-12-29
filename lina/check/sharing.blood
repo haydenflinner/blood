@@ -428,35 +428,43 @@ priv fn wf_build_expr(m: lina.syntax.Module, metas: [FnMeta], checked_opt: Optio
         .Call { callee, args } | .GenericCall { callee, args, .. } => {
             wf_build_expr(m, metas, checked_opt, callee, mut scopes, mut wf)
             for a in args { wf_build_expr(m, metas, checked_opt, a.value, mut scopes, mut wf) }
+            let resolved: Option<u32> = .None
             if checked_opt is .Some(c) && id.raw.to_u64() < c.target.len() {
-                if c.target[id.raw] is .Fn(f) { wf.call_fn.insert(id.raw, f) }
-            } else if resolve_callee_parsed(m, metas, callee, args.len()) is .Some(f) {
-                wf.call_fn.insert(id.raw, f)
+                if c.target[id.raw] is .Fn(f) { resolved = .Some(f) }
             }
+            if resolved is .None {
+                resolved = resolve_callee_parsed(m, metas, callee, args.len())
+            }
+            if resolved is .Some(f) { wf.call_fn.insert(id.raw, f) }
         }
         .MethodCall { recv, name, args } | .GenericMethodCall { recv, name, args, .. } => {
             wf_build_expr(m, metas, checked_opt, recv, mut scopes, mut wf)
             for a in args { wf_build_expr(m, metas, checked_opt, a.value, mut scopes, mut wf) }
+            let handled = false
             if checked_opt is .Some(c) && id.raw.to_u64() < c.target.len() {
                 match c.target[id.raw] {
                     .Fn(f) => {
+                        handled = true
                         wf.call_fn.insert(id.raw, f)
                         if f.to_u64() < c.fns.len() && c.fns[f].params.len() > 0 && c.fns[f].params[0].inout {
                             wf.mut_call.insert(id.raw, true)
                         }
                     }
                     .Member => {
+                        handled = true
                         let rbase = c.unwrap_refined(c.expr_ty[recv.raw])
                         if member_of(rbase, name) is .Some(mem) && mem.recv == .Mut {
                             wf.mut_call.insert(id.raw, true)
                         }
                     }
                     .Hof => {
+                        handled = true
                         if name == "sort_by" { wf.mut_call.insert(id.raw, true) }
                     }
                     _ => {}
                 }
-            } else {
+            }
+            if !handled {
                 if is_mutating_member_name(name) { wf.mut_call.insert(id.raw, true) }
                 if resolve_method_parsed(metas, name, args.len()) is .Some(f) {
                     wf.call_fn.insert(id.raw, f)
@@ -681,6 +689,71 @@ priv fn check_alias_mutation(mut ctx: ShareCtx, at: lina.syntax.Span, changed_id
     }
 }
 
+priv fn expr_mentions_name(m: lina.syntax.Module, id: lina.syntax.ExprId, name: str) -> bool {
+    let e = m.expr(id)
+    match e.kind {
+        .Name(n) => n == name
+        .Tuple(items) | .ListLit(items) => {
+            for x in items {
+                if expr_mentions_name(m, x, name) { return true }
+            }
+            false
+        }
+        .StructLit { fields, .. } => {
+            for f in fields {
+                if expr_mentions_name(m, f.value, name) { return true }
+            }
+            false
+        }
+        .Block(b) => {
+            if m.block(b).tail is .Some(t) { expr_mentions_name(m, t, name) } else { false }
+        }
+        .If { then, otherwise, .. } => {
+            let in_t = if m.block(then).tail is .Some(t) { expr_mentions_name(m, t, name) } else { false }
+            let in_o = if otherwise is .Some(o) { expr_mentions_name(m, o, name) } else { false }
+            in_t || in_o
+        }
+        _ => false
+    }
+}
+
+priv fn block_may_return_name(m: lina.syntax.Module, id: lina.syntax.BlockId, name: str) -> bool {
+    let b = m.block(id)
+    for sid in b.stmts {
+        let st = m.stmt(sid)
+        match st.kind {
+            .Return(v) => {
+                if v is .Some(e) && expr_mentions_name(m, e, name) { return true }
+            }
+            .Expr(e) => {
+                let ek = m.expr(e).kind
+                match ek {
+                    .If { then, otherwise, .. } => {
+                        if block_may_return_name(m, then, name) { return true }
+                        if otherwise is .Some(o) && m.expr(o).kind is .Block(ob) && block_may_return_name(m, ob, name) { return true }
+                    }
+                    .IfLet { then, otherwise, .. } => {
+                        if block_may_return_name(m, then, name) { return true }
+                        if otherwise is .Some(o) && m.expr(o).kind is .Block(ob) && block_may_return_name(m, ob, name) { return true }
+                    }
+                    .While { body, .. } | .WhileLet { body, .. } | .Loop(body) => {
+                        if block_may_return_name(m, body, name) { return true }
+                    }
+                    .For { body, .. } => {
+                        if m.expr(body).kind is .Block(bb) && block_may_return_name(m, bb, name) { return true }
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    if b.tail is .Some(t) {
+        return expr_mentions_name(m, t, name)
+    }
+    false
+}
+
 priv fn record_promoted_call(
     mut ctx: ShareCtx,
     m: lina.syntax.Module,
@@ -704,9 +777,13 @@ priv fn record_promoted_call(
     if root_lid is .Some(lid) {
         read_after = set_has(obs_after, lid)
         check_alias_mutation(mut ctx, call_span, lid, obs_after)
-        if !read_after && ctx.wf.locals[lid].is_param {
+        if ctx.wf.locals[lid].is_param {
             if ctx.caller_fn_idx is .Some(cfi) {
-                ctx.newly_promoted.push((cfi, ctx.wf.locals[lid].param_idx))
+                let pidx = ctx.wf.locals[lid].param_idx
+                let should_prop = !read_after || !block_may_return_name(m, ctx.metas[cfi].body, ctx.wf.locals[lid].name)
+                if should_prop {
+                    ctx.newly_promoted.push((cfi, pidx))
+                }
             }
         }
     }
@@ -1098,6 +1175,7 @@ priv fn share_expr(mut ctx: ShareCtx, m: lina.syntax.Module, id: lina.syntax.Exp
             cur
         }
         .Lambda { body, .. } | .TypedLambda { body, .. } => {
+            let _ = share_expr(mut ctx, m, body, set_clone(obs), record)
             share_collect_reads_expr(m, ctx.wf, body, mut obs)
             obs
         }
@@ -1304,12 +1382,21 @@ pub fn analyze_sharing(m: lina.syntax.Module) -> SharingReport {
         if !is_lost_change_message(d.message) { non_lost_diags += 1 }
     }
     let checked_clean = non_lost_diags == 0
-    let lost_changes = if checked_clean {
-        find_lost_changes_checked(m, checked)
-    } else {
-        find_lost_changes_parsed(m)
+    let lost_changes = find_lost_changes_checked(m, checked)
+    if !checked_clean {
+        let parsed_lcs = find_lost_changes_parsed(m)
+        for plc in parsed_lcs {
+            let dup = for lc in lost_changes {
+                if lc.fn_idx == plc.fn_idx && lc.is_param == plc.is_param && lc.param_idx == plc.param_idx {
+                    break true
+                }
+            } else {
+                false
+            }
+            if !dup { lost_changes.push(plc.clone()) }
+        }
     }
-    let checked_opt: Option<Checked> = if checked_clean { .Some(checked) } else { .None }
+    let checked_opt: Option<Checked> = .Some(checked)
     let metas = collect_fn_metas(m)
     let lost_fn_idxs: Vec<u32> = []
     let promoted: Vec<ParamToInout> = []
