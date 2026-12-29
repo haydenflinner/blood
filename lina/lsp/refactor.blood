@@ -192,3 +192,269 @@ pub fn match_arms(source: str, offset: u64) -> Option<MatchArmsPlan> {
         count: pats.len()
     })
 }
+
+/// Parses and type-checks `source`, failing with `RefactorError` if there are any errors.
+priv fn load_checked(source: str) -> (lina.syntax.Module, lina.check.Checked) fails { RefactorError } {
+    let parsed = try lina.syntax.parse(source)
+    match move parsed {
+        .Err(e) => fail RefactorError { message: e.message }
+        .Ok(m) => {
+            let checked = lina.check.check(m)
+            if checked.diags.len() > 0 {
+                let msg = "${checked.diags.len()} error(s): "
+                for i in 0..checked.diags.len() {
+                    if i > 0 { msg.push("; ") }
+                    msg.push(checked.diags[i].message)
+                }
+                fail RefactorError { message: msg }
+            }
+            (move m, move checked)
+        }
+    }
+}
+
+/// Trims ASCII whitespace from both ends of `src[lo..hi]`.
+priv fn trim_span(src: str, lo: u64, hi: u64) -> (u64, u64) {
+    let a = if lo <= src.len() { lo } else { src.len() }
+    let b = if hi <= src.len() { hi } else { src.len() }
+    while a < b && is_ascii_ws(src.byte(a)) { a += 1 }
+    while b > a && is_ascii_ws(src.byte(b - 1)) { b -= 1 }
+    (a, b)
+}
+
+/// Collects the `m.items` indices of `Item.Fn` definitions aligned with `Checked.fns`.
+priv fn collect_fn_items(m: lina.syntax.Module) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..m.items.len() {
+        if m.items[i] is .Fn(_) {
+            out.push(i)
+        }
+    }
+    out
+}
+
+/// True when `src[at..]` begins with `prefix`.
+priv fn starts_with_at(src: str, at: u64, prefix: str) -> bool {
+    if at + prefix.len() > src.len() { return false }
+    src[at..at + prefix.len()] == prefix
+}
+
+/// Naming choices for converting a `bool` parameter into an enum.
+@derive(Eq, Show)
+pub struct EnumSpec {
+    pub enum_name: str
+    pub true_variant: str
+    pub false_variant: str
+    pub param_name: str
+}
+
+/// Plan produced by `bool_to_enum`: enum insertion, parameter rename/retype, `match` bridge,
+/// and caller rewrites.
+@derive(Eq, Show)
+pub struct EnumPlan {
+    pub edits: Vec<TextEdit>
+    pub callers: u64
+    pub skipped: u64
+    pub summary: str
+}
+
+/// Converts an `EnumPlan` into the shared `RefactorPlan` edit list.
+pub fn EnumPlan.to_plan(p: EnumPlan) -> RefactorPlan {
+    RefactorPlan {
+        title: p.summary.clone()
+        edits: p.edits.clone()
+    }
+}
+
+priv fn find_bool_param_target(
+    m: lina.syntax.Module,
+    c: lina.check.Checked,
+    fn_items: [u64],
+    offset: u64,
+) -> Option<(u32, u64)> {
+    // Direct hit on a parameter declaration (or anywhere in its `name: bool` span).
+    for fi in 0..fn_items.len() {
+        if fi >= c.fns.len() { break }
+        let .Fn(def) = m.items[fn_items[fi]] else { continue }
+        let finfo = c.fns[fi]
+        for k in 0..def.params.len() {
+            if k >= finfo.params.len() { break }
+            if span_touches(def.params[k].span, offset) && finfo.params[k].ty is .Bool {
+                return .Some((fi.to_u32(), k))
+            }
+        }
+    }
+    // Hit on an expression referencing a `bool` parameter local.
+    let eid = find_expr_at(m, offset)?
+    let .Local(slot) = c.target[eid.raw] else { return .None }
+    if slot.to_u64() >= c.locals.len() || !(c.locals[slot].ty is .Bool) { return .None }
+    for fi in 0..c.fns.len() {
+        for k in 0..c.fns[fi].params.len() {
+            if c.fns[fi].params[k].slot == slot {
+                return .Some((fi.to_u32(), k))
+            }
+        }
+    }
+    .None
+}
+
+priv fn collect_callee_exprs(m: lina.syntax.Module) -> Set<u32> {
+    let callees: Set<u32> = Set.new()
+    for i in 0..m.exprs.len() {
+        match m.exprs[i].kind {
+            .Call { callee, .. } => { let _ = callees.insert(callee.raw) }
+            .GenericCall { callee, .. } => { let _ = callees.insert(callee.raw) }
+            _ => {}
+        }
+    }
+    callees
+}
+
+priv fn rewrite_bool_arg(source: str, val_span: lina.syntax.Span, ename: str, v_true: str, v_false: str) -> TextEdit {
+    let (lo, hi) = trim_span(source, val_span.start.to_u64(), val_span.end.to_u64())
+    let raw = source[lo..hi]
+    let text = match raw {
+        "true" => "$ename::$v_true"
+        "false" => "$ename::$v_false"
+        _ => "(if $raw { $ename::$v_true } else { $ename::$v_false })"
+    }
+    TextEdit { start: lo, end: hi, text }
+}
+
+/// Converts the `bool` parameter at byte `offset` into an enum described by `spec`,
+/// inserting a `match` bridge at the top of the body and rewriting all resolved call sites.
+pub fn bool_to_enum(
+    source: str,
+    offset: u64,
+    spec: EnumSpec,
+) -> Option<EnumPlan> fails { RefactorError } {
+    let ename = spec.enum_name
+    let v_true = spec.true_variant
+    let v_false = spec.false_variant
+    let pname = spec.param_name
+    let (m, c) = load_checked(source)?
+    let fn_items = collect_fn_items(m)
+    let .Some((f_idx, k)) = find_bool_param_target(m, c, fn_items, offset) else {
+        return .None
+    }
+    let .Fn(def) = m.items[fn_items[f_idx]] else { return .None }
+    let finfo = c.fns[f_idx]
+    if !def.has_body || k >= def.params.len() { return .None }
+    let orig = finfo.params[k].name.clone()
+    let param_span = def.params[k].span
+    let name_sp = find_ident_span(source, param_span, orig)
+    let after = name_sp.end.to_u64()
+    while after < source.len() && is_ascii_ws(source.byte(after)) {
+        after += 1
+    }
+    if after >= source.len() || source.byte(after) != ':' {
+        fail RefactorError { message: "`$orig` has no `: bool` to retype" }
+    }
+    let ty_start = after + 1
+    while ty_start < source.len() && is_ascii_ws(source.byte(ty_start)) {
+        ty_start += 1
+    }
+    if !starts_with_at(source, ty_start, "bool") {
+        fail RefactorError { message: "`$orig` isn't annotated `: bool`" }
+    }
+
+    let edits: Vec<TextEdit> = []
+    // 1. Enum declaration above the function.
+    let insert_at = line_start(source, def.span.start.to_u64())
+    edits.push(TextEdit {
+        start: insert_at
+        end: insert_at
+        text: "enum $ename {\n    $v_true,\n    $v_false\n}\n\n"
+    })
+    // 2. Parameter rename and retype.
+    edits.push(TextEdit {
+        start: name_sp.start.to_u64()
+        end: name_sp.end.to_u64()
+        text: pname.clone()
+    })
+    edits.push(TextEdit {
+        start: ty_start
+        end: ty_start + 4
+        text: ename.clone()
+    })
+    // 3. Bridge `let <orig> = match <pname> { ... }` at top of function body.
+    let open_opt = find_byte_in(source, param_span.end.to_u64(), def.span.end.to_u64(), '{')
+    let .Some(open) = open_opt else {
+        fail RefactorError { message: "fn body isn't a block" }
+    }
+    let bindent = indent_of(source, open)
+    let after_open = open + 1
+    while after_open < source.len() && (source.byte(after_open) == ' ' || source.byte(after_open) == '\t') {
+        after_open += 1
+    }
+    let bridge_tail = if after_open < source.len() && source.byte(after_open) != '\n' && source.byte(after_open) != '\r' {
+        "\n$bindent    "
+    } else {
+        ""
+    }
+    edits.push(TextEdit {
+        start: open + 1
+        end: open + 1
+        text: "\n$bindent    let $orig = match $pname { $ename::$v_true => true, $ename::$v_false => false }$bridge_tail"
+    })
+    // 4. Rewrite call sites and count non-call references (including function values).
+    let callees = collect_callee_exprs(m)
+    let callers: u64 = 0
+    let skipped: u64 = 0
+    for i in 0..m.exprs.len() {
+        if c.target[i] is .Closure(ck) && ck.to_u64() < c.closures.len() {
+            if c.closures[ck].named == .Some(f_idx) {
+                skipped += 1
+            }
+            continue
+        }
+        if !(c.target[i] is .Fn(tf) && tf == f_idx) { continue }
+        match m.exprs[i].kind {
+            .Call { args, .. } | .GenericCall { args, .. } => {
+                let target_arg: Option<lina.syntax.ExprId> = .None
+                for a in args {
+                    if a.name is .Some(an) && an == orig {
+                        target_arg = .Some(a.value)
+                    }
+                }
+                if target_arg is .None && k < args.len() && args[k].name is .None {
+                    target_arg = .Some(args[k].value)
+                }
+                if target_arg is .Some(val_id) {
+                    edits.push(rewrite_bool_arg(source, m.expr(val_id).span, ename, v_true, v_false))
+                    callers += 1
+                }
+            }
+            .MethodCall { args, .. } | .GenericMethodCall { args, .. } => {
+                if k > 0 {
+                    let arg_idx = k - 1
+                    let target_arg: Option<lina.syntax.ExprId> = .None
+                    for a in args {
+                        if a.name is .Some(an) && an == orig {
+                            target_arg = .Some(a.value)
+                        }
+                    }
+                    if target_arg is .None && arg_idx < args.len() && args[arg_idx].name is .None {
+                        target_arg = .Some(args[arg_idx].value)
+                    }
+                    if target_arg is .Some(val_id) {
+                        edits.push(rewrite_bool_arg(source, m.expr(val_id).span, ename, v_true, v_false))
+                        callers += 1
+                    }
+                }
+            }
+            _ => {
+                if !callees.contains(i.to_u32()) {
+                    skipped += 1
+                }
+            }
+        }
+    }
+    let plural = if callers == 1 { "" } else { "s" }
+    .Some(EnumPlan {
+        edits
+        callers
+        skipped
+        summary: "$orig : bool -> $pname : $ename · $callers caller$plural"
+    })
+}
