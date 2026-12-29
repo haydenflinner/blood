@@ -224,6 +224,65 @@ priv struct BatchItem {
     front_ns: u64
 }
 
+priv struct HostTestInput {
+    gen_dir: str
+    ns: str
+    path: str
+    tests_src: str
+    checks: u64
+    sites: Vec<lina.elab.CheckSite>
+    line_table: Vec<lina.elab.LineEntry>
+    test_line_table: Vec<lina.elab.LineEntry>
+    elapsed_start: u64
+}
+
+/// Builds and runs a program's checks from the caller's working directory (used when checks
+/// touch `fs`, `process`, or `env`, since `blood test` runs with cwd = `$LINA_OUT`).
+priv fn run_host_test_file(
+    place: Place,
+    input: HostTestInput,
+    opts: RunOptions,
+    emit_output: bool,
+) -> FileTestOutcome needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Env, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    let (lib_src, entry_src) = test_file_to_runner(input.tests_src, input.ns)
+    let runner_path = std.path.join(input.gen_dir, "lina_test_runner.blood")
+    let _ = write_if_changed(runner_path, lib_src)?
+    let run_ns = "${input.ns}_run"
+    let run_dir = std.path.join(std.path.join(place.root, "gen"), run_ns)
+    std.sys.Fs.make_dir_all(run_dir)?
+    let base_pkg = std.sys.Fs.read_text(std.path.join(input.gen_dir, "package.blood"))?
+    let _ = write_if_changed(std.path.join(run_dir, "package.blood"), host_test_runner_package(base_pkg, input.ns))?
+    let _ = write_if_changed(std.path.join(run_dir, "main.blood"), entry_src)?
+    let bin_path = std.path.join(input.gen_dir, "lina_test.bin")
+    let build_args: Vec<str> = ["build", "--dev", "$run_ns.main", "-o", bin_path.clone()]
+    let (built, moved_self) = run_blood_isolated(place.root, build_args, run_ns)?
+    if built.exit_code != 0u8 {
+        let shown_dir = moved_self ?? input.gen_dir
+        let (code, stdout, stderr) = finish_build_or_run(input.ns, input.path, shown_dir, input.line_table, input.test_line_table, move built)
+        if emit_output && !opts.json {
+            if stdout.len() > 0 { std.sys.Stdio.write_out(stdout)? }
+            write_err(stderr)
+        }
+        let refusals: Vec<Refusal> = [Refusal { file: input.path.clone(), span: SpanRange { line: 1, col: 1, end_line: 1, end_col: 1 }, message: stderr.trim(), help: .None }]
+        return FileTestOutcome { code, refusals, checks: [], passed: 0, failed: 0, stdout, stderr }
+    }
+    let caller_cwd = std.path.resolve(".")?
+    let ran = run_command(bin_path, caller_cwd, [])?
+    let elapsed = std.sys.Clock.now() - input.elapsed_start
+    if ran.exit_code == 0u8 {
+        let ok_line = format_pass(input.checks, input.path, elapsed)
+        if emit_output && !opts.json { std.sys.Stdio.write_out(ok_line)? }
+        let recs: Vec<CheckRecord> = []
+        for s in input.sites {
+            recs.push(CheckRecord { file: input.path.clone(), line: s.line, source: s.source.clone(), passed: true, left: .None, right: .None, trap: .None, time_ms: 0 })
+        }
+        return FileTestOutcome { code: 0, refusals: [], checks: recs, passed: input.checks, failed: 0, stdout: ok_line }
+    }
+    let err_text = format_host_test_failure(input.ns, input.path, input.sites, input.line_table, input.test_line_table, ran)
+    if emit_output && !opts.json { write_err(err_text) }
+    FileTestOutcome { code: 1, refusals: [], checks: [], passed: 0, failed: 1, stderr: err_text }
+}
+
 /// Runs `blood` in `place.root`, quarantining any stale sibling package under `gen/`
 /// that refuses to load and retrying once per batch before reporting the failure.
 priv fn run_blood_isolated(root: str, args: [str], ns: str) -> (RunResult, Option<str>) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
@@ -468,8 +527,12 @@ priv fn test_one_file(path: str, root: str, rt_src: str, opts: RunOptions, emit_
     let sites = out.check_sites.clone()
     let line_table = out.line_table.clone()
     let test_line_table = out.test_line_table.clone()
+    let need_cwd = tests_need_caller_cwd(out)
+    let tests_src = if need_cwd { out.tests.clone() } else { "" }
     let place = place_of(ns, out.uses_ui, root)
     let gen_dir = sync_workspace(place, rt_src, ns, out, false)?
+    let stale_runner = std.path.join(gen_dir, "lina_test_runner.blood")
+    if !need_cwd && std.sys.Fs.exists(stale_runner)? { std.sys.Fs.remove(stale_runner)? }
     if checks == 0 {
         let (ran, moved_self) = run_blood_isolated(place.root, blood_args_check(place.target), ns)?
         let shown_dir = moved_self ?? gen_dir
@@ -486,6 +549,10 @@ priv fn test_one_file(path: str, root: str, rt_src: str, opts: RunOptions, emit_
         let ok_line = format_pass(0, path, elapsed)
         if emit_output && !opts.json { std.sys.Stdio.write_out(ok_line)? }
         return FileTestOutcome { code: 0, refusals: [], checks: [], passed: 0, failed: 0, stdout: ok_line }
+    }
+    if need_cwd && checks > 0 {
+        let hinput = HostTestInput { gen_dir, ns, path: path.clone(), tests_src, checks, sites, line_table, test_line_table, elapsed_start: t0 }
+        return run_host_test_file(place, hinput, opts, emit_output)?
     }
     let (ran, moved_self) = run_blood_isolated(place.root, blood_args_test(place.target), ns)?
     let shown_dir = moved_self ?? gen_dir
@@ -701,7 +768,16 @@ priv fn exec_test(paths: [str], opts: RunOptions) -> u8 needs { std.sys.Fs, std.
                 let sites = p.out.check_sites.clone()
                 let line_table = p.out.line_table.clone()
                 let test_line_table = p.out.test_line_table.clone()
+                let need_cwd = tests_need_caller_cwd(p.out)
+                let tests_src = if need_cwd { p.out.tests.clone() } else { "" }
                 let gen_dir = write_generated_package(place, p.ns, p.out, false)?
+                if need_cwd && checks > 0 {
+                    let hinput = HostTestInput { gen_dir, ns: p.ns, path: p.path, tests_src, checks, sites, line_table, test_line_table, elapsed_start: std.sys.Clock.now() - p.front_ns }
+                    outcomes[p.file_idx] = .Some(run_host_test_file(place, hinput, opts, false)?)
+                    continue
+                }
+                let stale_runner = std.path.join(gen_dir, "lina_test_runner.blood")
+                if std.sys.Fs.exists(stale_runner)? { std.sys.Fs.remove(stale_runner)? }
                 let item = BatchItem {
                     file_idx: p.file_idx,
                     path: p.path,
@@ -730,7 +806,16 @@ priv fn exec_test(paths: [str], opts: RunOptions) -> u8 needs { std.sys.Fs, std.
                 let sites = p.out.check_sites.clone()
                 let line_table = p.out.line_table.clone()
                 let test_line_table = p.out.test_line_table.clone()
+                let need_cwd = tests_need_caller_cwd(p.out)
+                let tests_src = if need_cwd { p.out.tests.clone() } else { "" }
                 let gen_dir = write_generated_package(place, p.ns, p.out, false)?
+                if need_cwd && checks > 0 {
+                    let hinput = HostTestInput { gen_dir, ns: p.ns, path: p.path, tests_src, checks, sites, line_table, test_line_table, elapsed_start: std.sys.Clock.now() - p.front_ns }
+                    outcomes[p.file_idx] = .Some(run_host_test_file(place, hinput, opts, false)?)
+                    continue
+                }
+                let stale_runner = std.path.join(gen_dir, "lina_test_runner.blood")
+                if std.sys.Fs.exists(stale_runner)? { std.sys.Fs.remove(stale_runner)? }
                 let item = BatchItem {
                     file_idx: p.file_idx,
                     path: p.path,

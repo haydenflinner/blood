@@ -201,6 +201,174 @@ pub fn blood_args_test(target: str) -> Vec<str> {
     ["test", target.clone()]
 }
 
+/// True when a program's checks may observe the caller's working directory (`fs`, `process`, or `env`).
+pub fn tests_need_caller_cwd(out: lina.elab.Emitted) -> bool {
+    out.uses_fs || out.uses_process || out.uses_env
+}
+
+priv fn layer_to_service(layer_name: str) -> str {
+    let t = layer_name.trim()
+    match t {
+        "std.sys.SystemStdio" => "std.sys.Stdio"
+        "std.sys.SystemEnv" => "std.sys.Env"
+        "std.sys.SystemProcess" => "std.sys.Process"
+        "std.sys.SystemFs" => "std.sys.Fs"
+        _ => if t.ends_with(".Live") { t[0..(t.len() - 5)].clone() } else { t }
+    }
+}
+
+priv fn add_unique_str(mut out: Vec<str>, item: str) {
+    for existing in out {
+        if existing == item { return }
+    }
+    out.push(item.clone())
+}
+
+/// Rewrites a generated `<ns>_tests.blood` file into `(runner_lib, entry_main)` where `runner_lib`
+/// defines `pub fn lina_test_run_N()` inside `ns` and `entry_main` is a `pub fn main()` in package
+/// `<ns>_run` so host tests execute in the caller's working directory via `blood build`.
+pub fn test_file_to_runner(tests: str, ns: str) -> (str, str) {
+    let all_services: Vec<str> = []
+    let lines = tests.lines()
+    let i: u64 = 0
+    while i < lines.len() {
+        let line = lines[i]
+        if line.starts_with("    provide { ") && line.ends_with(" } {") {
+            let inner = line[14..(line.len() - 4)].clone()
+            for part in inner.split(",") {
+                let svc = layer_to_service(part)
+                if svc.len() > 0 { add_unique_str(mut all_services, svc) }
+            }
+        }
+        i += 1
+    }
+    let needs_clause = if all_services.len() > 0 {
+        " needs { ${std.text.join(all_services, ", ")} }"
+    } else {
+        ""
+    }
+    let lib = ""
+    let count: u64 = 0
+    let in_test = false
+    let skip_close = false
+    i = 0
+    while i < lines.len() {
+        let line = lines[i]
+        if !in_test && line.starts_with("test \"") && line.ends_with("\" {") {
+            count += 1
+            in_test = true
+            let fn_needs = ""
+            if i + 1 < lines.len() && lines[i + 1].starts_with("    provide { ") && lines[i + 1].ends_with(" } {") {
+                let inner = lines[i + 1][14..(lines[i + 1].len() - 4)].clone()
+                let svcs: Vec<str> = []
+                for part in inner.split(",") {
+                    let svc = layer_to_service(part)
+                    if svc.len() > 0 { add_unique_str(mut svcs, svc) }
+                }
+                if svcs.len() > 0 {
+                    fn_needs = " needs { ${std.text.join(svcs, ", ")} }"
+                }
+                skip_close = true
+                lib.push("pub fn lina_test_run_$count()$fn_needs {\n")
+                i += 2
+                continue
+            }
+            lib.push("pub fn lina_test_run_$count() {\n")
+        } else if in_test && line == "}" {
+            in_test = false
+            skip_close = false
+            lib.push("}\n")
+        } else if skip_close && line == "    }" && i + 1 < lines.len() && lines[i + 1] == "}" {
+            skip_close = false
+        } else {
+            lib.push("$line\n")
+        }
+        i += 1
+    }
+    let entry = "namespace ${ns}_run\n\npub fn main()$needs_clause {\n"
+    for k in 1..(count + 1) {
+        entry.push("    $ns.lina_test_run_$k()\n")
+    }
+    entry.push("}\n")
+    (lib, entry)
+}
+
+/// Builds the `package.blood` manifest for the temporary `<ns>_run` host-test runner package.
+pub fn host_test_runner_package(base_pkg: str, ns: str) -> str {
+    let caps = "[]"
+    for line in base_pkg.lines() {
+        if line.starts_with("    caps: ") {
+            caps = line[10..].trim()
+        }
+    }
+    let out = ""
+    for line in base_pkg.lines() {
+        if line.starts_with("    name: \"") {
+            out.push("    name: \"${ns}_run\"\n")
+        } else if line.starts_with("    deps: [") {
+            if caps == "[]" {
+                out.push("    deps: [Dep { name: \"$ns\" }]\n")
+            } else {
+                out.push("    deps: [Dep { name: \"$ns\", caps: $caps }]\n")
+            }
+        } else {
+            out.push("$line\n")
+        }
+    }
+    out
+}
+
+/// Formats a failing host-test runner result (`lina_test.bin`) into a test failure report.
+pub fn format_host_test_failure(
+    ns: str,
+    file: str,
+    sites: [lina.elab.CheckSite],
+    line_table: [lina.elab.LineEntry],
+    test_line_table: [lina.elab.LineEntry],
+    ran: RunResult,
+) -> str {
+    let raw = if ran.stderr.trim().len() > 0 { ran.stderr } else { ran.stdout }
+    let rewritten = rewrite_trap_locations(raw, ns, file, line_table, test_line_table)
+    let out = ""
+    let saw_fail_marker = false
+    for line in rewritten.lines() {
+        if line.contains("lina:check-fail:") {
+            let pos = try line.find("lina:check-fail:")
+            if pos is .Ok(idx) {
+                let num_s = line[(idx + 16)..].trim()
+                let parsed: Option<u64> = try std.num.parse_u64(num_s)
+                if parsed is .Some(n) {
+                    if n >= 1 && n <= sites.len() {
+                        let s = sites[n - 1]
+                        out.push("$file:${s.line}: check failed\n  ${s.source}\n\n")
+                        saw_fail_marker = true
+                    }
+                }
+            }
+        }
+    }
+    if saw_fail_marker { return out }
+    if rewritten.contains("assertion_failed") {
+        let shown = rewritten.trim()
+        if (try shown.find("lina_test_run_")) is .Ok(fn_pos) {
+            let rest = shown[(fn_pos + 14)..]
+            let j: u64 = 0
+            while j < rest.len() && rest.byte(j) >= '0' && rest.byte(j) <= '9' { j += 1 }
+            if j > 0 {
+                let parsed: Option<u64> = try std.num.parse_u64(rest[0..j])
+                if parsed is .Some(n) {
+                    if n >= 1 && n <= sites.len() {
+                        let s = sites[n - 1]
+                        return "$file:${s.line}: check failed\n  ${s.source}\n\n$shown\n"
+                    }
+                }
+            }
+        }
+        return "$file: check failed\n$shown\n"
+    }
+    "${rewritten.trim()}\n"
+}
+
 /// Argument list passed to `blood` for `lina check`.
 pub fn blood_args_check(target: str) -> Vec<str> {
     ["check", target.clone()]
