@@ -22,8 +22,10 @@ checks. `--tests-only` emits a standalone Node suite. Each top-level
 check is a separate test. `--store` requires a `.svelte.ts` destination.
 `--check` compares existing output with this emitter's current bytes.
 
-Use ES modules for generated suites. Checks before a later top-level
-assignment use top-level `await` so they observe the value at that point.
+Use ES modules for generated suites. Checks before a later assignment,
+`for inout` loop or call with a borrowed argument use top-level `await`
+so they observe the value at that point. Mutable loops evaluate the
+list once and store each item back by index, including on early exits.
 Format specifications use the parser in `lina.rt`. Generated helpers use
 BigInt for exact rounding and radix conversion. Target ES2022 or newer.
 For `use std::parse::Value`, keep the `std` directory beside the binary

@@ -34,7 +34,8 @@ clang -O2 -I"$out/native" lina/vm/native.c "$out/native/vm.a" -o "$out/columns"
 ## Using the runner in a host
 
 The build also produces a relocatable `$out/runner/` with `lina`,
-`lina-vm`, the `std/` kits, `vm.wasm`, `runner.mjs` and this guide.
+`lina-vm`, `tsgen`, the `std/` kits, `vm.wasm`, `runner.mjs` and this guide.
+The web generator is also available at `$out/tsgen`.
 `lina run` builds a native program with Blood and reuses that build
 until its inputs change. `run --aot` selects the same engine explicitly.
 Use `run --vm` for instant execution without a build or `run --json`
