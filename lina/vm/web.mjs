@@ -45,7 +45,7 @@ assert.deepEqual(source(counter), first)
 
 // Vary the actual editor text. Include parsing, checking, lowering, model
 // updates, view construction and the host's UTF-8 decode in every sample.
-for (const [name, checks] of [["roster",10], ["collect",15], ["iteration",17], ["enum_methods",15], ["tuples",21], ["dict_members",26], ["expr_eval",8], ["closures",8], ["dicts",21], ["fallible",14], ["ui-counter",5], ["ui-timer",6], ["ui-crud",11]]) {
+for (const [name, checks] of [["roster",10], ["collect",15], ["iteration",17], ["enum_methods",15], ["tuples",21], ["dict_members",26], ["expr_eval",8], ["closures",8], ["dicts",21], ["fallible",14], ["ui-counter",5], ["ui-timer",6], ["ui-crud",11], ["ui-todo",14]]) {
     const text = example(name)
     let frame = ""
     let delivered = 0

@@ -12,7 +12,14 @@ priv struct Refusal {
     priv reason: str
 }
 
+priv struct Site {
+    priv span: lina.syntax.Span
+    priv owner: str
+}
+
 priv struct Builder {
+    priv sites: Map<u32, Site> = Map.new()
+    priv owner: str = ""
     priv tape: Vec<Step> = []
     priv cells: i64 = 0
     priv globals: Vec<Place> = []
@@ -20,6 +27,7 @@ priv struct Builder {
     priv structs: Vec<u64> = []
     priv enums: Vec<u64> = []
     priv functions: Vec<u64> = []
+    priv environments: Map<u32, Vec<u32>> = Map.new()
     priv entries: Vec<Entry>
     priv pending: Vec<u32> = []
     priv strings: Vec<str> = []
@@ -428,6 +436,20 @@ priv fn raw_expr(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, i
     if target is .Builtin(.FloatInf) { return literal(mut b, 0, std.f64.INFINITY, true)? }
     if target is .Builtin(.FloatNegInf) { return literal(mut b, 0, -std.f64.INFINITY, true)? }
     if target is .Builtin(.FloatNan) { return literal(mut b, 0, std.f64.NAN, true)? }
+    if target is .InlineClosure(k) {
+        let info = c.inline_closures[k]
+        let f = (c.fns.len() + c.closures.len()).to_u32() + k
+        let slots: Vec<u32> = []
+        let captures: Vec<Place> = []
+        for slot in 0..info.floor {
+            if b.locals[slot] is .Some(p) {
+                slots.push(slot)
+                captures.push(p)
+            }
+        }
+        b.environments.insert(f, move slots)
+        return function(mut b, f, captures)?
+    }
     if target is .Closure(k) {
         let info = c.closures[k]
         let captures: Vec<Place> = []
@@ -663,6 +685,18 @@ priv fn raw_expr(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, i
             if name == "len" || name == "is_empty" {
                 put(mut b, .Length, d.start, p.start)
                 if name == "is_empty" { put(mut b, .Not, d.start, d.start) }
+            } else if name == "map" || name == "filter" || name == "count" {
+                let fn_value = expression(mut b, m, c, args[0].value)?
+                let mode = if name == "map" { Transform.Map } else if name == "filter" { Transform.Filter } else { Transform.Count }
+                return for_loop(mut b, m, c, recv, .Apply(p, fn_value, mode), .None, false, at)?
+            } else if name == "split" || name == "join" || name == "ends_with" {
+                let arg = expression(mut b, m, c, args[0].value)?
+                let op = if name == "split" { Code.Split } else if name == "join" { Code.Join } else { Code.Ends }
+                put(mut b, op, d.start, p.start, arg.start)
+            } else if name == "slice" && args.len() == 2 {
+                let lo = expression(mut b, m, c, args[0].value)?
+                let hi = expression(mut b, m, c, args[1].value)?
+                put(mut b, .Slice, d.start, p.start, lo.start, false, hi.start)
             } else if name == "trim" && c.expr_ty[recv.raw] is .Str {
                 put(mut b, .Trim, d.start, p.start)
             } else if (name == "starts_with" || name == "contains") && c.expr_ty[recv.raw] is .Str {
@@ -877,7 +911,11 @@ priv fn block(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, id: 
 }
 
 @derive(Copy)
+priv enum Transform { Map, Filter, Count }
+
+@derive(Copy)
 priv enum Body {
+    Apply(Place, Place, Transform)
     Collect(lina.syntax.ExprId)
     Evaluate(lina.syntax.ExprId)
     Statements(lina.syntax.BlockId)
@@ -895,7 +933,10 @@ priv fn for_loop(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, i
     let limit = reserve(mut b)?
     let items: Option<Place> = .None
     let inclusive = false
-    if m.expr(iter).kind is .Range { start: .Some(lo), end: .Some(hi), inclusive: inc } {
+    if body is .Apply(input, _, _) {
+        items = .Some(snapshot(mut b, input)?)
+        put(mut b, .Length, limit.start, input.start)
+    } else if m.expr(iter).kind is .Range { start: .Some(lo), end: .Some(hi), inclusive: inc } {
         let start = expression(mut b, m, c, lo)?
         copy_into(mut b, i, start)?
         let end = expression(mut b, m, c, hi)?
@@ -925,7 +966,7 @@ priv fn for_loop(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, i
     put(mut b, if inclusive { Code.LessEqual } else { Code.Less }, cond.start, i.start, limit.start)
     let done = branch(mut b, .Unless, cond.start)
     let value = reserve(mut b)?
-    let slots = c.loop_binders.get(at.start) ?? fail unsupported(at, "loop slots")
+    let slots: Vec<u32> = if body is .Apply(_, _, _) { [] } else { c.loop_binders.get(at.start) ?? fail unsupported(at, "loop slots") }
     if items is .Some(p) && c.expr_ty[iter.raw] is .Dict(_, _) {
         let offset = binary(mut b, .Add, i, i, false, at)?
         let key = project(mut b, p, offset)?
@@ -936,7 +977,9 @@ priv fn for_loop(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, i
     } else if items is .Some(p) {
         put(mut b, .Index, value.start, p.start, i.start)
     } else { copy_into(mut b, value, i)? }
-    if slots.len() == 1 {
+    if body is .Apply(_, _, _) {
+        // The callback binds its own parameter when its frame is entered.
+    } else if slots.len() == 1 {
         b.locals[slots[0]] = .Some(value)
     } else if c.expr_ty[iter.raw] is .Dict(_, _) || c.expr_ty[iter.raw] is .List(.Tuple(_)) {
         for j in 0..slots.len() {
@@ -961,6 +1004,16 @@ priv fn for_loop(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, i
     }
     b.collectors.push(result)
     match body {
+        .Apply(_, fn_value, mode) => {
+            let mapped = invoke(mut b, c, .CallValue, fn_value, [value])?
+            if mode is .Map {
+                put(mut b, .Append, result.start, mapped.start)
+            } else {
+                let skip = branch(mut b, .Unless, mapped.start)
+                put(mut b, .Append, result.start, value.start)
+                patch(mut b, skip)
+            }
+        }
         .Evaluate(id) => { let _ = expression(mut b, m, c, id)? }
         .Statements(id) => { let _ = block(mut b, m, c, id)? }
         .Collect(id) => collect_item(mut b, m, c, id, at)?
@@ -984,6 +1037,7 @@ priv fn for_loop(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, i
         patch(mut b, pc)
     }
     b.loops -= 1
+    if body is .Apply(_, _, .Count) { return unary(mut b, .Length, result)? }
     result
 }
 
@@ -1044,7 +1098,11 @@ priv fn statement(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, 
         .Expr(e) => { let _ = expression(mut b, m, c, e)? }
         .Check(e) => {
             let p = expression(mut b, m, c, e)?
-            put(mut b, .Assert, s.span.start.to_i64(), p.start)
+            b.sites.insert(s.span.start, Site { span: m.expr(e).span, owner: b.owner.clone() })
+            if !b.tape.is_empty() && b.tape[b.tape.len() - 1].kind is .Equal && b.tape[b.tape.len() - 1].dst == p.start {
+                let comparison = b.tape[b.tape.len() - 1]
+                put(mut b, .Assert, s.span.start.to_i64(), p.start, comparison.a, true, comparison.b)
+            } else { put(mut b, .Assert, s.span.start.to_i64(), p.start) }
         }
         .Return(x) => {
             let p = if x is .Some(e) { expression(mut b, m, c, e)? } else { literal(mut b, 0)? }
@@ -1100,7 +1158,7 @@ priv fn statement(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, 
 }
 
 priv fn lower(m: lina.syntax.Module, c: lina.check.Checked) -> Builder fails { Refusal } {
-    let b = Builder { cells: c.globals.len().to_i64(), entries: Vec.filled(c.fns.len() + c.closures.len(), Entry { pc: 0, cells: 0 }), locals: Vec.filled(c.locals.len(), .None) }
+    let b = Builder { cells: c.globals.len().to_i64(), entries: Vec.filled(c.fns.len() + c.closures.len() + c.inline_closures.len(), Entry { pc: 0, cells: 0 }), locals: Vec.filled(c.locals.len(), .None) }
     for i in 0..m.items.len() {
         if m.items[i] is .Struct(_) { b.structs.push(i) }
         if m.items[i] is .Enum(_) { b.enums.push(i) }
@@ -1153,6 +1211,7 @@ priv fn lower(m: lina.syntax.Module, c: lina.check.Checked) -> Builder fails { R
         b.parents = Map.new()
         b.locals = Vec.filled(c.locals.len(), .None)
         b.cells = c.globals.len().to_i64()
+        b.owner = if f.to_u64() < c.fns.len() { c.fns[f].name.clone() } else { "" }
         let result = if f.to_u64() < c.fns.len() {
             let .Fn(def) = m.items[b.functions[f]] else { fail Refusal { at: 0, reason: "function definition" } }
             for param in c.fns[f].params {
@@ -1160,6 +1219,17 @@ priv fn lower(m: lina.syntax.Module, c: lina.check.Checked) -> Builder fails { R
                 b.locals[param.slot] = .Some(slot)
             }
             block(mut b, m, c, def.body)? ?? literal(mut b, 0)?
+        } else if b.environments.lookup(f) is .Some(captures) {
+            let info = c.inline_closures[f.to_u64() - c.fns.len() - c.closures.len()]
+            for slot in info.params {
+                let p = reserve(mut b)?
+                b.locals[slot] = .Some(p)
+            }
+            for slot in captures {
+                let p = reserve(mut b)?
+                b.locals[slot] = .Some(p)
+            }
+            expression(mut b, m, c, lina.syntax.ExprId { raw: info.body })?
         } else {
             let info = c.closures[f.to_u64() - c.fns.len()]
             for slot in info.params {
