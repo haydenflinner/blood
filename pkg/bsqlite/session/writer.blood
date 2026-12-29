@@ -163,6 +163,102 @@ priv fn control(mut s: Session, move op: Control, header: bool, mut out: Output)
             fresh_catalog(mut s)?
             s.facts = empty_evidence_for(s.trusted)
         }
+        .VacuumInto(target) => {
+            if in_transaction(s.pager) { fail Error.Transaction }
+            let dest = match target {
+                .Path(p) => p,
+                .Param => fail Error.Usage,
+            }
+            if dest.len() == 0 || until_nul(dest).len() != dest.len() { fail Error.Usage }
+            if (try std.sys.Fs.stat(dest)) is .Ok(_) { fail Error.Constraint }
+            let shared = s.pager.lease.access is .SharedWriter
+            if shared { ensure_fresh_session(mut s)? }
+            fresh_catalog(mut s)?
+            let src_hdr = current_head(s.pager).header
+            let src_g = s.pager.pool.geometry
+            let src_pages = page_count(s.pager)
+            let dst = write_session_with_key(dest, "", s.hash_key)?
+            let ok = try {
+                let src_reserved = src_g.size - src_g.usable
+                if src_g.size != page_size(dst.pager) || src_reserved.to_u8() != current_head(dst.pager).header.reserved {
+                    virtual_geometry(mut dst.pager, src_g.size, src_reserved.to_u8())?
+                    let setting = dst.pager.cache_size ?? (0 - (data_budget(dst.pager.lease.access) / 1024).to_i64())
+                    resize_pool(mut dst.pager, cache_frames(setting, src_g.size))?
+                }
+                if src_pages > 0 {
+                    begin(mut dst.pager, .Explicit)?
+                    materialize_first(mut dst.pager)?
+                    let buf: Vec<u8> = []
+                    for pg_u in 1..(src_pages + 1) {
+                        let pg = pg_u.to_u32()
+                        let id = PageId { raw: pg }
+                        if pg > 1 {
+                            let permit = permit_page(dst.pager, id, .Extend)?
+                            let w = writable(mut dst.pager, move permit)?
+                            patch_page(mut dst.pager, move w, .Fill(0, 0, 0))?
+                        }
+                        if is_lock_page(src_g, pg_u) { continue }
+                        let tk = fetch(mut s.pager, id, .Committed, .Scan)?
+                        buf.clear()
+                        buf.push_bytes(page_view(s.pager, tk)?)
+                        overwrite_usable(mut dst.pager, id, buf.view_range(0, src_g.usable))?
+                        if src_reserved > 0 {
+                            let w = writable(mut dst.pager, permit_page(dst.pager, id, .Existing)?)?
+                            patch_page(mut dst.pager, move w, .Replace(src_g.usable.to_u32(), buf.view_range(src_g.usable, src_g.size)))?
+                        }
+                    }
+                    set_extent(mut dst.pager, src_pages)?
+                    let dh = current_head(dst.pager).header
+                    dh.schema_cookie = src_hdr.schema_cookie
+                    dh.schema_format = src_hdr.schema_format
+                    dh.text_encoding = src_hdr.text_encoding
+                    dh.user_version = src_hdr.user_version
+                    dh.application_id = src_hdr.application_id
+                    dh.freelist_trunk = src_hdr.freelist_trunk
+                    dh.freelist_pages = src_hdr.freelist_pages
+                    dh.write_version = 1
+                    dh.read_version = 1
+                    edit_header(mut dst.pager, dh)?
+                    let quiet = dst.settings
+                    quiet.threshold = 0
+                    match seal(mut dst.pager)? {
+                        .Some(batch) => publish(mut dst.pager, move batch, quiet)?
+                        .None => fail Error.Corrupt
+                    }
+                    dst.catalog = .None
+                    fresh_catalog(mut dst)?
+                    let .Some(dst_cat) = dst.catalog else { fail Error.Corrupt }
+                    advance_layout(mut dst)?
+                    tick_semantics(mut dst)?
+                    compact_main(mut dst.pager, dst_cat, dst.settings, mut dst.work, mut dst.tree)?
+                } else {
+                    begin(mut dst.pager, .Explicit)?
+                    materialize_first(mut dst.pager)?
+                    let dh = current_head(dst.pager).header
+                    dh.user_version = src_hdr.user_version
+                    dh.application_id = src_hdr.application_id
+                    dh.text_encoding = if src_hdr.text_encoding != 0 { src_hdr.text_encoding } else { SQLITE_TEXT_UTF8 }
+                    dh.write_version = 1
+                    dh.read_version = 1
+                    edit_header(mut dst.pager, dh)?
+                    let quiet = dst.settings
+                    quiet.threshold = 0
+                    match seal(mut dst.pager)? {
+                        .Some(batch) => publish(mut dst.pager, move batch, quiet)?
+                        .None => fail Error.Corrupt
+                    }
+                }
+                true
+            }
+            close_session(move dst)
+            match ok {
+                .Ok(_) => ()
+                .Err(e) => {
+                    std.sys.Fs.remove(dest) ?? ()
+                    fail e
+                }
+            }
+        }
         .Reindex(name) => reindex_control(mut s, name)?
     }
 }
