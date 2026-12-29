@@ -17,23 +17,45 @@ priv struct Site {
     priv owner: str
 }
 
+priv struct HostSite {
+    priv mod_id: u16
+    priv fn_id: u16
+    priv param_tys: Vec<lina.check.Ty> = []
+    priv ret_ty: lina.check.Ty
+}
+
+priv struct CallableFn {
+    priv entry: u32
+    priv param_tys: Vec<lina.check.Ty> = []
+    priv ret_ty: lina.check.Ty
+}
+
 priv struct Builder {
     priv narrowed: Map<str, Place> = Map.new()
     priv sites: Map<u32, Site> = Map.new()
     priv owner: str = ""
+    priv cur_span: lina.syntax.Span = lina.syntax.Span { start: 0, end: 0 }
+    priv pc_spans: Vec<lina.syntax.Span> = []
     priv tape: Vec<Step> = []
     priv cells: i64 = 0
     priv globals: Vec<Place> = []
+    priv global_names: Vec<(str, i64)> = []
     priv locals: Vec<Option<Place>>
     priv structs: Vec<u64> = []
     priv enums: Vec<u64> = []
     priv functions: Vec<u64> = []
     priv environments: Map<u32, Vec<u32>> = Map.new()
     priv entries: Vec<Entry>
+    priv entry_names: Vec<str> = []
+    priv entry_spans: Vec<lina.syntax.Span> = []
+    priv entry_locals: Vec<Vec<(str, i64)>> = []
+    priv callable_fns: Map<str, CallableFn> = Map.new()
     priv pending: Vec<u32> = []
     priv strings: Vec<str> = []
     priv json: JsonDefs = JsonDefs {}
     priv json_sites: Vec<JsonSite> = []
+    priv host_sites: Vec<HostSite> = []
+    priv handle_structs: Map<u32, u16> = Map.new()
     priv parents: Map<i64, (Place, Place)> = Map.new()
     priv breaks: Vec<u64> = []
     priv continues: Vec<u64> = []
@@ -43,6 +65,44 @@ priv struct Builder {
     priv loop_results: Vec<Place> = []
     priv collectors: Vec<Place> = []
     priv loops: u64 = 0
+}
+
+priv fn trim_attr_quotes(s: str) -> str {
+    let t = s.trim()
+    if t.len() >= 2 && t.starts_with("\"") && t.ends_with("\"") {
+        t[1..t.len() - 1].clone()
+    } else {
+        t.clone()
+    }
+}
+
+priv fn parse_attr_u16(s: str) -> Option<u16> {
+    let raw = trim_attr_quotes(s)
+    let n = std.num.parse_u64(raw) catch {
+        std.Malformed { .. } => return .None
+        std.Overflow {} => return .None
+    }
+    if n > 65535u64 { .None } else { .Some(n.to_u16()) }
+}
+
+priv fn parse_host_attr(attrs: [lina.syntax.Attr]) -> Option<(u16, u16)> {
+    for attr in attrs {
+        if attr.name == "host" && attr.args.len() == 2 {
+            let .Some(mod_id) = parse_attr_u16(attr.args[0]) else { return .None }
+            let .Some(fn_id) = parse_attr_u16(attr.args[1]) else { return .None }
+            return .Some((mod_id, fn_id))
+        }
+    }
+    .None
+}
+
+priv fn parse_host_handle_attr(attrs: [lina.syntax.Attr]) -> Option<u16> {
+    for attr in attrs {
+        if attr.name == "host_handle" && attr.args.len() == 1 {
+            return parse_attr_u16(attr.args[0])
+        }
+    }
+    .None
 }
 
 priv fn unsupported(at: lina.syntax.Span, reason: str) -> Refusal {
@@ -60,6 +120,7 @@ priv fn reserve(mut b: Builder, size: i64 = 1) -> Place fails { Refusal } {
 
 priv fn put(mut b: Builder, kind: Code, dst: i64, a: i64 = 0, rhs: i64 = 0, real: bool = false, count: i64 = 1, number: f64 = 0.0) {
     b.tape.push(Step { kind, dst, a, b: rhs, count, number, real })
+    b.pc_spans.push(b.cur_span)
 }
 
 priv fn literal(mut b: Builder, n: i64, value: f64 = 0.0, real: bool = false, count: i64 = 1) -> Place fails { Refusal } {
@@ -362,7 +423,7 @@ priv fn sqlite_arg(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked,
     }
 }
 
-priv fn call(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, target: lina.check.Target, recv: Option<(Place, lina.check.Ty)>, args: [lina.syntax.Arg], at: lina.syntax.Span) -> Place fails { Refusal } {
+priv fn call(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, target: lina.check.Target, recv: Option<(Place, lina.check.Ty)>, args: [lina.syntax.Arg], at: lina.syntax.Span, call_ret_ty: Option<lina.check.Ty> = .None) -> Place fails { Refusal } {
     let inputs: Vec<Place> = []
     let callee: Place = Place { start: 0 }
     let skip: u64 = if recv.is_some() && !(target is .CallValue) { 1 } else { 0 }
@@ -449,6 +510,36 @@ priv fn call(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, targe
         }
         if inputs.len() != c.fns[f].params.len() || !c.fn_wheres[f].is_empty() || !def.ensures_clauses.is_empty() || !def.needs.is_empty() {
             fail unsupported(at, "arity, effects or contracts")
+        }
+        if !c.fns[f].type_params.is_empty() && parse_host_attr(def.attrs) is .Some((mod_id, fn_id)) {
+            if b.json.structs.is_empty() && b.json.enums.is_empty() {
+                b.json = JsonDefs { structs: c.structs.clone(), enums: c.enums.clone() }
+            }
+            let rty = call_ret_ty ?? fail unsupported(at, "generic host return type")
+            let .Fallible(inner_ty) = rty else { fail unsupported(at, "generic host call must return T!") }
+            let params = reserve(mut b, inputs.len().to_i64())?
+            let param_tys: Vec<lina.check.Ty> = []
+            for i in 0..inputs.len() {
+                put(mut b, .Copy, params.start + i.to_i64(), inputs[i].start)
+                if i == 0 && recv is .Some((_, r_ty)) {
+                    param_tys.push(r_ty.clone())
+                } else {
+                    let arg_idx = if recv.is_some() { i - 1 } else { i }
+                    param_tys.push(c.expr_ty[args[arg_idx].value.raw].clone())
+                }
+            }
+            let site_idx = b.host_sites.len().to_i64()
+            b.host_sites.push(HostSite { mod_id, fn_id, param_tys, ret_ty: .Fallible(.Str) })
+            let raw_json = reserve(mut b)?
+            put(mut b, .HostCall, raw_json.start, params.start, site_idx, true, params.size)
+            let d = snapshot(mut b, raw_json)?
+            let ok = unary(mut b, .Success, raw_json)?
+            let skip = branch(mut b, .Unless, ok.start)
+            let shape = b.json_sites.len().to_i64()
+            b.json_sites.push(JsonSite { decode: true, ty: inner_ty.clone() })
+            put(mut b, .Json, d.start, raw_json.start, 0, false, shape)
+            patch(mut b, skip)
+            return d
         }
         callee = function(mut b, f, [])?
     } else if !(target is .CallValue) { fail unsupported(at, "call target") }
@@ -549,7 +640,7 @@ priv fn raised_text(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked
     dst
 }
 
-priv fn expression(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, id: lina.syntax.ExprId) -> Place fails { Refusal } {
+priv fn expression_inner(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, id: lina.syntax.ExprId) -> Place fails { Refusal } {
     if b.tape.len() >= 1048576 { fail unsupported(m.expr(id).span, "instruction limit") }
     let p = raw_expr(mut b, m, c, id)?
     match c.coerce[id.raw] {
@@ -608,6 +699,14 @@ priv fn expression(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked,
             fail unsupported(m.expr(id).span, "union type coercion")
         }
     }
+}
+
+priv fn expression(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, id: lina.syntax.ExprId) -> Place fails { Refusal } {
+    let prev = b.cur_span
+    b.cur_span = m.expr(id).span
+    let res = try expression_inner(mut b, m, c, id)
+    b.cur_span = prev
+    res?
 }
 
 priv fn record(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, layout: [lina.check.FieldInfo], defs: [lina.syntax.FieldDef], fields: [lina.syntax.FieldInit], kind: i64, tag: i64) -> Place fails { Refusal } {
@@ -736,7 +835,7 @@ priv fn enum_names(mut b: Builder, c: lina.check.Checked, e: u32) -> i64 {
 
 priv fn method(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, result: lina.check.Ty, target: lina.check.Target, recv: lina.syntax.ExprId, input: Place, ty: lina.check.Ty, name: str, args: [lina.syntax.Arg], at: lina.syntax.Span) -> Place fails { Refusal } {
     let real = ty.dim().is_some() || c.coerce[recv.raw] is .IntToFloat
-    if target is .Fn(_) || target is .PactMethod(_, _) { return call(mut b, m, c, target, .Some((input, ty.clone())), args, at)? }
+    if target is .Fn(_) || target is .PactMethod(_, _) { return call(mut b, m, c, target, .Some((input, ty.clone())), args, at, .Some(result.clone()))? }
     let p = input
     if name == "name" && args.is_empty() && c.unwrap_refined(ty) is .Enum(e) {
         let first = enum_names(mut b, c, e)
@@ -1025,7 +1124,7 @@ priv fn optional(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, i
             let .OptionalField { name, .. } = m.expr(callee).kind else { fail unsupported(at, "optional call") }
             method(mut b, m, c, c.expr_ty[id.raw], c.target[id.raw], base, p, ty, name, args, at)?
         }
-        .MethodCall { name, args, .. } => method(mut b, m, c, c.expr_ty[id.raw], c.target[id.raw], base, p, ty, name, args, at)?
+        .MethodCall { name, args, .. } | .GenericMethodCall { name, args, .. } => method(mut b, m, c, c.expr_ty[id.raw], c.target[id.raw], base, p, ty, name, args, at)?
         _ => fail unsupported(at, "optional access")
     }
     copy_into(mut b, d, item)?
@@ -1069,7 +1168,7 @@ priv fn raw_expr(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, i
         .Call { callee, .. } => {
             if m.expr(callee).kind is .OptionalField { base, .. } { return optional(mut b, m, c, id, base, callee)? }
         }
-        .MethodCall { recv, .. } if c.opt_chain_calls.lookup(id.raw).is_some() => return optional(mut b, m, c, id, recv, id)?
+        .MethodCall { recv, .. } | .GenericMethodCall { recv, .. } if c.opt_chain_calls.lookup(id.raw).is_some() => return optional(mut b, m, c, id, recv, id)?
         .Field { base, .. } | .Index { base, .. } if c.opt_chain_fields.lookup(id.raw).is_some() => return optional(mut b, m, c, id, base, id)?
         _ => {}
     }
@@ -1365,7 +1464,7 @@ priv fn raw_expr(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, i
         .Loop(body) => repeat_block(mut b, m, c, body)?
         .Block(inner) => block(mut b, m, c, inner)? ?? unit
         .Call { callee, args } | .GenericCall { callee, args, .. } => match target {
-            .Fn(_) | .PactMethod(_, _) => call(mut b, m, c, target, .None, args, at)?
+            .Fn(_) | .PactMethod(_, _) => call(mut b, m, c, target, .None, args, at, .Some(c.expr_ty[id.raw].clone()))?
             .LibCall(mi, fi) => {
                 let module_info = c.lib_mods[mi]
                 let name = module_info.fns[fi].name
@@ -1508,7 +1607,7 @@ priv fn raw_expr(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, i
             }
             _ => fail unsupported(at, "call")
         }
-        .MethodCall { recv, name, args } => {
+        .MethodCall { recv, name, args } | .GenericMethodCall { recv, name, args, .. } => {
             if target is .ServiceCall(si, oi) {
                 let op = c.extern_services[si].ops[oi]
                 if op.symbol != "lina_plugin" || op.params.len() != 4 || !(op.params[0].ty is .Num(.U64))
@@ -1890,6 +1989,14 @@ priv fn leave_loop(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked,
 }
 
 priv fn statement(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, id: lina.syntax.StmtId) fails { Refusal } {
+    let prev = b.cur_span
+    b.cur_span = m.stmt(id).span
+    let res = try statement_inner(mut b, m, c, id)
+    b.cur_span = prev
+    res?
+}
+
+priv fn statement_inner(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, id: lina.syntax.StmtId) fails { Refusal } {
     let s = m.stmt(id)
     match s.kind {
         .Let { value, otherwise, .. } => {
@@ -1978,12 +2085,52 @@ priv fn statement(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, 
     }
 }
 
-priv fn lower(m: lina.syntax.Module, c: lina.check.Checked) -> Builder fails { Refusal } {
-    let b = Builder { cells: c.globals.len().to_i64(), entries: Vec.filled(c.fns.len() + c.closures.len() + c.inline_closures.len(), Entry { pc: 0, cells: 0, local_rows: false }), locals: Vec.filled(c.locals.len(), .None) }
+priv fn has_ts_import_attr(attrs: [lina.syntax.Attr]) -> bool {
+    for attr in attrs {
+        if attr.name == "ts" && !attr.args.is_empty() && attr.args[0] == "import" {
+            return true
+        }
+    }
+    false
+}
+
+priv fn fn_qualified_name(c: lina.check.Checked, f: u64) -> str {
+    let info = c.fns[f]
+    if info.owner is .Some(s) {
+        "${c.structs[s].name}::${info.name}"
+    } else if info.enum_owner is .Some(e) {
+        "${c.enums[e].name}::${info.name}"
+    } else {
+        info.name.clone()
+    }
+}
+
+priv fn lower(m: lina.syntax.Module, c: lina.check.Checked, session_mode: bool = false) -> Builder fails { Refusal } {
+    let total_entries = c.fns.len() + c.closures.len() + c.inline_closures.len()
+    let b = Builder {
+        cells: c.globals.len().to_i64()
+        entries: Vec.filled(total_entries, Entry { pc: 0, cells: 0, local_rows: false })
+        entry_names: Vec.filled(total_entries, "")
+        entry_spans: Vec.filled(total_entries, lina.syntax.Span { start: 0, end: 0 })
+        entry_locals: Vec.filled(total_entries, [])
+        locals: Vec.filled(c.locals.len(), .None)
+    }
+    if session_mode {
+        b.json = JsonDefs { structs: c.structs.clone(), enums: c.enums.clone() }
+    }
     for i in 0..m.items.len() {
-        if m.items[i] is .Struct(_) { b.structs.push(i) }
+        if m.items[i] is .Struct(sdef) {
+            let s_idx = b.structs.len().to_u32()
+            b.structs.push(i)
+            if parse_host_handle_attr(sdef.attrs) is .Some(tag) {
+                b.handle_structs.insert(s_idx, tag)
+            }
+        }
         if m.items[i] is .Enum(_) { b.enums.push(i) }
         if m.items[i] is .Fn(_) { b.functions.push(i) }
+    }
+    for g in 0..c.globals.len() {
+        b.global_names.push((c.globals[g].name.clone(), g.to_i64()))
     }
     for item in m.items {
         let init: Option<lina.syntax.ExprId> = .None
@@ -2001,7 +2148,7 @@ priv fn lower(m: lina.syntax.Module, c: lina.check.Checked) -> Builder fails { R
                 }
                 _ => statement(mut b, m, c, s)?
             }
-            .Struct(_) | .Fn(_) | .TypeAlias(_) | .Enum(_) | .Pact(_) | .PactImpl(_) | .Use(_) | .ExternService(_) | .UnitDecl { .. } | .AxisDecl { .. } => {}
+            .Struct(_) | .Fn(_) | .TypeAlias(_) | .Enum(_) | .Pact(_) | .PactImpl(_) | .Use(_) | .ExternService(_) | .Module(_) | .UnitDecl { .. } | .AxisDecl { .. } => {}
             _ => fail Refusal { at: 0, reason: "module item" }
         }
         if init is .Some(id) {
@@ -2027,6 +2174,22 @@ priv fn lower(m: lina.syntax.Module, c: lina.check.Checked) -> Builder fails { R
             for pair in saved { copy_into(mut b, pair.0, pair.1)? }
         }
     }
+    if session_mode {
+        for f in 0..c.fns.len() {
+            let .Fn(def) = m.items[b.functions[f]] else { continue }
+            if !c.fns[f].type_params.is_empty() || !c.fn_wheres[f].is_empty() || !def.ensures_clauses.is_empty() || !def.needs.is_empty() {
+                continue
+            }
+            if has_ts_import_attr(def.attrs) { continue }
+            if c.fns[f].blood_bind.is_some() { continue }
+            let f_u32 = f.to_u32()
+            if !b.pending.contains(f_u32) { b.pending.push(f_u32) }
+            let param_tys: Vec<lina.check.Ty> = []
+            for p in c.fns[f].params { param_tys.push(p.ty.clone()) }
+            let qname = fn_qualified_name(c, f)
+            b.callable_fns.insert(qname, CallableFn { entry: f_u32, param_tys, ret_ty: c.fns[f].ret.clone() })
+        }
+    }
     let end = branch(mut b, .Jump)
     let main_cells = b.cells
     let i: u64 = 0
@@ -2037,24 +2200,39 @@ priv fn lower(m: lina.syntax.Module, c: lina.check.Checked) -> Builder fails { R
         b.parents = Map.new()
         b.locals = Vec.filled(c.locals.len(), .None)
         b.cells = c.globals.len().to_i64()
-        b.owner = if f.to_u64() < c.fns.len() { c.fns[f].name.clone() } else { "" }
+        b.owner = if f.to_u64() < c.fns.len() { fn_qualified_name(c, f.to_u64()) } else { "<closure>" }
+        b.entry_names[f] = b.owner.clone()
+        let prev_span = b.cur_span
         let local_rows = false
         let result = if f.to_u64() < c.fns.len() {
             local_rows = !c.world.fn_access[f].is_write()
             let .Fn(def) = m.items[b.functions[f]] else { fail Refusal { at: 0, reason: "function definition" } }
+            b.entry_spans[f] = def.span
+            b.cur_span = def.span
             // Imported TS functions may have dummy bodies for static checking.
             // Running those bodies would fabricate host results.
-            for attr in def.attrs {
-                if attr.name == "ts" && !attr.args.is_empty() && attr.args[0] == "import" {
-                    fail unsupported(attr.span, "host import ${def.name} needs a plugin binding")
-                }
+            if has_ts_import_attr(def.attrs) {
+                fail unsupported(def.span, "host import ${def.name} needs a plugin binding")
             }
             for param in c.fns[f].params {
                 if param.inout { local_rows = false }
                 let slot = reserve(mut b)?
                 b.locals[param.slot] = .Some(slot)
             }
-            if c.fns[f].blood_bind is .Some(binding) {
+            if parse_host_attr(def.attrs) is .Some((mod_id, fn_id)) {
+                local_rows = false
+                if b.json.structs.is_empty() && b.json.enums.is_empty() {
+                    b.json = JsonDefs { structs: c.structs.clone(), enums: c.enums.clone() }
+                }
+                let param_tys: Vec<lina.check.Ty> = []
+                for p in c.fns[f].params { param_tys.push(p.ty.clone()) }
+                let site_idx = b.host_sites.len().to_i64()
+                b.host_sites.push(HostSite { mod_id, fn_id, param_tys, ret_ty: c.fns[f].ret.clone() })
+                let params = Place { start: c.globals.len().to_i64(), size: c.fns[f].params.len().to_i64() }
+                let d = reserve(mut b)?
+                put(mut b, .HostCall, d.start, params.start, site_idx, c.fns[f].ret is .Fallible(_), params.size)
+                d
+            } else if c.fns[f].blood_bind is .Some(binding) {
                 if !valid_binding(binding, c.fns[f]) {
                     fail unsupported(def.span, "unregistered host signature or capabilities for ${binding.path}")
                 }
@@ -2063,6 +2241,8 @@ priv fn lower(m: lina.syntax.Module, c: lina.check.Checked) -> Builder fails { R
             } else { block(mut b, m, c, def.body)? ?? literal(mut b, 0)? }
         } else if b.environments.lookup(f) is .Some(captures) {
             let info = c.inline_closures[f.to_u64() - c.fns.len() - c.closures.len()]
+            b.entry_spans[f] = m.expr(lina.syntax.ExprId { raw: info.body }).span
+            b.cur_span = b.entry_spans[f]
             for slot in info.params {
                 let p = reserve(mut b)?
                 b.locals[slot] = .Some(p)
@@ -2074,6 +2254,8 @@ priv fn lower(m: lina.syntax.Module, c: lina.check.Checked) -> Builder fails { R
             expression(mut b, m, c, lina.syntax.ExprId { raw: info.body })?
         } else {
             let info = c.closures[f.to_u64() - c.fns.len()]
+            b.entry_spans[f] = m.expr(lina.syntax.ExprId { raw: info.body }).span
+            b.cur_span = b.entry_spans[f]
             for slot in info.params {
                 let p = reserve(mut b)?
                 b.locals[slot] = .Some(p)
@@ -2085,6 +2267,15 @@ priv fn lower(m: lina.syntax.Module, c: lina.check.Checked) -> Builder fails { R
             expression(mut b, m, c, lina.syntax.ExprId { raw: info.body })?
         }
         put(mut b, .Return, 0, result.start)
+        b.cur_span = prev_span
+        let frame_locals: Vec<(str, i64)> = []
+        let g_count = c.globals.len().to_i64()
+        for slot in 0..b.locals.len() {
+            if b.locals[slot] is .Some(place) && place.start >= g_count && !c.locals[slot].name.is_empty() {
+                frame_locals.push((c.locals[slot].name.clone(), place.start - g_count))
+            }
+        }
+        b.entry_locals[f] = frame_locals
         let size = b.cells - c.globals.len().to_i64()
         b.entries[f] = Entry { pc, cells: size, local_rows }
     }

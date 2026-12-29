@@ -175,7 +175,7 @@ for (const path of process.argv.slice(3)) {
 // Measure the raw column interface separately on an already compiled module.
 const start = performance.now()
 const module = new WebAssembly.Module(bytes)
-const vm = new WebAssembly.Instance(module, { env: { lina_plugin } }).exports
+const vm = new WebAssembly.Instance(module, { env: { lina_plugin, lina_host_call: () => -3 } }).exports
 vm.__wasm_call_ctors?.()
 const pc = vm.blood_alloc(12, 16) >>> 0
 const frame = vm.blood_alloc(24 * rows, 16) >>> 0
@@ -312,3 +312,88 @@ for (const tag of [1,2,4,5]) {
 vm.blood_free(frame, 24 * rows)
 vm.blood_free(pc, 12)
 console.log(`column setup ${(done - start).toFixed(3)} ms, first ${((done - ready) * 1000).toFixed(3)} us, warm ${mean.toFixed(3)} us`)
+
+// Exercise Wave 3 exports: manifest JSON, in-memory live ejection, scalar-to-Wasm32
+// emission + WebAssembly.instantiate execution, and resumable VmSession yield/rollback.
+{
+    const wave3 = load(bytes, plugin, 1 << 20, (_ctx, modId, fnId, _req, _bulk, resp, setLen) => {
+        if (modId === 77 && fnId === 1) { setLen(0); return 2 }
+        if (modId === 77 && fnId === 2) {
+            resp[0] = 0x02
+            new DataView(resp.buffer, resp.byteOffset, resp.byteLength).setBigInt64(1, 50n, true)
+            setLen(9)
+            return 0
+        }
+        return -3
+    })
+    const man = wave3.manifest("use game;\n/// fire\nfn shoot() @on(fire) {}\nfn live_score() -> int { 1 }\n")
+    assert.deepEqual(man.uses, ["game"])
+    assert.deepEqual(man.own_live, ["live_score"])
+    assert.equal(man.marks[0].name, "shoot")
+
+    const liveTs = wave3.ejectLive("host/web/memex/demo.lina", "fn read_n() -> int @ts(import, \"./n\") { 0 }\nfn inc() -> int { read_n() + 1 }\n")
+    assert(liveTs.includes(".bindings()") && liveTs.includes("export function inc()"))
+
+    const jitBytes = wave3.scalarWasm(`
+        fn half(x: float) -> float { (x * 0.5).round() }
+        fn sum_to(n: float) -> int {
+            let k = n.to_int()
+            let acc = 0
+            for i in 1..=k { acc += i }
+            acc
+        }
+        fn __jit_raster_pass(cols: float, rows: float, step: float, before: float, r: float) -> [int] {
+            let out: [int] = []
+            let c = cols.to_int()
+            let rw = rows.to_int()
+            let st = step.to_int()
+            let bf = before.to_int()
+            let j = 0
+            while j < rw {
+                let i = 0
+                while i < c {
+                    if !(bf != 0 && j % bf == 0 && i % bf == 0) {
+                        let u = ((2.0 * (i.to_float() + 0.5)) / cols) - 1.0
+                        let v = ((2.0 * (j.to_float() + 0.5)) / rows) - 1.0
+                        out.add(if (u * u + v * v).sqrt() <= r { 255 } else { 0 })
+                    }
+                    i += st
+                }
+                j += st
+            }
+            out
+        }
+    `)
+    const { instance: jit } = await WebAssembly.instantiate(jitBytes, {})
+    assert.equal(jit.exports.half(7.0), 4.0)
+    assert.equal(jit.exports.sum_to(10.0), 55n)
+    const arrPtr = Number(jit.exports.__jit_raster_pass(4.0, 4.0, 1.0, 0.0, 0.8))
+    const dv = new DataView(jit.exports.memory.buffer)
+    assert.equal(dv.getUint32(arrPtr, true), 1)
+    assert.equal(dv.getUint32(arrPtr + 8, true), 16)
+
+    const enc = new TextEncoder()
+    const wx = wave3.exports
+    const sBytes = enc.encode("fn pause() -> () @host(77, 1) { () }\nfn bonus() -> int @host(77, 2) { 0 }\nlet total = 5\npause()\ntotal += bonus()\n")
+    const sPtr = wx.blood_alloc(sBytes.length, 16) >>> 0
+    const oPtr = wx.blood_alloc(4096, 16) >>> 0
+    new Uint8Array(wx.memory.buffer, sPtr, sBytes.length).set(sBytes)
+    const vmId = wx.lina_vm_compile(sPtr, sBytes.length, 1, oPtr, 4096)
+    assert(vmId !== 0n)
+    assert.equal(wx.lina_vm_resume(vmId, 1n, 0, oPtr, 4096), 1)
+    const snap = wx.lina_vm_snapshot(vmId)
+    assert.equal(wx.lina_vm_resume(vmId, 1n, 0, oPtr, 4096), 0)
+    const gBytes = enc.encode("total")
+    const gPtr = wx.blood_alloc(gBytes.length, 16) >>> 0
+    new Uint8Array(wx.memory.buffer, gPtr, gBytes.length).set(gBytes)
+    assert.equal(wx.lina_vm_inspect(vmId, 3, gPtr, gBytes.length, oPtr, 4096), 9)
+    assert.equal(new DataView(wx.memory.buffer).getBigInt64(oPtr + 1, true), 55n)
+    assert.equal(wx.lina_vm_restore(vmId, snap), 0)
+    assert.equal(wx.lina_vm_inspect(vmId, 3, gPtr, gBytes.length, oPtr, 4096), 9)
+    assert.equal(new DataView(wx.memory.buffer).getBigInt64(oPtr + 1, true), 5n)
+    wx.lina_vm_snap_drop(snap)
+    wx.lina_vm_free(vmId)
+    wx.blood_free(gPtr, gBytes.length)
+    wx.blood_free(oPtr, 4096)
+    wx.blood_free(sPtr, sBytes.length)
+}

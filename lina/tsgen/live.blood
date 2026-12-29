@@ -1,0 +1,258 @@
+namespace lina.tsgen
+
+priv fn live_is_svelte(path: str, tree: lina.syntax.Module) -> bool {
+    if path.ends_with(".svelte") || path.starts_with("components/") || path.contains("/components/") {
+        return true
+    }
+    for item in tree.items {
+        if item is .Props(_) || item is .Effect(_) { return true }
+        if item is .Stmt(s) && tree.stmt(s).kind is .Expr(x) {
+            if tree.expr(x).kind is .Html(_) || tree.expr(x).kind is .Style { .. } { return true }
+        }
+    }
+    false
+}
+
+priv fn live_has_checks(tree: lina.syntax.Module) -> bool {
+    for item in tree.items {
+        if item is .Stmt(s) && tree.stmt(s).kind is .Check(_) { return true }
+    }
+    false
+}
+
+priv fn live_declares(tree: lina.syntax.Module, name: str) -> bool {
+    for item in tree.items {
+        match item {
+            .Fn(f) if f.owner.is_none() && f.name == name => return true
+            .Const(c) if c.owner.is_none() && c.name == name => return true
+            .Struct(s) if s.name == name => return true
+            .Enum(e) if e.name == name => return true
+            .TypeAlias(a) if a.owner.is_none() && a.name == name => return true
+            .Stmt(id) => {
+                if tree.stmt(id).kind is .Let { name: local, .. } && local == name { return true }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+priv fn live_item_used_as_value(m: Source, name: str, own_span: lina.syntax.Span) -> bool {
+    for it in m.tree.items {
+        if it is .Struct(s) && marked(s.attrs, "class") {
+            for a in s.attrs {
+                if a.args.len() == 2 && a.args[0] == "extends" && a.args[1] == name { return true }
+            }
+        }
+    }
+    for e in m.tree.exprs {
+        if e.span.start >= own_span.start && e.span.end <= own_span.end { continue }
+        if e.kind is .Call { callee, args } && !args.is_empty() && m.tree.expr(callee).kind is .Name(n) && n == "js_new_typed"
+            && m.tree.expr(args[0].value).kind is .Str(ctor) && ctor == name { return true }
+        if (e.kind is .Name(n) && n == name) || (e.kind is .Path { owner, .. } && owner == name) { return true }
+    }
+    false
+}
+
+priv fn live_global_target(attrs: [lina.syntax.Attr]) -> Option<Option<str>> {
+    for attr in attrs {
+        if attr.name == "ts" && !attr.args.is_empty() && attr.args[0] == "global" {
+            if attr.args.len() >= 2 { return .Some(.Some(attr.args[1].clone())) }
+            return .Some(.None)
+        }
+    }
+    .None
+}
+
+priv fn live_is_value_import(m: Source, item: lina.syntax.Item) -> Option<str> {
+    let (attrs, name, span, type_only): ([lina.syntax.Attr], str, lina.syntax.Span, bool) = match item {
+        .Fn(f) if f.owner.is_none() => (f.attrs, f.name.clone(), f.span, false)
+        .Const(c) if c.owner.is_none() => (c.attrs, c.name.clone(), c.span, false)
+        .Enum(e) => (e.attrs, e.name.clone(), e.span, false)
+        .Struct(s) => (s.attrs, s.name.clone(), s.span, !marked(s.attrs, "class") || !live_item_used_as_value(m, s.name, s.span))
+        _ => return .None
+    }
+    if type_only { return .None }
+    let imported = for attr in attrs {
+        if attr.name == "external" && attr.args.len() == 3 && attr.args[0] == "js" { break true }
+        if attr.name == "ts" && attr.args.len() >= 2
+            && (attr.args[0] == "import" || attr.args[0] == "default_import" || attr.args[0] == "ns_import") {
+            break true
+        }
+    } else { false }
+    if !imported || !live_item_used_as_value(m, name, span) { return .None }
+    .Some(ident(name))
+}
+
+priv fn live_apply_globals(mut m: Source, globals: str) fails { Unsupported } {
+    if globals.trim().is_empty() { return }
+    let stubs = lina.syntax.parse(globals) catch {
+        lina.syntax.Error { at, message } => fail Unsupported { at: at.start, reason: "globals parse: $message" }
+    }
+    let zero_span = lina.syntax.Span { start: std.u32.MAX, end: std.u32.MAX }
+    for item in stubs.items {
+        match item {
+            .Fn(f) => {
+                if f.owner.is_some() {
+                    let _ = m.imported_methods.insert(f.name.clone())
+                    continue
+                }
+                let .Some(renamed) = live_global_target(f.attrs) else { continue }
+                if live_declares(m.tree, f.name) { continue }
+                if f.ret is .Some(t) {
+                    m.imported_shapes.insert(f.name.clone(), module_shape(stubs, t))
+                }
+                if renamed is .Some(js_name) && live_item_used_as_value(m, f.name, zero_span) {
+                    let local = ident(f.name)
+                    if local != js_name {
+                        m.imports.push("const $local = Reflect.get(globalThis, ${std.json.encode(js_name)});\n")
+                    }
+                }
+            }
+            .Const(c) => {
+                if c.owner.is_some() { continue }
+                let .Some(renamed) = live_global_target(c.attrs) else { continue }
+                if live_declares(m.tree, c.name) { continue }
+                if c.ty is .Some(t) {
+                    m.imported_shapes.insert(c.name.clone(), module_shape(stubs, t))
+                }
+                if renamed is .Some(js_name) && live_item_used_as_value(m, c.name, zero_span) {
+                    let local = ident(c.name)
+                    if local != js_name {
+                        m.imports.push("const $local = Reflect.get(globalThis, ${std.json.encode(js_name)});\n")
+                    }
+                }
+            }
+            .Struct(s) => {
+                let .Some(renamed) = live_global_target(s.attrs) else { continue }
+                if live_declares(m.tree, s.name) { continue }
+                for field in s.fields {
+                    m.imported_shapes.insert("${s.name}.${field.name}", module_shape(stubs, field.ty))
+                }
+                if marked(s.attrs, "class") {
+                    for f in s.methods { let _ = m.imported_methods.insert(f.name.clone()) }
+                }
+                if renamed is .Some(js_name) && live_item_used_as_value(m, s.name, zero_span) {
+                    let local = ident(s.name)
+                    if local != js_name {
+                        m.imports.push("const $local = Reflect.get(globalThis, ${std.json.encode(js_name)});\n")
+                    }
+                }
+            }
+            .Enum(def) => {
+                let .Some(renamed) = live_global_target(def.attrs) else { continue }
+                if live_declares(m.tree, def.name) { continue }
+                m.imported_enums.insert(def.name.clone(), def.clone())
+                if renamed is .Some(js_name) && live_item_used_as_value(m, def.name, zero_span) {
+                    let local = ident(def.name)
+                    if local != js_name {
+                        m.imports.push("const $local = Reflect.get(globalThis, ${std.json.encode(js_name)});\n")
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+priv fn live_slice_library(move m: Source) -> Source {
+    if m.svelte || !live_has_checks(m.tree) { return m }
+    let tree = m.tree.clone()
+    let statements: Vec<u64> = []
+    for i in 0..tree.items.len() {
+        if tree.items[i] is .Stmt(_) { statements.push(i) }
+    }
+    lina.load.slice_included_top_stmts(mut tree, statements)
+    let kept: Set<u32> = Set.new()
+    for item in tree.items {
+        if item is .Stmt(id) { let _ = kept.insert(tree.stmt(id).span.start) }
+    }
+    let fixture: Set<str> = Set.new()
+    let shared: Set<str> = Set.new()
+    for e in m.tree.exprs {
+        let .Name(name) = e.kind else { continue }
+        let in_test = for item in m.tree.items {
+            if item is .Stmt(id) {
+                let span = m.tree.stmt(id).span
+                if span.start <= e.span.start && span.end >= e.span.end { break !kept.contains(span.start) }
+            }
+        } else { false }
+        if in_test { let _ = fixture.insert(name.clone()) }
+        else { let _ = shared.insert(name.clone()) }
+    }
+    let items = std.mem.take(mut tree.items)
+    for item in move items {
+        if item is .Fn(f) && fixture.contains(f.name) && !shared.contains(f.name)
+            && (marked(f.attrs, "import") || marked(f.attrs, "default_import") || marked(f.attrs, "ns_import")) { continue }
+        tree.items.push(move item)
+    }
+    Source {
+        ts: m.ts
+        svelte: m.svelte
+        imports: m.imports.clone()
+        imported_shapes: m.imported_shapes.clone()
+        imported_methods: m.imported_methods.clone()
+        imported_enums: m.imported_enums.clone()
+        companion: m.companion
+        module_dir: m.module_dir.clone()
+        text: m.text.clone()
+        tree
+    }
+}
+
+priv fn rewrite_live_imports(path: str, emitted: str, bindings: Vec<str>) -> str {
+    let out = ""
+    let inserted = bindings.is_empty()
+    let has_export = false
+    for line in std.text.lines(emitted) {
+        if line.starts_with("import ") {
+            if !inserted {
+                out.push("const { ${std.text.join(bindings, ", ")} } = (globalThis as any).__memexLive[${std.json.encode(path)}].bindings();\n")
+                inserted = true
+            }
+            continue
+        }
+        if line.starts_with("export ") { has_export = true }
+        out.push("$line\n")
+    }
+    if !inserted {
+        out.push("const { ${std.text.join(bindings, ", ")} } = (globalThis as any).__memexLive[${std.json.encode(path)}].bindings();\n")
+    }
+    if !has_export {
+        out.push("export {};\n")
+    }
+    out
+}
+
+/// Ejects one in-memory `.lina` module (and optional ambient `@ts(global)` declarations)
+/// to TypeScript or Svelte 5 without touching the filesystem.
+pub fn eject_live(path: str, src: str, globals: str) -> Result<str, str> {
+    let m = parse(src) catch {
+        lina.syntax.Error { at, message } => return .Err("$path:${at.start}: parse: $message")
+    }
+    m.ts = true
+    m.svelte = live_is_svelte(path, m.tree)
+    m.imports = "// Source ${std.json.encode(std.path.normalize(path))}\n"
+    for i in 0..m.tree.items.len() {
+        let .Use(raw) = m.tree.items[i] else { continue }
+        let span = m.tree.use_spans.lookup(i.to_u32()) ?? lina.syntax.Span { start: 0, end: 0 }
+        return .Err("$path:${span.start}: unsupported use ($raw): live modules require explicit @ts imports")
+    }
+    let prepared = try {
+        live_apply_globals(mut m, globals)?
+        let lib = live_slice_library(move m)
+        let bindings: Vec<str> = []
+        let seen: Set<str> = Set.new()
+        for item in lib.tree.items {
+            if live_is_value_import(lib, item) is .Some(local) && seen.insert(local.clone()) {
+                bindings.push(move local)
+            }
+        }
+        let code = generate(lib, false)?
+        if lib.svelte { code } else { rewrite_live_imports(path, code, bindings) }
+    }
+    match prepared {
+        .Ok(code) => .Ok(code)
+        .Err(Unsupported { at, reason }) => .Err("$path:$at: unsupported $reason")
+    }
+}

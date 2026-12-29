@@ -1,0 +1,805 @@
+namespace vm
+
+@derive(std.Json)
+priv struct ManifestWidget {
+    priv model: str
+    priv binding: Option<str>
+    priv kind: Option<str>
+    priv from_text: bool
+    priv canvas: bool
+    priv writes: bool
+    priv local: bool
+}
+
+@derive(std.Json)
+priv struct ManifestMark {
+    priv name: str
+    priv marks: Vec<str>
+    priv doc: str
+    priv r#region: str
+    priv args: Vec<Vec<str>>
+    priv line: u64
+}
+
+@derive(std.Json)
+priv struct Manifest {
+    priv widgets: Vec<ManifestWidget>
+    priv uses: Vec<str>
+    priv modules: Vec<str>
+    priv natives: Vec<str>
+    priv entries: Vec<str>
+    priv game_impl: bool
+    priv yields: bool
+    priv driver: bool
+    priv live: Vec<str>
+    priv own_live: Vec<str>
+    priv marks: Vec<ManifestMark>
+    priv fx: Vec<str>
+}
+
+priv struct SiteDeps {
+    priv calls: Set<str> = Set.new()
+    priv natives: Set<str> = Set.new()
+    priv types: Set<str> = Set.new()
+    priv fx: Set<str> = Set.new()
+    priv has_yield_stmt: bool = false
+}
+
+priv fn is_ident_char(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+priv fn is_plain_ident(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() {
+        if !is_ident_char(s.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn is_live_name(n: str) -> bool {
+    n == "live" || n.starts_with("live_") || (n.starts_with("show_") && is_plain_ident(n))
+}
+
+priv fn is_chrome_verb(native_name: str) -> bool {
+    match native_name {
+        "host::say" | "host::go" | "host::press" | "host::insert" | "host::choices"
+        | "host::spot" | "host::focus" | "host::portal_screen" | "host::portal_canvas"
+        | "host::unportal" => true
+        _ => false
+    }
+}
+
+priv fn is_known_host_module(name: str) -> bool {
+    match name {
+        "host" | "game" | "ui" | "jit" | "draw" | "audio" | "page" | "polars" | "ws" | "sqlite"
+        | "fs" | "sys" | "time" | "json" | "vm" | "cli" | "net" | "http" | "process" | "math"
+        | "rand" | "random" | "crypto" | "parse" => true
+        _ => false
+    }
+}
+
+priv fn scan_page_marks(source: str) -> Vec<(u32, str)> {
+    let marks: Vec<(u32, str)> = []
+    let in_fence = false
+    let pos: u64 = 0
+    while pos < source.len() {
+        let line_end = pos
+        while line_end < source.len() && source.byte(line_end) != '\n' {
+            line_end += 1
+        }
+        let raw_line = source[pos..line_end]
+        let trimmed = raw_line.trim()
+        if trimmed.starts_with("```") {
+            in_fence = !in_fence
+        } else if !in_fence && raw_line.starts_with("//# page:") {
+            let reg_name = raw_line[9..raw_line.len()].trim().clone()
+            marks.push((pos.to_u32(), move reg_name))
+        }
+        pos = if line_end < source.len() { line_end + 1u64 } else { line_end }
+    }
+    marks
+}
+
+priv fn region_of_offset(marks: [(u32, str)], at: u32) -> str {
+    let reg_name = ""
+    for (start, name) in marks {
+        if start <= at {
+            reg_name = name.clone()
+        } else {
+            break
+        }
+    }
+    reg_name
+}
+
+priv fn line_1based(source: str, at: u32) -> u64 {
+    let end = std.num.min(at.to_u64(), source.len())
+    let line: u64 = 1u64
+    for i in 0..end {
+        if source.byte(i) == '\n' { line += 1u64 }
+    }
+    line
+}
+
+priv fn doc_above_offset(source: str, fallback_doc: Option<str>, at: u32) -> str {
+    let end = std.num.min(at.to_u64(), source.len())
+    let head = source[0..end]
+    let line_start = end
+    while line_start > 0u64 && head.byte(line_start - 1u64) != '\n' {
+        line_start -= 1u64
+    }
+    let collected: Vec<str> = []
+    let cursor = line_start
+    while cursor > 0u64 {
+        let prev_end = cursor - 1u64
+        if prev_end > 0u64 && head.byte(prev_end - 1u64) == '\r' {
+            prev_end -= 1u64
+        }
+        let prev_start = prev_end
+        while prev_start > 0u64 && head.byte(prev_start - 1u64) != '\n' {
+            prev_start -= 1u64
+        }
+        let t = head[prev_start..prev_end].trim()
+        if t.starts_with("///") {
+            collected.push(t[3..t.len()].trim().clone())
+        } else if t.starts_with("@") || t.starts_with("#[") {
+            cursor = prev_start
+            continue
+        } else {
+            break
+        }
+        cursor = prev_start
+    }
+    if !collected.is_empty() {
+        let rev: Vec<str> = Vec.with_capacity(collected.len())
+        let k = collected.len()
+        while k > 0u64 {
+            k -= 1u64
+            rev.push(collected[k].clone())
+        }
+        return std.text.join(rev, " ")
+    }
+    if fallback_doc is .Some(d) {
+        let parts: Vec<str> = []
+        for ln in std.text.lines(d) {
+            let t = ln.trim()
+            if !t.is_empty() { parts.push(t.clone()) }
+        }
+        return std.text.join(parts, " ")
+    }
+    ""
+}
+
+priv fn card_attr_above(source: str, at: u32) -> Option<Vec<str>> {
+    let end = std.num.min(at.to_u64(), source.len())
+    let head = source[0..end]
+    let line_start = end
+    while line_start > 0u64 && head.byte(line_start - 1u64) != '\n' {
+        line_start -= 1u64
+    }
+    let cursor = line_start
+    while cursor > 0u64 {
+        let prev_end = cursor - 1u64
+        let prev_start = prev_end
+        while prev_start > 0u64 && head.byte(prev_start - 1u64) != '\n' {
+            prev_start -= 1u64
+        }
+        let t = head[prev_start..prev_end].trim()
+        if t == "@card" {
+            return .Some([])
+        }
+        if t.starts_with("@card(") && t.ends_with(")") {
+            let inner = trim_attr_quotes(t[6..t.len() - 1])
+            if inner.is_empty() { return .Some([]) }
+            return .Some([inner])
+        }
+        if t.starts_with("///") || t.starts_with("@") {
+            cursor = prev_start
+            continue
+        }
+        break
+    }
+    .None
+}
+
+priv fn parse_use_modules(raw: str) -> Vec<str> {
+    let t = raw.trim()
+    if t.is_empty() || t.starts_with("\"") { return [] }
+    let body = if t.starts_with("std::") { t[5..t.len()].trim() } else { t }
+    if body.starts_with("{") {
+        let close = body.find("}") ?? body.len()
+        let inner = body[1..close].clone()
+        let out: Vec<str> = []
+        for part in inner.split(",") {
+            let p = part.trim()
+            let end: u64 = 0u64
+            while end < p.len() && is_ident_char(p.byte(end)) { end += 1u64 }
+            if end > 0u64 { out.push(p[0..end].clone()) }
+        }
+        return out
+    }
+    let end: u64 = 0u64
+    while end < body.len() && is_ident_char(body.byte(end)) {
+        end += 1u64
+    }
+    if end == 0u64 { return [] }
+    let mod_name = body[0..end].clone()
+    let tail = body[end..body.len()].trim()
+    if tail.starts_with("as") && tail.len() > 2u64 && !is_ident_char(tail.byte(2u64)) {
+        let after = tail[2..tail.len()].trim()
+        let ae: u64 = 0u64
+        while ae < after.len() && is_ident_char(after.byte(ae)) { ae += 1u64 }
+        if ae > 0u64 { return [mod_name, after[0..ae].clone()] }
+    }
+    [mod_name]
+}
+
+priv fn is_unembedded_host_diag(msg: str, host_mods: Set<str>) -> bool {
+    if msg == "no pact is named `Game` here"
+        || msg == "no pact is named `game::Game` here"
+        || msg == "no pact is named `Draw` here"
+        || msg == "no pact is named `ui::Draw` here"
+        || msg == "no pact is named `Face` here"
+        || msg == "no pact is named `FaceLocal` here"
+        || msg == "no pact is named `ui::FaceLocal` here" {
+        return true
+    }
+    for m in host_mods.items_view() {
+        if msg == "no enum is named `$m`"
+            || msg == "nothing is named `$m` here"
+            || msg.starts_with("no type is named `$m::")
+            || (msg.starts_with("`$m::") && msg.ends_with("` is not supported yet")) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn sorted_set(s: Set<str>) -> Vec<str> {
+    let v = s.items_view().to_vec()
+    v.sort()
+    v
+}
+
+priv fn has_type_method(methods: Map<str, Vec<str>>, owner: str, method_name: str) -> bool {
+    let target = "$owner::$method_name"
+    let .Some(list) = methods.get_view(owner) else { return false }
+    list.contains(target)
+}
+
+priv fn note_native_fx(native_name: str, mut fx: Set<str>) {
+    if native_name == "game::yield_frame" || native_name == "ws::call" {
+        let _ = fx.insert("yield")
+    }
+    if native_name == "time::now_ms" || native_name == "jit::cost" || native_name == "game::time" || native_name == "game::dt" {
+        let _ = fx.insert("time")
+    }
+    if native_name == "int::random" || native_name.starts_with("rand::") || native_name.starts_with("random::") {
+        let _ = fx.insert("random")
+    }
+    if native_name.starts_with("fs::") || native_name.starts_with("sqlite::") || native_name.starts_with("ws::")
+        || native_name.starts_with("http::") || native_name.starts_with("net::") || native_name.starts_with("process::") {
+        let _ = fx.insert("io")
+    }
+}
+
+priv fn collect_span_deps(
+    m: lina.syntax.Module,
+    c: lina.check.Checked,
+    span: lina.syntax.Span,
+    fns: Set<str>,
+    methods: Map<str, Vec<str>>,
+    declared_types: Set<str>,
+    known_mods: Set<str>,
+    mut deps: SiteDeps,
+) {
+    for i in 0..m.exprs.len() {
+        let e = m.exprs[i]
+        if e.span.start < span.start || e.span.end > span.end { continue }
+        if i < c.target.len() {
+            match c.target[i] {
+                .Fn(fi) if fi.to_u64() < c.fns.len() => {
+                    let finfo = c.fns[fi]
+                    if finfo.owner is .Some(si) && si.to_u64() < c.structs.len() {
+                        let owner = c.structs[si].name.clone()
+                        let _ = deps.types.insert(owner.clone())
+                        let _ = deps.calls.insert("$owner::${finfo.name}")
+                    } else if finfo.enum_owner is .Some(ei) && ei.to_u64() < c.enums.len() {
+                        let owner = c.enums[ei].name.clone()
+                        let _ = deps.types.insert(owner.clone())
+                        let _ = deps.calls.insert("$owner::${finfo.name}")
+                    } else if finfo.name != "__host_marks" {
+                        let _ = deps.calls.insert(finfo.name.clone())
+                    }
+                }
+                .LibCall(mi, lfi) if mi.to_u64() < c.lib_mods.len() && lfi.to_u64() < c.lib_mods[mi].fns.len() => {
+                    let n = "${c.lib_mods[mi].alias}::${c.lib_mods[mi].fns[lfi].name}"
+                    note_native_fx(n, mut deps.fx)
+                    let _ = deps.natives.insert(move n)
+                }
+                .Builtin(bi) => match bi {
+                    .TimeNowMs => {
+                        let _ = deps.natives.insert("time::now_ms")
+                        let _ = deps.fx.insert("time")
+                    }
+                    .IntRandom => {
+                        let _ = deps.natives.insert("int::random")
+                        let _ = deps.fx.insert("random")
+                    }
+                    .FsRead => {
+                        let _ = deps.natives.insert("fs::read")
+                        let _ = deps.fx.insert("io")
+                    }
+                    .FsWrite => {
+                        let _ = deps.natives.insert("fs::write")
+                        let _ = deps.fx.insert("io")
+                    }
+                    .FsExists => {
+                        let _ = deps.natives.insert("fs::exists")
+                        let _ = deps.fx.insert("io")
+                    }
+                    .FsCwd => {
+                        let _ = deps.natives.insert("fs::cwd")
+                        let _ = deps.fx.insert("io")
+                    }
+                    .FsListDir => {
+                        let _ = deps.natives.insert("fs::list_dir")
+                        let _ = deps.fx.insert("io")
+                    }
+                    .Print | .SysEprint | .SysStdin | .SysStdinLines | .SysExit => {
+                        let _ = deps.fx.insert("io")
+                    }
+                    .JsonQuote => { let _ = deps.natives.insert("json::quote") }
+                    .JsonEncode => { let _ = deps.natives.insert("json::encode") }
+                    .JsonDecode => { let _ = deps.natives.insert("json::decode") }
+                    _ => {}
+                }
+                .Variant(ei, _) if ei.to_u64() < c.enums.len() => {
+                    let _ = deps.types.insert(c.enums[ei].name.clone())
+                }
+                _ => {}
+            }
+        }
+        if i < c.expr_ty.len() {
+            match c.unwrap_refined(c.expr_ty[i]) {
+                .Struct(si) | .Draft(si) | .GenericStruct { idx: si, .. } if si.to_u64() < c.structs.len() => {
+                    let _ = deps.types.insert(c.structs[si].name.clone())
+                }
+                .Enum(ei) | .GenericEnum { idx: ei, .. } if ei.to_u64() < c.enums.len() => {
+                    let _ = deps.types.insert(c.enums[ei].name.clone())
+                }
+                _ => {}
+            }
+        }
+        match e.kind {
+            .Path { owner, name } => {
+                if declared_types.contains(owner) {
+                    let _ = deps.types.insert(owner.clone())
+                    if has_type_method(methods, owner, name) {
+                        let _ = deps.calls.insert("$owner::$name")
+                    }
+                } else if known_mods.contains(owner) || is_known_host_module(owner) {
+                    let n = "$owner::$name"
+                    note_native_fx(n, mut deps.fx)
+                    let _ = deps.natives.insert(move n)
+                }
+            }
+            .StructLit { name, .. } => {
+                if declared_types.contains(name) {
+                    let _ = deps.types.insert(name.clone())
+                }
+            }
+            .PathStructLit { owner, .. } => {
+                if declared_types.contains(owner) {
+                    let _ = deps.types.insert(owner.clone())
+                }
+            }
+            .Name(n) => {
+                if fns.contains(n) {
+                    let _ = deps.calls.insert(n.clone())
+                } else if declared_types.contains(n) {
+                    let _ = deps.types.insert(n.clone())
+                }
+            }
+            _ => {}
+        }
+    }
+    for st in m.stmts {
+        if st.span.start < span.start || st.span.end > span.end { continue }
+        match st.kind {
+            .Yield(_) => {
+                deps.has_yield_stmt = true
+                let _ = deps.fx.insert("yield")
+            }
+            .Needs(ns) => {
+                for n in ns {
+                    match n {
+                        "Clock" | "time" => { let _ = deps.fx.insert("time") }
+                        "Random" | "random" => { let _ = deps.fx.insert("random") }
+                        "Yield" | "yield" => { let _ = deps.fx.insert("yield") }
+                        _ => { let _ = deps.fx.insert(std.text.ascii_lower_str(n)) }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+priv fn reach_sites(
+    roots: [str],
+    graph: Map<str, SiteDeps>,
+    methods: Map<str, Vec<str>>,
+) -> (Set<str>, Set<str>, bool) {
+    let seen: Set<str> = Set.new()
+    let reached_natives: Set<str> = Set.new()
+    let reached_fx: Set<str> = Set.new()
+    let saw_yield_stmt = false
+    let stack: Vec<str> = []
+    for r in roots { stack.push(r.clone()) }
+    while !stack.is_empty() {
+        let .Ok(site) = try stack.pop() else { break }
+        if !seen.insert(site.clone()) { continue }
+        let .Some(deps) = graph.get_view(site) else { continue }
+        if deps.has_yield_stmt { saw_yield_stmt = true }
+        for n in deps.natives.items_view() {
+            let _ = reached_natives.insert(n.clone())
+        }
+        for f in deps.fx.items_view() {
+            let _ = reached_fx.insert(f.clone())
+        }
+        for callee in deps.calls.items_view() {
+            stack.push("fn:$callee")
+        }
+        for ty_name in deps.types.items_view() {
+            if methods.get_view(ty_name) is .Some(ms) {
+                for mname in ms {
+                    stack.push("fn:$mname")
+                }
+            }
+        }
+    }
+    (reached_natives, reached_fx, saw_yield_stmt)
+}
+
+priv fn infer_let_model(
+    m: lina.syntax.Module,
+    c: lina.check.Checked,
+    ty_opt: Option<lina.syntax.TypeId>,
+    value: lina.syntax.ExprId,
+    fn_ret_models: Map<str, str>,
+) -> Option<str> {
+    if value.raw.to_u64() < c.expr_ty.len() {
+        match c.unwrap_refined(c.expr_ty[value.raw]) {
+            .Struct(si) | .GenericStruct { idx: si, .. } if si.to_u64() < c.structs.len() => {
+                return .Some(c.structs[si].name.clone())
+            }
+            _ => {}
+        }
+    }
+    if ty_opt is .Some(tid) {
+        match m.type_expr(tid).kind {
+            .Name(n) => return .Some(n.clone())
+            .Generic { owner: .None, name, .. } => return .Some(name.clone())
+            _ => {}
+        }
+    }
+    match m.expr(value).kind {
+        .StructLit { name, .. } => .Some(name.clone())
+        .Call { callee, .. } => match m.expr(callee).kind {
+            .Path { owner, .. } => .Some(owner.clone())
+            .Name(fn_name) => fn_ret_models.get_cloned(fn_name)
+            _ => .None
+        }
+        _ => .None
+    }
+}
+
+priv fn build_manifest(source: str) -> Result<Manifest, str> {
+    let m = lina.syntax.parse(source) catch {
+        lina.syntax.Error { at, message } => return .Err("parse at byte ${at.start}: $message")
+    }
+    let page_marks = scan_page_marks(source)
+    let uses_set: Set<str> = Set.new()
+    let all_use_mods: Set<str> = Set.new()
+    for idx in 0..m.items.len() {
+        if m.items[idx] is .Use(raw) {
+            let span = m.use_spans.lookup(idx.to_u32()) ?? lina.syntax.Span { start: 0, end: 0 }
+            let mods = parse_use_modules(raw)
+            let is_own = region_of_offset(page_marks, span.start).is_empty()
+            for k in 0..mods.len() {
+                let _ = all_use_mods.insert(mods[k].clone())
+                if is_own && k == 0u64 {
+                    let _ = uses_set.insert(mods[k].clone())
+                }
+            }
+        }
+    }
+    let c = lina.check.check(m)
+    for d in c.diags {
+        if !is_unembedded_host_diag(d.message, all_use_mods) {
+            return .Err("check at byte ${d.at.start}: ${d.message}")
+        }
+    }
+
+    let declared_types: Set<str> = Set.new()
+    let fns: Set<str> = Set.new()
+    let own_fns: Set<str> = Set.new()
+    let methods: Map<str, Vec<str>> = Map.new()
+    let fn_ret_models: Map<str, str> = Map.new()
+    let models: Set<str> = Set.new()
+    let canvases: Set<str> = Set.new()
+    let marks: Vec<ManifestMark> = []
+    let game_impl = false
+
+    for item in m.items {
+        match item {
+            .Struct(s) => {
+                let _ = declared_types.insert(s.name.clone())
+                for mf in s.methods {
+                    let full = "${s.name}::${mf.name}"
+                    let list = methods.get_cloned(s.name) ?? []
+                    if !list.contains(full) { list.push(full.clone()) }
+                    methods.insert(s.name.clone(), move list)
+                }
+            }
+            .Enum(e) => {
+                let _ = declared_types.insert(e.name.clone())
+            }
+            .PactImpl(imp) => {
+                let _ = declared_types.insert(imp.target.clone())
+                if imp.pact == "Game" || imp.pact == "game::Game" {
+                    game_impl = true
+                }
+                if imp.pact == "ui::Face" || imp.pact == "Face" {
+                    let _ = models.insert(imp.target.clone())
+                }
+                if imp.pact == "Draw" || imp.pact == "ui::Draw" {
+                    let _ = canvases.insert(imp.target.clone())
+                }
+            }
+            .Fn(f) => {
+                if f.name == "__host_marks" || f.from_std { continue }
+                if f.pact is .Some(pname) {
+                    if pname == "Game" || pname == "game::Game" { game_impl = true }
+                    if f.owner is .Some(target) {
+                        if pname == "ui::Face" || pname == "Face" { let _ = models.insert(target.clone()) }
+                        if pname == "Draw" || pname == "ui::Draw" { let _ = canvases.insert(target.clone()) }
+                    }
+                }
+                let full_name = if f.owner is .Some(owner) {
+                    let _ = declared_types.insert(owner.clone())
+                    let key = "$owner::${f.name}"
+                    let list = methods.get_cloned(owner) ?? []
+                    if !list.contains(key) { list.push(key.clone()) }
+                    methods.insert(owner.clone(), move list)
+                    key
+                } else {
+                    let _ = fns.insert(f.name.clone())
+                    if region_of_offset(page_marks, f.span.start).is_empty() {
+                        let _ = own_fns.insert(f.name.clone())
+                    }
+                    if f.ret is .Some(rt) && m.type_expr(rt).kind is .Name(rname) {
+                        fn_ret_models.insert(f.name.clone(), rname.clone())
+                    }
+                    f.name.clone()
+                }
+                if !f.attrs.is_empty() {
+                    let attr_names: Vec<str> = Vec.with_capacity(f.attrs.len())
+                    let attr_args: Vec<Vec<str>> = Vec.with_capacity(f.attrs.len())
+                    let mark_start = f.attrs[0].span.start
+                    let head_offset = std.num.min(mark_start, f.span.start)
+                    for a in f.attrs {
+                        attr_names.push(a.name.clone())
+                        let cleaned: Vec<str> = Vec.with_capacity(a.args.len())
+                        for raw_arg in a.args { cleaned.push(trim_attr_quotes(raw_arg)) }
+                        attr_args.push(move cleaned)
+                    }
+                    marks.push(ManifestMark {
+                        name: full_name
+                        marks: move attr_names
+                        doc: doc_above_offset(source, f.doc, head_offset)
+                        r#region: region_of_offset(page_marks, f.span.start)
+                        args: move attr_args
+                        line: line_1based(source, f.span.start)
+                    })
+                }
+            }
+            _ => {}
+        }
+    }
+    for si in c.models {
+        if si.to_u64() < c.structs.len() {
+            let _ = models.insert(c.structs[si].name.clone())
+        }
+    }
+
+    let widgets: Vec<ManifestWidget> = []
+    let seen_card_models: Set<str> = Set.new()
+    if !models.is_empty() {
+        for item in m.items {
+            match item {
+                .Stmt(sid) => {
+                    let st = m.stmt(sid)
+                    if st.kind is .Let { name, ty, value, unwrap: false, .. } && name != "_"
+                        && region_of_offset(page_marks, st.span.start).is_empty() {
+                        if infer_let_model(m, c, ty, value, fn_ret_models) is .Some(model) && models.contains(model) {
+                            let canvas = canvases.contains(model)
+                            let writes = has_type_method(methods, model, "page_writes")
+                            let local = !canvas && has_type_method(methods, model, "local") && has_type_method(methods, model, "with_local")
+                            widgets.push(ManifestWidget {
+                                model
+                                binding: .Some(name.clone())
+                                kind: .None
+                                from_text: false
+                                canvas
+                                writes
+                                local
+                            })
+                        }
+                    }
+                }
+                .Struct(s) => {
+                    for a in s.attrs {
+                        if a.name == "card" && models.contains(s.name) && seen_card_models.insert(s.name.clone()) {
+                            let kind = if !a.args.is_empty() {
+                                trim_attr_quotes(a.args[0])
+                            } else {
+                                std.text.ascii_lower_str(s.name)
+                            }
+                            let from_text = has_type_method(methods, s.name, "from_text")
+                            let writes = has_type_method(methods, s.name, "page_writes")
+                            let local = has_type_method(methods, s.name, "local") && has_type_method(methods, s.name, "with_local")
+                            widgets.push(ManifestWidget {
+                                model: s.name.clone()
+                                binding: .None
+                                kind: .Some(kind)
+                                from_text
+                                canvas: false
+                                writes
+                                local
+                            })
+                        }
+                    }
+                }
+                .PactImpl(imp) => {
+                    if models.contains(imp.target) && card_attr_above(source, imp.span.start) is .Some(cargs)
+                        && seen_card_models.insert(imp.target.clone()) {
+                        let kind = if !cargs.is_empty() {
+                            cargs[0].clone()
+                        } else {
+                            std.text.ascii_lower_str(imp.target)
+                        }
+                        let from_text = has_type_method(methods, imp.target, "from_text")
+                        let writes = has_type_method(methods, imp.target, "page_writes")
+                        let local = has_type_method(methods, imp.target, "local") && has_type_method(methods, imp.target, "with_local")
+                        widgets.push(ManifestWidget {
+                            model: imp.target.clone()
+                            binding: .None
+                            kind: .Some(kind)
+                            from_text
+                            canvas: false
+                            writes
+                            local
+                        })
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let graph: Map<str, SiteDeps> = Map.new()
+    let script_deps = SiteDeps {}
+    for item in m.items {
+        match item {
+            .Fn(f) => {
+                if f.name == "__host_marks" || f.from_std { continue }
+                let key = if f.owner is .Some(owner) { "fn:$owner::${f.name}" } else { "fn:${f.name}" }
+                let deps = graph.remove(key) ?? SiteDeps {}
+                for need in f.needs {
+                    match need {
+                        "Clock" | "time" => { let _ = deps.fx.insert("time") }
+                        "Random" | "random" => { let _ = deps.fx.insert("random") }
+                        "Yield" | "yield" => { let _ = deps.fx.insert("yield") }
+                        _ => { let _ = deps.fx.insert(std.text.ascii_lower_str(need)) }
+                    }
+                }
+                collect_span_deps(m, c, f.span, fns, methods, declared_types, all_use_mods, mut deps)
+                graph.insert(move key, move deps)
+            }
+            .Stmt(sid) => {
+                collect_span_deps(m, c, m.stmt(sid).span, fns, methods, declared_types, all_use_mods, mut script_deps)
+            }
+            .Const(cd) => {
+                collect_span_deps(m, c, cd.span, fns, methods, declared_types, all_use_mods, mut script_deps)
+            }
+            _ => {}
+        }
+    }
+    graph.insert("<script>", move script_deps)
+
+    let live: Vec<str> = []
+    for n in sorted_set(fns) {
+        if is_live_name(n) { live.push(n.clone()) }
+    }
+    let own_live: Vec<str> = []
+    for n in live {
+        if own_fns.contains(n) { own_live.push(n.clone()) }
+    }
+    let entries: Vec<str> = []
+    for entry_name in ["init", "tick", "update", "draw"] {
+        if fns.contains(entry_name) { entries.push(entry_name.clone()) }
+    }
+
+    let roots: Vec<str> = ["<script>"]
+    for e in entries { roots.push("fn:$e") }
+    for l in live { roots.push("fn:$l") }
+    for mk in marks { roots.push("fn:${mk.name}") }
+    if game_impl {
+        for ty_key in methods.keys_view() {
+            if methods.get_view(ty_key) is .Some(ms) {
+                for mname in ms { roots.push("fn:$mname") }
+            }
+        }
+    }
+
+    let (reached_natives, _, _) = reach_sites(roots, graph, methods)
+    let (script_natives, script_fx, script_yield_stmt) = reach_sites(["<script>"], graph, methods)
+    let yields = script_natives.contains("game::yield_frame") || script_yield_stmt
+
+    let modules_set: Set<str> = Set.new()
+    for u in uses_set.items_view() { let _ = modules_set.insert(u.clone()) }
+    let driver = false
+    for n in reached_natives.items_view() {
+        if is_chrome_verb(n) { driver = true }
+        if (try n.find("::")) is .Ok(colon) {
+            let _ = modules_set.insert(n[0..colon].clone())
+        }
+    }
+
+    .Ok(Manifest {
+        widgets
+        uses: sorted_set(uses_set)
+        modules: sorted_set(modules_set)
+        natives: sorted_set(reached_natives)
+        entries
+        game_impl
+        yields
+        driver
+        live
+        own_live
+        marks
+        fx: sorted_set(script_fx)
+    })
+}
+
+priv fn manifest_json(source: str) -> Result<str, str> {
+    match build_manifest(source) {
+        .Ok(man) => .Ok(std.json.encode(man))
+        .Err(err) => .Err(err)
+    }
+}
+
+priv fn vm_manifest_json_impl(src: [u8], mut out: [u8]) -> i32 {
+    let input = std.text.from_utf8_slice(src) ?? return 0
+    let sign: i32 = 1
+    let payload = match manifest_json(input) {
+        .Ok(json) => json
+        .Err(err) => {
+            sign = -1
+            err
+        }
+    }
+    if payload.len() > out.len() { return 0 }
+    let _ = std.slice.copy_bytes(mut out, payload)
+    sign * payload.len().to_i32()
+}
+
+/// Computes the page `Manifest` JSON for `src` (`+byte_len` on success, `-byte_len` on compile
+/// error, `0` when `src` is not valid UTF-8 or `out` is too small).
+@export("lina_manifest_json")
+pub fn vm_manifest_json(src: [u8], mut out: [u8]) -> i32 {
+    vm_manifest_json_impl(src, mut out)
+}

@@ -1,0 +1,2031 @@
+namespace vm
+
+// Scalar AST-to-Wasm32 bytecode emitter for runtime `jit::*` (`jit::call`,
+// `jit::raster`, `jit::map`, `jit::map_int`, and `__jit_*` batch loops).
+// Emits standalone Wasm32 binary modules with:
+//   - `memory` (initial 2 pages, grown dynamically via `memory.grow`)
+//   - `__hp` (mutable `i32` bump-pointer global initialized to `64`)
+//   - `[tag=1 u32, data_ptr u32, len u32, cap u32]` 16-byte array headers + 8-byte words
+//   - `"env"` math imports (`sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `atan2`,
+//     `exp`, `ln`, `pow`, `hypot`) included only when called.
+
+priv const WASM_VOID: u8 = 0x40u8
+priv const WASM_I32: u8 = 0x7Fu8
+priv const WASM_I64: u8 = 0x7Eu8
+priv const WASM_F64: u8 = 0x7Cu8
+
+@derive(Copy, Eq, Show)
+priv enum ScalarTy {
+    Unit
+    Bool
+    Int
+    Float
+    IntArray
+    FloatArray
+}
+
+priv struct JitError {
+    priv message: str
+}
+
+priv struct WasmSig {
+    priv params: Vec<u8>
+    priv results: Vec<u8>
+}
+
+priv struct MathImport {
+    priv name: str
+    priv arity: u32
+    priv type_idx: u32 = 0u32
+    priv func_idx: u32 = 0u32
+}
+
+priv struct ScalarFnSig {
+    priv name: str
+    priv param_tys: Vec<ScalarTy>
+    priv ret_ty: ScalarTy
+    priv wasm_func_idx: u32
+    priv type_idx: u32
+}
+
+@derive(Copy)
+priv struct LoopLabels {
+    priv break_stack_idx: u64
+    priv cont_stack_idx: u64
+}
+
+priv struct FnEmitter {
+    priv m: lina.syntax.Module
+    priv c: lina.check.Checked
+    priv param_count: u32
+    priv local_types: Vec<u8> = []
+    priv slot_to_local: Map<u32, (u32, ScalarTy)> = Map.new()
+    priv name_to_local: Map<str, (u32, ScalarTy)> = Map.new()
+    priv const_exprs: Map<str, lina.syntax.ExprId>
+    priv fns_by_name: Map<str, ScalarFnSig>
+    priv math_imports: Map<str, MathImport>
+    priv alloc_func_idx: Option<u32>
+    priv reserve_func_idx: Option<u32>
+    priv ret_ty: ScalarTy
+    priv ctrl_stack: Vec<u8> = []
+    priv loop_stack: Vec<LoopLabels> = []
+    priv code: Vec<u8> = []
+    priv scratch_f64_a: Option<u32> = .None
+    priv scratch_f64_b: Option<u32> = .None
+    priv scratch_f64_c: Option<u32> = .None
+    priv scratch_i64_a: Option<u32> = .None
+    priv scratch_i64_b: Option<u32> = .None
+    priv scratch_i64_c: Option<u32> = .None
+    priv scratch_i32_a: Option<u32> = .None
+    priv scratch_i32_b: Option<u32> = .None
+}
+
+priv fn wasm_ty_of(t: ScalarTy) -> Option<u8> {
+    match t {
+        .Unit => .None
+        .Bool => .Some(WASM_I32)
+        .Int | .IntArray | .FloatArray => .Some(WASM_I64)
+        .Float => .Some(WASM_F64)
+    }
+}
+
+priv fn export_wasm_ty_of(t: ScalarTy) -> Option<u8> {
+    match t {
+        .Unit => .None
+        .Bool | .Int | .IntArray | .FloatArray => .Some(WASM_I64)
+        .Float => .Some(WASM_F64)
+    }
+}
+
+priv fn scalar_ty_from_checked(c: lina.check.Checked, ty: lina.check.Ty, at: u32) -> ScalarTy fails { JitError } {
+    match c.unwrap_refined(ty) {
+        .Unit => .Unit
+        .Bool => .Bool
+        .Int => .Int
+        .Float => .Float
+        .List(inner) => match c.unwrap_refined(inner) {
+            .Int => .IntArray
+            .Float => .FloatArray
+            _ => fail JitError { message: "jit: unsupported array element type `${c.show_ty(inner)}` at byte $at" }
+        }
+        _ => fail JitError { message: "jit: unsupported non-scalar type `${c.show_ty(ty)}` at byte $at" }
+    }
+}
+
+priv fn put_uleb32(mut out: Vec<u8>, val: u32) {
+    let v = val
+    loop {
+        let byte = (v & 0x7Fu32).to_u8()
+        v = v >> 7u32
+        if v != 0u32 {
+            out.push(byte | 0x80u8)
+        } else {
+            out.push(byte)
+            break
+        }
+    }
+}
+
+priv fn put_sleb64(mut out: Vec<u8>, val: i64) {
+    let v = val
+    loop {
+        let byte = (v & 0x7F).to_u8()
+        v = v >> 7
+        let sign_set = (byte & 0x40u8) != 0u8
+        let done = (v == 0 && !sign_set) || (v == -1 && sign_set)
+        if !done {
+            out.push(byte | 0x80u8)
+        } else {
+            out.push(byte)
+            break
+        }
+    }
+}
+
+priv fn put_sleb32(mut out: Vec<u8>, val: i32) {
+    put_sleb64(mut out, val.to_i64())
+}
+
+priv fn put_f64_le(mut out: Vec<u8>, x: f64) {
+    let bits = std.f64.to_bits(x)
+    for i in 0..8u64 {
+        out.push(((bits >> (i * 8u64)) & 0xFFu64).to_u8())
+    }
+}
+
+priv fn put_wasm_name(mut out: Vec<u8>, s: str) {
+    let bs = std.bytes.of_str(s)
+    put_uleb32(mut out, bs.len().to_u32())
+    out.push_bytes(bs)
+}
+
+priv fn emit_section(mut out: Vec<u8>, id: u8, payload: [u8]) {
+    if payload.is_empty() { return }
+    out.push(id)
+    put_uleb32(mut out, payload.len().to_u32())
+    out.push_bytes(payload)
+}
+
+priv fn intern_sig(mut sigs: Vec<WasmSig>, params: [u8], results: [u8]) -> u32 {
+    for i in 0..sigs.len() {
+        if sigs[i].params.len() == params.len() && sigs[i].results.len() == results.len() {
+            let params_eq = for j in 0..params.len() {
+                if sigs[i].params[j] != params[j] { break false }
+            } else { true }
+            let results_eq = for j in 0..results.len() {
+                if sigs[i].results[j] != results[j] { break false }
+            } else { true }
+            if params_eq && results_eq { return i.to_u32() }
+        }
+    }
+    let idx = sigs.len().to_u32()
+    sigs.push(WasmSig { params: params.to_vec(), results: results.to_vec() })
+    idx
+}
+
+priv fn pop_ctrl(mut fe: FnEmitter) {
+    let _ = fe.ctrl_stack.pop() catch { std.NotFound {} => 0u8 }
+}
+
+priv fn pop_loop(mut fe: FnEmitter) {
+    let _ = fe.loop_stack.pop() catch {
+        std.NotFound {} => LoopLabels { break_stack_idx: 0u64, cont_stack_idx: 0u64 }
+    }
+}
+
+priv fn math_import_arity(name: str) -> Option<u32> {
+    match name {
+        "sin" | "cos" | "tan" | "asin" | "acos" | "atan" | "exp" | "ln" => .Some(1u32)
+        "atan2" | "pow" | "hypot" => .Some(2u32)
+        _ => .None
+    }
+}
+
+priv fn scan_needed_imports(
+    m: lina.syntax.Module,
+    c: lina.check.Checked,
+) -> (Vec<str>, bool) {
+    let needed: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    let uses_arrays = false
+    for i in 0..m.exprs.len() {
+        let e = m.exprs[i]
+        if i < c.expr_ty.len() {
+            if c.unwrap_refined(c.expr_ty[i]) is .List(_) {
+                uses_arrays = true
+            }
+        }
+        match e.kind {
+            .ListLit(_) => uses_arrays = true
+            .Binary { op: .Pow, lhs, .. } => {
+                if i < c.expr_ty.len() && (c.unwrap_refined(c.expr_ty[i]) is .Float || c.unwrap_refined(c.expr_ty[lhs.raw]) is .Float) {
+                    if seen.insert("pow") { needed.push("pow") }
+                }
+            }
+            .MethodCall { name, args, .. } => {
+                let imp_name = if name == "log" { "ln" } else { name.clone() }
+                if math_import_arity(imp_name) is .Some(ar) && (args.len() + 1u64) == (ar.to_u64() + 1u64 - 1u64 + 1u64) {
+                    let _ = ar
+                }
+                if math_import_arity(imp_name) is .Some(ar) && args.len() == (ar.to_u64() - 1u64) {
+                    if seen.insert(imp_name.clone()) { needed.push(move imp_name) }
+                }
+                if name == "push" || name == "add" { uses_arrays = true }
+            }
+            .Call { callee, args } => {
+                let cname = match m.expr(callee).kind {
+                    .Name(n) => n.clone()
+                    .Path { owner, name } if owner == "math" || owner == "float" => name.clone()
+                    _ => ""
+                }
+                let imp_name = if cname == "log" { "ln" } else { cname }
+                if math_import_arity(imp_name) is .Some(ar) && args.len() == ar.to_u64() {
+                    if seen.insert(imp_name.clone()) { needed.push(move imp_name) }
+                }
+            }
+            _ => {}
+        }
+    }
+    for item in m.items {
+        if item is .Fn(f) {
+            for p in f.params {
+                if p.ty is .Some(tid) && m.type_expr(tid).kind is .List(_) { uses_arrays = true }
+            }
+            if f.ret is .Some(rt) && m.type_expr(rt).kind is .List(_) { uses_arrays = true }
+        }
+    }
+    (needed, uses_arrays)
+}
+
+priv fn alloc_temp(mut fe: FnEmitter, wasm_ty: u8) -> u32 {
+    let idx = fe.param_count + fe.local_types.len().to_u32()
+    fe.local_types.push(wasm_ty)
+    idx
+}
+
+priv fn temp_f64_a(mut fe: FnEmitter) -> u32 {
+    if fe.scratch_f64_a is .Some(i) { return i }
+    let i = alloc_temp(mut fe, WASM_F64)
+    fe.scratch_f64_a = .Some(i)
+    i
+}
+
+priv fn temp_f64_b(mut fe: FnEmitter) -> u32 {
+    if fe.scratch_f64_b is .Some(i) { return i }
+    let i = alloc_temp(mut fe, WASM_F64)
+    fe.scratch_f64_b = .Some(i)
+    i
+}
+
+priv fn temp_f64_c(mut fe: FnEmitter) -> u32 {
+    if fe.scratch_f64_c is .Some(i) { return i }
+    let i = alloc_temp(mut fe, WASM_F64)
+    fe.scratch_f64_c = .Some(i)
+    i
+}
+
+priv fn temp_i64_a(mut fe: FnEmitter) -> u32 {
+    if fe.scratch_i64_a is .Some(i) { return i }
+    let i = alloc_temp(mut fe, WASM_I64)
+    fe.scratch_i64_a = .Some(i)
+    i
+}
+
+priv fn temp_i64_b(mut fe: FnEmitter) -> u32 {
+    if fe.scratch_i64_b is .Some(i) { return i }
+    let i = alloc_temp(mut fe, WASM_I64)
+    fe.scratch_i64_b = .Some(i)
+    i
+}
+
+priv fn temp_i64_c(mut fe: FnEmitter) -> u32 {
+    if fe.scratch_i64_c is .Some(i) { return i }
+    let i = alloc_temp(mut fe, WASM_I64)
+    fe.scratch_i64_c = .Some(i)
+    i
+}
+
+priv fn temp_i32_a(mut fe: FnEmitter) -> u32 {
+    if fe.scratch_i32_a is .Some(i) { return i }
+    let i = alloc_temp(mut fe, WASM_I32)
+    fe.scratch_i32_a = .Some(i)
+    i
+}
+
+priv fn temp_i32_b(mut fe: FnEmitter) -> u32 {
+    if fe.scratch_i32_b is .Some(i) { return i }
+    let i = alloc_temp(mut fe, WASM_I32)
+    fe.scratch_i32_b = .Some(i)
+    i
+}
+
+priv fn ensure_local_for_slot(mut fe: FnEmitter, slot: u32, name: str, sty: ScalarTy) -> u32 fails { JitError } {
+    if fe.slot_to_local.get_cloned(slot) is .Some((idx, _)) {
+        fe.name_to_local.insert(name.clone(), (idx, sty))
+        return idx
+    }
+    let .Some(wty) = wasm_ty_of(sty) else {
+        fail JitError { message: "jit: cannot bind `()` local `$name`" }
+    }
+    let idx = alloc_temp(mut fe, wty)
+    fe.slot_to_local.insert(slot, (idx, sty))
+    fe.name_to_local.insert(name.clone(), (idx, sty))
+    idx
+}
+
+priv fn lookup_local(fe: FnEmitter, expr_id: lina.syntax.ExprId, name: str) -> Option<(u32, ScalarTy)> {
+    if expr_id.raw.to_u64() < fe.c.target.len() {
+        if fe.c.target[expr_id.raw] is .Local(slot) {
+            if fe.slot_to_local.get_cloned(slot) is .Some(found) {
+                return .Some(found)
+            }
+        }
+    }
+    fe.name_to_local.get_cloned(name)
+}
+
+priv fn expr_scalar_ty(fe: FnEmitter, id: lina.syntax.ExprId) -> ScalarTy fails { JitError } {
+    let at = fe.m.expr(id).span.start
+    if id.raw.to_u64() >= fe.c.expr_ty.len() {
+        fail JitError { message: "jit: missing checked type at byte $at" }
+    }
+    let base = scalar_ty_from_checked(fe.c, fe.c.expr_ty[id.raw], at)?
+    if id.raw.to_u64() < fe.c.coerce.len() && fe.c.coerce[id.raw] is .IntToFloat {
+        return .Float
+    }
+    base
+}
+
+priv fn raw_expr_scalar_ty(fe: FnEmitter, id: lina.syntax.ExprId) -> ScalarTy fails { JitError } {
+    let at = fe.m.expr(id).span.start
+    if id.raw.to_u64() >= fe.c.expr_ty.len() {
+        fail JitError { message: "jit: missing checked type at byte $at" }
+    }
+    scalar_ty_from_checked(fe.c, fe.c.expr_ty[id.raw], at)?
+}
+
+priv fn emit_local_op(mut out: Vec<u8>, op: u8, idx: u32) {
+    out.push(op)
+    put_uleb32(mut out, idx)
+}
+
+priv fn emit_mem_op(mut out: Vec<u8>, op: u8, align: u32, offset: u32) {
+    out.push(op)
+    put_uleb32(mut out, align)
+    put_uleb32(mut out, offset)
+}
+
+priv fn emit_i32_const(mut out: Vec<u8>, v: i32) {
+    out.push(0x41u8)
+    put_sleb32(mut out, v)
+}
+
+priv fn emit_i64_const(mut out: Vec<u8>, v: i64) {
+    out.push(0x42u8)
+    put_sleb64(mut out, v)
+}
+
+priv fn emit_f64_const(mut out: Vec<u8>, v: f64) {
+    out.push(0x44u8)
+    put_f64_le(mut out, v)
+}
+
+priv fn encode_fn_body(local_types: [u8], code: [u8]) -> Vec<u8> {
+    let body: Vec<u8> = []
+    let groups: Vec<(u32, u8)> = []
+    for t in local_types {
+        if !groups.is_empty() && groups[groups.len() - 1u64].1 == t {
+            let last = groups.len() - 1u64
+            groups[last] = (groups[last].0 + 1u32, t)
+        } else {
+            groups.push((1u32, t))
+        }
+    }
+    put_uleb32(mut body, groups.len().to_u32())
+    for (cnt, ty) in groups {
+        put_uleb32(mut body, cnt)
+        body.push(ty)
+    }
+    body.push_bytes(code)
+    body.push(0x0Bu8)
+    let framed: Vec<u8> = []
+    put_uleb32(mut framed, body.len().to_u32())
+    framed.push_bytes(body)
+    framed
+}
+
+// Helper 1: `__alloc(bytes: i32) -> i32`
+// Aligns `bytes` to 8, grows linear memory if `__hp + aligned > memory.size * 65536`,
+// bumps `__hp` (global 0), and returns the old `__hp`.
+priv fn build_alloc_helper_body() -> Vec<u8> {
+    // param 0: bytes (i32)
+    // local 1: aligned (i32)
+    // local 2: ptr (i32)
+    // local 3: next (i32)
+    // local 4: cap_bytes (i32)
+    let c: Vec<u8> = []
+    // aligned = (bytes + 7) & -8
+    emit_local_op(mut c, 0x20u8, 0u32)
+    emit_i32_const(mut c, 7)
+    c.push(0x6Au8)
+    emit_i32_const(mut c, -8)
+    c.push(0x71u8)
+    emit_local_op(mut c, 0x21u8, 1u32)
+    // ptr = global.get 0
+    emit_local_op(mut c, 0x23u8, 0u32)
+    emit_local_op(mut c, 0x21u8, 2u32)
+    // next = ptr + aligned
+    emit_local_op(mut c, 0x20u8, 2u32)
+    emit_local_op(mut c, 0x20u8, 1u32)
+    c.push(0x6Au8)
+    emit_local_op(mut c, 0x21u8, 3u32)
+    // cap_bytes = memory.size << 16
+    c.push(0x3Fu8)
+    c.push(0x00u8)
+    emit_i32_const(mut c, 16)
+    c.push(0x74u8)
+    emit_local_op(mut c, 0x21u8, 4u32)
+    // if next >u cap_bytes { grow(((next - cap_bytes) + 65535) >>> 16) }
+    emit_local_op(mut c, 0x20u8, 3u32)
+    emit_local_op(mut c, 0x20u8, 4u32)
+    c.push(0x4Bu8)
+    c.push(0x04u8)
+    c.push(WASM_VOID)
+    emit_local_op(mut c, 0x20u8, 3u32)
+    emit_local_op(mut c, 0x20u8, 4u32)
+    c.push(0x6Bu8)
+    emit_i32_const(mut c, 65535)
+    c.push(0x6Au8)
+    emit_i32_const(mut c, 16)
+    c.push(0x76u8)
+    c.push(0x40u8)
+    c.push(0x00u8)
+    emit_i32_const(mut c, 0)
+    c.push(0x48u8)
+    c.push(0x04u8)
+    c.push(WASM_VOID)
+    c.push(0x00u8)
+    c.push(0x0Bu8)
+    c.push(0x0Bu8)
+    // global.set 0 = next; return ptr
+    emit_local_op(mut c, 0x20u8, 3u32)
+    emit_local_op(mut c, 0x24u8, 0u32)
+    emit_local_op(mut c, 0x20u8, 2u32)
+    encode_fn_body([WASM_I32, WASM_I32, WASM_I32, WASM_I32], c)
+}
+
+// Helper 2: `__arr_reserve(hdr: i32) -> i32`
+// Ensures capacity for 1 more 8-byte element in `[tag=1, data, len, cap]`,
+// increments `len`, and returns the byte address of slot `old_len`.
+priv fn build_reserve_helper_body(alloc_idx: u32) -> Vec<u8> {
+    // param 0: hdr (i32)
+    // local 1: len (i32)
+    // local 2: cap (i32)
+    // local 3: new_cap (i32)
+    // local 4: old_data (i32)
+    // local 5: new_data (i32)
+    // local 6: i (i32)
+    let c: Vec<u8> = []
+    emit_local_op(mut c, 0x20u8, 0u32)
+    emit_mem_op(mut c, 0x28u8, 2u32, 8u32)
+    emit_local_op(mut c, 0x21u8, 1u32)
+    emit_local_op(mut c, 0x20u8, 0u32)
+    emit_mem_op(mut c, 0x28u8, 2u32, 12u32)
+    emit_local_op(mut c, 0x21u8, 2u32)
+    // if len == cap
+    emit_local_op(mut c, 0x20u8, 1u32)
+    emit_local_op(mut c, 0x20u8, 2u32)
+    c.push(0x46u8)
+    c.push(0x04u8)
+    c.push(WASM_VOID)
+    // new_cap = cap < 4 ? 4 : cap * 2
+    emit_i32_const(mut c, 4)
+    emit_local_op(mut c, 0x20u8, 2u32)
+    emit_i32_const(mut c, 1)
+    c.push(0x74u8)
+    emit_local_op(mut c, 0x20u8, 2u32)
+    emit_i32_const(mut c, 4)
+    c.push(0x48u8)
+    c.push(0x1Bu8)
+    emit_local_op(mut c, 0x21u8, 3u32)
+    // old_data = i32.load offset=4 (hdr)
+    emit_local_op(mut c, 0x20u8, 0u32)
+    emit_mem_op(mut c, 0x28u8, 2u32, 4u32)
+    emit_local_op(mut c, 0x21u8, 4u32)
+    // new_data = __alloc(new_cap << 3)
+    emit_local_op(mut c, 0x20u8, 3u32)
+    emit_i32_const(mut c, 3)
+    c.push(0x74u8)
+    emit_local_op(mut c, 0x10u8, alloc_idx)
+    emit_local_op(mut c, 0x21u8, 5u32)
+    // copy loop: i = 0; while i < len { *(new_data + i*8) = *(old_data + i*8); i += 1 }
+    emit_i32_const(mut c, 0)
+    emit_local_op(mut c, 0x21u8, 6u32)
+    c.push(0x02u8)
+    c.push(WASM_VOID)
+    c.push(0x03u8)
+    c.push(WASM_VOID)
+    emit_local_op(mut c, 0x20u8, 6u32)
+    emit_local_op(mut c, 0x20u8, 1u32)
+    c.push(0x4Eu8)
+    emit_local_op(mut c, 0x0Du8, 1u32)
+    // dst addr
+    emit_local_op(mut c, 0x20u8, 5u32)
+    emit_local_op(mut c, 0x20u8, 6u32)
+    emit_i32_const(mut c, 3)
+    c.push(0x74u8)
+    c.push(0x6Au8)
+    // src word
+    emit_local_op(mut c, 0x20u8, 4u32)
+    emit_local_op(mut c, 0x20u8, 6u32)
+    emit_i32_const(mut c, 3)
+    c.push(0x74u8)
+    c.push(0x6Au8)
+    emit_mem_op(mut c, 0x29u8, 3u32, 0u32)
+    emit_mem_op(mut c, 0x37u8, 3u32, 0u32)
+    // i += 1
+    emit_local_op(mut c, 0x20u8, 6u32)
+    emit_i32_const(mut c, 1)
+    c.push(0x6Au8)
+    emit_local_op(mut c, 0x21u8, 6u32)
+    emit_local_op(mut c, 0x0Cu8, 0u32)
+    c.push(0x0Bu8)
+    c.push(0x0Bu8)
+    // hdr.data = new_data; hdr.cap = new_cap
+    emit_local_op(mut c, 0x20u8, 0u32)
+    emit_local_op(mut c, 0x20u8, 5u32)
+    emit_mem_op(mut c, 0x36u8, 2u32, 4u32)
+    emit_local_op(mut c, 0x20u8, 0u32)
+    emit_local_op(mut c, 0x20u8, 3u32)
+    emit_mem_op(mut c, 0x36u8, 2u32, 12u32)
+    c.push(0x0Bu8)
+    // hdr.len = len + 1
+    emit_local_op(mut c, 0x20u8, 0u32)
+    emit_local_op(mut c, 0x20u8, 1u32)
+    emit_i32_const(mut c, 1)
+    c.push(0x6Au8)
+    emit_mem_op(mut c, 0x36u8, 2u32, 8u32)
+    // return hdr.data + (len << 3)
+    emit_local_op(mut c, 0x20u8, 0u32)
+    emit_mem_op(mut c, 0x28u8, 2u32, 4u32)
+    emit_local_op(mut c, 0x20u8, 1u32)
+    emit_i32_const(mut c, 3)
+    c.push(0x74u8)
+    c.push(0x6Au8)
+    encode_fn_body([WASM_I32, WASM_I32, WASM_I32, WASM_I32, WASM_I32, WASM_I32], c)
+}
+
+priv fn emit_f64_round_inline(mut fe: FnEmitter) {
+    // Half-away-from-zero IEEE f64::round(x):
+    // If !(abs(x) < 2^52), result is x.
+    // Else t = trunc(x); if abs(x - t) >= 0.5, t + copysign(1.0, x), else copysign(t, x).
+    let x = temp_f64_a(mut fe)
+    let t = temp_f64_b(mut fe)
+    emit_local_op(mut fe.code, 0x21u8, x)
+    emit_local_op(mut fe.code, 0x20u8, x)
+    fe.code.push(0x99u8)
+    emit_f64_const(mut fe.code, 4503599627370496.0)
+    fe.code.push(0x63u8)
+    fe.code.push(0x04u8)
+    fe.code.push(WASM_F64)
+    fe.ctrl_stack.push(1u8)
+    emit_local_op(mut fe.code, 0x20u8, x)
+    fe.code.push(0x9Du8)
+    emit_local_op(mut fe.code, 0x21u8, t)
+    emit_local_op(mut fe.code, 0x20u8, x)
+    emit_local_op(mut fe.code, 0x20u8, t)
+    fe.code.push(0xA1u8)
+    fe.code.push(0x99u8)
+    emit_f64_const(mut fe.code, 0.5)
+    fe.code.push(0x66u8)
+    fe.code.push(0x04u8)
+    fe.code.push(WASM_F64)
+    fe.ctrl_stack.push(1u8)
+    emit_local_op(mut fe.code, 0x20u8, t)
+    emit_f64_const(mut fe.code, 1.0)
+    emit_local_op(mut fe.code, 0x20u8, x)
+    fe.code.push(0xA6u8)
+    fe.code.push(0xA0u8)
+    fe.code.push(0x05u8)
+    emit_local_op(mut fe.code, 0x20u8, t)
+    emit_local_op(mut fe.code, 0x20u8, x)
+    fe.code.push(0xA6u8)
+    fe.code.push(0x0Bu8)
+    pop_ctrl(mut fe)
+    fe.code.push(0x05u8)
+    emit_local_op(mut fe.code, 0x20u8, x)
+    fe.code.push(0x0Bu8)
+    pop_ctrl(mut fe)
+}
+
+priv fn emit_f64_minmax_inline(mut fe: FnEmitter, is_max: bool) {
+    // Rust/Lina f64::min / f64::max (returns the non-NaN operand when one is NaN):
+    // b popped first, a popped second.
+    let a = temp_f64_a(mut fe)
+    let b = temp_f64_b(mut fe)
+    emit_local_op(mut fe.code, 0x21u8, b)
+    emit_local_op(mut fe.code, 0x21u8, a)
+    // if a != a => b
+    emit_local_op(mut fe.code, 0x20u8, a)
+    emit_local_op(mut fe.code, 0x20u8, a)
+    fe.code.push(0x62u8)
+    fe.code.push(0x04u8)
+    fe.code.push(WASM_F64)
+    fe.ctrl_stack.push(1u8)
+    emit_local_op(mut fe.code, 0x20u8, b)
+    fe.code.push(0x05u8)
+    // else if b != b => a
+    emit_local_op(mut fe.code, 0x20u8, b)
+    emit_local_op(mut fe.code, 0x20u8, b)
+    fe.code.push(0x62u8)
+    fe.code.push(0x04u8)
+    fe.code.push(WASM_F64)
+    fe.ctrl_stack.push(1u8)
+    emit_local_op(mut fe.code, 0x20u8, a)
+    fe.code.push(0x05u8)
+    emit_local_op(mut fe.code, 0x20u8, a)
+    emit_local_op(mut fe.code, 0x20u8, b)
+    fe.code.push(if is_max { 0xA5u8 } else { 0xA4u8 })
+    fe.code.push(0x0Bu8)
+    pop_ctrl(mut fe)
+    fe.code.push(0x0Bu8)
+    pop_ctrl(mut fe)
+}
+
+priv fn emit_expr(mut fe: FnEmitter, id: lina.syntax.ExprId) -> ScalarTy fails { JitError } {
+    let sty = emit_raw_expr(mut fe, id)?
+    if id.raw.to_u64() < fe.c.coerce.len() && fe.c.coerce[id.raw] is .IntToFloat && sty is .Int {
+        fe.code.push(0xB9u8)
+        return .Float
+    }
+    sty
+}
+
+priv fn emit_raw_expr(mut fe: FnEmitter, id: lina.syntax.ExprId) -> ScalarTy fails { JitError } {
+    let e = fe.m.expr(id)
+    let at = e.span.start
+    match e.kind {
+        .Int(n) => {
+            emit_i64_const(mut fe.code, n)
+            .Int
+        }
+        .IntSuffix { value, .. } => {
+            emit_i64_const(mut fe.code, value.to_i64())
+            .Int
+        }
+        .Float(x) => {
+            emit_f64_const(mut fe.code, x)
+            .Float
+        }
+        .FloatSuffix { value, .. } => {
+            emit_f64_const(mut fe.code, value)
+            .Float
+        }
+        .Bool(b) => {
+            emit_i32_const(mut fe.code, if b { 1i32 } else { 0i32 })
+            .Bool
+        }
+        .Tuple(items) if items.is_empty() => .Unit
+        .Name(n) => {
+            if lookup_local(fe, id, n) is .Some((idx, lty)) {
+                emit_local_op(mut fe.code, 0x20u8, idx)
+                return lty
+            }
+            if fe.const_exprs.get_cloned(n) is .Some(cid) {
+                return emit_expr(mut fe, cid)?
+            }
+            fail JitError { message: "jit: unknown scalar binding `$n` at byte $at" }
+        }
+        .Path { owner, name } => {
+            if owner == "float" {
+                match name {
+                    "PI" => { emit_f64_const(mut fe.code, 3.14159265358979323846); return .Float }
+                    "TAU" => { emit_f64_const(mut fe.code, 6.28318530717958647692); return .Float }
+                    "E" => { emit_f64_const(mut fe.code, 2.71828182845904523536); return .Float }
+                    "INF" => { emit_f64_const(mut fe.code, std.f64.from_bits(0x7FF0000000000000u64)); return .Float }
+                    "NEG_INF" => { emit_f64_const(mut fe.code, std.f64.from_bits(0xFFF0000000000000u64)); return .Float }
+                    "NAN" => { emit_f64_const(mut fe.code, std.f64.from_bits(0x7FF8000000000000u64)); return .Float }
+                    "EPSILON" => { emit_f64_const(mut fe.code, 2.220446049250313e-16); return .Float }
+                    _ => {}
+                }
+            }
+            if owner == "int" {
+                match name {
+                    "MAX" => { emit_i64_const(mut fe.code, 9223372036854775807i64); return .Int }
+                    "MIN" => { emit_i64_const(mut fe.code, (-9223372036854775807i64) - 1i64); return .Int }
+                    _ => {}
+                }
+            }
+            if owner == "math" {
+                match name {
+                    "PI" => { emit_f64_const(mut fe.code, 3.14159265358979323846); return .Float }
+                    "TAU" => { emit_f64_const(mut fe.code, 6.28318530717958647692); return .Float }
+                    "E" => { emit_f64_const(mut fe.code, 2.71828182845904523536); return .Float }
+                    _ => {}
+                }
+            }
+            fail JitError { message: "jit: unsupported path `$owner::$name` at byte $at" }
+        }
+        .Unary { op, operand } => {
+            let oty = emit_expr(mut fe, operand)?
+            match op {
+                .Neg => match oty {
+                    .Float => { fe.code.push(0x9Au8); .Float }
+                    .Int => {
+                        let tmp = temp_i64_a(mut fe)
+                        emit_local_op(mut fe.code, 0x21u8, tmp)
+                        emit_i64_const(mut fe.code, 0i64)
+                        emit_local_op(mut fe.code, 0x20u8, tmp)
+                        fe.code.push(0x7Du8)
+                        .Int
+                    }
+                    _ => fail JitError { message: "jit: unary `-` requires int or float at byte $at" }
+                }
+                .Not => {
+                    if !(oty is .Bool) { fail JitError { message: "jit: `!` requires bool at byte $at" } }
+                    fe.code.push(0x45u8)
+                    .Bool
+                }
+                .BitNot => {
+                    if !(oty is .Int) { fail JitError { message: "jit: `~` requires int at byte $at" } }
+                    emit_i64_const(mut fe.code, -1i64)
+                    fe.code.push(0x85u8)
+                    .Int
+                }
+                .Borrow => oty
+            }
+        }
+        .Binary { op, lhs, rhs } => emit_binary_expr(mut fe, op, lhs, rhs, at)?
+        .ChainCmp { first, steps } => {
+            // Short-circuit `a op0 b && b op1 c ...` evaluating each middle operand once.
+            let prev_ty = emit_expr(mut fe, first)?
+            if prev_ty is .Float {
+                let cur = temp_f64_a(mut fe)
+                emit_local_op(mut fe.code, 0x21u8, cur)
+                emit_chain_steps_f64(mut fe, cur, steps, 0u64, at)?
+            } else if prev_ty is .Int {
+                let cur = temp_i64_a(mut fe)
+                emit_local_op(mut fe.code, 0x21u8, cur)
+                emit_chain_steps_i64(mut fe, cur, steps, 0u64, at)?
+            } else {
+                fail JitError { message: "jit: unsupported chained comparison operand at byte $at" }
+            }
+            .Bool
+        }
+        .If { cond, then, otherwise } => {
+            let res_ty = raw_expr_scalar_ty(fe, id)?
+            let cty = emit_expr(mut fe, cond)?
+            if !(cty is .Bool) { fail JitError { message: "jit: `if` condition must be bool at byte $at" } }
+            let bty = wasm_ty_of(res_ty) ?? WASM_VOID
+            fe.code.push(0x04u8)
+            fe.code.push(bty)
+            fe.ctrl_stack.push(1u8)
+            emit_block(mut fe, then, res_ty != .Unit)?
+            if otherwise is .Some(other) {
+                fe.code.push(0x05u8)
+                if fe.m.expr(other).kind is .Block(ob) {
+                    emit_block(mut fe, ob, res_ty != .Unit)?
+                } else {
+                    let oty = emit_expr(mut fe, other)?
+                    if res_ty is .Unit && oty != .Unit { fe.code.push(0x1Au8) }
+                }
+            }
+            fe.code.push(0x0Bu8)
+            pop_ctrl(mut fe)
+            res_ty
+        }
+        .Block(bid) => {
+            let res_ty = raw_expr_scalar_ty(fe, id)?
+            emit_block(mut fe, bid, res_ty != .Unit)?
+            res_ty
+        }
+        .While { cond, body } => {
+            emit_while_loop(mut fe, cond, body, at)?
+            .Unit
+        }
+        .Loop(body) => {
+            emit_infinite_loop(mut fe, body)?
+            .Unit
+        }
+        .For { binders, iter, body, skip_null: false, guard: .None, is_collect: false } => {
+            let .Block(bid) = fe.m.expr(body).kind else {
+                fail JitError { message: "jit: expected block body in `for` loop at byte $at" }
+            }
+            emit_for_range(mut fe, binders, iter, bid, at)?
+            .Unit
+        }
+        .ListLit(elems) => {
+            let arr_ty = raw_expr_scalar_ty(fe, id)?
+            let .Some(alloc_idx) = fe.alloc_func_idx else {
+                fail JitError { message: "jit: internal array allocator missing at byte $at" }
+            }
+            let len = elems.len().to_i32()
+            let cap = if len < 4i32 { 4i32 } else { len }
+            let hdr_tmp = temp_i32_a(mut fe)
+            let data_tmp = temp_i32_b(mut fe)
+            emit_i32_const(mut fe.code, 16i32)
+            emit_local_op(mut fe.code, 0x10u8, alloc_idx)
+            emit_local_op(mut fe.code, 0x21u8, hdr_tmp)
+            emit_i32_const(mut fe.code, cap * 8i32)
+            emit_local_op(mut fe.code, 0x10u8, alloc_idx)
+            emit_local_op(mut fe.code, 0x21u8, data_tmp)
+            // tag = 1, data = data_tmp, len = len, cap = cap
+            emit_local_op(mut fe.code, 0x20u8, hdr_tmp)
+            emit_i32_const(mut fe.code, 1i32)
+            emit_mem_op(mut fe.code, 0x36u8, 2u32, 0u32)
+            emit_local_op(mut fe.code, 0x20u8, hdr_tmp)
+            emit_local_op(mut fe.code, 0x20u8, data_tmp)
+            emit_mem_op(mut fe.code, 0x36u8, 2u32, 4u32)
+            emit_local_op(mut fe.code, 0x20u8, hdr_tmp)
+            emit_i32_const(mut fe.code, len)
+            emit_mem_op(mut fe.code, 0x36u8, 2u32, 8u32)
+            emit_local_op(mut fe.code, 0x20u8, hdr_tmp)
+            emit_i32_const(mut fe.code, cap)
+            emit_mem_op(mut fe.code, 0x36u8, 2u32, 12u32)
+            for k in 0..elems.len() {
+                emit_local_op(mut fe.code, 0x20u8, data_tmp)
+                let ety = emit_expr(mut fe, elems[k])?
+                let off = (k * 8u64).to_u32()
+                if arr_ty is .FloatArray {
+                    if ety is .Int { fe.code.push(0xB9u8) }
+                    emit_mem_op(mut fe.code, 0x39u8, 3u32, off)
+                } else {
+                    emit_mem_op(mut fe.code, 0x37u8, 3u32, off)
+                }
+            }
+            emit_local_op(mut fe.code, 0x20u8, hdr_tmp)
+            fe.code.push(0xADu8)
+            arr_ty
+        }
+        .Index { base, index } => {
+            let bty = emit_expr(mut fe, base)?
+            if !(bty is .IntArray || bty is .FloatArray) {
+                fail JitError { message: "jit: index target must be `[int]` or `[float]` at byte $at" }
+            }
+            let hdr_tmp = temp_i32_a(mut fe)
+            fe.code.push(0xA7u8)
+            emit_local_op(mut fe.code, 0x21u8, hdr_tmp)
+            let ity = emit_expr(mut fe, index)?
+            if !(ity is .Int) { fail JitError { message: "jit: array index must be int at byte $at" } }
+            let idx_tmp = temp_i64_a(mut fe)
+            emit_local_op(mut fe.code, 0x21u8, idx_tmp)
+            // trap if idx < 0 || idx >= len
+            emit_local_op(mut fe.code, 0x20u8, idx_tmp)
+            emit_i64_const(mut fe.code, 0i64)
+            fe.code.push(0x53u8)
+            emit_local_op(mut fe.code, 0x20u8, idx_tmp)
+            emit_local_op(mut fe.code, 0x20u8, hdr_tmp)
+            emit_mem_op(mut fe.code, 0x28u8, 2u32, 8u32)
+            fe.code.push(0xADu8)
+            fe.code.push(0x59u8)
+            fe.code.push(0x72u8)
+            fe.code.push(0x04u8)
+            fe.code.push(WASM_VOID)
+            fe.code.push(0x00u8)
+            fe.code.push(0x0Bu8)
+            // addr = hdr.data + (i32.wrap_i64(idx) << 3)
+            emit_local_op(mut fe.code, 0x20u8, hdr_tmp)
+            emit_mem_op(mut fe.code, 0x28u8, 2u32, 4u32)
+            emit_local_op(mut fe.code, 0x20u8, idx_tmp)
+            fe.code.push(0xA7u8)
+            emit_i32_const(mut fe.code, 3i32)
+            fe.code.push(0x74u8)
+            fe.code.push(0x6Au8)
+            if bty is .FloatArray {
+                emit_mem_op(mut fe.code, 0x2Bu8, 3u32, 0u32)
+                .Float
+            } else {
+                emit_mem_op(mut fe.code, 0x29u8, 3u32, 0u32)
+                .Int
+            }
+        }
+        .MethodCall { recv, name, args } => emit_method_call(mut fe, recv, name, args, at)?
+        .Call { callee, args } => emit_call_expr(mut fe, callee, args, at)?
+        .Return(val_opt) => {
+            emit_return_value(mut fe, val_opt)?
+            .Unit
+        }
+        .Break(.None) => {
+            emit_loop_branch(mut fe, true, at)?
+            .Unit
+        }
+        .Continue => {
+            emit_loop_branch(mut fe, false, at)?
+            .Unit
+        }
+        _ => fail JitError { message: "jit: unsupported expression construct at byte $at" }
+    }
+}
+
+priv fn emit_chain_steps_f64(
+    mut fe: FnEmitter,
+    cur_local: u32,
+    steps: [lina.syntax.ChainStep],
+    idx: u64,
+    at: u32,
+) fails { JitError } {
+    let step = steps[idx]
+    emit_local_op(mut fe.code, 0x20u8, cur_local)
+    let rty = emit_expr(mut fe, step.rhs)?
+    if rty is .Int { fe.code.push(0xB9u8) }
+    let next_local = temp_f64_b(mut fe)
+    emit_local_op(mut fe.code, 0x22u8, next_local)
+    emit_f64_cmp_op(mut fe.code, step.op, at)?
+    if idx + 1u64 < steps.len() {
+        fe.code.push(0x04u8)
+        fe.code.push(WASM_I32)
+        fe.ctrl_stack.push(1u8)
+        emit_local_op(mut fe.code, 0x20u8, next_local)
+        emit_local_op(mut fe.code, 0x21u8, cur_local)
+        emit_chain_steps_f64(mut fe, cur_local, steps, idx + 1u64, at)?
+        fe.code.push(0x05u8)
+        emit_i32_const(mut fe.code, 0i32)
+        fe.code.push(0x0Bu8)
+        pop_ctrl(mut fe)
+    }
+}
+
+priv fn emit_chain_steps_i64(
+    mut fe: FnEmitter,
+    cur_local: u32,
+    steps: [lina.syntax.ChainStep],
+    idx: u64,
+    at: u32,
+) fails { JitError } {
+    let step = steps[idx]
+    emit_local_op(mut fe.code, 0x20u8, cur_local)
+    let _ = emit_expr(mut fe, step.rhs)?
+    let next_local = temp_i64_b(mut fe)
+    emit_local_op(mut fe.code, 0x22u8, next_local)
+    emit_i64_cmp_op(mut fe.code, step.op, at)?
+    if idx + 1u64 < steps.len() {
+        fe.code.push(0x04u8)
+        fe.code.push(WASM_I32)
+        fe.ctrl_stack.push(1u8)
+        emit_local_op(mut fe.code, 0x20u8, next_local)
+        emit_local_op(mut fe.code, 0x21u8, cur_local)
+        emit_chain_steps_i64(mut fe, cur_local, steps, idx + 1u64, at)?
+        fe.code.push(0x05u8)
+        emit_i32_const(mut fe.code, 0i32)
+        fe.code.push(0x0Bu8)
+        pop_ctrl(mut fe)
+    }
+}
+
+priv fn emit_f64_cmp_op(mut out: Vec<u8>, op: lina.syntax.BinOp, at: u32) fails { JitError } {
+    match op {
+        .Eq => out.push(0x61u8)
+        .Ne => out.push(0x62u8)
+        .Lt => out.push(0x63u8)
+        .Gt => out.push(0x64u8)
+        .Le => out.push(0x65u8)
+        .Ge => out.push(0x66u8)
+        _ => fail JitError { message: "jit: unsupported float comparison at byte $at" }
+    }
+}
+
+priv fn emit_i64_cmp_op(mut out: Vec<u8>, op: lina.syntax.BinOp, at: u32) fails { JitError } {
+    match op {
+        .Eq => out.push(0x51u8)
+        .Ne => out.push(0x52u8)
+        .Lt => out.push(0x53u8)
+        .Gt => out.push(0x55u8)
+        .Le => out.push(0x57u8)
+        .Ge => out.push(0x59u8)
+        _ => fail JitError { message: "jit: unsupported int comparison at byte $at" }
+    }
+}
+
+priv fn emit_binary_expr(
+    mut fe: FnEmitter,
+    op: lina.syntax.BinOp,
+    lhs: lina.syntax.ExprId,
+    rhs: lina.syntax.ExprId,
+    at: u32,
+) -> ScalarTy fails { JitError } {
+    if op is .And {
+        let lty = emit_expr(mut fe, lhs)?
+        if !(lty is .Bool) { fail JitError { message: "jit: `&&` requires bool at byte $at" } }
+        fe.code.push(0x04u8)
+        fe.code.push(WASM_I32)
+        fe.ctrl_stack.push(1u8)
+        let rty = emit_expr(mut fe, rhs)?
+        if !(rty is .Bool) { fail JitError { message: "jit: `&&` requires bool at byte $at" } }
+        fe.code.push(0x05u8)
+        emit_i32_const(mut fe.code, 0i32)
+        fe.code.push(0x0Bu8)
+        pop_ctrl(mut fe)
+        return .Bool
+    }
+    if op is .Or {
+        let lty = emit_expr(mut fe, lhs)?
+        if !(lty is .Bool) { fail JitError { message: "jit: `||` requires bool at byte $at" } }
+        fe.code.push(0x04u8)
+        fe.code.push(WASM_I32)
+        fe.ctrl_stack.push(1u8)
+        emit_i32_const(mut fe.code, 1i32)
+        fe.code.push(0x05u8)
+        let rty = emit_expr(mut fe, rhs)?
+        if !(rty is .Bool) { fail JitError { message: "jit: `||` requires bool at byte $at" } }
+        fe.code.push(0x0Bu8)
+        pop_ctrl(mut fe)
+        return .Bool
+    }
+    if op is .Pipe {
+        if fe.m.expr(rhs).kind is .Call { callee, args } {
+            let full_args: Vec<lina.syntax.Arg> = [lina.syntax.Arg { name: .None, value: lhs }]
+            for a in args { full_args.push(lina.syntax.Arg { name: a.name.clone(), value: a.value, spread: a.spread }) }
+            return emit_call_expr(mut fe, callee, full_args, at)?
+        }
+        let only_arg: Vec<lina.syntax.Arg> = [lina.syntax.Arg { name: .None, value: lhs }]
+        return emit_call_expr(mut fe, rhs, only_arg, at)?
+    }
+
+    let want_float = expr_scalar_ty(fe, lhs)? is .Float || expr_scalar_ty(fe, rhs)? is .Float
+    let lty = emit_expr(mut fe, lhs)?
+    if want_float && lty is .Int {
+        fe.code.push(0xB9u8)
+        lty = .Float
+    }
+    let rty = emit_expr(mut fe, rhs)?
+    if want_float && rty is .Int {
+        fe.code.push(0xB9u8)
+        rty = .Float
+    }
+
+    if lty is .Float && rty is .Float {
+        match op {
+            .Add => { fe.code.push(0xA0u8); return .Float }
+            .Sub => { fe.code.push(0xA1u8); return .Float }
+            .Mul => { fe.code.push(0xA2u8); return .Float }
+            .Div => { fe.code.push(0xA3u8); return .Float }
+            .Pow => {
+                let .Some(imp) = fe.math_imports.get_view("pow") else {
+                    fail JitError { message: "jit: missing `pow` import at byte $at" }
+                }
+                emit_local_op(mut fe.code, 0x10u8, imp.func_idx)
+                return .Float
+            }
+            .Rem => {
+                // Float remainder `a - trunc(a / b) * b` (or IEEE `a % b`):
+                let b = temp_f64_b(mut fe)
+                let a = temp_f64_a(mut fe)
+                emit_local_op(mut fe.code, 0x21u8, b)
+                emit_local_op(mut fe.code, 0x21u8, a)
+                emit_local_op(mut fe.code, 0x20u8, a)
+                emit_local_op(mut fe.code, 0x20u8, a)
+                emit_local_op(mut fe.code, 0x20u8, b)
+                fe.code.push(0xA3u8)
+                fe.code.push(0x9Du8)
+                emit_local_op(mut fe.code, 0x20u8, b)
+                fe.code.push(0xA2u8)
+                fe.code.push(0xA1u8)
+                return .Float
+            }
+            .Eq | .Ne | .Lt | .Le | .Gt | .Ge => {
+                emit_f64_cmp_op(mut fe.code, op, at)?
+                return .Bool
+            }
+            _ => fail JitError { message: "jit: unsupported float operator at byte $at" }
+        }
+    }
+
+    if lty is .Int && rty is .Int {
+        match op {
+            .Add => { fe.code.push(0x7Cu8); return .Int }
+            .Sub => { fe.code.push(0x7Du8); return .Int }
+            .Mul => { fe.code.push(0x7Eu8); return .Int }
+            .IntDiv | .Div => { fe.code.push(0x7Fu8); return .Int }
+            .FloorDiv => {
+                // Floor division `q = a / b; r = a % b; if r != 0 && (r ^ b) < 0 { q - 1 } else { q }`
+                let b = temp_i64_b(mut fe)
+                let a = temp_i64_a(mut fe)
+                let r = temp_i64_c(mut fe)
+                emit_local_op(mut fe.code, 0x21u8, b)
+                emit_local_op(mut fe.code, 0x21u8, a)
+                emit_local_op(mut fe.code, 0x20u8, a)
+                emit_local_op(mut fe.code, 0x20u8, b)
+                fe.code.push(0x7Fu8)
+                emit_local_op(mut fe.code, 0x20u8, a)
+                emit_local_op(mut fe.code, 0x20u8, b)
+                fe.code.push(0x81u8)
+                emit_local_op(mut fe.code, 0x22u8, r)
+                emit_i64_const(mut fe.code, 0i64)
+                fe.code.push(0x52u8)
+                emit_local_op(mut fe.code, 0x20u8, r)
+                emit_local_op(mut fe.code, 0x20u8, b)
+                fe.code.push(0x85u8)
+                emit_i64_const(mut fe.code, 0i64)
+                fe.code.push(0x53u8)
+                fe.code.push(0x71u8)
+                fe.code.push(0xACu8)
+                fe.code.push(0x7Du8)
+                return .Int
+            }
+            .Rem => { fe.code.push(0x81u8); return .Int }
+            .BitAnd => { fe.code.push(0x83u8); return .Int }
+            .BitOr => { fe.code.push(0x84u8); return .Int }
+            .BitXor => { fe.code.push(0x85u8); return .Int }
+            .Shl => { fe.code.push(0x86u8); return .Int }
+            .Shr => { fe.code.push(0x87u8); return .Int }
+            .Pow => {
+                // Integer exponentiation loop (traps if exp < 0).
+                let exp = temp_i64_b(mut fe)
+                let base = temp_i64_a(mut fe)
+                let acc = temp_i64_c(mut fe)
+                emit_local_op(mut fe.code, 0x21u8, exp)
+                emit_local_op(mut fe.code, 0x21u8, base)
+                emit_local_op(mut fe.code, 0x20u8, exp)
+                emit_i64_const(mut fe.code, 0i64)
+                fe.code.push(0x53u8)
+                fe.code.push(0x04u8)
+                fe.code.push(WASM_VOID)
+                fe.code.push(0x00u8)
+                fe.code.push(0x0Bu8)
+                emit_i64_const(mut fe.code, 1i64)
+                emit_local_op(mut fe.code, 0x21u8, acc)
+                fe.code.push(0x02u8)
+                fe.code.push(WASM_VOID)
+                fe.code.push(0x03u8)
+                fe.code.push(WASM_VOID)
+                emit_local_op(mut fe.code, 0x20u8, exp)
+                fe.code.push(0x50u8)
+                emit_local_op(mut fe.code, 0x0Du8, 1u32)
+                emit_local_op(mut fe.code, 0x20u8, exp)
+                emit_i64_const(mut fe.code, 1i64)
+                fe.code.push(0x83u8)
+                emit_i64_const(mut fe.code, 0i64)
+                fe.code.push(0x52u8)
+                fe.code.push(0x04u8)
+                fe.code.push(WASM_VOID)
+                emit_local_op(mut fe.code, 0x20u8, acc)
+                emit_local_op(mut fe.code, 0x20u8, base)
+                fe.code.push(0x7Eu8)
+                emit_local_op(mut fe.code, 0x21u8, acc)
+                fe.code.push(0x0Bu8)
+                emit_local_op(mut fe.code, 0x20u8, base)
+                emit_local_op(mut fe.code, 0x20u8, base)
+                fe.code.push(0x7Eu8)
+                emit_local_op(mut fe.code, 0x21u8, base)
+                emit_local_op(mut fe.code, 0x20u8, exp)
+                emit_i64_const(mut fe.code, 1i64)
+                fe.code.push(0x87u8)
+                emit_local_op(mut fe.code, 0x21u8, exp)
+                emit_local_op(mut fe.code, 0x0Cu8, 0u32)
+                fe.code.push(0x0Bu8)
+                fe.code.push(0x0Bu8)
+                emit_local_op(mut fe.code, 0x20u8, acc)
+                return .Int
+            }
+            .Eq | .Ne | .Lt | .Le | .Gt | .Ge => {
+                emit_i64_cmp_op(mut fe.code, op, at)?
+                return .Bool
+            }
+            _ => fail JitError { message: "jit: unsupported int operator at byte $at" }
+        }
+    }
+
+    if lty is .Bool && rty is .Bool {
+        match op {
+            .Eq => { fe.code.push(0x46u8); return .Bool }
+            .Ne => { fe.code.push(0x47u8); return .Bool }
+            _ => {}
+        }
+    }
+    fail JitError { message: "jit: unsupported binary operator at byte $at" }
+}
+
+priv fn emit_method_call(
+    mut fe: FnEmitter,
+    recv: lina.syntax.ExprId,
+    name: str,
+    args: [lina.syntax.Arg],
+    at: u32,
+) -> ScalarTy fails { JitError } {
+    let rty = emit_expr(mut fe, recv)?
+    if rty is .IntArray || rty is .FloatArray {
+        if name == "len" && args.is_empty() {
+            fe.code.push(0xA7u8)
+            emit_mem_op(mut fe.code, 0x28u8, 2u32, 8u32)
+            fe.code.push(0xADu8)
+            return .Int
+        }
+        if name == "is_empty" && args.is_empty() {
+            fe.code.push(0xA7u8)
+            emit_mem_op(mut fe.code, 0x28u8, 2u32, 8u32)
+            fe.code.push(0x45u8)
+            return .Bool
+        }
+        if (name == "push" || name == "add") && args.len() == 1u64 {
+            let .Some(res_idx) = fe.reserve_func_idx else {
+                fail JitError { message: "jit: internal array reserve helper missing at byte $at" }
+            }
+            fe.code.push(0xA7u8)
+            emit_local_op(mut fe.code, 0x10u8, res_idx)
+            let vty = emit_expr(mut fe, args[0].value)?
+            if rty is .FloatArray {
+                if vty is .Int { fe.code.push(0xB9u8) }
+                emit_mem_op(mut fe.code, 0x39u8, 3u32, 0u32)
+            } else {
+                emit_mem_op(mut fe.code, 0x37u8, 3u32, 0u32)
+            }
+            return .Unit
+        }
+        fail JitError { message: "jit: unsupported array method `.$name` at byte $at" }
+    }
+
+    if rty is .Float {
+        if args.is_empty() {
+            match name {
+                "sqrt" => { fe.code.push(0x9Fu8); return .Float }
+                "abs" => { fe.code.push(0x99u8); return .Float }
+                "ceil" => { fe.code.push(0x9Bu8); return .Float }
+                "floor" => { fe.code.push(0x9Cu8); return .Float }
+                "trunc" => { fe.code.push(0x9Du8); return .Float }
+                "round" => { emit_f64_round_inline(mut fe); return .Float }
+                "to_float" => return .Float
+                "to_int" => {
+                    fe.code.push(0xFCu8)
+                    put_uleb32(mut fe.code, 6u32)
+                    return .Int
+                }
+                "is_nan" => {
+                    let x = temp_f64_a(mut fe)
+                    emit_local_op(mut fe.code, 0x22u8, x)
+                    emit_local_op(mut fe.code, 0x20u8, x)
+                    fe.code.push(0x62u8)
+                    return .Bool
+                }
+                "is_finite" => {
+                    fe.code.push(0x99u8)
+                    emit_f64_const(mut fe.code, std.f64.from_bits(0x7FF0000000000000u64))
+                    fe.code.push(0x63u8)
+                    return .Bool
+                }
+                "sin" | "cos" | "tan" | "asin" | "acos" | "atan" | "exp" | "ln" | "log" => {
+                    let key = if name == "log" { "ln" } else { name.clone() }
+                    let .Some(imp) = fe.math_imports.get_view(key) else {
+                        fail JitError { message: "jit: missing math import `$key` at byte $at" }
+                    }
+                    emit_local_op(mut fe.code, 0x10u8, imp.func_idx)
+                    return .Float
+                }
+                _ => {}
+            }
+        }
+        if args.len() == 1u64 {
+            let aty = emit_expr(mut fe, args[0].value)?
+            if aty is .Int { fe.code.push(0xB9u8) }
+            match name {
+                "min" => { emit_f64_minmax_inline(mut fe, false); return .Float }
+                "max" => { emit_f64_minmax_inline(mut fe, true); return .Float }
+                "atan2" | "pow" | "hypot" => {
+                    let .Some(imp) = fe.math_imports.get_view(name) else {
+                        fail JitError { message: "jit: missing math import `$name` at byte $at" }
+                    }
+                    emit_local_op(mut fe.code, 0x10u8, imp.func_idx)
+                    return .Float
+                }
+                _ => {}
+            }
+        }
+        if name == "clamp" && args.len() == 2u64 {
+            let x = temp_f64_a(mut fe)
+            let lo = temp_f64_b(mut fe)
+            let hi = temp_f64_c(mut fe)
+            emit_local_op(mut fe.code, 0x21u8, x)
+            let lty = emit_expr(mut fe, args[0].value)?
+            if lty is .Int { fe.code.push(0xB9u8) }
+            emit_local_op(mut fe.code, 0x21u8, lo)
+            let hty = emit_expr(mut fe, args[1].value)?
+            if hty is .Int { fe.code.push(0xB9u8) }
+            emit_local_op(mut fe.code, 0x21u8, hi)
+            // trap if lo > hi (matches Lina/Rust float::clamp)
+            emit_local_op(mut fe.code, 0x20u8, lo)
+            emit_local_op(mut fe.code, 0x20u8, hi)
+            fe.code.push(0x64u8)
+            fe.code.push(0x04u8)
+            fe.code.push(WASM_VOID)
+            fe.code.push(0x00u8)
+            fe.code.push(0x0Bu8)
+            emit_local_op(mut fe.code, 0x20u8, x)
+            emit_local_op(mut fe.code, 0x20u8, lo)
+            emit_f64_minmax_inline(mut fe, true)
+            emit_local_op(mut fe.code, 0x20u8, hi)
+            emit_f64_minmax_inline(mut fe, false)
+            return .Float
+        }
+    }
+
+    if rty is .Int {
+        if args.is_empty() {
+            match name {
+                "to_int" => return .Int
+                "to_float" => { fe.code.push(0xB9u8); return .Float }
+                "abs" => {
+                    let x = temp_i64_a(mut fe)
+                    emit_local_op(mut fe.code, 0x21u8, x)
+                    emit_i64_const(mut fe.code, 0i64)
+                    emit_local_op(mut fe.code, 0x20u8, x)
+                    fe.code.push(0x7Du8)
+                    emit_local_op(mut fe.code, 0x20u8, x)
+                    emit_local_op(mut fe.code, 0x20u8, x)
+                    emit_i64_const(mut fe.code, 0i64)
+                    fe.code.push(0x53u8)
+                    fe.code.push(0x1Bu8)
+                    return .Int
+                }
+                _ => {}
+            }
+        }
+        if args.len() == 1u64 {
+            let _ = emit_expr(mut fe, args[0].value)?
+            match name {
+                "min" | "max" => {
+                    let b = temp_i64_b(mut fe)
+                    let a = temp_i64_a(mut fe)
+                    emit_local_op(mut fe.code, 0x21u8, b)
+                    emit_local_op(mut fe.code, 0x21u8, a)
+                    emit_local_op(mut fe.code, 0x20u8, a)
+                    emit_local_op(mut fe.code, 0x20u8, b)
+                    emit_local_op(mut fe.code, 0x20u8, a)
+                    emit_local_op(mut fe.code, 0x20u8, b)
+                    fe.code.push(if name == "max" { 0x55u8 } else { 0x53u8 })
+                    fe.code.push(0x1Bu8)
+                    return .Int
+                }
+                _ => {}
+            }
+        }
+        if name == "clamp" && args.len() == 2u64 {
+            let x = temp_i64_a(mut fe)
+            let lo = temp_i64_b(mut fe)
+            let hi = temp_i64_c(mut fe)
+            emit_local_op(mut fe.code, 0x21u8, x)
+            let _ = emit_expr(mut fe, args[0].value)?
+            emit_local_op(mut fe.code, 0x21u8, lo)
+            let _ = emit_expr(mut fe, args[1].value)?
+            emit_local_op(mut fe.code, 0x21u8, hi)
+            // trap if lo > hi (`int::clamp`)
+            emit_local_op(mut fe.code, 0x20u8, lo)
+            emit_local_op(mut fe.code, 0x20u8, hi)
+            fe.code.push(0x55u8)
+            fe.code.push(0x04u8)
+            fe.code.push(WASM_VOID)
+            fe.code.push(0x00u8)
+            fe.code.push(0x0Bu8)
+            // max(x, lo)
+            emit_local_op(mut fe.code, 0x20u8, x)
+            emit_local_op(mut fe.code, 0x20u8, lo)
+            emit_local_op(mut fe.code, 0x20u8, x)
+            emit_local_op(mut fe.code, 0x20u8, lo)
+            fe.code.push(0x55u8)
+            fe.code.push(0x1Bu8)
+            emit_local_op(mut fe.code, 0x21u8, x)
+            // min(x, hi)
+            emit_local_op(mut fe.code, 0x20u8, x)
+            emit_local_op(mut fe.code, 0x20u8, hi)
+            emit_local_op(mut fe.code, 0x20u8, x)
+            emit_local_op(mut fe.code, 0x20u8, hi)
+            fe.code.push(0x53u8)
+            fe.code.push(0x1Bu8)
+            return .Int
+        }
+    }
+
+    fail JitError { message: "jit: unsupported scalar method `.$name` at byte $at" }
+}
+
+priv fn emit_call_expr(
+    mut fe: FnEmitter,
+    callee: lina.syntax.ExprId,
+    args: [lina.syntax.Arg],
+    at: u32,
+) -> ScalarTy fails { JitError } {
+    for a in args {
+        if a.name.is_some() || a.spread {
+            fail JitError { message: "jit: named or spread arguments are not supported at byte $at" }
+        }
+    }
+    let fn_name = match fe.m.expr(callee).kind {
+        .Name(n) => n.clone()
+        .Path { owner, name } if owner == "math" || owner == "float" || owner == "int" => name.clone()
+        _ => fail JitError { message: "jit: unsupported call target at byte $at" }
+    }
+    if fe.fns_by_name.get_view(fn_name) is .Some(sig) {
+        if args.len() != sig.param_tys.len() {
+            fail JitError { message: "jit: `${sig.name}` expects ${sig.param_tys.len()} args, got ${args.len()} at byte $at" }
+        }
+        let p_tys = sig.param_tys.clone()
+        let f_idx = sig.wasm_func_idx
+        let r_ty = sig.ret_ty
+        for i in 0..args.len() {
+            let aty = emit_expr(mut fe, args[i].value)?
+            if p_tys[i] is .Float && aty is .Int {
+                fe.code.push(0xB9u8)
+            } else if p_tys[i] is .Bool {
+                // Exported/user functions carry bool params as i64 (0/1).
+                fe.code.push(0xADu8)
+            }
+        }
+        emit_local_op(mut fe.code, 0x10u8, f_idx)
+        if r_ty is .Bool {
+            fe.code.push(0xA7u8)
+        }
+        return r_ty
+    }
+    // Free-function built-ins (`abs`, `min`, `max`, `sqrt`, `sin`, ...).
+    if args.len() == 1u64 {
+        let empty_args: Vec<lina.syntax.Arg> = []
+        return emit_method_call(mut fe, args[0].value, fn_name, empty_args, at)?
+    }
+    if args.len() == 2u64 {
+        let rest: Vec<lina.syntax.Arg> = [lina.syntax.Arg { name: .None, value: args[1].value }]
+        return emit_method_call(mut fe, args[0].value, fn_name, rest, at)?
+    }
+    if fn_name == "clamp" && args.len() == 3u64 {
+        let rest: Vec<lina.syntax.Arg> = [
+            lina.syntax.Arg { name: .None, value: args[1].value },
+            lina.syntax.Arg { name: .None, value: args[2].value },
+        ]
+        return emit_method_call(mut fe, args[0].value, "clamp", rest, at)?
+    }
+    fail JitError { message: "jit: unknown scalar function `$fn_name` at byte $at" }
+}
+
+priv fn emit_return_value(mut fe: FnEmitter, val_opt: Option<lina.syntax.ExprId>) fails { JitError } {
+    if val_opt is .Some(vid) {
+        let vty = emit_expr(mut fe, vid)?
+        if fe.ret_ty is .Float && vty is .Int {
+            fe.code.push(0xB9u8)
+        } else if fe.ret_ty is .Bool {
+            fe.code.push(0xADu8)
+        } else if fe.ret_ty is .Unit && vty != .Unit {
+            fe.code.push(0x1Au8)
+        }
+    }
+    fe.code.push(0x0Fu8)
+}
+
+priv fn emit_loop_branch(mut fe: FnEmitter, is_break: bool, at: u32) fails { JitError } {
+    if fe.loop_stack.is_empty() {
+        fail JitError { message: "jit: break/continue outside loop at byte $at" }
+    }
+    let lbl = fe.loop_stack[fe.loop_stack.len() - 1u64]
+    let target_idx = if is_break { lbl.break_stack_idx } else { lbl.cont_stack_idx }
+    let depth = (fe.ctrl_stack.len() - 1u64 - target_idx).to_u32()
+    emit_local_op(mut fe.code, 0x0Cu8, depth)
+}
+
+priv fn emit_while_loop(
+    mut fe: FnEmitter,
+    cond: lina.syntax.ExprId,
+    body: lina.syntax.BlockId,
+    at: u32,
+) fails { JitError } {
+    let break_idx = fe.ctrl_stack.len()
+    fe.code.push(0x02u8)
+    fe.code.push(WASM_VOID)
+    fe.ctrl_stack.push(0u8)
+    let cont_idx = fe.ctrl_stack.len()
+    fe.code.push(0x03u8)
+    fe.code.push(WASM_VOID)
+    fe.ctrl_stack.push(2u8)
+    fe.loop_stack.push(LoopLabels { break_stack_idx: break_idx, cont_stack_idx: cont_idx })
+
+    let cty = emit_expr(mut fe, cond)?
+    if !(cty is .Bool) { fail JitError { message: "jit: `while` condition must be bool at byte $at" } }
+    fe.code.push(0x45u8)
+    emit_local_op(mut fe.code, 0x0Du8, 1u32)
+    emit_block(mut fe, body, false)?
+    emit_local_op(mut fe.code, 0x0Cu8, 0u32)
+
+    pop_loop(mut fe)
+    fe.code.push(0x0Bu8)
+    pop_ctrl(mut fe)
+    fe.code.push(0x0Bu8)
+    pop_ctrl(mut fe)
+}
+
+priv fn emit_infinite_loop(mut fe: FnEmitter, body: lina.syntax.BlockId) fails { JitError } {
+    let break_idx = fe.ctrl_stack.len()
+    fe.code.push(0x02u8)
+    fe.code.push(WASM_VOID)
+    fe.ctrl_stack.push(0u8)
+    let cont_idx = fe.ctrl_stack.len()
+    fe.code.push(0x03u8)
+    fe.code.push(WASM_VOID)
+    fe.ctrl_stack.push(2u8)
+    fe.loop_stack.push(LoopLabels { break_stack_idx: break_idx, cont_stack_idx: cont_idx })
+
+    emit_block(mut fe, body, false)?
+    emit_local_op(mut fe.code, 0x0Cu8, 0u32)
+
+    pop_loop(mut fe)
+    fe.code.push(0x0Bu8)
+    pop_ctrl(mut fe)
+    fe.code.push(0x0Bu8)
+    pop_ctrl(mut fe)
+}
+
+priv fn emit_for_range(
+    mut fe: FnEmitter,
+    binders: [str],
+    iter: lina.syntax.ExprId,
+    body: lina.syntax.BlockId,
+    at: u32,
+) fails { JitError } {
+    if binders.len() != 1u64 {
+        fail JitError { message: "jit: `for` supports one range binder at byte $at" }
+    }
+    let .Range { start: .Some(lo), end: .Some(hi), inclusive } = fe.m.expr(iter).kind else {
+        fail JitError { message: "jit: `for` requires `lo..hi` or `lo..=hi` integer range at byte $at" }
+    }
+    let lty = emit_expr(mut fe, lo)?
+    if !(lty is .Int) { fail JitError { message: "jit: range start must be int at byte $at" } }
+    let binder_name = binders[0].clone()
+    let binder_local = if fe.c.loop_binders.get_view(at) is .Some(slots) && !slots.is_empty() {
+        ensure_local_for_slot(mut fe, slots[0], binder_name, .Int)?
+    } else {
+        let idx = alloc_temp(mut fe, WASM_I64)
+        fe.name_to_local.insert(binder_name.clone(), (idx, .Int))
+        idx
+    }
+    emit_local_op(mut fe.code, 0x21u8, binder_local)
+    let hty = emit_expr(mut fe, hi)?
+    if !(hty is .Int) { fail JitError { message: "jit: range end must be int at byte $at" } }
+    let end_local = alloc_temp(mut fe, WASM_I64)
+    emit_local_op(mut fe.code, 0x21u8, end_local)
+
+    let break_idx = fe.ctrl_stack.len()
+    fe.code.push(0x02u8)
+    fe.code.push(WASM_VOID)
+    fe.ctrl_stack.push(0u8)
+    fe.code.push(0x03u8)
+    fe.code.push(WASM_VOID)
+    fe.ctrl_stack.push(2u8)
+
+    // Exit when `i >= end` (or `i > end` for inclusive `lo..=hi`).
+    emit_local_op(mut fe.code, 0x20u8, binder_local)
+    emit_local_op(mut fe.code, 0x20u8, end_local)
+    fe.code.push(if inclusive { 0x55u8 } else { 0x59u8 })
+    emit_local_op(mut fe.code, 0x0Du8, 1u32)
+
+    let cont_idx = fe.ctrl_stack.len()
+    fe.code.push(0x02u8)
+    fe.code.push(WASM_VOID)
+    fe.ctrl_stack.push(0u8)
+    fe.loop_stack.push(LoopLabels { break_stack_idx: break_idx, cont_stack_idx: cont_idx })
+    emit_block(mut fe, body, false)?
+    pop_loop(mut fe)
+    fe.code.push(0x0Bu8)
+    pop_ctrl(mut fe)
+
+    if inclusive {
+        // Prevent i64 wrap when `end == int::MAX`.
+        emit_local_op(mut fe.code, 0x20u8, binder_local)
+        emit_local_op(mut fe.code, 0x20u8, end_local)
+        fe.code.push(0x51u8)
+        emit_local_op(mut fe.code, 0x0Du8, 1u32)
+    }
+    emit_local_op(mut fe.code, 0x20u8, binder_local)
+    emit_i64_const(mut fe.code, 1i64)
+    fe.code.push(0x7Cu8)
+    emit_local_op(mut fe.code, 0x21u8, binder_local)
+    emit_local_op(mut fe.code, 0x0Cu8, 0u32)
+
+    fe.code.push(0x0Bu8)
+    pop_ctrl(mut fe)
+    fe.code.push(0x0Bu8)
+    pop_ctrl(mut fe)
+}
+
+priv fn emit_stmt(mut fe: FnEmitter, sid: lina.syntax.StmtId) fails { JitError } {
+    let st = fe.m.stmt(sid)
+    let at = st.span.start
+    match st.kind {
+        .Let { name, value, unwrap: false, otherwise: .None, .. } => {
+            let vty = emit_expr(mut fe, value)?
+            if name == "_" || vty is .Unit {
+                if vty != .Unit { fe.code.push(0x1Au8) }
+                return
+            }
+            let local_ty = if sid.raw.to_u64() < fe.c.let_slot.len() && fe.c.let_slot[sid.raw] is .Some(slot) {
+                let slot_ty = scalar_ty_from_checked(fe.c, fe.c.locals[slot].ty, at)?
+                if slot_ty is .Float && vty is .Int { fe.code.push(0xB9u8) }
+                let idx = ensure_local_for_slot(mut fe, slot, name.clone(), slot_ty)?
+                emit_local_op(mut fe.code, 0x21u8, idx)
+                slot_ty
+            } else {
+                let .Some(wty) = wasm_ty_of(vty) else { return }
+                let idx = alloc_temp(mut fe, wty)
+                fe.name_to_local.insert(name.clone(), (idx, vty))
+                emit_local_op(mut fe.code, 0x21u8, idx)
+                vty
+            }
+            let _ = local_ty
+        }
+        .Assign { target, op, value } => {
+            match fe.m.expr(target).kind {
+                .Name(n) => {
+                    let .Some((idx, lty)) = lookup_local(fe, target, n) else {
+                        fail JitError { message: "jit: unknown assignment target `$n` at byte $at" }
+                    }
+                    if op is .Some(bop) {
+                        let _ = emit_binary_expr(mut fe, bop, target, value, at)?
+                        emit_local_op(mut fe.code, 0x21u8, idx)
+                    } else {
+                        let vty = emit_expr(mut fe, value)?
+                        if lty is .Float && vty is .Int { fe.code.push(0xB9u8) }
+                        emit_local_op(mut fe.code, 0x21u8, idx)
+                    }
+                }
+                .Index { base, index } => {
+                    let bty = emit_expr(mut fe, base)?
+                    if !(bty is .IntArray || bty is .FloatArray) {
+                        fail JitError { message: "jit: indexed assignment target must be `[int]` or `[float]` at byte $at" }
+                    }
+                    let hdr_tmp = temp_i32_a(mut fe)
+                    fe.code.push(0xA7u8)
+                    emit_local_op(mut fe.code, 0x21u8, hdr_tmp)
+                    let ity = emit_expr(mut fe, index)?
+                    if !(ity is .Int) { fail JitError { message: "jit: array index must be int at byte $at" } }
+                    let idx_tmp = temp_i64_a(mut fe)
+                    emit_local_op(mut fe.code, 0x21u8, idx_tmp)
+                    // bounds check
+                    emit_local_op(mut fe.code, 0x20u8, idx_tmp)
+                    emit_i64_const(mut fe.code, 0i64)
+                    fe.code.push(0x53u8)
+                    emit_local_op(mut fe.code, 0x20u8, idx_tmp)
+                    emit_local_op(mut fe.code, 0x20u8, hdr_tmp)
+                    emit_mem_op(mut fe.code, 0x28u8, 2u32, 8u32)
+                    fe.code.push(0xADu8)
+                    fe.code.push(0x59u8)
+                    fe.code.push(0x72u8)
+                    fe.code.push(0x04u8)
+                    fe.code.push(WASM_VOID)
+                    fe.code.push(0x00u8)
+                    fe.code.push(0x0Bu8)
+                    let addr_tmp = temp_i32_b(mut fe)
+                    emit_local_op(mut fe.code, 0x20u8, hdr_tmp)
+                    emit_mem_op(mut fe.code, 0x28u8, 2u32, 4u32)
+                    emit_local_op(mut fe.code, 0x20u8, idx_tmp)
+                    fe.code.push(0xA7u8)
+                    emit_i32_const(mut fe.code, 3i32)
+                    fe.code.push(0x74u8)
+                    fe.code.push(0x6Au8)
+                    emit_local_op(mut fe.code, 0x22u8, addr_tmp)
+                    if op is .Some(bop) {
+                        emit_local_op(mut fe.code, 0x20u8, addr_tmp)
+                        if bty is .FloatArray {
+                            emit_mem_op(mut fe.code, 0x2Bu8, 3u32, 0u32)
+                            let vty = emit_expr(mut fe, value)?
+                            if vty is .Int { fe.code.push(0xB9u8) }
+                            match bop {
+                                .Add => fe.code.push(0xA0u8)
+                                .Sub => fe.code.push(0xA1u8)
+                                .Mul => fe.code.push(0xA2u8)
+                                .Div => fe.code.push(0xA3u8)
+                                _ => fail JitError { message: "jit: unsupported compound array assignment at byte $at" }
+                            }
+                            emit_mem_op(mut fe.code, 0x39u8, 3u32, 0u32)
+                        } else {
+                            emit_mem_op(mut fe.code, 0x29u8, 3u32, 0u32)
+                            let _ = emit_expr(mut fe, value)?
+                            match bop {
+                                .Add => fe.code.push(0x7Cu8)
+                                .Sub => fe.code.push(0x7Du8)
+                                .Mul => fe.code.push(0x7Eu8)
+                                .IntDiv | .Div => fe.code.push(0x7Fu8)
+                                .Rem => fe.code.push(0x81u8)
+                                .BitAnd => fe.code.push(0x83u8)
+                                .BitOr => fe.code.push(0x84u8)
+                                .BitXor => fe.code.push(0x85u8)
+                                _ => fail JitError { message: "jit: unsupported compound array assignment at byte $at" }
+                            }
+                            emit_mem_op(mut fe.code, 0x37u8, 3u32, 0u32)
+                        }
+                    } else {
+                        let vty = emit_expr(mut fe, value)?
+                        if bty is .FloatArray {
+                            if vty is .Int { fe.code.push(0xB9u8) }
+                            emit_mem_op(mut fe.code, 0x39u8, 3u32, 0u32)
+                        } else {
+                            emit_mem_op(mut fe.code, 0x37u8, 3u32, 0u32)
+                        }
+                    }
+                }
+                _ => fail JitError { message: "jit: unsupported assignment target at byte $at" }
+            }
+        }
+        .Expr(x) => {
+            let xty = emit_expr(mut fe, x)?
+            if xty != .Unit { fe.code.push(0x1Au8) }
+        }
+        .Return(val_opt) => emit_return_value(mut fe, val_opt)?
+        .While { cond, body } => emit_while_loop(mut fe, cond, body, at)?
+        .Loop(body) => emit_infinite_loop(mut fe, body)?
+        .For { binders, iter, body, skip_null: false, guard: .None, inout: false } => {
+            emit_for_range(mut fe, binders, iter, body, at)?
+        }
+        .Break(.None) => emit_loop_branch(mut fe, true, at)?
+        .Continue => emit_loop_branch(mut fe, false, at)?
+        .Check(x) => {
+            let cty = emit_expr(mut fe, x)?
+            if !(cty is .Bool) { fail JitError { message: "jit: `check` expects bool at byte $at" } }
+            fe.code.push(0x45u8)
+            fe.code.push(0x04u8)
+            fe.code.push(WASM_VOID)
+            fe.code.push(0x00u8)
+            fe.code.push(0x0Bu8)
+        }
+        _ => fail JitError { message: "jit: unsupported statement at byte $at" }
+    }
+}
+
+priv fn emit_block(mut fe: FnEmitter, bid: lina.syntax.BlockId, want_value: bool) fails { JitError } {
+    let saved_names = fe.name_to_local.clone()
+    let blk = fe.m.block(bid)
+    for sid in blk.stmts {
+        emit_stmt(mut fe, sid)?
+    }
+    if blk.tail is .Some(tid) {
+        let tty = emit_expr(mut fe, tid)?
+        if !want_value && tty != .Unit {
+            fe.code.push(0x1Au8)
+        }
+    } else if want_value {
+        fail JitError { message: "jit: expected value at end of block at byte ${blk.span.end}" }
+    }
+    fe.name_to_local = saved_names
+}
+
+priv fn compile_scalar_wasm(source: str) -> Result<Vec<u8>, str> {
+    let m = lina.syntax.parse(source) catch {
+        lina.syntax.Error { at, message } => return .Err("jit: parse at byte ${at.start}: $message")
+    }
+    let c = lina.check.check(m)
+    if !c.diags.is_empty() {
+        let d = c.diags[0]
+        return .Err("jit: check at byte ${d.at.start}: ${d.message}")
+    }
+    let built = try {
+        let const_exprs: Map<str, lina.syntax.ExprId> = Map.new()
+        let fn_defs: Vec<(u32, lina.syntax.FnDef)> = []
+        let fn_idx_counter: u32 = 0u32
+        for item in m.items {
+            match item {
+                .Const(cd) => {
+                    if cd.owner.is_some() {
+                        fail JitError { message: "jit: associated constants are not supported at byte ${cd.span.start}" }
+                    }
+                    let _ = scalar_ty_from_checked(c, c.expr_ty[cd.value.raw], cd.span.start)?
+                    const_exprs.insert(cd.name.clone(), cd.value)
+                }
+                .Fn(f) => {
+                    if f.owner.is_some() || f.pact.is_some() || !f.type_params.is_empty() || !f.needs.is_empty() {
+                        fail JitError { message: "jit: `${f.name}` uses generics, methods, or effects unsupported in scalar wasm" }
+                    }
+                    fn_defs.push((fn_idx_counter, f.clone()))
+                    fn_idx_counter += 1u32
+                }
+                .Module(_) => {}
+                _ => fail JitError { message: "jit: scalar sources hold functions and scalar constants only" }
+            }
+        }
+        if fn_defs.is_empty() {
+            fail JitError { message: "jit: source declares no functions" }
+        }
+
+        let (needed_math, uses_arrays) = scan_needed_imports(m, c)
+        let sigs: Vec<WasmSig> = []
+        let math_imports: Map<str, MathImport> = Map.new()
+        let import_order: Vec<MathImport> = []
+        let next_func_idx: u32 = 0u32
+
+        for name in needed_math {
+            let arity = math_import_arity(name) ?? 1u32
+            let params: Vec<u8> = if arity == 2u32 { [WASM_F64, WASM_F64] } else { [WASM_F64] }
+            let tidx = intern_sig(mut sigs, params, [WASM_F64])
+            let imp = MathImport { name: name.clone(), arity, type_idx: tidx, func_idx: next_func_idx }
+            next_func_idx += 1u32
+            math_imports.insert(name.clone(), MathImport { name: imp.name.clone(), arity: imp.arity, type_idx: imp.type_idx, func_idx: imp.func_idx })
+            import_order.push(move imp)
+        }
+
+        let alloc_func_idx: Option<u32> = .None
+        let reserve_func_idx: Option<u32> = .None
+        let helper_type_indices: Vec<u32> = []
+        let helper_bodies: Vec<Vec<u8>> = []
+        if uses_arrays {
+            let i32_to_i32 = intern_sig(mut sigs, [WASM_I32], [WASM_I32])
+            let a_idx = next_func_idx
+            next_func_idx += 1u32
+            let r_idx = next_func_idx
+            next_func_idx += 1u32
+            alloc_func_idx = .Some(a_idx)
+            reserve_func_idx = .Some(r_idx)
+            helper_type_indices.push(i32_to_i32)
+            helper_type_indices.push(i32_to_i32)
+            helper_bodies.push(build_alloc_helper_body())
+            helper_bodies.push(build_reserve_helper_body(a_idx))
+        }
+
+        let fns_by_name: Map<str, ScalarFnSig> = Map.new()
+        let ordered_user_sigs: Vec<ScalarFnSig> = []
+        for (cf_idx, fdef) in fn_defs {
+            let finfo = c.fns[cf_idx]
+            let param_tys: Vec<ScalarTy> = Vec.with_capacity(finfo.params.len())
+            let wasm_params: Vec<u8> = Vec.with_capacity(finfo.params.len())
+            for p in finfo.params {
+                if p.inout {
+                    fail JitError { message: "jit: `inout` parameters are not supported in `${fdef.name}`" }
+                }
+                let pty = scalar_ty_from_checked(c, p.ty, fdef.span.start)?
+                let .Some(wty) = export_wasm_ty_of(pty) else {
+                    fail JitError { message: "jit: `()` parameter in `${fdef.name}` is not supported" }
+                }
+                param_tys.push(pty)
+                wasm_params.push(wty)
+            }
+            let ret_ty = scalar_ty_from_checked(c, finfo.ret, fdef.span.start)?
+            let wasm_results: Vec<u8> = if export_wasm_ty_of(ret_ty) is .Some(rw) { [rw] } else { [] }
+            let tidx = intern_sig(mut sigs, wasm_params, wasm_results)
+            let w_idx = next_func_idx
+            next_func_idx += 1u32
+            let sfn = ScalarFnSig {
+                name: fdef.name.clone()
+                param_tys: param_tys.clone()
+                ret_ty
+                wasm_func_idx: w_idx
+                type_idx: tidx
+            }
+            fns_by_name.insert(fdef.name.clone(), ScalarFnSig {
+                name: fdef.name.clone()
+                param_tys
+                ret_ty
+                wasm_func_idx: w_idx
+                type_idx: tidx
+            })
+            ordered_user_sigs.push(move sfn)
+        }
+
+        let user_bodies: Vec<Vec<u8>> = Vec.with_capacity(fn_defs.len())
+        for idx in 0..fn_defs.len() {
+            let (cf_idx, fdef) = fn_defs[idx]
+            let sfn = ordered_user_sigs[idx]
+            let finfo = c.fns[cf_idx]
+            let fe = FnEmitter {
+                m: m.clone()
+                c: c.clone()
+                param_count: finfo.params.len().to_u32()
+                const_exprs: const_exprs.clone()
+                fns_by_name: fns_by_name.clone()
+                math_imports: math_imports.clone()
+                alloc_func_idx
+                reserve_func_idx
+                ret_ty: sfn.ret_ty
+            }
+            for pi in 0..finfo.params.len() {
+                let p = finfo.params[pi]
+                let pty = sfn.param_tys[pi]
+                if pty is .Bool {
+                    // Unpack i64 parameter into an internal i32 bool local.
+                    let loc = alloc_temp(mut fe, WASM_I32)
+                    emit_local_op(mut fe.code, 0x20u8, pi.to_u32())
+                    fe.code.push(0xA7u8)
+                    emit_local_op(mut fe.code, 0x21u8, loc)
+                    fe.slot_to_local.insert(p.slot, (loc, .Bool))
+                    fe.name_to_local.insert(p.name.clone(), (loc, .Bool))
+                } else {
+                    fe.slot_to_local.insert(p.slot, (pi.to_u32(), pty))
+                    fe.name_to_local.insert(p.name.clone(), (pi.to_u32(), pty))
+                }
+            }
+            let want_val = sfn.ret_ty != .Unit
+            let blk = fe.m.block(fdef.body)
+            if want_val && blk.tail.is_none() {
+                // Every path ends with an explicit `return`; add a fallback `unreachable` after the block.
+                emit_block(mut fe, fdef.body, false)?
+                fe.code.push(0x00u8)
+            } else {
+                emit_block(mut fe, fdef.body, want_val)?
+                if want_val && blk.tail is .Some(tid) {
+                    let tty = expr_scalar_ty(fe, tid)?
+                    if sfn.ret_ty is .Float && tty is .Int {
+                        fe.code.push(0xB9u8)
+                    } else if sfn.ret_ty is .Bool {
+                        fe.code.push(0xADu8)
+                    }
+                }
+            }
+            user_bodies.push(encode_fn_body(fe.local_types, fe.code))
+        }
+
+        // Assemble Wasm32 binary module sections in numerical section ID order.
+        let wasm: Vec<u8> = [0x00u8, 0x61u8, 0x73u8, 0x6Du8, 0x01u8, 0x00u8, 0x00u8, 0x00u8]
+
+        // Section 1: Type
+        let sec_type: Vec<u8> = []
+        put_uleb32(mut sec_type, sigs.len().to_u32())
+        for sig in sigs {
+            sec_type.push(0x60u8)
+            put_uleb32(mut sec_type, sig.params.len().to_u32())
+            sec_type.push_bytes(sig.params)
+            put_uleb32(mut sec_type, sig.results.len().to_u32())
+            sec_type.push_bytes(sig.results)
+        }
+        emit_section(mut wasm, 1u8, sec_type)
+
+        // Section 2: Import (omitted when zero imports are needed)
+        if !import_order.is_empty() {
+            let sec_imp: Vec<u8> = []
+            put_uleb32(mut sec_imp, import_order.len().to_u32())
+            for imp in import_order {
+                put_wasm_name(mut sec_imp, "env")
+                put_wasm_name(mut sec_imp, imp.name)
+                sec_imp.push(0x00u8)
+                put_uleb32(mut sec_imp, imp.type_idx)
+            }
+            emit_section(mut wasm, 2u8, sec_imp)
+        }
+
+        // Section 3: Function
+        let total_defined = helper_type_indices.len() + ordered_user_sigs.len()
+        let sec_func: Vec<u8> = []
+        put_uleb32(mut sec_func, total_defined.to_u32())
+        for h_tidx in helper_type_indices {
+            put_uleb32(mut sec_func, h_tidx)
+        }
+        for usig in ordered_user_sigs {
+            put_uleb32(mut sec_func, usig.type_idx)
+        }
+        emit_section(mut wasm, 3u8, sec_func)
+
+        // Section 5: Memory (1 linear memory, initial 2 pages = 128 KiB, unbounded max)
+        let sec_mem: Vec<u8> = [0x01u8, 0x00u8, 0x02u8]
+        emit_section(mut wasm, 5u8, sec_mem)
+
+        // Section 6: Global (`__hp`: mutable i32 = 64)
+        let sec_glob: Vec<u8> = []
+        put_uleb32(mut sec_glob, 1u32)
+        sec_glob.push(WASM_I32)
+        sec_glob.push(0x01u8)
+        emit_i32_const(mut sec_glob, 64i32)
+        sec_glob.push(0x0Bu8)
+        emit_section(mut wasm, 6u8, sec_glob)
+
+        // Section 7: Export (`memory`, `__hp`, plus all user functions)
+        let sec_exp: Vec<u8> = []
+        put_uleb32(mut sec_exp, (2u64 + ordered_user_sigs.len()).to_u32())
+        put_wasm_name(mut sec_exp, "memory")
+        sec_exp.push(0x02u8)
+        put_uleb32(mut sec_exp, 0u32)
+        put_wasm_name(mut sec_exp, "__hp")
+        sec_exp.push(0x03u8)
+        put_uleb32(mut sec_exp, 0u32)
+        for usig in ordered_user_sigs {
+            put_wasm_name(mut sec_exp, usig.name)
+            sec_exp.push(0x00u8)
+            put_uleb32(mut sec_exp, usig.wasm_func_idx)
+        }
+        emit_section(mut wasm, 7u8, sec_exp)
+
+        // Section 10: Code
+        let sec_code: Vec<u8> = []
+        put_uleb32(mut sec_code, total_defined.to_u32())
+        for hb in helper_bodies {
+            sec_code.push_bytes(hb)
+        }
+        for ub in user_bodies {
+            sec_code.push_bytes(ub)
+        }
+        emit_section(mut wasm, 10u8, sec_code)
+
+        wasm
+    }
+    match built {
+        .Ok(bytes) => .Ok(bytes)
+        .Err(JitError { message }) => .Err(message)
+    }
+}
+
+/// Compiles a scalar `jit::*` Lina′ module to standalone Wasm32 bytecode (`+byte_len` on
+/// success, `-byte_len` UTF-8 diagnostic on refusal, `0` if `src` is invalid UTF-8 or `out`
+/// is too small).
+@export("lina_scalar_wasm")
+pub fn vm_scalar_wasm(src: [u8], mut out: [u8]) -> i32 {
+    let input = std.text.from_utf8_slice(src) ?? return 0
+    match compile_scalar_wasm(input) {
+        .Ok(bytes) => {
+            if bytes.len() > out.len() { return 0 }
+            let _ = std.slice.copy_bytes(mut out, bytes)
+            bytes.len().to_i32()
+        }
+        .Err(err) => {
+            if err.len() > out.len() { return 0 }
+            let _ = std.slice.copy_bytes(mut out, err)
+            -(err.len().to_i32())
+        }
+    }
+}
