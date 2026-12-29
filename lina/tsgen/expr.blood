@@ -25,6 +25,108 @@ priv fn ts_num_lit(v: f64) -> str {
     if v < 0.0 { "($v)" } else { "$v" }
 }
 
+priv fn ts_powi(base: f64, exp: i64) -> f64 {
+    if exp == 0 { return 1.0 }
+    let neg = exp < 0
+    let rem: u64 = if neg { (0 - exp).to_u64() } else { exp.to_u64() }
+    let acc = 1.0
+    let cur = base
+    while rem > 0 {
+        if (rem & 1) != 0 { acc *= cur }
+        rem >>= 1
+        if rem > 0 { cur *= cur }
+    }
+    if neg { 1.0 / acc } else { acc }
+}
+
+priv fn unit_arg_scale(m: Source, id: lina.syntax.ExprId) -> Option<f64> {
+    match m.tree.expr(id).kind {
+        .Str(text) => match lina.check.parse_unit_expr_in_table(m.units, text) {
+            .Some(u) => .Some(u.scale)
+            .None => .None
+        }
+        .Name(n) => match lina.check.unit_named_in_table(m.units, n) {
+            .Some(u) => .Some(u.scale)
+            .None => .None
+        }
+        .Quantity { number, unit } => {
+            let .Some(u) = lina.check.parse_unit_expr_in_table(m.units, unit) else { return .None }
+            match lina.check.fold_quantity_literal(m.tree, number, u) {
+                .Some((true, iv, _)) => .Some(iv.to_f64())
+                .Some((false, _, fv)) => .Some(fv)
+                .None => .None
+            }
+        }
+        .PostfixGlyph { op, operand } if lina.check.is_axis_or_dir_glyph(op) || (op.len() > 1 && op.byte(0) == '@') => {
+            unit_arg_scale(m, operand)
+        }
+        .Binary { op: .Mul, lhs, rhs } => {
+            let .Some(a) = unit_arg_scale(m, lhs) else { return .None }
+            let .Some(b) = unit_arg_scale(m, rhs) else { return .None }
+            .Some(a * b)
+        }
+        .Binary { op: .Div, lhs, rhs } => {
+            let .Some(a) = unit_arg_scale(m, lhs) else { return .None }
+            let .Some(b) = unit_arg_scale(m, rhs) else { return .None }
+            if b == 0.0 { return .None }
+            .Some(a / b)
+        }
+        .Binary { op: .Pow, lhs, rhs } => {
+            let .Some(a) = unit_arg_scale(m, lhs) else { return .None }
+            if m.tree.expr(rhs).kind is .Int(n) { .Some(ts_powi(a, n)) } else { .None }
+        }
+        _ => .None
+    }
+}
+
+priv fn is_unit_type_id(m: Source, tid: lina.syntax.TypeId) -> bool {
+    match m.tree.type_expr(tid).kind {
+        .Name(n) => lina.check.parse_unit_expr_in_table(m.units, n).is_some()
+        .UnitQuotient { .. } | .UnitProduct { .. } | .UnitPow { .. } => true
+        _ => false
+    }
+}
+
+priv fn is_unit_value_expr(m: Source, id: lina.syntax.ExprId) -> bool {
+    let e = m.tree.expr(id)
+    match e.kind {
+        .Quantity { .. } => true
+        .PostfixGlyph { op, operand } if lina.check.is_axis_or_dir_glyph(op) || (op.len() > 1 && op.byte(0) == '@') => {
+            is_unit_value_expr(m, operand)
+        }
+        .Name(n) => {
+            for item in m.tree.items {
+                if item is .Const(k) && k.name == n && k.span.end <= e.span.start {
+                    if k.ty is .Some(t) && is_unit_type_id(m, t) { return true }
+                    if is_unit_value_expr(m, k.value) { return true }
+                }
+                if item is .Stmt(s) && m.tree.stmt(s).span.end <= e.span.start
+                    && m.tree.stmt(s).kind is .Let { name, ty, value, .. } && name == n {
+                    if ty is .Some(t) && is_unit_type_id(m, t) { return true }
+                    if is_unit_value_expr(m, value) { return true }
+                }
+                if item is .Fn(f) && f.span.start <= e.span.start && f.span.end >= e.span.end {
+                    for p in f.params {
+                        if p.name == n && p.ty is .Some(t) && is_unit_type_id(m, t) { return true }
+                    }
+                }
+            }
+            for b in m.tree.blocks {
+                if b.span.start > e.span.start || b.span.end < e.span.end { continue }
+                for s in b.stmts {
+                    let st = m.tree.stmt(s)
+                    if st.span.end <= e.span.start && st.kind is .Let { name, ty, value, .. } && name == n {
+                        if ty is .Some(t) && is_unit_type_id(m, t) { return true }
+                        if is_unit_value_expr(m, value) { return true }
+                    }
+                }
+            }
+            false
+        }
+        _ => false
+    }
+}
+
 priv fn quantity_expr(m: Source, at: u32, number: lina.syntax.ExprId, unit_name: str) -> str fails { Unsupported } {
     let .Some(u) = lina.check.parse_unit_expr_in_table(m.units, unit_name) else {
         fail Unsupported { at, reason: "unknown unit $unit_name" }
@@ -556,20 +658,18 @@ priv fn expr(m: Source, id: lina.syntax.ExprId, record: bool = false) -> str fai
             }
             let parts = arguments(m, args)?
             if name == "to" && args.len() == 1 && !args[0].spread && args[0].name.is_none() {
-                if m.tree.expr(args[0].value).kind is .Str(text) {
-                    if lina.check.parse_unit_expr_in_table(m.units, text) is .Some(u) {
-                        return if u.scale == 1.0 { base } else { "($base / ${ts_num_lit(u.scale)})" }
-                    }
-                } else if m.tree.expr(args[0].value).kind is .Quantity { .. } {
+                if unit_arg_scale(m, args[0].value) is .Some(scale) {
+                    return if scale == 1.0 { base } else { "($base / ${ts_num_lit(scale)})" }
+                }
+                if is_unit_value_expr(m, args[0].value) {
                     return "($base / ${parts[0]})"
                 }
             }
             if name == "in" && args.len() == 1 && !args[0].spread && args[0].name.is_none() {
-                if m.tree.expr(args[0].value).kind is .Str(text) {
-                    if lina.check.parse_unit_expr_in_table(m.units, text) is .Some(u) {
-                        return if u.scale == 1.0 { base } else { "($base * ${ts_num_lit(u.scale)})" }
-                    }
-                } else if m.tree.expr(args[0].value).kind is .Quantity { .. } {
+                if unit_arg_scale(m, args[0].value) is .Some(scale) {
+                    return if scale == 1.0 { base } else { "($base * ${ts_num_lit(scale)})" }
+                }
+                if is_unit_value_expr(m, args[0].value) {
                     return "($base * ${parts[0]})"
                 }
             }
