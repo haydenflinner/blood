@@ -1,0 +1,249 @@
+/// Smoke runner for the Lina′ takeover path on a copy of the owner's repository tree.
+///
+/// Usage:
+///   lina run lina/tools/smoke.lina -- <tree_copy_path> <lina_binary_path>
+///
+/// Runs each takeover command 6 times (1 cold + 5 warm, reporting median warm wall time) under
+/// `/usr/bin/time -l` (macOS) or `/usr/bin/time -v` (Linux) for peak resident memory in MiB.
+/// Exits 1 when any command differs from its expected exit code.
+
+use std::sys;
+use std::fs;
+use std::process;
+use std::time;
+
+struct SmokeCase {
+    name: str
+    args: [str]
+    expect_code: int
+    env: {str: str} = {:}
+}
+
+/// Parses leading/trailing ASCII digits of `text` as a non-negative integer, or `-1`.
+fn parse_int_digits(text: str) -> int {
+    let s = text.trim()
+    if s.len() == 0 { return -1 }
+    let val = 0
+    let i = 0
+    while i < s.len() {
+        let ch = s.slice(i, i + 1)
+        if ch == "0" { val = val * 10 }
+        else if ch == "1" { val = val * 10 + 1 }
+        else if ch == "2" { val = val * 10 + 2 }
+        else if ch == "3" { val = val * 10 + 3 }
+        else if ch == "4" { val = val * 10 + 4 }
+        else if ch == "5" { val = val * 10 + 5 }
+        else if ch == "6" { val = val * 10 + 6 }
+        else if ch == "7" { val = val * 10 + 7 }
+        else if ch == "8" { val = val * 10 + 8 }
+        else if ch == "9" { val = val * 10 + 9 }
+        else { return -1 }
+        i += 1
+    }
+    val
+}
+
+/// Extracts peak resident set size in MiB from `/usr/bin/time -l` (macOS, bytes) or
+/// `/usr/bin/time -v` (Linux, KiB) stderr output. Returns `-1.0` when not found.
+fn parse_rss_mb(stderr: str) -> float {
+    for raw_line in stderr.split("\n") {
+        let line = raw_line.trim()
+        if line.contains("Maximum resident set size (kbytes):") {
+            let parts = line.split(":")
+            if parts.len() >= 2 {
+                let kb = parse_int_digits(parts[parts.len() - 1])
+                if kb >= 0 {
+                    return kb.to_float() / 1024.0
+                }
+            }
+        } else if line.ends_with("maximum resident set size") {
+            let parts = line.split(" ")
+            if parts.len() >= 1 {
+                let bytes = parse_int_digits(parts[0])
+                if bytes >= 0 {
+                    return bytes.to_float() / 1048576.0
+                }
+            }
+        }
+    }
+    -1.0
+}
+
+/// Median of a non-empty list of integer durations (ms).
+fn median_int(inout values: [int]) -> int {
+    let n = values.len()
+    if n == 0 { return 0 }
+    // Insertion sort (small lists: 5 warm samples).
+    let i = 1
+    while i < n {
+        let key = values[i]
+        let j = i - 1
+        while j >= 0 && values[j] > key {
+            values[j + 1] = values[j]
+            j -= 1
+        }
+        values[j + 1] = key
+        i += 1
+    }
+    values[((n - (n % 2)) / 2).to_int()]
+}
+
+/// Formats `mb` with one decimal digit (e.g. `"12.3"`), or `"n/a"` when negative.
+fn fmt_mb(mb: float) -> str {
+    if mb < 0.0 { return "n/a" }
+    let tenths = (mb * 10.0 + 0.5).to_int()
+    let whole = ((tenths - (tenths % 10)) / 10).to_int()
+    let frac = tenths - whole * 10
+    f"{whole}.{frac}"
+}
+
+/// Splices `tools/memex.lina` the same way the `tools/memex` wrapper does and returns its path.
+fn assemble_memex(root: str) -> str! {
+    let tyro_path = f"{root}/host/web/lessons/tyro-kit.lina"
+    let bg_path = f"{root}/tools/build-graph.lina"
+    let src_path = f"{root}/tools/memex.lina"
+    let cache_dir = f"{root}/host/web/.devnet"
+    fs::make_dir(cache_dir)!
+    let tyro = fs::read(tyro_path)!
+    let bg = fs::read(bg_path)!
+    let src = fs::read(src_path)!
+    let filtered: [str] = []
+    for line in src.split("\n") {
+        if line != "use \"tyro-kit\";" {
+            filtered.push(line)
+        }
+    }
+    let assembled = f"{tyro}\n// --- tools/build-graph.lina ---\n{bg}\n// --- tools/memex.lina ---\n"
+    let first = true
+    for line in filtered {
+        if !first { assembled = f"{assembled}\n" }
+        assembled = f"{assembled}{line}"
+        first = false
+    }
+    let out_path = f"{cache_dir}/memex-cli.assembled.lina"
+    fs::write(out_path, assembled)!
+    out_path
+}
+
+fn first_error_line(stderr: str, stdout: str) -> str {
+    for raw in stderr.split("\n") {
+        let s = raw.trim()
+        if s.starts_with("error") || s.starts_with("refused") || s.starts_with("FAIL:") || s.starts_with("lina:") || s.contains("FAIL:") {
+            return s
+        }
+    }
+    for raw in stdout.split("\n") {
+        let s = raw.trim()
+        if s.starts_with("FAIL:") || s.contains("FAIL:") || s.starts_with("error") {
+            return s
+        }
+    }
+    for raw in stderr.split("\n") {
+        let s = raw.trim()
+        if s.len() > 0 && !s.contains("real") && !s.contains("resident") && !s.contains("page") && !s.contains("context switches") && !s.contains("instructions") && !s.contains("cycles") && !s.contains("swaps") && !s.contains("block ") && !s.contains("messages ") && !s.contains("signals ") && !s.contains("average ") && !s.contains("peak memory") {
+            return s
+        }
+    }
+    ""
+}
+
+fn run_once(root: str, lina_bin: str, time_flag: str, cmd_args: [str], extra_env: {str: str}) -> (int, int, float, str, str)! {
+    let args: [str] = [time_flag, lina_bin]
+    for a in cmd_args { args.push(a) }
+    let opts = process::SpawnOpts::new().cwd(root).env(extra_env)
+    let t0 = time::now_ms()
+    let out = process::output("/usr/bin/time", args, null, opts)!
+    let elapsed = time::now_ms() - t0
+    let rss = parse_rss_mb(out.stderr)
+    (out.code, elapsed, rss, out.stdout, out.stderr)
+}
+
+fn main() {
+    let argv = sys::args()
+    if argv.len() < 2 {
+        sys::eprint("usage: smoke.lina <tree_copy_path> <lina_binary_path>")
+        sys::exit(2)
+    }
+    let root = argv[0]
+    let lina_bin = argv[1]
+    let os_name = sys::os()
+    let time_flag = if os_name == "macos" { "-l" } else { "-v" }
+
+    // Migrate wasm-guard.lina in the copy before running it.
+    let _ = process::output(lina_bin, ["migrate", "--write", "tools/memex-wasm/wasm-guard.lina"], null, process::SpawnOpts::new().cwd(root)) absolve |_| process::Output { code: 0, stdout: "", stderr: "" }
+
+    let memex_assembled = assemble_memex(root) absolve |err| {
+        sys::eprint(f"smoke: failed to assemble tools/memex.lina: {err}")
+        sys::exit(1)
+    }
+
+    let cases: [SmokeCase] = [
+        SmokeCase { name: "registry --self-test", args: ["run", "tools/memex-cli/registry.lina", "--", "--self-test"], expect_code: 0 },
+        SmokeCase { name: "registry check", args: ["run", "tools/memex-cli/registry.lina", "--", "check"], expect_code: 0 },
+        SmokeCase { name: "lina-shim-test", args: ["run", "tools/memex-shim/lina-shim-test.lina", "--"], expect_code: 0 },
+        SmokeCase { name: "host/web/test/run --list", args: ["run", "host/web/test/run.lina", "--", "--list"], expect_code: 0, env: {"NINA_REPO_ROOT": root} },
+        SmokeCase { name: "wasm-guard --self-test", args: ["run", "tools/memex-wasm/wasm-guard.lina", "--", "--self-test"], expect_code: 0 },
+        SmokeCase { name: "build-lock --status", args: ["run", "tools/lib/build-lock.lina", "--", "--status"], expect_code: 0 },
+    ]
+
+    let lib_tests: [str] = []
+    let lib_entries = fs::list_dir(f"{root}/tools/lib") absolve |_| []
+    for p in lib_entries {
+        if p.ends_with(".test.lina") {
+            let parts = p.split("/")
+            lib_tests.push(f"tools/lib/{parts[parts.len() - 1]}")
+        }
+    }
+    let cli_entries = fs::list_dir(f"{root}/tools/memex-cli") absolve |_| []
+    for p in cli_entries {
+        if p.ends_with(".test.lina") {
+            let parts = p.split("/")
+            lib_tests.push(f"tools/memex-cli/{parts[parts.len() - 1]}")
+        }
+    }
+    if lib_tests.len() > 0 {
+        let test_args: [str] = ["test"]
+        for t in lib_tests { test_args.push(t) }
+        cases.push(SmokeCase { name: "test tools/lib+memex-cli", args: test_args, expect_code: 0 })
+    }
+
+    cases.push(SmokeCase { name: "check memex.lina (spliced)", args: ["check", memex_assembled], expect_code: 0 })
+
+    let ok_count = 0
+    let fail_count = 0
+    for c in cases {
+        let (code, cold_ms, peak_rss, stdout, stderr) = run_once(root, lina_bin, time_flag, c.args, c.env)!
+        let warm_samples: [int] = []
+        let k = 0
+        while k < 5 {
+            let (_, w_ms, w_rss, _, _) = run_once(root, lina_bin, time_flag, c.args, c.env)!
+            warm_samples.push(w_ms)
+            if w_rss > peak_rss { peak_rss = w_rss }
+            k += 1
+        }
+        let warm_ms = median_int(&warm_samples)
+        let passed = code == c.expect_code
+        if passed { ok_count += 1 } else { fail_count += 1 }
+        let tag = if passed { "ok" } else { "FAIL" }
+        let note = if passed { "" } else {
+            let msg = first_error_line(stderr, stdout)
+            if msg.len() > 0 { f"  | {msg}" } else { "" }
+        }
+        print(f"{tag}  {c.name}  exit={code} (expect {c.expect_code})  cold={cold_ms}ms  warm={warm_ms}ms  rss={fmt_mb(peak_rss)}MB{note}")
+    }
+    print(f"summary: {ok_count} ok, {fail_count} failed, {cases.len()} total")
+    if fail_count > 0 {
+        sys::exit(1)
+    }
+}
+
+check parse_rss_mb("        1.23 real         0.50 user         0.10 sys\n  104857600  maximum resident set size\n") == 100.0
+check parse_rss_mb("\tMaximum resident set size (kbytes): 204800\n") == 200.0
+check parse_rss_mb("no rss line here\n") == -1.0
+check {
+    let xs = [50, 10, 40, 20, 30]
+    median_int(&xs) == 30
+}
+check fmt_mb(12.34) == "12.3" && fmt_mb(-1.0) == "n/a"
+
+main()

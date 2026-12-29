@@ -470,8 +470,15 @@ priv fn Parser.parse_item(mut p: Parser) -> () fails { Error } {
             let start = p.peek().span
             let end = start
             let first = true
-            while !p.at(.Semi) && !p.at(.Eof) && (first || !p.peek().newline_before) {
-                end = p.bump().span
+            let brace_depth: u64 = 0
+            while !p.at(.Semi) && !p.at(.Eof) && (first || brace_depth > 0 || !p.peek().newline_before) {
+                let ut = p.bump()
+                if ut.kind == .LBrace {
+                    brace_depth += 1
+                } else if ut.kind == .RBrace && brace_depth > 0 {
+                    brace_depth -= 1
+                }
+                end = ut.span
                 first = false
             }
             let _ = p.eat(.Semi)
@@ -524,6 +531,13 @@ priv fn Parser.parse_item(mut p: Parser) -> () fails { Error } {
             } else if word == "machine" && p.peek_at(1).kind == .Ident && p.peek_at(2).kind == .LBrace {
                 let def = p.parse_machine()?
                 p.m.items.push(.Machine(move def))
+            } else if word == "props" && p.peek_at(1).kind == .LBrace {
+                let def = p.parse_props()?
+                p.m.items.push(.Props(move def))
+            } else if word == "effect" && p.peek_at(1).kind == .LBrace {
+                let _ = p.bump()
+                let b = p.parse_block()?
+                p.m.items.push(.Effect(b))
             } else {
                 let s = p.parse_stmt()?
                 p.m.items.push(.Stmt(s))
@@ -655,6 +669,11 @@ priv fn Parser.parse_struct(mut p: Parser, move doc: Option<str>, move attrs: Ve
         let ft = p.field_name("a field name")?
         let _ = p.expect(.Colon, "`:` and the field's type")?
         let ty = p.parse_type()?
+        if p.eat_word("where") {
+            let cond = p.parse_expr(true)?
+            let span = p.type_span(ty).join(p.expr_span(cond))
+            ty = p.add_type(.Refined { base: ty, cond }, span)
+        }
         let default: Option<ExprId> = if p.eat(.Eq) { .Some(p.parse_expr(false)?) } else { .None }
         let fattrs = p.parse_tags()?
         for a in move fattrs { mattrs.push(move a) }
@@ -1621,11 +1640,15 @@ priv fn Parser.parse_stmt(mut p: Parser) -> StmtId fails { Error } {
                 id
             } else {
                 let pat = p.parse_pat()?
+                let unwrap = p.eat(.Question)
                 let ty: Option<TypeId> = if p.eat(.Colon) { .Some(p.parse_type()?) } else { .None }
                 let _ = p.expect(.Eq, "`=` and the value to bind")?
                 let value = p.parse_expr(false)?
                 let otherwise: Option<BlockId> = if p.eat(.KwElse) { .Some(p.parse_block()?) } else { .None }
-                let id = p.add_stmt(.LetPat { pat, ty, value, otherwise }, t.span.join(p.expr_span(value)))
+                if unwrap && otherwise is .None {
+                    fail Error { at: t.span, message: "`let pat? = ..` needs an `else { .. }` for the null case" }
+                }
+                let id = p.add_stmt(.LetPat { pat, ty, value, unwrap, otherwise }, t.span.join(p.expr_span(value)))
                 p.end_stmt()?
                 id
             }
@@ -2342,7 +2365,7 @@ priv fn parse_int_digits(text: str) -> Option<u64> {
     let digits = ""
     for i in 0..text.len() {
         let c = text.byte(i)
-        if c != '_' { digits.push(text[i..i + 1]) }
+        if c != '_' && c != ',' { digits.push(text[i..i + 1]) }
     }
     let r: Option<u64> = try std.num.parse_u64(digits)
     r
@@ -2512,7 +2535,8 @@ priv fn Parser.parse_number(mut p: Parser) -> ExprId fails { Error } {
         } else {
             let digits = ""
             for i in 0..raw.len() {
-                if raw.byte(i) != '_' { digits.push(raw[i..i + 1]) }
+                let b = raw.byte(i)
+                if b != '_' && b != ',' { digits.push(raw[i..i + 1]) }
             }
             std.num.parse_i64(digits) catch {
                 std.Malformed { .. } => fail Error { at: t.span, message: "this is not a whole number" }
@@ -2523,7 +2547,8 @@ priv fn Parser.parse_number(mut p: Parser) -> ExprId fails { Error } {
     } else {
         let digits = ""
         for i in 0..raw.len() {
-            if raw.byte(i) != '_' { digits.push(raw[i..i + 1]) }
+            let b = raw.byte(i)
+            if b != '_' && b != ',' { digits.push(raw[i..i + 1]) }
         }
         let v = std.num.parse_f64(digits) catch {
             std.Malformed { .. } => fail Error { at: t.span, message: "this is not a number" }
@@ -3331,6 +3356,9 @@ priv fn Parser.parse_primary(mut p: Parser, no_struct: bool) -> ExprId fails { E
             if p.is_with_intro() {
                 return p.parse_with()?
             }
+            if !no_struct && p.text(t) == "html" && p.peek_at(1).kind == .LBrace {
+                return p.parse_html()?
+            }
             let _ = p.bump()
             let name = p.text(t)
             if name == "async" && !p.peek().newline_before && (p.at(.Pipe) || p.at(.PipePipe)) {
@@ -3522,36 +3550,59 @@ priv fn Parser.parse_primary(mut p: Parser, no_struct: bool) -> ExprId fails { E
             }
             p.add_expr(.For { binders, iter, body, skip_null, guard, is_collect }, t.span.join(p.expr_span(body)))
         }
+        .StyleBlock => p.parse_style()
         .Pipe | .PipePipe => p.parse_lambda(no_struct, false)?
         _ => fail Error { at: t.span, message: "expected an expression" }
     }
 }
 
+priv struct CompClause {
+    binders: Vec<str>
+    iter: ExprId
+    skip_null: bool
+    guard: Option<ExprId>
+}
+
 /// Parses the `for ... in ... [if ...]` tail of a `[head for x in xs]` comprehension
 /// (`r[lina.array.comprehension]`), emitting the same `ExprKind.For { is_collect: true }`
-/// AST as `for x in xs collect head`.
+/// AST as `for x in xs collect head`, with nested `for` clauses flattened one level per extra clause.
 priv fn Parser.parse_list_comp(mut p: Parser, open_span: Span, head: ExprId) -> ExprId fails { Error } {
-    let _ = p.expect(.KwFor, "`for` in list comprehension")?
-    let binders = p.parse_for_binders()?
-    let skip_null = binders.len() == 1 && p.eat(.Question)
-    let _ = p.expect(.KwIn, "`in` and the sequence to loop over")?
-    let iter = p.parse_expr(true)?
-    let guard: Option<ExprId> = .None
-    while true {
-        if p.eat(.KwIf) {
+    let clauses: Vec<CompClause> = []
+    while p.at(.KwFor) {
+        let _ = p.bump()
+        let binders = p.parse_for_binders()?
+        let skip_null = binders.len() == 1 && p.eat(.Question)
+        let _ = p.expect(.KwIn, "`in` and the sequence to loop over")?
+        let iter = p.parse_expr(true)?
+        let guard: Option<ExprId> = .None
+        while p.eat(.KwIf) {
             let g = p.parse_expr(true)?
             guard = match guard {
                 .None => .Some(g)
                 .Some(prev) => .Some(p.add_expr(.Binary { op: .And, lhs: prev, rhs: g }, p.expr_span(prev).join(p.expr_span(g))))
             }
-        } else if p.at(.KwFor) {
-            fail Error { at: p.peek().span, message: "nested `for` clauses in list comprehensions are not supported yet" }
-        } else {
-            break
         }
+        clauses.push(CompClause { binders, iter, skip_null, guard })
+    }
+    if clauses.len() == 0 {
+        fail Error { at: p.peek().span, message: "expected `for` in list comprehension" }
     }
     let close = p.expect(.RBracket, "`]` to close the list comprehension")?
-    p.add_expr(.For { binders, iter, body: head, skip_null, guard, is_collect: true }, open_span.join(close.span))
+    let full = open_span.join(close.span)
+    let depth = clauses.len()
+    let body = head
+    while clauses.len() > 0 {
+        match (try clauses.pop()) {
+            .Ok(cl) => {
+                body = p.add_expr(.For { binders: cl.binders, iter: cl.iter, body, skip_null: cl.skip_null, guard: cl.guard, is_collect: true }, full)
+            }
+            .Err(_) => break
+        }
+    }
+    for _ in 1..depth {
+        body = p.add_expr(.MethodCall { recv: body, name: "flatten", args: [] }, full)
+    }
+    body
 }
 
 priv fn Parser.parse_if(mut p: Parser) -> ExprId fails { Error } {
@@ -3600,4 +3651,273 @@ priv fn Parser.parse_if(mut p: Parser) -> ExprId fails { Error } {
         otherwise = .Some(e)
     }
     p.add_expr(.If { cond, then, otherwise }, kw.span.join(end))
+}
+
+/// Parses a top-level `props { name: T = default, opt?: T }` component declaration
+/// matching Rust Lina's `props_item` (`crates/parse/src/parser.rs:4052`).
+priv fn Parser.parse_props(mut p: Parser) -> PropsDef fails { Error } {
+    let kw = p.bump()
+    let _ = p.expect(.LBrace, "`{` to open the props block")?
+    let fields: Vec<PropField> = []
+    while !p.at(.RBrace) && !p.at(.Eof) {
+        if p.eat(.Comma) || p.eat(.Semi) { continue }
+        let fdoc = p.take_doc()
+        if p.at(.RBrace) || p.at(.Eof) { break }
+        let is_pub = p.eat(.KwPub)
+        let nt = p.field_name("a prop name")?
+        let name = p.text(nt)
+        let optional = p.eat(.Question)
+        let _ = p.expect(.Colon, "`:` and the prop's type")?
+        let ty = p.parse_type()?
+        let default: Option<ExprId> = if p.eat(.Eq) { .Some(p.parse_expr(false)?) } else { .None }
+        let end = match default {
+            .Some(d) => p.expr_span(d)
+            .None => p.type_span(ty)
+        }
+        fields.push(PropField { name, is_pub, optional, ty, default, doc: fdoc, span: nt.span.join(end) })
+        let _ = p.eat(.Comma) || p.eat(.Semi)
+    }
+    let close = p.expect(.RBrace, "`}` to close the props block")?
+    PropsDef { fields, span: kw.span.join(close.span) }
+}
+
+/// Parses a `html { ... }` component template expression matching Rust Lina's
+/// `crates/parse/src/parser/html.rs`.
+priv fn Parser.parse_html(mut p: Parser) -> ExprId fails { Error } {
+    let kw = p.bump()
+    let _ = p.expect(.LBrace, "`{` to open the html block")?
+    let nodes = p.parse_html_nodes(false)?
+    let close = p.expect(.RBrace, "`}` to close the html block")?
+    p.add_expr(.Html(nodes), kw.span.join(close.span))
+}
+
+/// Parses a `.StyleBlock` token (`style { ... }`) into `ExprKind.Style`.
+priv fn Parser.parse_style(mut p: Parser) -> ExprId {
+    let tok = p.bump()
+    let full = p.src[tok.span.start.to_u64()..tok.span.end.to_u64()]
+    let open: u64 = 0
+    while open < full.len() && full.byte(open) != '{' { open += 1 }
+    let inner_start = if open < full.len() { open + 1 } else { 0 }
+    let inner_end = if full.len() > inner_start && full.byte(full.len() - 1) == '}' { full.len() - 1 } else { full.len() }
+    let raw = full[inner_start..inner_end].clone()
+    p.add_expr(.Style { raw, span: tok.span }, tok.span)
+}
+
+priv fn Parser.html_word_at(p: Parser, offset: u64) -> Option<str> {
+    let t = p.peek_at(offset)
+    if is_name_like(t.kind) || t.kind == .KwTrue || t.kind == .KwFalse || t.kind == .KwNull {
+        .Some(p.text(t))
+    } else {
+        .None
+    }
+}
+
+/// Reads a hyphen-joined HTML tag or attribute name (`data-testid`, `aria-label`).
+priv fn Parser.eat_html_name(mut p: Parser) -> Option<str> {
+    let .Some(first) = p.html_word_at(0) else { return .None }
+    let _ = p.bump()
+    let out = first
+    while p.at(.Minus) && p.html_word_at(1) is .Some(_) {
+        let _ = p.bump()
+        let .Some(part) = p.html_word_at(0) else { break }
+        let _ = p.bump()
+        out.push("-")
+        out.push(part)
+    }
+    .Some(out)
+}
+
+priv fn Parser.parse_html_nodes(mut p: Parser, stop_close_tag: bool) -> Vec<HtmlNode> fails { Error } {
+    let nodes: Vec<HtmlNode> = []
+    while !p.at(.Eof) {
+        if stop_close_tag && p.at(.Lt) && p.peek_at(1).kind == .Slash { break }
+        if !stop_close_tag && p.at(.RBrace) { break }
+        if p.at(.KwLet) {
+            let st = p.parse_stmt()?
+            nodes.push(.Let(st))
+            continue
+        }
+        nodes.push(p.parse_html_node()?)
+    }
+    nodes
+}
+
+priv fn Parser.parse_html_node(mut p: Parser) -> HtmlNode fails { Error } {
+    let t = p.peek()
+    match t.kind {
+        .Lt => p.parse_html_element()?
+        .Str => {
+            let _ = p.bump()
+            .Text(p.add_expr(.Str(p.string_tok_text(t)), t.span))
+        }
+        .FStr => .Text(p.parse_fstr()?)
+        .LBrace => {
+            let _ = p.bump()
+            if p.eat(.At) {
+                if p.eat_word("html") {
+                    let inner = p.parse_expr(false)?
+                    let _ = p.expect(.RBrace, "`}` to close `{@html ...}`")?
+                    return .Raw(inner)
+                }
+                if p.eat_word("render") {
+                    let inner = p.parse_expr(false)?
+                    let _ = p.expect(.RBrace, "`}` to close `{@render ...}`")?
+                    return .Render(inner)
+                }
+                fail Error { at: p.peek().span, message: "expected `html` or `render` after `{@`" }
+            }
+            let inner = p.parse_expr(false)?
+            let _ = p.expect(.RBrace, "`}` to close `{expr}` in html")?
+            .Expr(inner)
+        }
+        .KwIf => p.parse_html_if()?
+        .KwMatch => p.parse_html_match()?
+        .KwFor => p.parse_html_for()?
+        _ => fail Error { at: t.span, message: "expected an html node" }
+    }
+}
+
+priv fn Parser.parse_html_element(mut p: Parser) -> HtmlNode fails { Error } {
+    let open = p.bump()
+    let .Some(tag) = p.eat_html_name() else {
+        fail Error { at: p.peek().span, message: "expected an html tag name after `<`" }
+    }
+    let attrs: Vec<HtmlAttr> = []
+    while !p.at(.Eof) && !p.at(.Gt) && !(p.at(.Slash) && p.peek_at(1).kind == .Gt) {
+        attrs.push(p.parse_html_attr()?)
+    }
+    let self_closing = if p.at(.Slash) && p.peek_at(1).kind == .Gt {
+        let _ = p.bump()
+        let _ = p.bump()
+        true
+    } else {
+        let _ = p.expect(.Gt, "`>` to close html opening tag")?
+        false
+    }
+    if self_closing {
+        return .El { tag, attrs, children: [], self_closing: true, span: open.span.join(p.prev_span()) }
+    }
+    let children = p.parse_html_nodes(true)?
+    let _ = p.expect(.Lt, "`</$tag>` to close html element")?
+    let _ = p.expect(.Slash, "`/` in closing html tag")?
+    let close_name = p.eat_html_name()
+    if close_name is .None {
+        fail Error { at: p.peek().span, message: "expected closing tag name `$tag`" }
+    }
+    let close_gt = p.expect(.Gt, "`>` to close html closing tag")?
+    .El { tag, attrs, children, self_closing: false, span: open.span.join(close_gt.span) }
+}
+
+priv fn Parser.parse_html_attr(mut p: Parser) -> HtmlAttr fails { Error } {
+    let start = p.peek().span
+    if p.at(.LBrace) && p.peek_at(1).kind == .DotDotDot {
+        let _ = p.bump()
+        let _ = p.bump()
+        let val = p.parse_expr(false)?
+        let _ = p.expect(.RBrace, "`}` to close `{...expr}` attribute spread")?
+        return .Spread(val)
+    }
+    let .Some(prefix) = p.eat_html_name() else {
+        fail Error { at: p.peek().span, message: "expected an html attribute name" }
+    }
+    if p.eat(.Colon) {
+        let sub = p.eat_html_name() ?? ""
+        if (prefix == "bind" || prefix == "use") && !p.at(.Eq) {
+            return .Directive { kind: prefix, name: sub, value: .None, span: start.join(p.prev_span()) }
+        }
+        let _ = p.expect(.Eq, "`=` after html directive attribute")?
+        let val = p.parse_html_attr_value()?
+        return .Directive { kind: prefix, name: sub, value: .Some(val), span: start.join(p.expr_span(val)) }
+    }
+    if p.eat(.Eq) {
+        let val = p.parse_html_attr_value()?
+        .Attr { name: prefix, value: .Some(val), span: start.join(p.expr_span(val)) }
+    } else {
+        .Attr { name: prefix, value: .None, span: start.join(p.prev_span()) }
+    }
+}
+
+priv fn Parser.parse_html_attr_value(mut p: Parser) -> ExprId fails { Error } {
+    let t = p.peek()
+    if p.eat(.LBrace) {
+        let v = p.parse_expr(false)?
+        let _ = p.expect(.RBrace, "`}` to close html attribute expression")?
+        v
+    } else if t.kind == .Str {
+        let _ = p.bump()
+        p.add_expr(.Str(p.string_tok_text(t)), t.span)
+    } else if t.kind == .FStr {
+        p.parse_fstr()?
+    } else {
+        fail Error { at: t.span, message: "expected `{expr}` or string literal as html attribute value" }
+    }
+}
+
+priv fn Parser.parse_html_if(mut p: Parser) -> HtmlNode fails { Error } {
+    let kw = p.bump()
+    let pat: Option<Pat> = if p.eat(.KwLet) {
+        let pp = p.parse_pat()?
+        let _ = p.expect(.Eq, "`=` in html `if let`")?
+        .Some(pp)
+    } else {
+        .None
+    }
+    let cond = p.parse_expr(true)?
+    let _ = p.expect(.LBrace, "`{` to open html `if` branch")?
+    let then = p.parse_html_nodes(false)?
+    let end = p.expect(.RBrace, "`}` to close html `if` branch")?.span
+    let otherwise: Vec<HtmlNode> = []
+    if p.eat(.KwElse) {
+        if p.at(.KwIf) {
+            let nested = p.parse_html_if()?
+            otherwise.push(nested)
+            end = p.prev_span()
+        } else {
+            let _ = p.expect(.LBrace, "`{` to open html `else` branch")?
+            otherwise = p.parse_html_nodes(false)?
+            end = p.expect(.RBrace, "`}` to close html `else` branch")?.span
+        }
+    }
+    .If { cond, pat, then, otherwise, span: kw.span.join(end) }
+}
+
+priv fn Parser.parse_html_match(mut p: Parser) -> HtmlNode fails { Error } {
+    let kw = p.bump()
+    let scrutinee = p.parse_expr(true)?
+    let _ = p.expect(.LBrace, "`{` to open html `match` arms")?
+    let arms: Vec<HtmlMatchArm> = []
+    while !p.at(.RBrace) && !p.at(.Eof) {
+        if p.eat(.Comma) { continue }
+        let a_start = p.peek().span
+        let pat = p.parse_pat()?
+        let guard: Option<ExprId> = if p.eat(.KwIf) { .Some(p.parse_expr(false)?) } else { .None }
+        let _ = p.expect(.FatArrow, "`=>` after html `match` pattern")?
+        let body: Vec<HtmlNode> = if p.eat(.LBrace) {
+            let ns = p.parse_html_nodes(false)?
+            let _ = p.expect(.RBrace, "`}` to close html `match` arm")?
+            ns
+        } else {
+            [p.parse_html_node()?]
+        }
+        arms.push(HtmlMatchArm { pat, guard, body, span: a_start.join(p.prev_span()) })
+        let _ = p.eat(.Comma)
+    }
+    let close = p.expect(.RBrace, "`}` to close html `match`")?
+    .Match { scrutinee, arms, span: kw.span.join(close.span) }
+}
+
+priv fn Parser.parse_html_for(mut p: Parser) -> HtmlNode fails { Error } {
+    let kw = p.bump()
+    let binders = p.parse_for_binders()?
+    let _ = p.expect(.KwIn, "`in` in html `for`")?
+    let iter = p.parse_expr(true)?
+    let key: Option<ExprId> = if p.eat_word("by") {
+        .Some(p.parse_expr(true)?)
+    } else {
+        .None
+    }
+    let _ = p.expect(.LBrace, "`{` to open html `for` body")?
+    let body = p.parse_html_nodes(false)?
+    let close = p.expect(.RBrace, "`}` to close html `for` body")?
+    .For { binders, iter, key, body, span: kw.span.join(close.span) }
 }

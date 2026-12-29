@@ -1,5 +1,8 @@
 namespace lina.sysx.regex
 
+/// Maximum number of compiled patterns retained in one `RegexCache` (FIFO drop-oldest).
+pub const CACHE_CAP: u64 = 256
+
 /// A compiled regular expression value carrying its normalized pattern text.
 /// Follows `lina.str.re` and Rust's `std::regex::Regex`.
 @derive(Eq, Ord, Hash, Show)
@@ -10,6 +13,44 @@ pub struct Regex {
 priv enum Engine {
     Linear(regex.Matcher)
     Pcre(regex.PcreMatcher)
+}
+
+priv struct CacheEntry {
+    pattern: str
+    engine: Engine
+    pike: Option<regex.Pike>
+    pike_tried: bool
+}
+
+/// Per-program bounded cache of compiled regex engines, threaded through callers as
+/// `mut lina_rx: lina.sysx.regex.RegexCache`. Keeps `lina.sys` free of any `pkg/regex` dependency.
+pub struct RegexCache {
+    priv entries: Vec<CacheEntry>
+    priv index: std.Map<str, u64>
+    priv order: Vec<str>
+    priv head: u64
+    priv evictions: u64
+}
+
+/// Creates an empty regex cache.
+pub fn RegexCache.new() -> RegexCache {
+    RegexCache {
+        entries: []
+        index: std.Map.new<str, u64>()
+        order: []
+        head: 0
+        evictions: 0
+    }
+}
+
+/// Number of patterns currently cached.
+pub fn RegexCache.len(c: RegexCache) -> u64 {
+    c.entries.len()
+}
+
+/// Number of oldest entries evicted so far after reaching `CACHE_CAP`.
+pub fn RegexCache.evictions(c: RegexCache) -> u64 {
+    c.evictions
 }
 
 /// Normalizes a `re"..."` body: a JavaScript-form `/pattern/flags` body maps its `i`, `m`,
@@ -69,6 +110,50 @@ priv fn compile_engine(pattern: str) -> Result<Engine, str> {
                 .Ok(pm) => return .Ok(.Pcre(pm))
                 .Err(_) => return .Err("invalid regex `$pattern`: ${e1.why}")
             }
+        }
+    }
+}
+
+/// Looks up `pattern` in `cache` or compiles and inserts it, dropping the oldest entry once
+/// `CACHE_CAP` entries are stored.
+priv fn cache_slot(mut cache: RegexCache, pattern: str) -> Result<u64, str> {
+    if cache.index.lookup_str(pattern) is .Some(idx) {
+        return .Ok(idx)
+    }
+    let engine = match compile_engine(pattern) {
+        .Ok(e) => e
+        .Err(err) => return .Err(err)
+    }
+    let owned_pat = pattern.clone()
+    if cache.entries.len() < CACHE_CAP {
+        let idx = cache.entries.len()
+        cache.entries.push(CacheEntry { pattern: owned_pat.clone(), engine, pike: .None, pike_tried: false })
+        cache.order.push(owned_pat.clone())
+        cache.index.insert(owned_pat, idx)
+        return .Ok(idx)
+    }
+    let victim_pos = cache.head
+    let old_pat = cache.order[victim_pos].clone()
+    let victim_idx = match cache.index.remove(old_pat) {
+        .Some(v) => v
+        .None => victim_pos
+    }
+    cache.entries[victim_idx] = CacheEntry { pattern: owned_pat.clone(), engine, pike: .None, pike_tried: false }
+    cache.order[victim_pos] = owned_pat.clone()
+    cache.index.insert(owned_pat, victim_idx)
+    cache.head = (victim_pos + 1) % CACHE_CAP
+    cache.evictions += 1
+    .Ok(victim_idx)
+}
+
+priv fn ensure_pike(mut cache: RegexCache, idx: u64) {
+    if cache.entries[idx].pike_tried { return }
+    cache.entries[idx].pike_tried = true
+    if cache.entries[idx].engine is .Linear(_) {
+        let pat = cache.entries[idx].pattern.clone()
+        match (try regex.pike_unicode(pat)) {
+            .Ok(p) => cache.entries[idx].pike = .Some(p)
+            .Err(_) => cache.entries[idx].pike = .None
         }
     }
 }
@@ -203,9 +288,9 @@ priv fn bytes_to_str_lossy(move b: std.bytes.Bytes) -> str {
     std.text.from_utf8_lossy(b.view_of())
 }
 
-/// Validates and compiles `pattern` at run time.
-pub fn re_new(pattern: str) -> Result<Regex, str> {
-    match compile_engine(pattern) {
+/// Validates and compiles `pattern` into `cache` at run time.
+pub fn re_new(mut cache: RegexCache, pattern: str) -> Result<Regex, str> {
+    match cache_slot(mut cache, pattern) {
         .Ok(_) => .Ok(Regex { pattern: pattern.clone() })
         .Err(e) => .Err(e)
     }
@@ -217,26 +302,28 @@ pub fn re_source(re: Regex) -> str {
 }
 
 /// Whether `re` matches anywhere in `text`.
-pub fn re_is_match(re: Regex, text: str) -> bool {
-    match compile_engine(re.pattern) {
-        .Ok(.Linear(m)) => regex.is_match(m, text)
-        .Ok(.Pcre(pm)) => pm.is_match(text)
-        .Err(_) => false
+pub fn re_is_match(mut cache: RegexCache, re: Regex, text: str) -> bool {
+    let .Ok(idx) = cache_slot(mut cache, re.pattern) else { return false }
+    let entry = cache.entries[idx]
+    match entry.engine {
+        .Linear(m) => regex.is_match(m, text)
+        .Pcre(pm) => pm.is_match(text)
     }
 }
 
 /// The first match of `re` in `text`, or `.None` when nothing matches.
-pub fn re_find(re: Regex, text: str) -> Option<str> {
-    match compile_engine(re.pattern) {
-        .Ok(.Linear(m)) => match regex.find(m, text) {
+pub fn re_find(mut cache: RegexCache, re: Regex, text: str) -> Option<str> {
+    let .Ok(idx) = cache_slot(mut cache, re.pattern) else { return .None }
+    let entry = cache.entries[idx]
+    match entry.engine {
+        .Linear(m) => match regex.find(m, text) {
             .Some(sp) => .Some(slice_span(text, sp))
             .None => .None
         }
-        .Ok(.Pcre(pm)) => match pm.find(text) {
+        .Pcre(pm) => match pm.find(text) {
             .Some(sp) => .Some(slice_span(text, sp))
             .None => .None
         }
-        .Err(_) => .None
     }
 }
 
@@ -264,9 +351,11 @@ priv fn pcre_find_all_spans(pm: regex.PcreMatcher, text: str) -> Vec<regex.Span>
 }
 
 /// Every non-overlapping match of `re` in `text`.
-pub fn re_find_all(re: Regex, text: str) -> Vec<str> {
-    match compile_engine(re.pattern) {
-        .Ok(.Linear(m)) => {
+pub fn re_find_all(mut cache: RegexCache, re: Regex, text: str) -> Vec<str> {
+    let .Ok(idx) = cache_slot(mut cache, re.pattern) else { return [] }
+    let entry = cache.entries[idx]
+    match entry.engine {
+        .Linear(m) => {
             let spans = regex.find_all(m, text)
             let out: Vec<str> = Vec.with_capacity(spans.len())
             for i in 0..spans.len() {
@@ -274,43 +363,46 @@ pub fn re_find_all(re: Regex, text: str) -> Vec<str> {
             }
             out
         }
-        .Ok(.Pcre(pm)) => {
+        .Pcre(pm) => {
             let spans = pcre_find_all_spans(pm, text)
             let out: Vec<str> = Vec.with_capacity(spans.len())
             for sp in spans { out.push(slice_span(text, sp)) }
             out
         }
-        .Err(_) => []
     }
 }
 
 /// Groups of the first match of `re` in `text` (`[full, g1, ...]`), or `[]` on no match.
-pub fn re_captures(re: Regex, text: str) -> Vec<str> {
-    match compile_engine(re.pattern) {
-        .Ok(.Linear(_)) => {
-            match (try regex.pike_unicode(re.pattern)) {
-                .Ok(p) => {
+pub fn re_captures(mut cache: RegexCache, re: Regex, text: str) -> Vec<str> {
+    let .Ok(idx) = cache_slot(mut cache, re.pattern) else { return [] }
+    ensure_pike(mut cache, idx)
+    let entry = cache.entries[idx]
+    match entry.engine {
+        .Linear(_) => {
+            match entry.pike {
+                .Some(p) => {
                     let w = p.work()
                     match regex.captures(p, mut w, text) {
                         .Some(caps) => pike_caps_to_vec(text, caps)
                         .None => []
                     }
                 }
-                .Err(_) => []
+                .None => []
             }
         }
-        .Ok(.Pcre(pm)) => match pm.captures_at(text, 0) {
+        .Pcre(pm) => match pm.captures_at(text, 0) {
             .Some(caps) => pcre_caps_to_vec(text, caps.view_of())
             .None => []
         }
-        .Err(_) => []
     }
 }
 
 /// Groups of every non-overlapping match of `re` in `text` (`[[full, g1, ...], ...]`).
-pub fn re_captures_all(re: Regex, text: str) -> Vec<Vec<str>> {
-    match compile_engine(re.pattern) {
-        .Ok(.Linear(m)) => {
+pub fn re_captures_all(mut cache: RegexCache, re: Regex, text: str) -> Vec<Vec<str>> {
+    let .Ok(idx) = cache_slot(mut cache, re.pattern) else { return [] }
+    let entry = cache.entries[idx]
+    match entry.engine {
+        .Linear(m) => {
             let list = regex.pike_captures_all_bytes(m, text)
             let out: Vec<Vec<str>> = Vec.with_capacity(list.len())
             for i in 0..list.len() {
@@ -318,7 +410,7 @@ pub fn re_captures_all(re: Regex, text: str) -> Vec<Vec<str>> {
             }
             out
         }
-        .Ok(.Pcre(pm)) => {
+        .Pcre(pm) => {
             let out: Vec<Vec<str>> = []
             let pos: u64 = 0
             let last_end: Option<u64> = .None
@@ -342,16 +434,18 @@ pub fn re_captures_all(re: Regex, text: str) -> Vec<Vec<str>> {
             }
             out
         }
-        .Err(_) => []
     }
 }
 
 /// Replaces the first match of `re` in `text` with `rep` (`$1`, `$name`, `$$`).
-pub fn re_replace(re: Regex, text: str, rep: str) -> str {
-    match compile_engine(re.pattern) {
-        .Ok(.Linear(_)) => {
-            match (try regex.pike_unicode(re.pattern)) {
-                .Ok(p) => {
+pub fn re_replace(mut cache: RegexCache, re: Regex, text: str, rep: str) -> str {
+    let .Ok(idx) = cache_slot(mut cache, re.pattern) else { return text.clone() }
+    ensure_pike(mut cache, idx)
+    let entry = cache.entries[idx]
+    match entry.engine {
+        .Linear(_) => {
+            match entry.pike {
+                .Some(p) => {
                     let w = p.work()
                     let .Some(caps) = regex.captures(p, mut w, text) else { return text.clone() }
                     let .Some(sp) = caps.get(0) else { return text.clone() }
@@ -362,10 +456,10 @@ pub fn re_replace(re: Regex, text: str, rep: str) -> str {
                     out.push_bytes(hay[sp.hi..hay.len])
                     bytes_to_str_lossy(move out)
                 }
-                .Err(_) => text.clone()
+                .None => text.clone()
             }
         }
-        .Ok(.Pcre(pm)) => {
+        .Pcre(pm) => {
             let .Some(caps) = pm.captures_at(text, 0) else { return text.clone() }
             if caps.len() == 0 { return text.clone() }
             let .Some(sp) = caps[0] else { return text.clone() }
@@ -376,14 +470,15 @@ pub fn re_replace(re: Regex, text: str, rep: str) -> str {
             out.push_bytes(hay[sp.hi..hay.len])
             bytes_to_str_lossy(move out)
         }
-        .Err(_) => text.clone()
     }
 }
 
 /// Replaces every non-overlapping match of `re` in `text` with `rep` (`$1`, `$name`, `$$`).
-pub fn re_replace_all(re: Regex, text: str, rep: str) -> str {
-    match compile_engine(re.pattern) {
-        .Ok(.Linear(m)) => {
+pub fn re_replace_all(mut cache: RegexCache, re: Regex, text: str, rep: str) -> str {
+    let .Ok(idx) = cache_slot(mut cache, re.pattern) else { return text.clone() }
+    let entry = cache.entries[idx]
+    match entry.engine {
+        .Linear(m) => {
             let list = regex.pike_captures_all_bytes(m, text)
             if list.len() == 0 { return text.clone() }
             let hay: [u8] = text
@@ -400,7 +495,7 @@ pub fn re_replace_all(re: Regex, text: str, rep: str) -> str {
             if cursor < hay.len { out.push_bytes(hay[cursor..hay.len]) }
             bytes_to_str_lossy(move out)
         }
-        .Ok(.Pcre(pm)) => {
+        .Pcre(pm) => {
             let hay: [u8] = text
             let out = std.bytes.Bytes.with_capacity(text.len() + rep.len())
             let cursor: u64 = 0
@@ -431,21 +526,21 @@ pub fn re_replace_all(re: Regex, text: str, rep: str) -> str {
             if cursor < hay.len { out.push_bytes(hay[cursor..hay.len]) }
             bytes_to_str_lossy(move out)
         }
-        .Err(_) => text.clone()
     }
 }
 
 /// Splits `text` on every non-overlapping match of `re`.
-pub fn re_split(re: Regex, text: str) -> Vec<str> {
-    let spans: Vec<regex.Span> = match compile_engine(re.pattern) {
-        .Ok(.Linear(m)) => {
+pub fn re_split(mut cache: RegexCache, re: Regex, text: str) -> Vec<str> {
+    let .Ok(idx) = cache_slot(mut cache, re.pattern) else { return [text.clone()] }
+    let entry = cache.entries[idx]
+    let spans: Vec<regex.Span> = match entry.engine {
+        .Linear(m) => {
             let raw = regex.find_all(m, text)
             let v: Vec<regex.Span> = Vec.with_capacity(raw.len())
             for i in 0..raw.len() { v.push(raw.get(i)) }
             v
         }
-        .Ok(.Pcre(pm)) => pcre_find_all_spans(pm, text)
-        .Err(_) => return [text.clone()]
+        .Pcre(pm) => pcre_find_all_spans(pm, text)
     }
     let out: Vec<str> = []
     let cursor: u64 = 0
@@ -460,66 +555,74 @@ pub fn re_split(re: Regex, text: str) -> Vec<str> {
 }
 
 /// Free function `regex::is_match(pattern, text) -> bool!`.
-pub fn re_pattern_is_match(pattern: str, text: str) -> Result<bool, str> {
-    match compile_engine(pattern) {
-        .Ok(.Linear(m)) => .Ok(regex.is_match(m, text))
-        .Ok(.Pcre(pm)) => .Ok(pm.is_match(text))
-        .Err(e) => .Err(e)
+pub fn re_pattern_is_match(mut cache: RegexCache, pattern: str, text: str) -> Result<bool, str> {
+    let idx = match cache_slot(mut cache, pattern) {
+        .Ok(i) => i
+        .Err(e) => return .Err(e)
+    }
+    let entry = cache.entries[idx]
+    match entry.engine {
+        .Linear(m) => .Ok(regex.is_match(m, text))
+        .Pcre(pm) => .Ok(pm.is_match(text))
     }
 }
 
 /// Free function `regex::find(pattern, text) -> str!` (`""` when nothing matches).
-pub fn re_pattern_find(pattern: str, text: str) -> Result<str, str> {
-    match compile_engine(pattern) {
-        .Ok(.Linear(m)) => match regex.find(m, text) {
+pub fn re_pattern_find(mut cache: RegexCache, pattern: str, text: str) -> Result<str, str> {
+    let idx = match cache_slot(mut cache, pattern) {
+        .Ok(i) => i
+        .Err(e) => return .Err(e)
+    }
+    let entry = cache.entries[idx]
+    match entry.engine {
+        .Linear(m) => match regex.find(m, text) {
             .Some(sp) => .Ok(slice_span(text, sp))
             .None => .Ok("")
         }
-        .Ok(.Pcre(pm)) => match pm.find(text) {
+        .Pcre(pm) => match pm.find(text) {
             .Some(sp) => .Ok(slice_span(text, sp))
             .None => .Ok("")
         }
-        .Err(e) => .Err(e)
     }
 }
 
 /// Free function `regex::find_all(pattern, text) -> [str]!`.
-pub fn re_pattern_find_all(pattern: str, text: str) -> Result<Vec<str>, str> {
-    let re = re_new(pattern)?
-    .Ok(re_find_all(re, text))
+pub fn re_pattern_find_all(mut cache: RegexCache, pattern: str, text: str) -> Result<Vec<str>, str> {
+    let re = re_new(mut cache, pattern)?
+    .Ok(re_find_all(mut cache, re, text))
 }
 
 /// Free function `regex::captures(pattern, text) -> [str]!`.
-pub fn re_pattern_captures(pattern: str, text: str) -> Result<Vec<str>, str> {
-    let re = re_new(pattern)?
-    .Ok(re_captures(re, text))
+pub fn re_pattern_captures(mut cache: RegexCache, pattern: str, text: str) -> Result<Vec<str>, str> {
+    let re = re_new(mut cache, pattern)?
+    .Ok(re_captures(mut cache, re, text))
 }
 
 /// Free function `regex::captures_all(pattern, text) -> [[str]]!`.
-pub fn re_pattern_captures_all(pattern: str, text: str) -> Result<Vec<Vec<str>>, str> {
-    let re = re_new(pattern)?
-    .Ok(re_captures_all(re, text))
+pub fn re_pattern_captures_all(mut cache: RegexCache, pattern: str, text: str) -> Result<Vec<Vec<str>>, str> {
+    let re = re_new(mut cache, pattern)?
+    .Ok(re_captures_all(mut cache, re, text))
 }
 
 /// Free function `regex::replace(pattern, text, rep) -> str!`.
-pub fn re_pattern_replace(pattern: str, text: str, rep: str) -> Result<str, str> {
-    let re = re_new(pattern)?
-    .Ok(re_replace(re, text, rep))
+pub fn re_pattern_replace(mut cache: RegexCache, pattern: str, text: str, rep: str) -> Result<str, str> {
+    let re = re_new(mut cache, pattern)?
+    .Ok(re_replace(mut cache, re, text, rep))
 }
 
 /// Free function `regex::replace_all(pattern, text, rep) -> str!`.
-pub fn re_pattern_replace_all(pattern: str, text: str, rep: str) -> Result<str, str> {
-    let re = re_new(pattern)?
-    .Ok(re_replace_all(re, text, rep))
+pub fn re_pattern_replace_all(mut cache: RegexCache, pattern: str, text: str, rep: str) -> Result<str, str> {
+    let re = re_new(mut cache, pattern)?
+    .Ok(re_replace_all(mut cache, re, text, rep))
 }
 
 /// Free function `regex::split(pattern, text) -> [str]!`.
-pub fn re_pattern_split(pattern: str, text: str) -> Result<Vec<str>, str> {
-    let re = re_new(pattern)?
-    .Ok(re_split(re, text))
+pub fn re_pattern_split(mut cache: RegexCache, pattern: str, text: str) -> Result<Vec<str>, str> {
+    let re = re_new(mut cache, pattern)?
+    .Ok(re_split(mut cache, re, text))
 }
 
 /// Replaces every non-overlapping match of `pattern` in `text` with `replacement` (`str.sed`).
-pub fn str_sed(text: str, pattern: str, replacement: str) -> str {
-    re_replace_all(Regex { pattern: pattern.clone() }, text, replacement)
+pub fn str_sed(mut cache: RegexCache, text: str, pattern: str, replacement: str) -> str {
+    re_replace_all(mut cache, Regex { pattern: pattern.clone() }, text, replacement)
 }
