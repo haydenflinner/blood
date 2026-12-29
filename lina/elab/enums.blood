@@ -683,11 +683,269 @@ priv fn float_match_text(mut o: Out, m: lina.syntax.Module, c: lina.check.Checke
 /// Value semantics: a non-Copy scrutinee is cloned unless `find_move_matches` proved it
 /// is an owned local that is never read again, in which case `match move x` transfers
 /// ownership without cloning.
+priv fn parse_bitpat_index(name: str) -> u64 {
+    let acc: u64 = 0
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b >= '0' && b <= '9' { acc = acc * 10 + (b - '0').to_u64() }
+    }
+    acc
+}
+
+priv fn bitstring_expr_text(
+    mut o: Out,
+    m: lina.syntax.Module,
+    c: lina.check.Checked,
+    id: lina.syntax.ExprId,
+    args: [lina.syntax.Arg],
+    depth: u64,
+) -> str {
+    let bytes_ty = ty_text(c, c.expr_ty[id.raw])
+    o.next += 1
+    let bv = "lina_bs_${o.next}"
+    o.next += 1
+    let ov = "lina_bo_${o.next}"
+    let specs: Vec<lina.syntax.BitSegSpec> = m.bit_exprs.lookup(id.raw) ?? []
+    let out = "{\n${pad(depth + 1)}let $bv: Vec<i64> = Vec.new()\n${pad(depth + 1)}let $ov: i64 = 0i64\n"
+    for i in 0..args.len() {
+        let val = expr(mut o, m, c, args[i].value, false, depth + 1)
+        if i < specs.len() {
+            let sp = specs[i]
+            let big = if sp.endian == .Big { "true" } else { "false" }
+            let unit: i64 = sp.unit.to_i64()
+            match sp.kind {
+                .Int => {
+                    let wt = if sp.fixed_size is .Some(n) {
+                        "${(n * sp.unit.to_u64())}i64"
+                    } else if sp.size_expr is .Some(se) {
+                        "(${expr(mut o, m, c, se, false, depth + 1)} * ${unit}i64)"
+                    } else {
+                        "8i64"
+                    }
+                    out.push("${pad(depth + 1)}lina.rt.bit_write_int(mut $bv, mut $ov, $val, $wt, $big)\n")
+                }
+                .Float => {
+                    let wt = if sp.fixed_size is .Some(n) {
+                        "${(n * sp.unit.to_u64())}i64"
+                    } else {
+                        "64i64"
+                    }
+                    let wide = if c.expr_ty[args[i].value.raw] is .Int { "$val.to_f64()" } else { val }
+                    out.push("${pad(depth + 1)}lina.rt.bit_write_float(mut $bv, mut $ov, $wide, $wt, $big)\n")
+                }
+                .Utf8 => {
+                    out.push("${pad(depth + 1)}lina.rt.bit_write_utf8(mut $bv, mut $ov, $val)\n")
+                }
+                .Bytes => {
+                    if sp.fixed_size is .Some(n) {
+                        let nb = (n * sp.unit.to_u64() + 7u64) / 8u64
+                        out.push("${pad(depth + 1)}lina.rt.bit_write_bytes_sized(mut $bv, mut $ov, $val.data.view_of(), ${nb}i64)\n")
+                    } else if sp.size_expr is .Some(se) {
+                        let sz = expr(mut o, m, c, se, false, depth + 1)
+                        let nb = if unit == 8 { sz } else { "((($sz * ${unit}i64) + 7i64) / 8i64)" }
+                        out.push("${pad(depth + 1)}lina.rt.bit_write_bytes_sized(mut $bv, mut $ov, $val.data.view_of(), $nb)\n")
+                    } else {
+                        out.push("${pad(depth + 1)}lina.rt.bit_write_bytes(mut $bv, mut $ov, $val.data.view_of())\n")
+                    }
+                }
+            }
+        } else {
+            out.push("${pad(depth + 1)}lina.rt.bit_write_int(mut $bv, mut $ov, $val, 8i64, true)\n")
+        }
+    }
+    out.push("${pad(depth + 1)}$bytes_ty { data: $bv }\n${pad(depth)}}")
+    out
+}
+
+priv fn emit_bit_arm_segs(
+    mut o: Out,
+    m: lina.syntax.Module,
+    c: lina.check.Checked,
+    bv: str,
+    ov: str,
+    bytes_ty: str,
+    args: [lina.syntax.Pat],
+    specs: [lina.syntax.BitSegSpec],
+    seg_idx: u64,
+    arm: lina.syntax.MatchArm,
+    tail: Tail,
+    depth: u64,
+) -> str {
+    if seg_idx >= args.len() {
+        let body = arm_body_text(mut o, m, c, arm.body, tail, depth)
+        if arm.guard is .Some(g) {
+            let gt = expr(mut o, m, c, g, false, depth)
+            return "${pad(depth)}if $gt {\n${pad(depth + 1)}break $body\n${pad(depth)}}\n"
+        }
+        return "${pad(depth)}break $body\n"
+    }
+    let seg = args[seg_idx]
+    let sp = specs[seg_idx]
+    let big = if sp.endian == .Big { "true" } else { "false" }
+    let read_fn = if sp.signed { "lina.rt.bit_read_int_signed" } else { "lina.rt.bit_read_int" }
+    let unit: i64 = sp.unit.to_i64()
+    let rest_code = emit_bit_arm_segs(mut o, m, c, bv, ov, bytes_ty, args, specs, seg_idx + 1, arm, tail, depth + 1)
+    let ind = pad(depth)
+    let ind1 = pad(depth + 1)
+    match sp.kind {
+        .Int => {
+            let wt = if sp.fixed_size is .Some(n) {
+                "${(n * sp.unit.to_u64())}i64"
+            } else if sp.size_expr is .Some(se) {
+                "(${expr(mut o, m, c, se, false, depth)} * ${unit}i64)"
+            } else {
+                "8i64"
+            }
+            let bind_and_adv = match seg {
+                .Bind { name, .. } => "${ind1}let ${ident(name)}: i64 = $read_fn($bv.view_of(), $ov, $wt, $big)\n${ind1}$ov += $wt\n$rest_code"
+                .Wild(_) => "${ind1}$ov += $wt\n$rest_code"
+                .Lit(le) => {
+                    let lv = expr(mut o, m, c, le, false, depth + 1)
+                    "${ind1}if $read_fn($bv.view_of(), $ov, $wt, $big) == $lv {\n${pad(depth + 2)}$ov += $wt\n${emit_bit_arm_segs(mut o, m, c, bv, ov, bytes_ty, args, specs, seg_idx + 1, arm, tail, depth + 2)}$ind1}\n"
+                }
+                .NegLit(le) => {
+                    let lv = expr(mut o, m, c, le, false, depth + 1)
+                    "${ind1}if $read_fn($bv.view_of(), $ov, $wt, $big) == (-$lv) {\n${pad(depth + 2)}$ov += $wt\n${emit_bit_arm_segs(mut o, m, c, bv, ov, bytes_ty, args, specs, seg_idx + 1, arm, tail, depth + 2)}$ind1}\n"
+                }
+                _ => "${ind1}$ov += $wt\n$rest_code"
+            }
+            "${ind}if lina.rt.bit_has_bits($bv.view_of(), $ov, $wt) {\n$bind_and_adv$ind}\n"
+        }
+        .Float => {
+            let wt = if sp.fixed_size is .Some(n) {
+                "${(n * sp.unit.to_u64())}i64"
+            } else {
+                "64i64"
+            }
+            let bind_and_adv = match seg {
+                .Bind { name, .. } => "${ind1}let ${ident(name)}: f64 = lina.rt.bit_read_float($bv.view_of(), $ov, $wt, $big)\n${ind1}$ov += $wt\n$rest_code"
+                .Wild(_) => "${ind1}$ov += $wt\n$rest_code"
+                .Lit(le) => {
+                    let lv = expr(mut o, m, c, le, false, depth + 1)
+                    "${ind1}if lina.rt.bit_read_float($bv.view_of(), $ov, $wt, $big) == $lv {\n${pad(depth + 2)}$ov += $wt\n${emit_bit_arm_segs(mut o, m, c, bv, ov, bytes_ty, args, specs, seg_idx + 1, arm, tail, depth + 2)}$ind1}\n"
+                }
+                _ => "${ind1}$ov += $wt\n$rest_code"
+            }
+            "${ind}if lina.rt.bit_has_bits($bv.view_of(), $ov, $wt) {\n$bind_and_adv$ind}\n"
+        }
+        .Bytes => {
+            if sp.fixed_size is .None && sp.size_expr is .None {
+                match seg {
+                    .Bind { name, .. } => "${ind}let ${ident(name)}: $bytes_ty = $bytes_ty { data: lina.rt.bit_read_bytes_rest($bv.view_of(), $ov) }\n${ind}$ov = ($bv.len() * 8u64).to_i64()\n${emit_bit_arm_segs(mut o, m, c, bv, ov, bytes_ty, args, specs, seg_idx + 1, arm, tail, depth)}"
+                    _ => "${ind}$ov = ($bv.len() * 8u64).to_i64()\n${emit_bit_arm_segs(mut o, m, c, bv, ov, bytes_ty, args, specs, seg_idx + 1, arm, tail, depth)}"
+                }
+            } else {
+                let nb = if sp.fixed_size is .Some(n) {
+                    "${((n * sp.unit.to_u64() + 7u64) / 8u64)}i64"
+                } else if sp.size_expr is .Some(se) {
+                    let sz = expr(mut o, m, c, se, false, depth)
+                    if unit == 8 { sz } else { "((($sz * ${unit}i64) + 7i64) / 8i64)" }
+                } else {
+                    "0i64"
+                }
+                let bind_and_adv = match seg {
+                    .Bind { name, .. } => "${ind1}let ${ident(name)}: $bytes_ty = $bytes_ty { data: lina.rt.bit_read_bytes($bv.view_of(), $ov, $nb) }\n${ind1}$ov += ($nb * 8i64)\n$rest_code"
+                    _ => "${ind1}$ov += ($nb * 8i64)\n$rest_code"
+                }
+                "${ind}if lina.rt.bit_has_bits($bv.view_of(), $ov, $nb * 8i64) {\n$bind_and_adv$ind}\n"
+            }
+        }
+        .Utf8 => {
+            if seg is .Lit(le) {
+                let lv = expr(mut o, m, c, le, false, depth)
+                "${ind}if lina.rt.bit_match_utf8_lit($bv.view_of(), $ov, $lv) {\n${ind1}$ov += ($lv.len() * 8u64).to_i64()\n$rest_code$ind}\n"
+            } else if sp.fixed_size is .None && sp.size_expr is .None {
+                match seg {
+                    .Bind { name, .. } => "${ind}if lina.rt.bit_read_utf8_rest($bv.view_of(), $ov) is .Some(${ident(name)}) {\n${ind1}$ov = ($bv.len() * 8u64).to_i64()\n$rest_code$ind}\n"
+                    _ => "${ind}if lina.rt.bit_read_utf8_rest($bv.view_of(), $ov) is .Some(_) {\n${ind1}$ov = ($bv.len() * 8u64).to_i64()\n$rest_code$ind}\n"
+                }
+            } else {
+                let nb = if sp.fixed_size is .Some(n) {
+                    "${((n * sp.unit.to_u64() + 7u64) / 8u64)}i64"
+                } else if sp.size_expr is .Some(se) {
+                    let sz = expr(mut o, m, c, se, false, depth)
+                    if unit == 8 { sz } else { "((($sz * ${unit}i64) + 7i64) / 8i64)" }
+                } else {
+                    "0i64"
+                }
+                match seg {
+                    .Bind { name, .. } => "${ind}if lina.rt.bit_read_utf8($bv.view_of(), $ov, $nb) is .Some(${ident(name)}) {\n${ind1}$ov += ($nb * 8i64)\n$rest_code$ind}\n"
+                    _ => "${ind}if lina.rt.bit_read_utf8($bv.view_of(), $ov, $nb) is .Some(_) {\n${ind1}$ov += ($nb * 8i64)\n$rest_code$ind}\n"
+                }
+            }
+        }
+    }
+}
+
+priv fn bit_match_text(
+    mut o: Out,
+    m: lina.syntax.Module,
+    c: lina.check.Checked,
+    id: lina.syntax.ExprId,
+    scrut: str,
+    scrut_ty: lina.check.Ty,
+    arms: [lina.syntax.MatchArm],
+    tail: Tail,
+    depth: u64,
+) -> str {
+    o.next += 1
+    let sv = "lina_bm_${o.next}"
+    o.next += 1
+    let bv = "lina_bb_${o.next}"
+    let bytes_ty = ty_text(c, scrut_ty)
+    let out = "{\n${pad(depth + 1)}let $sv = $scrut\n${pad(depth + 1)}let $bv = $sv.data\n${pad(depth + 1)}loop {\n"
+    let has_fallback = for arm in arms {
+        if arm.pat is .Variant { owner: .Some(bo), name, args, .. } && bo == "__lina_bitpat" {
+            let pidx = parse_bitpat_index(name)
+            let specs: Vec<lina.syntax.BitSegSpec> = if pidx < m.bit_pats.len() { m.bit_pats[pidx] } else { [] }
+            o.next += 1
+            let ov = "lina_bo_${o.next}"
+            out.push("${pad(depth + 2)}let $ov: i64 = 0i64\n")
+            out.push(emit_bit_arm_segs(mut o, m, c, bv, ov, bytes_ty, args, specs, 0, arm, tail, depth + 2))
+        } else if arm.pat is .Wild(_) || arm.pat is .Bind { .. } {
+            let bind_line = match arm.pat {
+                .Bind { name, .. } => "${pad(depth + 2)}let ${ident(name)} = $sv.clone()\n"
+                _ => ""
+            }
+            let body = arm_body_text(mut o, m, c, arm.body, tail, depth + 2)
+            out.push(bind_line)
+            if arm.guard is .Some(g) {
+                let gt = expr(mut o, m, c, g, false, depth + 2)
+                out.push("${pad(depth + 2)}if $gt {\n${pad(depth + 3)}break $body\n${pad(depth + 2)}}\n")
+            } else {
+                out.push("${pad(depth + 2)}break $body\n")
+                break true
+            }
+        }
+    } else {
+        false
+    }
+    if !has_fallback {
+        let ret_ty = c.expr_ty[id.raw].clone()
+        let panic_expr = if tail == .Discard || ret_ty is .Unit {
+            "lina.rt.lina_panic<()}(\"no bitstring match arm matched\")"
+        } else {
+            "lina.rt.lina_panic<${ty_text(c, ret_ty)}>(\"no bitstring match arm matched\")"
+        }
+        out.push("${pad(depth + 2)}break $panic_expr\n")
+    }
+    out.push("${pad(depth + 1)}}\n${pad(depth)}}")
+    out
+}
+
 priv fn match_text(mut o: Out, m: lina.syntax.Module, c: lina.check.Checked, id: lina.syntax.ExprId, tail: Tail, depth: u64) -> str {
     let e = m.expr(id)
     let .Match { scrutinee, arms, .. } = e.kind else { return "()" }
     let scrut_ty = c.expr_ty[scrutinee.raw].clone()
     let move_scrut = should_move_match(o, id.raw)
+    let has_bitpat = false
+    for arm in arms {
+        if arm.pat is .Variant { owner: .Some(bo), .. } && bo == "__lina_bitpat" { has_bitpat = true }
+    }
+    if has_bitpat {
+        let scrut = expr(mut o, m, c, scrutinee, true, depth)
+        return bit_match_text(mut o, m, c, id, scrut, scrut_ty, arms, tail, depth)
+    }
     let use_guards = false
     for arm in arms {
         if pat_needs_guard_lowering(m, c, arm.pat, scrut_ty, false) { use_guards = true }
