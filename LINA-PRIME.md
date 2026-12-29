@@ -260,9 +260,10 @@ Language:
   accepts multiple files or directories and repeats dependency-filtered passes
   until a run converges (including rewriting callers of already-`inout`
   parameters). Remaining hand edits for value semantics and imports:
-  - `tools/memex-wasm/wasm-guard.lina:358` (`list!.push(name)` on a list
-    returned by `wanted.get(c[2])`; bind `let cur = wanted.get(c[2]) ?? []`,
-    push, and assign back `wanted[c[2]] = cur`).
+  - `tools/memex-wasm/wasm-guard.lina:350` and `:358` (`add_wanted_imports`
+    mutates `wanted` via a list returned by `wanted.get(c[2])`; declare
+    `inout wanted: {[str]}`, re-read `let cur = wanted.get(c[2]) ?? []`, push,
+    and assign back `wanted[c[2]] = cur`).
   - `tools/memex-wasm/wasm-guard.lina:419-420` (calls `regex::is_match` without
     `use std::regex;`).
   - `tools/lib/pyjson.lina:339` and `:424` (calls mutate a parameter across an
