@@ -1,0 +1,486 @@
+namespace lina.check
+
+/// Which Blood trait bound a generic type parameter requires.
+@derive(Copy, Eq, Show)
+pub enum ParamBound {
+    Clone
+    Eq
+    Ord
+}
+
+/// One type parameter declared on a generic function, struct, or enum.
+pub struct TypeParamInfo {
+    pub name: str
+    pub needs_clone: bool = false
+    pub needs_eq: bool = false
+    pub needs_ord: bool = false
+}
+
+/// One generic-to-generic call edge recorded while checking function bodies, so bounds
+/// propagate transitively even for forward calls.
+pub struct BoundEdge {
+    pub caller: u32
+    pub callee: u32
+    /// For each callee type parameter `k`, the caller type parameter ids appearing in its
+    /// instantiated argument type.
+    pub mapping: Vec<Vec<u32>>
+}
+
+/// Looks up `name` among the active type parameters of the item being checked.
+priv fn find_type_param(c: Checker, name: str) -> Option<u32> {
+    for i in 0..c.type_params.len() {
+        if c.type_params[i].name == name { return .Some(i.to_u32()) }
+    }
+    .None
+}
+
+/// Validates and records declared type parameters, rejecting duplicates and user-written
+/// bounds (which are out of scope).
+priv fn register_type_params(mut c: Checker, def_params: [lina.syntax.TypeParam]) -> Vec<TypeParamInfo> {
+    let out: Vec<TypeParamInfo> = []
+    for p in def_params {
+        let dup = false
+        for prev in out {
+            if prev.name == p.name { dup = true }
+        }
+        if dup {
+            report(mut c, p.span, "the type parameter `${p.name}` is declared twice")
+        }
+        if p.bounds.len() > 0 {
+            report(mut c, p.span, "type parameter bounds on `${p.name}` are not supported yet; write `<${p.name}>` without bounds")
+        }
+        if p.default is .Some(_) {
+            report(mut c, p.span, "default type arguments on `${p.name}` are not supported yet")
+        }
+        out.push(TypeParamInfo { name: p.name.clone() })
+    }
+    out
+}
+
+/// Substitutes concrete/caller types for `.Param { id, .. }` using `args`.
+pub fn subst_ty(t: Ty, args: [Ty]) -> Ty {
+    match t {
+        .Param { id, name } => {
+            if id.to_u64() < args.len() { args[id.to_u64()].clone() } else { .Param { id, name: name.clone() } }
+        }
+        .Nullable(inner) => .Nullable(subst_ty(inner, args))
+        .List(inner) => .List(subst_ty(inner, args))
+        .Selectable(inner) => .Selectable(subst_ty(inner, args))
+        .View(inner) => .View(subst_ty(inner, args))
+        .Fn { params, ret } => {
+            let ps: Vec<Ty> = []
+            for p in params { ps.push(subst_ty(p, args)) }
+            .Fn { params: ps, ret: subst_ty(ret, args) }
+        }
+        _ => t.clone()
+    }
+}
+
+/// Partially substitutes `.Param { id, .. }` using filled entries of `args`.
+priv fn subst_ty_opt(t: Ty, args: [Option<Ty>]) -> Ty {
+    match t {
+        .Param { id, name } => {
+            if id.to_u64() < args.len() {
+                if args[id.to_u64()] is .Some(u) { return u.clone() }
+            }
+            .Param { id, name: name.clone() }
+        }
+        .Nullable(inner) => .Nullable(subst_ty_opt(inner, args))
+        .List(inner) => .List(subst_ty_opt(inner, args))
+        .Selectable(inner) => .Selectable(subst_ty_opt(inner, args))
+        .View(inner) => .View(subst_ty_opt(inner, args))
+        .Fn { params, ret } => {
+            let ps: Vec<Ty> = []
+            for p in params { ps.push(subst_ty_opt(p, args)) }
+            .Fn { params: ps, ret: subst_ty_opt(ret, args) }
+        }
+        _ => t.clone()
+    }
+}
+
+/// True when `t` contains any generic type parameter.
+pub fn has_param(t: Ty) -> bool {
+    match t {
+        .Param { .. } => true
+        .Nullable(inner) | .List(inner) | .Selectable(inner) | .View(inner) => has_param(inner)
+        .Fn { params, ret } => {
+            for p in params {
+                if has_param(p) { return true }
+            }
+            has_param(ret)
+        }
+        _ => false
+    }
+}
+
+/// Appends every distinct `Param.id` occurring in `t` into `out`.
+priv fn collect_params(t: Ty, mut out: Vec<u32>) {
+    match t {
+        .Param { id, .. } => {
+            if !out.contains(id) { out.push(id) }
+        }
+        .Nullable(inner) | .List(inner) | .Selectable(inner) | .View(inner) => collect_params(inner, mut out)
+        .Fn { params, ret } => {
+            for p in params { collect_params(p, mut out) }
+            collect_params(ret, mut out)
+        }
+        _ => {}
+    }
+}
+
+/// Records `bound` on every type parameter appearing in `t` inside the current function.
+priv fn mark_bound_ty(mut c: Checker, t: Ty, bound: ParamBound) {
+    let .Some(f) = c.fn_idx else { return }
+    let ids: Vec<u32> = []
+    collect_params(t, mut ids)
+    for id in ids {
+        let k = id.to_u64()
+        if k >= c.out.fns[f].type_params.len() { continue }
+        match bound {
+            .Clone => c.out.fns[f].type_params[k].needs_clone = true
+            .Eq => c.out.fns[f].type_params[k].needs_eq = true
+            .Ord => c.out.fns[f].type_params[k].needs_ord = true
+        }
+    }
+}
+
+/// Records `std.Clone` on any type parameters inside `t` when `t` is placed in an owned
+/// position that triggers `.clone()` in emitted Blood.
+priv fn mark_clone_if_generic(mut c: Checker, t: Ty) {
+    if has_param(t) { mark_bound_ty(mut c, t, .Clone) }
+}
+
+/// Records the bounds implied by calling built-in member `name` on receiver type `recv`.
+priv fn mark_member_bounds(mut c: Checker, recv: Ty, name: str) {
+    if !has_param(recv) { return }
+    match recv {
+        .List(elem) => {
+            match name {
+                "contains" | "index_of" => mark_bound_ty(mut c, elem, .Eq)
+                "sorted" => {
+                    mark_bound_ty(mut c, elem, .Ord)
+                    mark_bound_ty(mut c, elem, .Clone)
+                }
+                "concat" | "extend" | "get" | "first" | "last" | "slice" | "slice_from" | "reversed" | "remove_at" | "replaced_at" | "without_at" => {
+                    mark_bound_ty(mut c, elem, .Clone)
+                }
+                _ => {}
+            }
+        }
+        .Selectable(elem) => {
+            if name == "selected_item" { mark_bound_ty(mut c, elem, .Clone) }
+        }
+        _ => {}
+    }
+}
+
+/// Propagates `needs_clone`, `needs_eq`, and `needs_ord` across all recorded generic calls.
+priv fn propagate_bounds(mut c: Checker) {
+    let changed = true
+    while changed {
+        changed = false
+        for edge in c.out.bound_edges {
+            let caller = edge.caller
+            let callee = edge.callee
+            for k in 0..edge.mapping.len() {
+                if k >= c.out.fns[callee].type_params.len() { continue }
+                let need_clone = c.out.fns[callee].type_params[k].needs_clone
+                let need_eq = c.out.fns[callee].type_params[k].needs_eq
+                let need_ord = c.out.fns[callee].type_params[k].needs_ord
+                for cid in edge.mapping[k] {
+                    let ci = cid.to_u64()
+                    if ci >= c.out.fns[caller].type_params.len() { continue }
+                    if need_clone && !c.out.fns[caller].type_params[ci].needs_clone {
+                        c.out.fns[caller].type_params[ci].needs_clone = true
+                        changed = true
+                    }
+                    if need_eq && !c.out.fns[caller].type_params[ci].needs_eq {
+                        c.out.fns[caller].type_params[ci].needs_eq = true
+                        changed = true
+                    }
+                    if need_ord && !c.out.fns[caller].type_params[ci].needs_ord {
+                        c.out.fns[caller].type_params[ci].needs_ord = true
+                        changed = true
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// True when `t` supports Blood's `std.Ord` (used by `list.sorted`).
+priv fn can_ord(out: Checked, t: Ty) -> bool {
+    let _ = out
+    match t {
+        .Int | .IntQuantity(_) | .Bool | .Str | .Error | .Never => true
+        _ => false
+    }
+}
+
+/// Records an edge or checks concrete bounds for every generic call site after bound
+/// propagation has converged.
+priv fn check_call_bounds(mut c: Checker, at: lina.syntax.Span, callee: u32, args: [Ty]) {
+    let fname = c.out.fns[callee].name.clone()
+    for k in 0..c.out.fns[callee].type_params.len() {
+        if k >= args.len() { continue }
+        let concrete = args[k].clone()
+        if concrete is .Error || has_param(concrete) { continue }
+        let pname = c.out.fns[callee].type_params[k].name.clone()
+        if c.out.fns[callee].type_params[k].needs_eq {
+            if contains_float(c.out, concrete, 0) {
+                let shown = c.out.show_ty(concrete)
+                report(mut c, at, "`$shown` contains floats, so it cannot be passed as `$pname` to `$fname` (which compares `$pname` with `==` or `!=`)")
+            } else if !can_derive_eq(c.out, concrete) {
+                let shown = c.out.show_ty(concrete)
+                report(mut c, at, "`$shown` cannot be compared with `==` or `!=`, so it cannot be passed as `$pname` to `$fname`")
+            }
+        }
+        if c.out.fns[callee].type_params[k].needs_ord && !can_ord(c.out, concrete) {
+            let shown = c.out.show_ty(concrete)
+            report(mut c, at, "`$shown` cannot be ordered, so it cannot be passed as `$pname` to `$fname`")
+        }
+    }
+}
+
+/// True when `actual` is an uninformative placeholder (`[]` or `null`) that should not fix
+/// a type parameter by itself.
+priv fn is_unfixed_placeholder(t: Ty) -> bool {
+    match t {
+        .Null | .Error | .Never => true
+        .List(inner) => is_unfixed_placeholder(inner)
+        .Nullable(inner) => is_unfixed_placeholder(inner)
+        _ => false
+    }
+}
+
+/// Matches a callee type `pattern` (containing `.Param`) against an observed type `actual`,
+/// filling `subst` and reporting a conflict naming both types and the parameter.
+/// Returns `true` when it reported a conflict diagnostic.
+priv fn unify_ty(
+    mut c: Checker,
+    at: lina.syntax.Span,
+    pattern: Ty,
+    actual: Ty,
+    mut subst: Vec<Option<Ty>>,
+    params: [TypeParamInfo],
+    allow_coerce: bool,
+) -> bool {
+    if actual is .Error || actual is .Never || pattern is .Error { return false }
+    match pattern {
+        .Param { id, name } => {
+            let k = id.to_u64()
+            if k >= subst.len() { return false }
+            if actual is .Null { return false }
+            if is_unfixed_placeholder(actual) { return false }
+            if subst[k] is .None {
+                subst[k] = .Some(actual.clone())
+                return false
+            }
+            let .Some(prev) = subst[k] else { return false }
+            if prev == actual { return false }
+            if allow_coerce && fits(actual, prev) is .Some(_) { return false }
+            let pname = if k < params.len() { params[k].name.clone() } else { name.clone() }
+            let sp = c.out.show_ty(prev)
+            let sa = c.out.show_ty(actual)
+            report(mut c, at, "type parameter `$pname` cannot be both `$sp` and `$sa`")
+            true
+        }
+        .List(p) => {
+            if actual is .List(a) { unify_ty(mut c, at, p, a, mut subst, params, allow_coerce) } else { false }
+        }
+        .Nullable(p) => {
+            if actual is .Nullable(a) {
+                unify_ty(mut c, at, p, a, mut subst, params, allow_coerce)
+            } else if !(actual is .Null) && allow_coerce {
+                unify_ty(mut c, at, p, actual, mut subst, params, allow_coerce)
+            } else {
+                false
+            }
+        }
+        .Selectable(p) => {
+            if actual is .Selectable(a) {
+                unify_ty(mut c, at, p, a, mut subst, params, allow_coerce)
+            } else if allow_coerce && actual is .List(a) {
+                unify_ty(mut c, at, p, a, mut subst, params, allow_coerce)
+            } else {
+                false
+            }
+        }
+        .View(p) => {
+            if actual is .View(a) { unify_ty(mut c, at, p, a, mut subst, params, allow_coerce) } else { false }
+        }
+        .Fn { params: pp, ret: pr } => {
+            let conflicted = false
+            if actual is .Fn { params: ap, ret: ar } && pp.len() == ap.len() {
+                for i in 0..pp.len() {
+                    if unify_ty(mut c, at, pp[i], ap[i], mut subst, params, false) { conflicted = true }
+                }
+                if unify_ty(mut c, at, pr, ar, mut subst, params, false) { conflicted = true }
+            }
+            conflicted
+        }
+        _ => false
+    }
+}
+
+/// True when expression `e` should wait for pass 2 of generic argument inference.
+priv fn is_deferred_arg(m: lina.syntax.Module, id: lina.syntax.ExprId) -> bool {
+    let e = m.expr(id)
+    match e.kind {
+        .Null => true
+        .Lambda { .. } => true
+        .TypedLambda { .. } => true
+        .ListLit(items) => items.len() == 0
+        _ => false
+    }
+}
+
+/// Checks whether Blood can infer every type parameter `k` from the call's argument types
+/// alone (without needing an expected-type annotation).
+priv fn blood_needs_type_args(m: lina.syntax.Module, c: Checked, f: u32, skip: u64, args: [lina.syntax.Arg]) -> bool {
+    let n = c.fns[f].type_params.len()
+    let seen: Vec<bool> = Vec.filled(n, false)
+    for i in 0..args.len() {
+        let p_idx = i + skip
+        if p_idx >= c.fns[f].params.len() { continue }
+        let arg_ty = c.expr_ty[args[i].value.raw].clone()
+        if is_unfixed_placeholder(arg_ty) || is_deferred_arg(m, args[i].value) { continue }
+        let ids: Vec<u32> = []
+        collect_params(c.fns[f].params[p_idx].ty, mut ids)
+        for id in ids {
+            if id.to_u64() < n { seen[id.to_u64()] = true }
+        }
+    }
+    for ok in seen {
+        if !ok { return true }
+    }
+    false
+}
+
+/// Checks a call to a generic function `f`, inferring type arguments (or using `explicit`
+/// when written as `f<A, B>(...)`) and returning the substituted return type.
+priv fn check_generic_call(
+    mut c: Checker,
+    m: lina.syntax.Module,
+    at: lina.syntax.Span,
+    call_id: lina.syntax.ExprId,
+    args: [lina.syntax.Arg],
+    f: u32,
+    skip: u64,
+    explicit: [Ty],
+    hint: Option<Ty>,
+) -> Ty {
+    let params = c.out.fns[f].type_params.clone()
+    let n_tp = params.len()
+    let want = c.out.fns[f].params.len() - skip
+    let fname = c.out.fns[f].name.clone()
+    let subst: Vec<Option<Ty>> = Vec.filled(n_tp, .None)
+    if explicit.len() > 0 {
+        if explicit.len() != n_tp {
+            report(mut c, at, "`$fname` takes $n_tp type argument(s), found ${explicit.len()}")
+        }
+        for i in 0..n_tp {
+            if i < explicit.len() { subst[i] = .Some(explicit[i].clone()) }
+        }
+    }
+    if args.len() != want {
+        report(mut c, at, "`$fname` takes $want argument(s), found ${args.len()}")
+    }
+    // Pass 1: infer non-deferred arguments to fix type parameters.
+    let got_tys: Vec<Ty> = Vec.filled(args.len(), .Error)
+    let deferred: Vec<bool> = Vec.filled(args.len(), false)
+    let conflicted: Vec<bool> = Vec.filled(args.len(), false)
+    for i in 0..args.len() {
+        if args[i].name is .Some(_) {
+            report(mut c, m.expr(args[i].value).span, "named arguments are not supported yet")
+        }
+        if is_deferred_arg(m, args[i].value) {
+            deferred[i] = true
+            continue
+        }
+        let p_hint: Option<Ty> = if i + skip < c.out.fns[f].params.len() {
+            let pat = c.out.fns[f].params[i + skip].ty.clone()
+            let partial = subst_ty_opt(pat, subst)
+            if has_param(partial) { .None } else { .Some(partial) }
+        } else {
+            .None
+        }
+        let got = infer(mut c, m, args[i].value, p_hint)
+        got_tys[i] = got.clone()
+        if i + skip < c.out.fns[f].params.len() {
+            let pat = c.out.fns[f].params[i + skip].ty.clone()
+            if unify_ty(mut c, m.expr(args[i].value).span, pat, got, mut subst, params, true) {
+                conflicted[i] = true
+            }
+        }
+    }
+    // Expected return type can also fix otherwise unfixed type parameters (e.g. `let x: int? = first([])`).
+    if hint is .Some(h) {
+        let ret_pat = c.out.fns[f].ret.clone()
+        let _ = unify_ty(mut c, at, ret_pat, h, mut subst, params, true)
+    }
+    // Pass 2: infer deferred arguments (`[]`, `null`, lambdas) with the filled substitution.
+    for i in 0..args.len() {
+        if !deferred[i] { continue }
+        let p_hint: Option<Ty> = if i + skip < c.out.fns[f].params.len() {
+            let pat = c.out.fns[f].params[i + skip].ty.clone()
+            let partial = subst_ty_opt(pat, subst)
+            if has_param(partial) { .None } else { .Some(partial) }
+        } else {
+            .None
+        }
+        let got = infer(mut c, m, args[i].value, p_hint)
+        got_tys[i] = got.clone()
+        if i + skip < c.out.fns[f].params.len() {
+            let pat = c.out.fns[f].params[i + skip].ty.clone()
+            if unify_ty(mut c, m.expr(args[i].value).span, pat, got, mut subst, params, true) {
+                conflicted[i] = true
+            }
+        }
+    }
+    // Finalize substitution; refuse any parameter still unfixed.
+    let resolved: Vec<Ty> = []
+    for k in 0..n_tp {
+        match subst[k] {
+            .Some(t) => resolved.push(t.clone())
+            .None => {
+                let pname = params[k].name.clone()
+                report(mut c, at, "cannot infer type parameter `$pname` for `$fname`; pass an argument or type annotation that fixes it")
+                resolved.push(.Error)
+            }
+        }
+    }
+    // Check each argument fits its substituted parameter type and record coercions.
+    for i in 0..args.len() {
+        if i + skip >= c.out.fns[f].params.len() || conflicted[i] { continue }
+        let want_ty = subst_ty(c.out.fns[f].params[i + skip].ty, resolved)
+        if fits(got_tys[i], want_ty) is .Some(co) {
+            c.out.coerce[args[i].value.raw] = co
+        } else {
+            report_mismatch(mut c, m.expr(args[i].value).span, got_tys[i], want_ty)
+        }
+    }
+    // Record edge for transitive bound propagation or defer concrete bound checking.
+    if c.fn_idx is .Some(caller) {
+        let mapping: Vec<Vec<u32>> = []
+        for k in 0..n_tp {
+            let ids: Vec<u32> = []
+            collect_params(resolved[k], mut ids)
+            mapping.push(ids)
+        }
+        c.out.bound_edges.push(BoundEdge { caller, callee: f, mapping })
+    }
+    c.bound_checks.push(BoundCheck { at, callee: f, args: resolved.clone() })
+    // Emit explicit type arguments only when Blood cannot infer them from the call arguments.
+    if explicit.len() > 0 || blood_needs_type_args(m, c.out, f, skip, args) {
+        c.out.call_type_args.insert(call_id.raw, resolved.clone())
+    }
+    subst_ty(c.out.fns[f].ret, resolved)
+}
+
+/// Deferred bound check on a concrete generic call, run once transitive bound propagation finishes.
+priv struct BoundCheck {
+    at: lina.syntax.Span
+    callee: u32
+    args: Vec<Ty>
+}
