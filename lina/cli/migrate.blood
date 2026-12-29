@@ -458,60 +458,160 @@ pub fn rewrite_hash_comments(src: str) -> (str, u64) {
     (out, count)
 }
 
-priv fn migrate_hash_in_file(path: str, write: bool) -> (str, u64) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
-    let src = std.sys.Fs.read_text(path)?
-    let (rewritten, hash_lines) = rewrite_hash_comments(src)
-    if hash_lines > 0 {
-        if write {
-            std.sys.write_text(path, rewritten)?
-            std.sys.Stdio.write_out("migrated $path: $hash_lines hash comment line(s)\n")?
+priv fn load_program_for_migrate(path: str, text: str, std_dir: Option<str>, overlay: Map<str, str>) -> lina.load.LoadedProgram needs { std.sys.Fs } {
+    let loader = lina.load.Loader.new_with_std(path, text, std_dir)
+    while loader.next_request() is .Some(req_path) {
+        let found: Option<str> = if overlay.lookup(req_path) is .Some(cached) {
+            .Some(cached.clone())
+        } else if (try std.sys.Fs.exists(req_path)) is .Ok(true) {
+            try std.sys.Fs.read_text(req_path)
         } else {
-            let d = unified_diff(path, src, rewritten)
-            if d.len() > 0 { std.sys.Stdio.write_out(d)? }
+            .None
         }
+        loader.supply(req_path, found)
     }
-    (rewritten, hash_lines)
+    loader.finish()
 }
 
-priv fn exec_migrate(path: str, write: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
-    if is_dir_path(path) {
-        let files = collect_lina_files(path)?
-        for f in files {
-            let _ = migrate_hash_in_file(f, write)?
-        }
-        return 0
+priv fn root_touches_any(deps: [str], changed: Set<str>) -> bool {
+    for d in deps {
+        if changed.contains(d) { return true }
     }
-    let (src, hash_lines) = migrate_hash_in_file(path, write)?
+    false
+}
+
+priv fn exec_migrate(paths: [str], write: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let files = expand_paths(paths)?
+    if files.len() == 0 {
+        let joined = std.text.join(paths.to_vec(), ", ")
+        std.sys.Stdio.eprintln("lina: no .lina files found in $joined")
+        return 2
+    }
     let std_dir = find_std_dir()
-    let prog = load_program_from_disk(path, src, std_dir)
-    if prog.diags.len() > 0 {
-        if hash_lines > 0 && write {
-            return 0
+    let overlay: Map<str, str> = Map.new()
+    let originals: Map<str, str> = Map.new()
+    let hash_totals: Map<str, u64> = Map.new()
+    let param_totals: Map<str, u64> = Map.new()
+    let call_totals: Map<str, u64> = Map.new()
+    let changed_order: Vec<str> = []
+    let changed_seen: Set<str> = Set.new()
+    let failed_roots: Set<str> = Set.new()
+    let deps_of: Map<str, Vec<str>> = Map.new()
+    let last_warnings: Vec<str> = []
+    let prev_changed: Set<str> = Set.new()
+
+    // First rewrite leading `#` literate comment lines on every file the run touches.
+    for root in files {
+        if should_skip_file(root, std_dir) { continue }
+        let src = std.sys.Fs.read_text(root)?
+        let (rewritten, hash_lines) = rewrite_hash_comments(src)
+        if hash_lines > 0 {
+            if !write { originals.insert(root.clone(), src) }
+            overlay.insert(root.clone(), rewritten.clone())
+            hash_totals.insert(root.clone(), hash_lines)
+            if write {
+                std.sys.write_text(root, rewritten)?
+                std.sys.Stdio.write_out("migrated $root: $hash_lines hash comment line(s)\n")?
+            } else if changed_seen.insert(root.clone()) {
+                changed_order.push(root.clone())
+            }
         }
-        let refusals: Vec<Refusal> = []
-        let texts: Vec<str> = []
-        for d in prog.diags {
-            refusals.push(make_refusal(d.file, d.text, d.at, d.message.clone(), .None))
-            texts.push(d.text.clone())
-        }
-        print_mapped_refusals(refusals, texts, false)
-        return 1
     }
-    let res = migrate_program(prog, std_dir)
-    for w in res.warnings {
+
+    let max_passes: u64 = 12
+    let pass: u64 = 0
+    while pass < max_passes {
+        let next_changed: Set<str> = Set.new()
+        let pass_warnings: Vec<str> = []
+        let seen_warn: Set<str> = Set.new()
+        for root in files {
+            if should_skip_file(root, std_dir) { continue }
+            if failed_roots.contains(root) { continue }
+            if pass > 0 {
+                let Some(deps) = deps_of.lookup(root) else { continue }
+                if !root_touches_any(deps, prev_changed) { continue }
+            }
+            let src: str = if overlay.lookup(root) is .Some(cached) {
+                cached.clone()
+            } else {
+                std.sys.Fs.read_text(root)?
+            }
+            let prog = load_program_for_migrate(root, src, std_dir, overlay)
+            if prog.diags.len() > 0 {
+                let _ = failed_roots.insert(root.clone())
+                if pass == 0 {
+                    let hlines = hash_totals.lookup(root) ?? 0
+                    if files.len() == 1 && hlines > 0 && write {
+                        return 0
+                    }
+                    let refusals: Vec<Refusal> = []
+                    let texts: Vec<str> = []
+                    for d in prog.diags {
+                        refusals.push(make_refusal(d.file, d.text, d.at, d.message.clone(), .None))
+                        texts.push(d.text.clone())
+                    }
+                    print_mapped_refusals(refusals, texts, false)
+                    if files.len() == 1 { return 1 }
+                }
+                continue
+            }
+            let deps: Vec<str> = []
+            for sf in prog.source_map.files {
+                deps.push(lina.load.normalize_path(sf.path))
+            }
+            deps_of.insert(root.clone(), deps)
+            let res = migrate_program(prog, std_dir)
+            for w in res.warnings {
+                if seen_warn.insert(w.clone()) { pass_warnings.push(w.clone()) }
+            }
+            for f in res.files {
+                if f.changed {
+                    let norm = lina.load.normalize_path(f.path)
+                    let _ = next_changed.insert(norm)
+                    if !write && originals.lookup(f.path).is_none() {
+                        let orig = if overlay.lookup(f.path) is .Some(prev) {
+                            prev.clone()
+                        } else {
+                            std.sys.Fs.read_text(f.path)?
+                        }
+                        originals.insert(f.path.clone(), orig)
+                    }
+                    overlay.insert(f.path.clone(), f.output.clone())
+                    if write {
+                        std.sys.write_text(f.path, f.output)?
+                    }
+                    if changed_seen.insert(f.path.clone()) {
+                        changed_order.push(f.path.clone())
+                    }
+                    let prev_p = param_totals.lookup(f.path) ?? 0
+                    let prev_c = call_totals.lookup(f.path) ?? 0
+                    param_totals.insert(f.path.clone(), prev_p + f.params_rewritten)
+                    call_totals.insert(f.path.clone(), prev_c + f.calls_rewritten)
+                }
+            }
+        }
+        last_warnings = pass_warnings
+        if next_changed.len() == 0 { break }
+        prev_changed = next_changed
+        pass += 1
+    }
+
+    for w in last_warnings {
         std.sys.Stdio.eprintln("note: $w")
     }
     if write {
-        for f in res.files {
-            if f.changed {
-                std.sys.write_text(f.path, f.output)?
-                std.sys.Stdio.write_out("migrated ${f.path}: ${f.params_rewritten} param(s), ${f.calls_rewritten} call site(s)\n")?
-            }
+        for p in changed_order {
+            let np = param_totals.lookup(p) ?? 0
+            let nc = call_totals.lookup(p) ?? 0
+            std.sys.Stdio.write_out("migrated $p: $np param(s), $nc call site(s)\n")?
         }
     } else {
-        for f in res.files {
-            if f.diff.len() > 0 {
-                std.sys.Stdio.write_out(f.diff)?
+        for p in changed_order {
+            let orig = originals.lookup(p) ?? ""
+            let final_text = overlay.lookup(p) ?? orig.clone()
+            let diff = unified_diff(p, orig, final_text)
+            if diff.len() > 0 {
+                std.sys.Stdio.write_out(diff)?
             }
         }
     }
