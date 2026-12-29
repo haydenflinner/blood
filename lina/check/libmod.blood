@@ -1,0 +1,298 @@
+namespace lina.check
+
+/// One parameter of a function declared in an embedded library module.
+pub struct LibParamInfo {
+    pub name: str
+    pub ty: Ty
+    pub has_default: bool = false
+}
+
+/// One function signature supplied by the engine inside an embedded library module.
+pub struct LibFnInfo {
+    pub name: str
+    pub params: Vec<LibParamInfo>
+    pub ret: Ty
+    /// True when calling this function requires the VM engine (cannot run ahead-of-time).
+    pub vm_only: bool = false
+}
+
+/// One embedded library module loaded in response to a `use` item.
+pub struct LibModInfo {
+    /// Canonical module path, e.g. `"std::vm"`.
+    pub path: str
+    /// Qualifier written at call sites, e.g. `"vm"`.
+    pub alias: str
+    pub fns: Vec<LibFnInfo> = []
+}
+
+/// First call site that requires the VM engine (child programs cannot run ahead-of-time).
+@derive(Eq, Show)
+pub struct VmOnlyUse {
+    /// Qualified function name, e.g. `"vm::run_source"`.
+    pub name: str
+    /// Source span of the call site.
+    pub at: lina.syntax.Span
+}
+
+/// Parsed embedded module waiting for its struct fields and function signatures to be resolved.
+priv struct LoadedLibMod {
+    path: str
+    alias: str
+    module: lina.syntax.Module
+    struct_indices: Vec<u32> = []
+}
+
+/// Lina' declaration for `std::vm` (`lina.std.vm.run`, `lina.std.vm.attenuation`, `lina.std.vm.structured-output`).
+/// Field names and types mirror `/Users/wow/code/lina/crates/library/src/std_lib/child.rs`.
+priv const STD_VM_SOURCE: str = """
+struct RunOpts {
+    args: [str]? = null
+    stdin: str? = null
+    env: {str: str}? = null
+    cwd: str? = null
+    allow_effects: [str]? = null
+    max_ops: int? = null
+    max_depth: int? = null
+    max_output_bytes: int? = null
+    run_checks: bool? = null
+}
+
+struct RunEvent {
+    kind: str
+    text: str
+    value_json: str?
+    strings: [str]
+    exprs: [str]
+    values_json: [str]
+}
+
+struct RunCheck {
+    label: str
+    line: int
+    passed: bool
+    reached: bool
+    message: str?
+}
+
+struct RunDiagnostic {
+    stage: str
+    code: str
+    message: str
+    line: int
+    col: int
+}
+
+struct RunOutcome {
+    ok: bool
+    exit_code: int
+    stdout: str
+    stderr: str
+    value_json: str?
+    events: [RunEvent]
+    checks_passed: int
+    checks_failed: int
+    checks: [RunCheck]
+    diagnostics: [RunDiagnostic]
+    ops_used: int
+    truncated: bool
+}
+
+fn options() -> RunOpts;
+
+@vm_only
+fn run_source(source: str, opts: RunOpts? = null) -> RunOutcome;
+
+@vm_only
+fn run_file(path: str, opts: RunOpts? = null) -> RunOutcome;
+"""
+
+/// Returns `(alias, source)` for a known embedded library module path.
+/// Add future engine-supplied modules here.
+priv fn lib_module_spec(path: str) -> Option<(str, str)> {
+    match path {
+        "std::vm" => .Some(("vm", STD_VM_SOURCE))
+        _ => .None
+    }
+}
+
+/// Extracts the module path from a raw `use` line such as `std::vm`, `std::vm::RunOutcome`,
+/// `std::vm::*`, or `std::vm::{RunOutcome, RunCheck}`.
+priv fn use_module_path(raw: str) -> str {
+    let t = raw.trim()
+    if !t.starts_with("std::") { return t.clone() }
+    let rest = t["std::".len()..t.len()]
+    let end = rest.len()
+    for i in 0..rest.len() {
+        let b = rest.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_'
+        if !ok {
+            end = i
+            break
+        }
+    }
+    if end == 0 { t.clone() } else { "std::${rest[0..end]}" }
+}
+
+priv fn has_lib_attr(attrs: [lina.syntax.Attr], name: str) -> bool {
+    for a in attrs {
+        if a.name == name { return true }
+    }
+    false
+}
+
+/// Parses every known embedded library module named by `use` items in `m` and registers
+/// its struct names in `c.out.structs` (after all user structs, keeping `next_struct` aligned).
+priv fn load_lib_modules(mut c: Checker, m: lina.syntax.Module) -> Vec<LoadedLibMod> {
+    let loaded: Vec<LoadedLibMod> = []
+    let seen: Vec<str> = []
+    for item in m.items {
+        if item is .Use(raw) {
+            let mod_path = use_module_path(raw)
+            if seen.contains(mod_path) { continue }
+            let .Some((alias, src)) = lib_module_spec(mod_path) else { continue }
+            seen.push(mod_path.clone())
+            let parsed = try lina.syntax.parse_lib(src)
+            let .Ok(lib_m) = parsed else { continue }
+            let indices: Vec<u32> = []
+            for litem in lib_m.items {
+                if litem is .Struct(def) {
+                    if find_struct(c, def.name) is .Some(existing) {
+                        indices.push(existing)
+                    } else {
+                        let idx = c.out.structs.len().to_u32()
+                        let tp_infos = register_type_params(mut c, def.type_params)
+                        c.out.structs.push(StructInfo {
+                            name: def.name.clone(),
+                            fields: [],
+                            type_params: tp_infos,
+                            opaque: false,
+                        })
+                        indices.push(idx)
+                    }
+                }
+            }
+            loaded.push(LoadedLibMod { path: mod_path, alias, module: lib_m, struct_indices: indices })
+        }
+    }
+    loaded
+}
+
+/// Resolves struct fields and registers bodyless function signatures for every loaded library module.
+priv fn finish_lib_modules(mut c: Checker, loaded: Vec<LoadedLibMod>) {
+    for lm in loaded {
+        let s_pos: u64 = 0
+        for litem in lm.module.items {
+            if litem is .Struct(def) {
+                let s_idx = lm.struct_indices[s_pos]
+                s_pos += 1
+                if c.out.structs[s_idx].fields.len() > 0 { continue }
+                let fields: Vec<FieldInfo> = []
+                for f in def.fields {
+                    let ty = resolve_type(mut c, lm.module, f.ty)
+                    fields.push(FieldInfo {
+                        name: f.name.clone(),
+                        ty,
+                        has_default: f.default is .Some(_),
+                    })
+                }
+                c.out.structs[s_idx].fields = fields
+            }
+        }
+        let fns: Vec<LibFnInfo> = []
+        for litem in lm.module.items {
+            if litem is .Fn(def) {
+                let params: Vec<LibParamInfo> = []
+                for p in def.params {
+                    let ty: Ty = if p.ty is .Some(t) { resolve_type(mut c, lm.module, t) } else { .Error }
+                    params.push(LibParamInfo {
+                        name: p.name.clone(),
+                        ty,
+                        has_default: p.default is .Some(_),
+                    })
+                }
+                let ret: Ty = if def.ret is .Some(t) { resolve_type(mut c, lm.module, t) } else { .Unit }
+                fns.push(LibFnInfo {
+                    name: def.name.clone(),
+                    params,
+                    ret,
+                    vm_only: has_lib_attr(def.attrs, "vm_only"),
+                })
+            }
+        }
+        c.out.lib_mods.push(LibModInfo {
+            path: lm.path.clone(),
+            alias: lm.alias.clone(),
+            fns,
+        })
+    }
+}
+
+priv fn find_lib_mod_by_alias(c: Checker, alias: str) -> Option<u32> {
+    for i in 0..c.out.lib_mods.len() {
+        if c.out.lib_mods[i].alias == alias { return .Some(i.to_u32()) }
+    }
+    .None
+}
+
+priv fn lib_fn_list_text(lm: LibModInfo) -> str {
+    let s = ""
+    for i in 0..lm.fns.len() {
+        if i > 0 { s.push(", ") }
+        s.push("`")
+        s.push(lm.fns[i].name)
+        s.push("`")
+    }
+    s
+}
+
+/// Checks a module-qualified call such as `vm::run_source(text)` against loaded library modules.
+/// Records `Target.LibCall(mod_idx, fn_idx)` and, for `@vm_only` functions, `Checked.vm_only`.
+priv fn try_lib_mod_call(
+    mut c: Checker,
+    m: lina.syntax.Module,
+    at: lina.syntax.Span,
+    id: lina.syntax.ExprId,
+    owner: str,
+    name: str,
+    args: [lina.syntax.Arg],
+) -> Option<Ty> {
+    let .Some(mi) = find_lib_mod_by_alias(c, owner) else { return .None }
+    let lm = c.out.lib_mods[mi]
+    let fi_opt: Option<u32> = .None
+    for i in 0..lm.fns.len() {
+        if lm.fns[i].name == name {
+            fi_opt = .Some(i.to_u32())
+            break
+        }
+    }
+    let .Some(fi) = fi_opt else {
+        for a in args { let _ = infer(mut c, m, a.value, .None) }
+        report(mut c, at, "`$owner` has no function `$name` (available: ${lib_fn_list_text(lm)})")
+        return .Some(.Error)
+    }
+    let fn_info = c.out.lib_mods[mi].fns[fi]
+    c.out.target[id.raw] = .LibCall(mi, fi)
+    if fn_info.vm_only && c.out.vm_only is .None {
+        c.out.vm_only = .Some(VmOnlyUse { name: "${owner}::${name}", at })
+    }
+    let min_args: u64 = 0
+    for p in fn_info.params {
+        if !p.has_default { min_args += 1 }
+    }
+    let max_args = fn_info.params.len()
+    if args.len() < min_args || args.len() > max_args {
+        if min_args == max_args {
+            report(mut c, at, "`${owner}::${name}` takes $min_args argument(s), found ${args.len()}")
+        } else {
+            report(mut c, at, "`${owner}::${name}` takes $min_args to $max_args arguments, found ${args.len()}")
+        }
+    }
+    for i in 0..args.len() {
+        if i < max_args {
+            expect(mut c, m, args[i].value, c.out.lib_mods[mi].fns[fi].params[i].ty)
+        } else {
+            let _ = infer(mut c, m, args[i].value, .None)
+        }
+    }
+    .Some(fn_info.ret.clone())
+}
