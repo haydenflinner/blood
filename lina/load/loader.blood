@@ -46,6 +46,9 @@ priv struct Frame {
     probing: bool = false
     /// Original parse error when single-file parsing was deferred for cross-file macros.
     deferred_err: Option<Diag> = .None
+    /// When set, this synthetic frame only resolves newly discovered `std::` imports for an
+    /// already-loaded unit index instead of appending a new unit.
+    reparse_target: Option<u64> = .None
 }
 
 priv fn unit_key(path: str, _alias: Option<str>) -> str {
@@ -85,6 +88,9 @@ pub struct Loader {
     unit_unaliased_keys: Vec<Vec<str>> = []
     unit_std_keys: Vec<Vec<(str, Vec<str>, bool, bool)>> = []
     unit_deferred_errs: Vec<Option<Diag>> = []
+    /// Unit indices already reparsed with shared cross-file macro declarations.
+    reparsed_units: Set<u64> = Set.new()
+    deferred_reparsed: bool = false
     /// Optional directory containing `lina/std/<mod>.lina` kits.
     std_dir: Option<str> = .None
     /// Names of kit files (without `.lina`) under `std_dir` for dynamic `use std::Type` lookup.
@@ -305,13 +311,105 @@ priv fn push_loaded_file(mut loader: Loader, path: str, raw_text: str, alias: Op
     }
 }
 
+priv fn try_reparse_deferred(mut loader: Loader) -> bool {
+    if loader.deferred_reparsed { return false }
+    let has_deferred = for i in 0..loader.unit_deferred_errs.len() {
+        if loader.unit_deferred_errs[i].is_some() { break true }
+    } else {
+        false
+    }
+    if !has_deferred {
+        loader.deferred_reparsed = true
+        return false
+    }
+    loader.deferred_reparsed = true
+    let shared_decls = lina.syntax.MacroDecls {}
+    let unit_calls: Vec<Vec<str>> = []
+    for i in 0..loader.units.len() {
+        let lexed = try lina.syntax.lex(loader.units[i].text)
+        if lexed is .Ok(toks) {
+            unit_calls.push(lina.syntax.macro_call_names(loader.units[i].text, toks))
+            shared_decls = lina.syntax.collect_decls(loader.units[i].text, toks, move shared_decls)
+        } else {
+            unit_calls.push([])
+        }
+    }
+    let user_macro_set: Set<str> = Set.new()
+    for mn in shared_decls.user_macro_names {
+        let _ = user_macro_set.insert(mn.clone())
+    }
+    let pushed = false
+    for i in 0..loader.units.len() {
+        let deferred = loader.unit_deferred_errs[i].is_some()
+        let calls_cross_macro = for cn in unit_calls[i] {
+            if user_macro_set.contains(cn) { break true }
+        } else {
+            false
+        }
+        if !deferred && !calls_cross_macro { continue }
+        let _ = loader.reparsed_units.insert(i)
+        loader.unit_deferred_errs[i] = .None
+        let reparsed = try lina.syntax.parse_with_decls(loader.units[i].text, shared_decls.clone())
+        match reparsed {
+            .Ok(m) => {
+                let reqs = module_use_requests(m)
+                loader.units[i].module = m
+                let new_reqs: Vec<UseRequest> = []
+                let seen_aliases: Set<str> = Set.new()
+                for req in reqs {
+                    if req.kind is .Std { mod_name, .. } {
+                        let ak = req.alias.clone() ?? mod_name.clone()
+                        if !loader.unit_alias_keys[i].contains(ak) && !seen_aliases.contains(ak) {
+                            let _ = seen_aliases.insert(ak)
+                            new_reqs.push(req.clone())
+                        }
+                    }
+                }
+                if new_reqs.len() > 0 {
+                    loader.stack.push(Frame {
+                        path: loader.units[i].path.clone()
+                        text: loader.units[i].text.clone()
+                        module: lina.syntax.Module {}
+                        alias: .None
+                        is_root: false
+                        reqs: new_reqs
+                        reparse_target: .Some(i)
+                    })
+                    pushed = true
+                }
+            }
+            .Err(e) => {
+                loader.diags.push(Diag {
+                    file: loader.units[i].path.clone()
+                    text: loader.units[i].text.clone()
+                    at: e.at
+                    message: e.message
+                })
+                loader.all_uses_loaded = false
+            }
+        }
+    }
+    pushed
+}
+
 priv fn advance(mut loader: Loader) {
     loader.pending_path = .None
-    while loader.stack.len() > 0 {
+    while loader.stack.len() > 0 || try_reparse_deferred(mut loader) {
         let top_idx = loader.stack.len() - 1
         if loader.stack[top_idx].next_req >= loader.stack[top_idx].reqs.len() {
             let finished = try loader.stack.pop()
             if finished is .Ok(fr) {
+                if fr.reparse_target is .Some(uidx) {
+                    fr.alias_keys.for_each { alias, key =>
+                        if !loader.unit_alias_keys[uidx].contains(alias) {
+                            loader.unit_alias_keys[uidx].insert(alias.clone(), key.clone())
+                        }
+                    }
+                    for sk in fr.std_keys {
+                        loader.unit_std_keys[uidx].push(sk.clone())
+                    }
+                    continue
+                }
                 let key = unit_key(fr.path, fr.alias)
                 if !loader.unit_index.contains(key) {
                     let uidx = loader.units.len()
@@ -510,6 +608,7 @@ pub fn Loader.finish(mut loader: Loader) -> LoadedProgram {
         let _ = user_macro_set.insert(mn.clone())
     }
     for i in 0..units.len() {
+        if loader.reparsed_units.contains(i) { continue }
         let deferred = loader.unit_deferred_errs[i].is_some()
         let calls_cross_macro = for cn in unit_calls[i] {
             if user_macro_set.contains(cn) { break true }
