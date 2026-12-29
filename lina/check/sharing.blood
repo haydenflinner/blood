@@ -666,6 +666,8 @@ priv struct ShareCtx {
     seen_aliases: Vec<(u32, u32, u32)> = []
     /// New `(fn_idx, param_idx)` discovered by propagating `inout` calls to callers.
     newly_promoted: Vec<(u32, u32)> = []
+    /// Non-`inout` `(fn_idx, param_idx)` whose body mutates a field/element without returning it.
+    mut_not_ret: Set<u64> = Set.new()
 }
 
 priv fn has_seen_alias(seen: [(u32, u32, u32)], at_start: u32, changed: u32, read: u32) -> bool {
@@ -792,7 +794,24 @@ priv fn record_promoted_call(
     let fm = metas[fn_idx]
     let already_inout = param_idx.to_u64() < fm.param_inout.len() && fm.param_inout[param_idx]
     let promoted_hit = has_param_promoted(promoted_set, fn_idx, param_idx)
-    if !promoted_hit && !already_inout { return }
+    if !promoted_hit && !already_inout {
+        if has_param_promoted(ctx.mut_not_ret, fn_idx, param_idx) {
+            let (is_p, root_lid, _) = arg_is_mutable_place(m, wf, checked_opt, arg_expr)
+            if is_p && root_lid is .Some(lid) {
+                let caller_obs = set_has(obs_after, lid) || (
+                    wf.locals[lid].is_param
+                    && ctx.caller_fn_idx is .Some(cfi)
+                    && (has_param_promoted(promoted_set, cfi, wf.locals[lid].param_idx)
+                        || (wf.locals[lid].param_idx.to_u64() < metas[cfi].param_inout.len()
+                            && metas[cfi].param_inout[wf.locals[lid].param_idx]))
+                )
+                if caller_obs {
+                    ctx.newly_promoted.push((fn_idx, param_idx))
+                }
+            }
+        }
+        return
+    }
     let arg_span = m.expr(arg_expr).span
     let key = arg_span.start
     if ctx.seen_calls.contains(key) { return }
@@ -1411,6 +1430,161 @@ priv fn build_all_walk_facts(
     (fn_wfs, top_wf)
 }
 
+priv fn collect_mutated_places_expr(m: lina.syntax.Module, id: lina.syntax.ExprId, mut names: Set<str>) {
+    let e = m.expr(id)
+    match e.kind {
+        .MethodCall { recv, name, args } | .GenericMethodCall { recv, name, args, .. } => {
+            if is_mutating_member_name(name) {
+                let root = place_root_expr(m, recv)
+                if m.expr(root).kind is .Name(nm) { let _ = names.insert(nm.clone()) }
+            }
+            collect_mutated_places_expr(m, recv, mut names)
+            for a in args { collect_mutated_places_expr(m, a.value, mut names) }
+        }
+        .Call { callee, args } | .GenericCall { callee, args, .. } | .OptionalCall { callee, args } => {
+            collect_mutated_places_expr(m, callee, mut names)
+            for a in args { collect_mutated_places_expr(m, a.value, mut names) }
+        }
+        .Field { base, .. } | .OptionalField { base, .. } => collect_mutated_places_expr(m, base, mut names)
+        .Index { base, index } | .OptionalIndex { base, index } => {
+            collect_mutated_places_expr(m, base, mut names)
+            collect_mutated_places_expr(m, index, mut names)
+        }
+        .Unary { operand, .. } | .Try(operand) | .Unwrap(operand) | .Raise(operand) | .Collect(operand) | .Is { value: operand, .. } | .PostfixGlyph { operand, .. } | .PrefixGlyph { operand, .. } | .Norm(operand) => {
+            collect_mutated_places_expr(m, operand, mut names)
+        }
+        .Binary { lhs, rhs, .. } | .NamedOp { lhs, rhs, .. } => {
+            collect_mutated_places_expr(m, lhs, mut names)
+            collect_mutated_places_expr(m, rhs, mut names)
+        }
+        .ChainCmp { first, steps } => {
+            collect_mutated_places_expr(m, first, mut names)
+            for st in steps { collect_mutated_places_expr(m, st.rhs, mut names) }
+        }
+        .If { cond, then, otherwise } => {
+            collect_mutated_places_expr(m, cond, mut names)
+            collect_mutated_places_block(m, then, mut names)
+            if otherwise is .Some(o) { collect_mutated_places_expr(m, o, mut names) }
+        }
+        .IfLet { value, then, otherwise, .. } => {
+            collect_mutated_places_expr(m, value, mut names)
+            collect_mutated_places_block(m, then, mut names)
+            if otherwise is .Some(o) { collect_mutated_places_expr(m, o, mut names) }
+        }
+        .Block(b) | .Loop(b) => collect_mutated_places_block(m, b, mut names)
+        .While { cond, body } => {
+            collect_mutated_places_expr(m, cond, mut names)
+            collect_mutated_places_block(m, body, mut names)
+        }
+        .WhileLet { value, body, .. } => {
+            collect_mutated_places_expr(m, value, mut names)
+            collect_mutated_places_block(m, body, mut names)
+        }
+        .For { iter, guard, body, .. } => {
+            collect_mutated_places_expr(m, iter, mut names)
+            if guard is .Some(g) { collect_mutated_places_expr(m, g, mut names) }
+            collect_mutated_places_expr(m, body, mut names)
+        }
+        .Match { scrutinee, arms } => {
+            collect_mutated_places_expr(m, scrutinee, mut names)
+            for arm in arms {
+                if arm.guard is .Some(g) { collect_mutated_places_expr(m, g, mut names) }
+                collect_mutated_places_expr(m, arm.body, mut names)
+            }
+        }
+        .Catch { body, handler, .. } | .Absolve { body, handler } => {
+            collect_mutated_places_expr(m, body, mut names)
+            collect_mutated_places_expr(m, handler, mut names)
+        }
+        .ListLit(items) | .Tuple(items) | .SetLit(items) => {
+            for item in items { collect_mutated_places_expr(m, item, mut names) }
+        }
+        .StructLit { fields, base, .. } | .PathStructLit { fields, base, .. } => {
+            for f in fields { collect_mutated_places_expr(m, f.value, mut names) }
+            if base is .Some(b) { collect_mutated_places_expr(m, b, mut names) }
+        }
+        .MapLit(entries) => {
+            for entry in entries {
+                collect_mutated_places_expr(m, entry.key, mut names)
+                collect_mutated_places_expr(m, entry.value, mut names)
+            }
+        }
+        .Return(v) | .Break(v) => {
+            if v is .Some(inner) { collect_mutated_places_expr(m, inner, mut names) }
+        }
+        .With { bindings, body } => {
+            for b in bindings { collect_mutated_places_expr(m, b.value, mut names) }
+            collect_mutated_places_block(m, body, mut names)
+        }
+        _ => {}
+    }
+}
+
+priv fn collect_mutated_places_stmt(m: lina.syntax.Module, s: lina.syntax.StmtId, mut names: Set<str>) {
+    let st = m.stmt(s)
+    match st.kind {
+        .Assign { target, value, .. } => {
+            let te = m.expr(target)
+            if te.kind is .Field { .. } || te.kind is .Index { .. } {
+                let root = place_root_expr(m, target)
+                if m.expr(root).kind is .Name(nm) { let _ = names.insert(nm.clone()) }
+            }
+            collect_mutated_places_expr(m, value, mut names)
+        }
+        .Let { value, otherwise, .. } | .LetPat { value, otherwise, .. } => {
+            collect_mutated_places_expr(m, value, mut names)
+            if otherwise is .Some(b) { collect_mutated_places_block(m, b, mut names) }
+        }
+        .Expr(e) | .Check(e) | .Raise(e) | .Collect(e) | .Yield(e) => collect_mutated_places_expr(m, e, mut names)
+        .Return(v) | .Break(v) => {
+            if v is .Some(e) { collect_mutated_places_expr(m, e, mut names) }
+        }
+        .While { cond, body } => {
+            collect_mutated_places_expr(m, cond, mut names)
+            collect_mutated_places_block(m, body, mut names)
+        }
+        .WhileLet { value, body, .. } => {
+            collect_mutated_places_expr(m, value, mut names)
+            collect_mutated_places_block(m, body, mut names)
+        }
+        .Loop(b) => collect_mutated_places_block(m, b, mut names)
+        .For { iter, guard, body, .. } => {
+            collect_mutated_places_expr(m, iter, mut names)
+            if guard is .Some(g) { collect_mutated_places_expr(m, g, mut names) }
+            collect_mutated_places_block(m, body, mut names)
+        }
+        .ForCollect { iter, guard, body, .. } => {
+            collect_mutated_places_expr(m, iter, mut names)
+            if guard is .Some(g) { collect_mutated_places_expr(m, g, mut names) }
+            collect_mutated_places_expr(m, body, mut names)
+        }
+        _ => {}
+    }
+}
+
+priv fn collect_mutated_places_block(m: lina.syntax.Module, b: lina.syntax.BlockId, mut names: Set<str>) {
+    let blk = m.block(b)
+    for s in blk.stmts { collect_mutated_places_stmt(m, s, mut names) }
+    if blk.tail is .Some(t) { collect_mutated_places_expr(m, t, mut names) }
+}
+
+priv fn build_mutated_not_returned_params(m: lina.syntax.Module, metas: [FnMeta]) -> Set<u64> {
+    let out: Set<u64> = Set.new()
+    for fm in metas {
+        if !fm.has_body { continue }
+        let names: Set<str> = Set.new()
+        collect_mutated_places_block(m, fm.body, mut names)
+        for pi in 0..fm.param_count {
+            if pi.to_u64() < fm.param_inout.len() && fm.param_inout[pi] { continue }
+            let pname = fm.param_names[pi]
+            if names.contains(pname) && !block_may_return_name(m, fm.body, pname) {
+                let _ = out.insert(param_key(fm.fn_idx, pi))
+            }
+        }
+    }
+    out
+}
+
 priv fn run_sharing_pass(
     m: lina.syntax.Module,
     metas: [FnMeta],
@@ -1419,6 +1593,7 @@ priv fn run_sharing_pass(
     top_stmts: [lina.syntax.StmtId],
     checked_opt: Option<Checked>,
     promoted_set: Set<u64>,
+    mut_not_ret: Set<u64>,
 ) -> (Vec<PromotedCallSite>, Vec<AliasSite>, Vec<(u32, u32)>) {
     let all_calls: Vec<PromotedCallSite> = []
     let all_aliases: Vec<AliasSite> = []
@@ -1430,6 +1605,7 @@ priv fn run_sharing_pass(
         if !fm.has_body { continue }
         let ctx = ShareCtx {
             caller_fn_idx: .Some(fm.fn_idx)
+            mut_not_ret: mut_not_ret.clone()
         }
         let _ = share_block(mut ctx, fn_wfs[k], metas, checked_opt, promoted_set, m, fm.body, [], true)
         for cs in move ctx.call_sites { all_calls.push(move cs) }
@@ -1441,6 +1617,7 @@ priv fn run_sharing_pass(
     if top_stmts.len() > 0 {
         let ctx = ShareCtx {
             caller_fn_idx: .None
+            mut_not_ret: mut_not_ret.clone()
         }
         let obs: Vec<u32> = []
         let i = top_stmts.len()
@@ -1497,11 +1674,12 @@ pub fn analyze_sharing(m: lina.syntax.Module) -> SharingReport {
         }
     }
     // Propagate `inout` promotions through same-file callers up to a fixed point.
+    let mut_not_ret = build_mutated_not_returned_params(m, metas)
     let call_sites: Vec<PromotedCallSite> = []
     let alias_sites: Vec<AliasSite> = []
     let iter: u64 = 0
     while iter < 8 {
-        let (cs, al, newly) = run_sharing_pass(m, metas, fn_wfs, top_wf, top_stmts, checked_opt, promoted_set)
+        let (cs, al, newly) = run_sharing_pass(m, metas, fn_wfs, top_wf, top_stmts, checked_opt, promoted_set, mut_not_ret)
         call_sites = cs
         alias_sites = al
         let changed = false
