@@ -194,6 +194,24 @@ priv struct FileEditBucket {
     non_place_calls: u64 = 0
 }
 
+priv fn in_macro_origin(origins: [lina.syntax.MacroOrigin], sp: lina.syntax.Span) -> bool {
+    for o in origins {
+        if sp.start >= o.span.start && sp.end <= o.span.end {
+            return true
+        }
+    }
+    false
+}
+
+/// Checks whether `candidate` parses; when it does not, keeps `orig` and returns a message.
+pub fn guard_migrated_text(path: str, orig: str, candidate: str) -> (str, bool, Option<str>) {
+    if candidate == orig { return (orig.clone(), false, .None) }
+    match (try lina.syntax.parse(candidate)) {
+        .Ok(_) => (candidate.clone(), true, .None)
+        .Err(err) => (orig.clone(), false, .Some("$path: migration produced text that does not parse (${err.message}); keeping original"))
+    }
+}
+
 priv fn should_skip_file(path: str, skip_dir: Option<str>) -> bool {
     if skip_dir is .Some(sd) && sd.len() > 0 {
         let norm_sd = lina.load.normalize_path(sd)
@@ -1109,6 +1127,7 @@ pub fn migrate_program(prog: lina.load.LoadedProgram, skip_dir: Option<str> = .N
     let tmp_counter: u64 = 0
 
     for p in rep.params_to_inout {
+        if in_macro_origin(prog.module.macro_origins, p.param_span) { continue }
         let loc = sm.locate(p.param_span)
         if should_skip_file(loc.file, skip_dir) { continue }
         let line = span_range(loc.text, loc.span).line
@@ -1127,6 +1146,7 @@ pub fn migrate_program(prog: lina.load.LoadedProgram, skip_dir: Option<str> = .N
 
     for cs in rep.call_sites {
         if cs.is_self_recv || cs.already_borrowed { continue }
+        if in_macro_origin(prog.module.macro_origins, cs.arg_span) || in_macro_origin(prog.module.macro_origins, cs.at) { continue }
         let arg_loc = sm.locate(cs.arg_span)
         if should_skip_file(arg_loc.file, skip_dir) { continue }
         let at_loc = sm.locate(cs.at)
@@ -1198,12 +1218,36 @@ pub fn migrate_program(prog: lina.load.LoadedProgram, skip_dir: Option<str> = .N
         warnings.push("${loc.file}:$line: aliasing between `${al.orig_name}` and `${al.alias_name}` (`${al.changed_name}` changed, `${al.read_name}` read afterwards), left unchanged")
     }
 
+    let file_macro_spans: Map<str, Vec<lina.syntax.Span>> = Map.new()
+    for mo in prog.module.macro_origins {
+        let mloc = sm.locate(mo.span)
+        let list = file_macro_spans.lookup(mloc.file) ?? []
+        list.push(mloc.span)
+        file_macro_spans.insert(mloc.file, list)
+    }
+
     let files: Vec<FileMigration> = []
     for b in buckets {
-        let all_edits = b.edits.clone()
+        let local_macros = file_macro_spans.lookup(b.path) ?? []
+        let all_edits: Vec<TextEdit> = []
+        for e in b.edits {
+            let inside = for msp in local_macros {
+                if e.start >= msp.start && e.end <= msp.end { break true }
+            } else {
+                false
+            }
+            if !inside { all_edits.push(e.clone()) }
+        }
         for ah in b.arm_hoists {
-            all_edits.push(TextEdit { start: ah.arm_start, end: ah.arm_start, replacement: "{ ${ah.decls}" })
-            all_edits.push(TextEdit { start: ah.arm_end, end: ah.arm_end, replacement: " }" })
+            let inside = for msp in local_macros {
+                if ah.arm_start >= msp.start && ah.arm_end <= msp.end { break true }
+            } else {
+                false
+            }
+            if !inside {
+                all_edits.push(TextEdit { start: ah.arm_start, end: ah.arm_start, replacement: "{ ${ah.decls}" })
+                all_edits.push(TextEdit { start: ah.arm_end, end: ah.arm_end, replacement: " }" })
+            }
         }
         let output = apply_text_edits(b.text, all_edits)
         let changed = output != b.text
@@ -1365,6 +1409,16 @@ priv fn root_touches_any(deps: [str], changed: Set<str>) -> bool {
     false
 }
 
+priv fn verify_multi_file_parse(root_pair: (str, str), file_pair: (str, str), std_dir: Option<str>, overlay: Map<str, str>) -> bool needs { std.sys.Fs } {
+    let (root, root_src) = root_pair
+    let (file_path, file_out) = file_pair
+    let cand_overlay = overlay.clone()
+    cand_overlay.insert(file_path.clone(), file_out.clone())
+    let cand_root: str = if root == file_path { file_out } else { root_src }
+    let cand = load_program_for_migrate(root, cand_root, std_dir, cand_overlay)
+    cand.diags.len() == 0
+}
+
 priv fn exec_migrate(paths: [str], write: bool) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
     let files = expand_paths(paths)?
     if files.len() == 0 {
@@ -1450,21 +1504,37 @@ priv fn exec_migrate(paths: [str], write: bool) -> u8 needs { std.sys.Env, std.s
             let elem_changed_files: Set<str> = Set.new()
             for f in res.files {
                 if f.changed {
+                    let prev_text = if overlay.lookup(f.path) is .Some(prev) {
+                        prev.clone()
+                    } else {
+                        std.sys.Fs.read_text(f.path)?
+                    }
+                    let (guarded, keep_change, guard_msg) = guard_migrated_text(f.path, prev_text, f.output)
+                    if !keep_change {
+                        let orig_parses = (try lina.syntax.parse(prev_text)) is .Ok(_)
+                        let multi_ok = if orig_parses {
+                            false
+                        } else {
+                            verify_multi_file_parse((root.clone(), src.clone()), (f.path.clone(), f.output.clone()), std_dir, overlay)
+                        }
+                        if !multi_ok {
+                            if guard_msg is .Some(gm) {
+                                std.sys.Stdio.eprintln("note: $gm")
+                            }
+                            continue
+                        }
+                    }
+                    let final_out = if keep_change { guarded } else { f.output.clone() }
                     let norm = lina.load.normalize_path(f.path)
                     let _ = next_changed.insert(norm.clone())
                     let _ = elem_changed_files.insert(norm.clone())
                     let _ = elem_done.remove(norm)
                     if !write && originals.lookup(f.path).is_none() {
-                        let orig = if overlay.lookup(f.path) is .Some(prev) {
-                            prev.clone()
-                        } else {
-                            std.sys.Fs.read_text(f.path)?
-                        }
-                        originals.insert(f.path.clone(), orig)
+                        originals.insert(f.path.clone(), prev_text)
                     }
-                    overlay.insert(f.path.clone(), f.output.clone())
+                    overlay.insert(f.path.clone(), final_out.clone())
                     if write {
-                        std.sys.write_text(f.path, f.output)?
+                        std.sys.write_text(f.path, final_out)?
                     }
                     if changed_seen.insert(f.path.clone()) {
                         changed_order.push(f.path.clone())
