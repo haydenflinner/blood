@@ -1,5 +1,123 @@
 namespace lina.elab
 
+priv fn ty_uses_lina_error(t: lina.check.Ty) -> bool {
+    match t {
+        .Fallible(_) => true
+        .Nullable(inner) | .List(inner) | .Selectable(inner) | .Span(inner) | .Id(inner) | .View(inner) => ty_uses_lina_error(inner)
+        .Dict(k, v) => ty_uses_lina_error(k) || ty_uses_lina_error(v)
+        .Tuple(elems) => {
+            for el in elems {
+                if ty_uses_lina_error(el) { return true }
+            }
+            false
+        }
+        .GenericStruct { args, .. } | .GenericEnum { args, .. } => {
+            for a in args {
+                if ty_uses_lina_error(a) { return true }
+            }
+            false
+        }
+        .Fn { params, ret } => {
+            for p in params {
+                if ty_uses_lina_error(p) { return true }
+            }
+            ty_uses_lina_error(ret)
+        }
+        _ => false
+    }
+}
+
+priv fn module_uses_lina_error(m: lina.syntax.Module, c: lina.check.Checked) -> bool {
+    if c.cli_parse_tys.len() > 0 || c.json_encode_tys.len() > 0 || c.json_decode_tys.len() > 0 {
+        return true
+    }
+    for t in c.expr_ty {
+        if ty_uses_lina_error(t) { return true }
+    }
+    for t in c.fn_types {
+        if ty_uses_lina_error(t) { return true }
+    }
+    for f in c.fns {
+        if ty_uses_lina_error(f.ret) { return true }
+        for p in f.params {
+            if ty_uses_lina_error(p.ty) { return true }
+        }
+    }
+    for g in c.globals {
+        if ty_uses_lina_error(g.ty) { return true }
+    }
+    for l in c.locals {
+        if ty_uses_lina_error(l.ty) { return true }
+    }
+    for s in c.structs {
+        if s.prelude { continue }
+        for fd in s.fields {
+            if ty_uses_lina_error(fd.ty) { return true }
+        }
+    }
+    for e in c.enums {
+        if e.prelude { continue }
+        for v in e.variants {
+            for p in v.payload {
+                if ty_uses_lina_error(p) { return true }
+            }
+            for fd in v.fields {
+                if ty_uses_lina_error(fd.ty) { return true }
+            }
+        }
+    }
+    for p in c.pacts {
+        if p.is_builtin { continue }
+        for pm in p.methods {
+            if ty_uses_lina_error(pm.ret) { return true }
+            for pt in pm.params {
+                if ty_uses_lina_error(pt.ty) { return true }
+            }
+        }
+    }
+    for sub in c.subscripts {
+        if ty_uses_lina_error(sub.ret) { return true }
+        for p in sub.params {
+            if ty_uses_lina_error(p.ty) { return true }
+        }
+    }
+    for tgt in c.target {
+        if tgt is .BailErr { return true }
+    }
+    for ex in m.exprs {
+        match ex.kind {
+            .Raise(_) | .Catch { .. } | .Absolve { .. } => return true
+            _ => {}
+        }
+    }
+    for st in m.stmts {
+        if st.kind is .Raise(_) { return true }
+    }
+    false
+}
+
+/// Emits the per-program closed `LinaError` enum, `LinaRaise` try-carrier, and `ErrorText` impl
+/// whenever the module uses fallible types, `raise`, or `catch`.
+priv fn emit_lina_error_decl(m: lina.syntax.Module, c: lina.check.Checked) -> str {
+    if !module_uses_lina_error(m, c) { return "" }
+    let s = "@derive(Eq)\npub enum LinaError {\n    Text(str)\n}\n\n"
+    s.push("pub struct LinaRaise {\n    pub err: LinaError\n}\n\n")
+    s.push("impl lina.rt.ErrorText for LinaError {\n    fn error_text(err: LinaError) -> str {\n        match err {\n            .Text(t) => t.clone()\n        }\n    }\n}\n\n")
+    s
+}
+
+/// Prepends `bind_stmt` at the entry of `h_text` (reusing its outer `{ ... }` block when present).
+priv fn prepend_err_bind(bind_stmt: str, move h_text: str, block_depth: u64) -> str {
+    let pad_stmt = pad(block_depth + 1)
+    if h_text.starts_with("{\n") {
+        let out = "{\n$pad_stmt$bind_stmt\n"
+        out.push(h_text[2..])
+        return out
+    }
+    let pad_close = pad(block_depth)
+    "{\n$pad_stmt$bind_stmt\n$pad_stmt$h_text\n$pad_close}"
+}
+
 /// Emits a `raise expr` statement or expression.
 priv fn raise_text(mut o: Out, m: lina.syntax.Module, c: lina.check.Checked, val: lina.syntax.ExprId, depth: u64) -> str {
     let raw = expr(mut o, m, c, val, true, depth)
@@ -8,10 +126,11 @@ priv fn raise_text(mut o: Out, m: lina.syntax.Module, c: lina.check.Checked, val
     } else {
         raw
     }
+    let err_val = "LinaError.Text($msg)"
     if o.try_depth > 0 {
-        "fail lina.rt.Raise { message: $msg }"
+        "fail LinaRaise { err: $err_val }"
     } else {
-        "return Result.Err($msg)"
+        "return Result.Err($err_val)"
     }
 }
 
@@ -46,7 +165,7 @@ priv fn try_fallible_text(mut o: Out, m: lina.syntax.Module, c: lina.check.Check
         let err_name = "lina_${o.next}"
         let bail = if is_err_bail {
             if o.try_depth > 0 {
-                "fail lina.rt.Raise { message: $err_name }"
+                "fail LinaRaise { err: $err_name }"
             } else {
                 "return Result.Err($err_name)"
             }
@@ -56,9 +175,9 @@ priv fn try_fallible_text(mut o: Out, m: lina.syntax.Module, c: lina.check.Check
         o.pre.push("let $name = match $v { .Ok(lina_ok) => lina_ok, .Err($err_name) => $bail }")
     } else {
         let bail = if o.try_depth > 0 {
-            "fail lina.rt.Raise { message: \"unexpected null\" }"
+            "fail LinaRaise { err: LinaError.Text(\"unexpected null\") }"
         } else {
-            "return Result.Err(\"unexpected null\")"
+            "return Result.Err(LinaError.Text(\"unexpected null\"))"
         }
         o.pre.push("let .Some($name) = $v else { $bail }")
     }
@@ -85,7 +204,6 @@ priv fn catch_text(
     let ok_ty: lina.check.Ty = if body_ty is .Fallible(inner) { inner.clone() } else { body_ty }
     let wrap_ok = wrap_some && !(ok_ty is .Nullable(_) || ok_ty is .Null)
     let none_expr = if out_ty is .Nullable(inner) { "Option<${ty_text(c, inner)}>.None" } else { "Option.None" }
-    let err_pat = if binder is .Some(name) { ident(name) } else { "_" }
     if is_try {
         o.try_depth += 1
         let outer = std.mem.take(mut o.pre)
@@ -122,7 +240,13 @@ priv fn catch_text(
         o.pre = outer_h
         let pad_in = pad(depth + 1)
         let pad_out = pad(depth)
-        return "try {\n$pad_in$ok_expr\n$pad_out} catch {\n${pad_in}lina.rt.Raise { message: $err_pat } => $h_text\n$pad_out}"
+        if binder is .Some(name) && !wrap_some {
+            o.next += 1
+            let raw_err = "lina_${o.next}"
+            let bound_h = prepend_err_bind("let ${ident(name)} = lina.rt.ErrorText.error_text($raw_err)", move h_text, depth + 1)
+            return "try {\n$pad_in$ok_expr\n$pad_out} catch {\n${pad_in}LinaRaise { err: $raw_err } => $bound_h\n$pad_out}"
+        }
+        return "try {\n$pad_in$ok_expr\n$pad_out} catch {\n${pad_in}LinaRaise { .. } => $h_text\n$pad_out}"
     }
     // A widening the checker put on the body (the handler has the wider type) applies to the
     // value inside `Ok`, not to the fallible result around it.
@@ -185,7 +309,13 @@ priv fn catch_text(
             _ => ok_name.clone()
         }
     }
-    "(match $body_text { .Ok($ok_name) => $ok_expr, .Err($err_pat) => $h_text })"
+    if binder is .Some(name) && !wrap_some {
+        o.next += 1
+        let raw_err = "lina_${o.next}"
+        let bound_h = prepend_err_bind("let ${ident(name)} = lina.rt.ErrorText.error_text($raw_err)", move h_text, depth + 1)
+        return "(match $body_text { .Ok($ok_name) => $ok_expr, .Err($raw_err) => $bound_h })"
+    }
+    "(match $body_text { .Ok($ok_name) => $ok_expr, .Err(_) => $h_text })"
 }
 
 /// A list literal used as a `match` arm has no expected type in Blood, so an empty one is
