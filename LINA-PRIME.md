@@ -255,8 +255,9 @@ Language:
   it. A function that changes a parameter and does not return it is refused
   as a lost change; the fix is `inout` on the parameter and `&name` at the
   call (auto), and a temporary passed to such a parameter is first bound with
-  `let` (auto, for statements, `let` values, `for` headers, `while`/`if`
-  conditions, `match` scrutinees, and `return` statements). `lina migrate`
+  `let` before the enclosing statement (auto; left with a note inside a lambda
+  body, on the right of `&&`, `||` or `??`, in a handler, and in a one-line
+  braced block). `lina migrate`
   accepts multiple files or directories and repeats dependency-filtered passes
   until a run converges (including rewriting callers of already-`inout`
   parameters). Remaining hand edits for value semantics and imports:
@@ -276,9 +277,17 @@ Language:
   and `e.holes()` on an error are refused with that explanation. One file in
   the owner's tree uses them (`host/web/lessons/tyro-kit.lina`, the block at
   lines 988-990 and the `check _bad_flag_holes == 2` line).
+- **There is no `any` type.** A caught error is `str`, so a handler
+  parameter written `e: any` becomes `e: str`. Three sites under `tools/`
+  (`memex-blood-port/runtime/blood_rt.lina:4695` and `:4738`, which match the
+  error against enum variants and need that match rewritten over the text,
+  and `memex-bots/botd.lina:632`).
+- **Union types (`T | Undef`) are not in native Lina′.** The files that use
+  them (`host/web/memex/*.lina`) are served by the TypeScript generator and
+  the VM.
 - **A type test that can never hold is refused**, not false.
-- **`machine` declarations are refused today**; a state machine is written
-  as an enum and functions.
+- **A top level with host effects runs once**, in source order, with its
+  checks in place. A top-level `let` with a pure value is still a constant.
 - **Comments are `//`.** A leading `#` line (literate headings in some
   lesson files) is not a comment. Rewritten automatically by `lina migrate`
   (auto, before loading).
@@ -292,12 +301,16 @@ Language:
 - **Linear enums**: the declaration is accepted and a linear value that is
   never used, or is thrown away, is refused. Exactly-once use across
   branches, inside containers and through fields is not enforced yet.
+- **`Path::here()` is the folder of the source file** that holds the call,
+  fixed when the program is checked, not the working directory at run time.
 
 Library:
 
 - The std kits are Lina′ source (`lina/std/*.lina`) over bound host functions
   (`lina/sys`, `lina/sysx`). A host handle (`Child`, a socket, a file lock)
   is a plain id; using a closed one returns an error value.
+- A `Path` fits a `str` or `str?` parameter of a std kit function, and only
+  there.
 - `str.sed` returns `str`. Raw bytes across `fs`, `bytes`, `crypto`, `http`, `net`, and `process` use `bytes::Bytes` (and `[int]` coerces to `bytes::Bytes` on std kit calls).
 - Killing a whole process group is not available: the granular host surface
   has no call for a negative pid, and this work does not widen it.
