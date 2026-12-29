@@ -1,0 +1,550 @@
+// `std::explore`: pure-Lina generic state-space explorer with BFS, seeded random
+// walks, coarse-then-1-minimal shrinking, and `lx1` replay tokens matching
+// `lina.explore` byte-for-byte.
+//
+// Uses `std::bits` for 64-bit wrapping arithmetic and logical shifts (FNV-1a
+// and xorshift64*). States and actions are compared by value (`==`).
+
+use std::bits;
+
+const TOKEN_VERSION: str = "lx1"
+const B64URL: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+const HEX_DIGITS: str = "0123456789abcdef"
+// 64-bit FNV-1a offset basis (0xcbf29ce484222325) and prime (0x100000001b3).
+const FNV_BASIS: int = -3750763034362895579
+const FNV_PRIME: int = 1099511628211
+// Non-zero fallback seed for xorshift64* (golden ratio constant).
+const ZERO_SEED: int = -7046029254386353131
+// xorshift64* output multiplier (0x2545f4914f6cdd1d).
+const XORSHIFT_MUL: int = 2685821657736338717
+
+/// Decoded contents of an `lx1` replay token.
+struct ReplayToken {
+    program: str,
+    scenario: str,
+    meta: str,
+    steps: [str],
+}
+
+/// Counterexample returned by `explore::search` or `explore::replay`.
+struct Finding<S, A> {
+    scenario: str,
+    pass_name: str,
+    states_seen: int,
+    bfs_states: int,
+    walk_states: int,
+    actions: [A],
+    states: [S],
+    token: str,
+}
+
+fn fnv1a_str(s: str) -> int {
+    let h = FNV_BASIS
+    let bs = s.bytes()
+    for i in 0..bs.len() {
+        h = bits::wrapping_mul(h xor (bs[i] & 255), FNV_PRIME)
+    }
+    h
+}
+
+fn format_hex_fixed(value: int, digits: int) -> str {
+    let out = ""
+    let i = digits
+    while i > 0 {
+        i -= 1
+        let ix = bits::ushr(value, i * 4) & 15
+        out += HEX_DIGITS[ix..ix + 1]
+    }
+    out
+}
+
+fn is_hex_str(s: str, exact_len: int) -> bool {
+    if s.len() != exact_len { return false }
+    let bs = s.bytes()
+    for i in 0..bs.len() {
+        let b = bs[i]
+        let ok = (b >= 48 && b <= 57) || (b >= 97 && b <= 102) || (b >= 65 && b <= 70)
+        if !ok { return false }
+    }
+    true
+}
+
+/// Stable 8-hex-digit program tag derived from `program_id` bytes.
+fn program_tag(program_id: str) -> str {
+    format_hex_fixed(fnv1a_str(program_id) & 4294967295, 8)
+}
+
+fn checksum_of(body: str) -> str {
+    let h = fnv1a_str(body)
+    format_hex_fixed((h xor bits::ushr(h, 32)) & 65535, 4)
+}
+
+fn b64url_val(b: int) -> int? {
+    if b >= 65 && b <= 90 { return b - 65 }
+    if b >= 97 && b <= 122 { return (b - 97) + 26 }
+    if b >= 48 && b <= 57 { return (b - 48) + 52 }
+    if b == 45 { return 62 }
+    if b == 95 { return 63 }
+    null
+}
+
+fn b64url_encode(s: str) -> str {
+    let bs = s.bytes()
+    let n = bs.len()
+    let out = ""
+    let i = 0
+    while i < n {
+        let b0 = bs[i] & 255
+        let has1 = i + 1 < n
+        let has2 = i + 2 < n
+        let b1 = if has1 { bs[i + 1] & 255 } else { 0 }
+        let b2 = if has2 { bs[i + 2] & 255 } else { 0 }
+        let triple = (b0 << 16) | (b1 << 8) | b2
+        let c0 = bits::ushr(triple, 18) & 63
+        let c1 = bits::ushr(triple, 12) & 63
+        let c2 = bits::ushr(triple, 6) & 63
+        let c3 = triple & 63
+        out += B64URL[c0..c0 + 1]
+        out += B64URL[c1..c1 + 1]
+        if has1 { out += B64URL[c2..c2 + 1] }
+        if has2 { out += B64URL[c3..c3 + 1] }
+        i += 3
+    }
+    out
+}
+
+fn b64url_decode(s: str) -> str? {
+    let bs = s.bytes()
+    let n = bs.len()
+    if n == 0 { return "" }
+    if n % 4 == 1 { return null }
+    let out: [int] = []
+    let i = 0
+    while i < n {
+        let v0 = b64url_val(bs[i])?
+        let v1 = b64url_val(bs[i + 1])?
+        let has2 = i + 2 < n
+        let has3 = i + 3 < n
+        let v2 = if has2 { b64url_val(bs[i + 2])? } else { 0 }
+        let v3 = if has3 { b64url_val(bs[i + 3])? } else { 0 }
+        let triple = (v0 << 18) | (v1 << 12) | (v2 << 6) | v3
+        out.add(bits::ushr(triple, 16) & 255)
+        if has2 { out.add(bits::ushr(triple, 8) & 255) }
+        if has3 { out.add(triple & 255) }
+        i += 4
+    }
+    str::from_bytes(out)
+}
+
+fn is_plain_atom(s: str) -> bool {
+    if s.len() == 0 { return false }
+    let bs = s.bytes()
+    for i in 0..bs.len() {
+        let b = bs[i]
+        let ok = (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || (b >= 48 && b <= 57) || b == 95
+        if !ok { return false }
+    }
+    true
+}
+
+fn encode_atom(s: str) -> str {
+    if is_plain_atom(s) { s } else { f"-{b64url_encode(s)}" }
+}
+
+fn decode_atom(seg: str) -> str? {
+    if seg.len() == 0 { return null }
+    let bs = seg.bytes()
+    if bs[0] == 45 {
+        b64url_decode(seg[1..seg.len()])
+    } else if is_plain_atom(seg) {
+        seg
+    } else {
+        null
+    }
+}
+
+fn split_dots(s: str) -> [str] {
+    let out: [str] = []
+    let bs = s.bytes()
+    let start = 0
+    for i in 0..bs.len() {
+        if bs[i] == 46 {
+            out.add(s[start..i])
+            start = i + 1
+        }
+    }
+    out.add(s[start..s.len()])
+    out
+}
+
+/// Encodes `(program_id, scenario, meta, steps)` into a deterministic `lx1` token
+/// matching `lina.explore.encode_token` byte-for-byte.
+fn encode_token(program_id: str, scenario: str, meta: str, steps: [str]) -> str {
+    let tag = program_tag(program_id)
+    let body = f"{TOKEN_VERSION}.{tag}.{encode_atom(scenario)}.{encode_atom(meta)}"
+    for st in steps {
+        body += f".{encode_atom(st)}"
+    }
+    let chk = checksum_of(body)
+    f"{body}.{chk}"
+}
+
+/// Decodes and checksum-verifies an `lx1` replay token. Returns `null` if malformed.
+fn decode_token(raw: str) -> ReplayToken? {
+    let trimmed = raw.trim()
+    if trimmed.len() == 0 { return null }
+    let parts = split_dots(trimmed)
+    if parts.len() < 5 || parts[0] != TOKEN_VERSION { return null }
+    let tag = parts[1]
+    if !is_hex_str(tag, 8) { return null }
+    let last_ix = parts.len() - 1
+    let got_chk = parts[last_ix]
+    let body = parts[0]
+    for i in 1..last_ix {
+        body += f".{parts[i]}"
+    }
+    if got_chk != checksum_of(body) { return null }
+    let scenario = decode_atom(parts[2])?
+    let meta = decode_atom(parts[3])?
+    let steps: [str] = []
+    for i in 4..last_ix {
+        steps.add(decode_atom(parts[i])?)
+    }
+    ReplayToken { program: tag, scenario: scenario, meta: meta, steps: steps }
+}
+
+/// Deterministic xorshift64* step matching `lina.explore.Rng`.
+fn rng_next(state: int) -> int {
+    let x = state
+    x = x xor bits::ushr(x, 12)
+    x = x xor bits::shl(x, 25)
+    x = x xor bits::ushr(x, 27)
+    x
+}
+
+fn rng_bounded(state: int, limit: int) -> int {
+    if limit <= 0 { return 0 }
+    let raw = bits::wrapping_mul(state, XORSHIFT_MUL)
+    let pos = bits::ushr(raw, 1)
+    pos % limit
+}
+
+fn has_state<S>(seen: [S], target: S) -> bool {
+    for s in seen {
+        if s == target { return true }
+    }
+    false
+}
+
+fn without_range<A>(xs: [A], from: int, to: int) -> [A] {
+    let out: [A] = []
+    for i in 0..xs.len() {
+        if i < from || i >= to {
+            out.add(xs[i])
+        }
+    }
+    out
+}
+
+fn run_trace<S, A>(start: S, trace: [A], step: (S, A) -> S) -> [S] {
+    let cur = start
+    let states: [S] = [cur]
+    for a in trace {
+        cur = step(cur, a)
+        states.add(cur)
+    }
+    states
+}
+
+fn shrink_trace<S, A>(start: S, trace: [A], step: (S, A) -> S, invariant: (S) -> bool) -> [A] {
+    let cur = trace
+    // Coarse chunk deletion keeps shrinking fast on long random walks.
+    let chunk = (cur.len() / 2).to_int()
+    while chunk > 1 && cur.len() > 2 {
+        let removed = false
+        let pos = 0
+        while pos < cur.len() {
+            let end = if pos + chunk <= cur.len() { pos + chunk } else { cur.len() }
+            let cand = without_range(cur, pos, end)
+            let states = run_trace(start, cand, step)
+            if !invariant(states[states.len() - 1]) {
+                cur = cand
+                removed = true
+            } else {
+                pos += chunk
+            }
+        }
+        if !removed { chunk = (chunk / 2).to_int() }
+    }
+    // Exact 1-minimal deletion pass.
+    let improved = true
+    while improved && cur.len() > 0 {
+        improved = false
+        let i = 0
+        while i < cur.len() {
+            let cand = without_range(cur, i, i + 1)
+            let states = run_trace(start, cand, step)
+            if !invariant(states[states.len() - 1]) {
+                cur = cand
+                improved = true
+                break
+            }
+            i += 1
+        }
+    }
+    cur
+}
+
+fn action_indices<S, A>(start: S, trace: [A], actions: (S) -> [A], step: (S, A) -> S) -> [str] {
+    let cur = start
+    let codes: [str] = []
+    for a in trace {
+        let choices = actions(cur)
+        let ix = -1
+        for i in 0..choices.len() {
+            if choices[i] == a {
+                ix = i
+                break
+            }
+        }
+        codes.add(f"{ix}")
+        cur = step(cur, a)
+    }
+    codes
+}
+
+fn reconstruct<A>(parents: [int], via: [A], leaf: int) -> [A] {
+    let rev: [A] = []
+    let cur = leaf
+    while cur > 0 {
+        rev.add(via[cur])
+        cur = parents[cur]
+    }
+    let out: [A] = []
+    let k = rev.len()
+    while k > 0 {
+        k -= 1
+        out.add(rev[k])
+    }
+    out
+}
+
+/// Explores reachable states from `start` via BFS (up to `max_depth` and `budget`),
+/// followed by `walks` deterministic random walks of up to `walk_len` steps seeded
+/// with `seed`. Returns `null` when every reached state satisfies `invariant`, or a
+/// `Finding` with the shrunk action list, state trace, counts, and `lx1` replay token.
+fn search<S, A>(
+    start: S,
+    actions: (S) -> [A],
+    step: (S, A) -> S,
+    invariant: (S) -> bool,
+    budget: int = 10000,
+    max_depth: int = 16,
+    walks: int = 0,
+    seed: int = 1,
+    walk_len: int = 20,
+    scenario: str = "default",
+    program: str = "model",
+) -> Finding<S, A>? {
+    if !invariant(start) {
+        let empty_a: [A] = []
+        let empty_s: [str] = []
+        let tok = encode_token(program, scenario, "", empty_s)
+        return Finding {
+            scenario: scenario,
+            pass_name: "bfs",
+            states_seen: 1,
+            bfs_states: 1,
+            walk_states: 0,
+            actions: empty_a,
+            states: [start],
+            token: tok,
+        }
+    }
+    let seen: [S] = [start]
+    let depths: [int] = [0]
+    let parents: [int] = [-1]
+    let dummy_seed = actions(start)
+    let has_dummy = dummy_seed.len() > 0
+    let via: [A] = if has_dummy { [dummy_seed[0]] } else { [] }
+    let head = 0
+    let bfs_states = 1
+    let walk_states = 0
+    let hit_budget = false
+    while head < seen.len() && !hit_budget {
+        let idx = head
+        head += 1
+        let cur = seen[idx]
+        let depth = depths[idx]
+        if depth >= max_depth { continue }
+        let choices = actions(cur)
+        for a in choices {
+            let next = step(cur, a)
+            if has_state(seen, next) { continue }
+            if bfs_states >= budget {
+                hit_budget = true
+                break
+            }
+            let next_idx = seen.len()
+            seen.add(next)
+            depths.add(depth + 1)
+            parents.add(idx)
+            via.add(a)
+            bfs_states += 1
+            if !invariant(next) {
+                let raw = reconstruct(parents, via, next_idx)
+                let shrunk = shrink_trace(start, raw, step, invariant)
+                let states = run_trace(start, shrunk, step)
+                let codes = action_indices(start, shrunk, actions, step)
+                let tok = encode_token(program, scenario, "", codes)
+                return Finding {
+                    scenario: scenario,
+                    pass_name: "bfs",
+                    states_seen: bfs_states,
+                    bfs_states: bfs_states,
+                    walk_states: 0,
+                    actions: shrunk,
+                    states: states,
+                    token: tok,
+                }
+            }
+        }
+    }
+    let rng = if seed == 0 { ZERO_SEED } else { seed }
+    for _wi in 0..walks {
+        let cur = start
+        let path: [A] = []
+        for _si in 0..walk_len {
+            let choices = actions(cur)
+            if choices.len() == 0 { break }
+            rng = rng_next(rng)
+            let pick = rng_bounded(rng, choices.len())
+            let a = choices[pick]
+            let next = step(cur, a)
+            path.add(a)
+            if !has_state(seen, next) {
+                seen.add(next)
+                walk_states += 1
+                if !invariant(next) {
+                    let shrunk = shrink_trace(start, path, step, invariant)
+                    let states = run_trace(start, shrunk, step)
+                    let codes = action_indices(start, shrunk, actions, step)
+                    let tok = encode_token(program, scenario, "", codes)
+                    return Finding {
+                        scenario: scenario,
+                        pass_name: "random_walk",
+                        states_seen: bfs_states + walk_states,
+                        bfs_states: bfs_states,
+                        walk_states: walk_states,
+                        actions: shrunk,
+                        states: states,
+                        token: tok,
+                    }
+                }
+            }
+            cur = next
+        }
+    }
+    null
+}
+
+/// Returns `true` when every state reached by `search` satisfies `invariant`.
+fn holds<S, A>(
+    start: S,
+    actions: (S) -> [A],
+    step: (S, A) -> S,
+    invariant: (S) -> bool,
+    budget: int = 10000,
+    max_depth: int = 16,
+    walks: int = 0,
+    seed: int = 1,
+    walk_len: int = 20,
+) -> bool {
+    search(start, actions, step, invariant, budget, max_depth, walks, seed, walk_len) == null
+}
+
+fn parse_nonneg_int(s: str) -> int? {
+    if s.len() == 0 { return null }
+    let bs = s.bytes()
+    let n = 0
+    for i in 0..bs.len() {
+        let b = bs[i]
+        if b < 48 || b > 57 { return null }
+        n = n * 10 + (b - 48)
+    }
+    n
+}
+
+/// Replays an `lx1` token from `start`. Returns the `Finding` if the invariant still
+/// fails at the end of the replayed trace, or `null` if it holds or the token is invalid.
+fn replay<S, A>(
+    start: S,
+    actions: (S) -> [A],
+    step: (S, A) -> S,
+    invariant: (S) -> bool,
+    token: str,
+    program: str = "model",
+) -> Finding<S, A>? {
+    let tok = decode_token(token)?
+    if tok.program != program_tag(program) { return null }
+    let cur = start
+    let trace: [A] = []
+    let states: [S] = [cur]
+    for code in tok.steps {
+        let ix = parse_nonneg_int(code) ?? -1
+        let choices = actions(cur)
+        if ix < 0 || ix >= choices.len() { return null }
+        let a = choices[ix]
+        cur = step(cur, a)
+        trace.add(a)
+        states.add(cur)
+    }
+    if invariant(cur) { return null }
+    Finding {
+        scenario: tok.scenario,
+        pass_name: "replay",
+        states_seen: states.len(),
+        bfs_states: 0,
+        walk_states: 0,
+        actions: trace,
+        states: states,
+        token: token,
+    }
+}
+
+// ── checks ────────────────────────────────────────────────────────────────
+
+enum TestStep { IncA, IncB, Noop }
+
+struct TestPair { a: int, b: int }
+
+fn test_actions(_m: TestPair) -> [TestStep] {
+    [TestStep::IncA, TestStep::IncB, TestStep::Noop]
+}
+
+fn test_step(m: TestPair, s: TestStep) -> TestPair {
+    match s {
+        TestStep::IncA => TestPair { a: m.a + 1, b: m.b }
+        TestStep::IncB => TestPair { a: m.a, b: m.b + 1 }
+        TestStep::Noop => m
+    }
+}
+
+fn test_inv(m: TestPair) -> bool {
+    !(m.a >= 3 && m.b >= 2)
+}
+
+check (decode_token(encode_token("app", "sc!", "meta", ["0", "1", "a:b"]))?.steps.len() ?? 0) == 3
+check decode_token("bad-token") == null
+
+let found = search(TestPair { a: 0, b: 0 }, test_actions, test_step, test_inv, 200, 6, 0, 1, 20, "default", "pair")
+check found != null
+check (found?.actions.len() ?? 0) == 5
+check found?.states[5] == TestPair { a: 3, b: 2 }
+check found?.token.starts_with("lx1.") ?? false
+check holds(TestPair { a: 0, b: 0 }, test_actions, test_step, |m| m.a < 5, 50, 3)
+let replayed = replay(TestPair { a: 0, b: 0 }, test_actions, test_step, test_inv, found?.token ?? "", "pair")
+check replayed != null
+check (replayed?.actions.len() ?? 0) == 5
+check replay(TestPair { a: 0, b: 0 }, test_actions, test_step, |m| true, found?.token ?? "", "pair") == null
+check replay(TestPair { a: 0, b: 0 }, test_actions, test_step, test_inv, found?.token ?? "", "other") == null

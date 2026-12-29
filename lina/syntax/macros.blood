@@ -53,12 +53,14 @@ pub struct ReflectEnum {
     pub variants: Vec<ReflectVariant> = []
 }
 
-/// Declarations available to reflection macros (`fields!`, `variants!`, `fns!`, `sig!`).
-/// The multi-file loader can populate this from earlier files in the program.
+/// Declarations available to reflection macros (`fields!`, `variants!`, `fns!`, `sig!`)
+/// and user-defined `macro` declarations collected across files in a program.
 pub struct MacroDecls {
     pub structs: Vec<ReflectStruct> = []
     pub enums: Vec<ReflectEnum> = []
     pub fns: Vec<ReflectFn> = []
+    pub user_macro_names: Vec<str> = []
+    pub user_macros: Vec<str> = []
 }
 
 /// Result of macro expansion over one source file's token stream.
@@ -1078,6 +1080,45 @@ priv fn set_fn(mut decls: MacroDecls, move f: ReflectFn) {
     decls.fns.push(move f)
 }
 
+priv fn set_user_macro(mut decls: MacroDecls, move name: str, move src: str) {
+    for i in 0..decls.user_macro_names.len() {
+        if decls.user_macro_names[i] == name {
+            decls.user_macros[i] = src
+            return
+        }
+    }
+    decls.user_macro_names.push(move name)
+    decls.user_macros.push(move src)
+}
+
+priv fn set_macro(mut ex: Expander, move def: MacroDef) {
+    for i in 0..ex.macros.len() {
+        if ex.macros[i].name == def.name {
+            ex.macros[i] = def
+            return
+        }
+    }
+    ex.macros.push(move def)
+}
+
+/// Returns the identifier names invoked as `name!(...)` / `name![...]` / `name!{...}` in `toks`.
+pub fn macro_call_names(src: str, toks: [Tok]) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i + 2 < toks.len() {
+        if toks[i].kind == .Ident
+            && toks[i + 1].kind == .Bang
+            && toks[i + 1].glued
+            && is_open_delim(toks[i + 2].kind)
+            && toks[i + 2].glued {
+            let nm = slice_src(src, toks[i].span)
+            if !out.contains(nm) { out.push(nm) }
+        }
+        i += 1
+    }
+    out
+}
+
 priv fn collect_fn_sig(toks: [MTok], at: u64, owner: Option<str>, move doc: str, move marks: Vec<ReflectMark>) -> (ReflectFn, u64) {
     let i = at + 1
     let fname = if i < toks.len() { toks[i].text.clone() } else { "" }
@@ -1409,14 +1450,14 @@ priv fn collect_enum_decl(toks: [MTok], at: u64) -> (ReflectEnum, u64) {
     (ReflectEnum { name, variants }, i)
 }
 
-/// Pre-pass collecting `struct`, `enum`, `fn`, and `impl` declarations syntactically
-/// so reflection macros see items declared anywhere in the file or in `extra_decls`.
+/// Pre-pass collecting `struct`, `enum`, `fn`, `impl`, and `macro` declarations syntactically
+/// so reflection and user macros see items declared anywhere in the file or in `extra_decls`.
 pub fn collect_decls(src: str, toks: [Tok], move extra_decls: MacroDecls) -> MacroDecls {
     let mtoks = toks_to_mtoks(src, toks)
-    collect_mtok_decls(mtoks, move extra_decls)
+    collect_mtok_decls(src, mtoks, move extra_decls)
 }
 
-priv fn collect_mtok_decls(toks: [MTok], move extra_decls: MacroDecls) -> MacroDecls {
+priv fn collect_mtok_decls(src: str, toks: [MTok], move extra_decls: MacroDecls) -> MacroDecls {
     let decls = extra_decls
     let pending_doc = ""
     let pending_marks: Vec<ReflectMark> = []
@@ -1447,11 +1488,24 @@ priv fn collect_mtok_decls(toks: [MTok], move extra_decls: MacroDecls) -> MacroD
             continue
         }
         if is_macro_decl_at(toks, i) {
+            let start_off = toks[i].span.start
+            let mname = if i + 1 < toks.len() && toks[i + 1].kind == .Ident {
+                toks[i + 1].text.clone()
+            } else {
+                ""
+            }
             let open = i + 2
             if find_closer(toks, open) is .Some(close) {
                 i = close + 1
                 if toks[open].kind == .LParen && i < toks.len() && toks[i].kind == .LBrace {
                     if find_closer(toks, i) is .Some(bc) { i = bc + 1 }
+                }
+                if mname.len() > 0 && i > 0 {
+                    let end_off = toks[i - 1].span.end
+                    let msrc = slice_src(src, Span { start: start_off, end: end_off })
+                    if msrc.len() > 0 {
+                        set_user_macro(mut decls, mname, msrc)
+                    }
                 }
             } else {
                 i += 1
@@ -1847,17 +1901,26 @@ priv fn expand_call(mut ex: Expander, toks: [MTok], at: u64) -> (Vec<MTok>, u64)
 /// synthesized texts and call-site origin metadata.
 pub fn expand_source(src: str, toks: [Tok], move extra_decls: MacroDecls) -> ExpandedSource fails { Error } {
     let mtoks = toks_to_mtoks(src, toks)
-    if !needs_macro_pass(mtoks) {
+    if !needs_macro_pass(mtoks) && extra_decls.user_macros.len() == 0 {
         return ExpandedSource { toks: toks.to_vec(), synth_texts: [], origins: [] }
     }
-    let decls = collect_mtok_decls(mtoks, move extra_decls)
+    let inherited_macros = extra_decls.user_macros.clone()
+    let decls = collect_mtok_decls(src, mtoks, move extra_decls)
     let ex = Expander { decls }
+    for msrc in inherited_macros {
+        let mt = lex(msrc)?
+        let mm = toks_to_mtoks(msrc, mt)
+        if mm.len() > 0 && is_macro_decl_at(mm, 0) {
+            let (def, _) = parse_macro_decl(mm, 0)?
+            set_macro(mut ex, move def)
+        }
+    }
     let work: Vec<MTok> = mtoks
     let i: u64 = 0
     while i < work.len() {
         if is_macro_decl_at(work, i) {
             let (def, next_i) = parse_macro_decl(work, i)?
-            ex.macros.push(move def)
+            set_macro(mut ex, move def)
             let spliced: Vec<MTok> = Vec.with_capacity(work.len() - (next_i - i))
             for j in 0..i {
                 spliced.push(MTok { kind: work[j].kind, span: work[j].span, text: work[j].text.clone(), glued: work[j].glued, newline_before: work[j].newline_before, mark: work[j].mark })
@@ -1881,6 +1944,24 @@ pub fn expand_source(src: str, toks: [Tok], move extra_decls: MacroDecls) -> Exp
                     expand_call(mut ex, work, i)?
                 } else {
                     expand_reflect_call(mut ex, work, i)?
+                }
+                if is_user {
+                    let k: u64 = 0
+                    while k < expanded.len() {
+                        if expanded[k].kind == .KwStruct {
+                            let (sdef, nk) = collect_struct_decl(expanded, k)
+                            set_struct(mut ex.decls, move sdef)
+                            k = nk
+                            continue
+                        }
+                        if expanded[k].kind == .KwEnum {
+                            let (edef, nk) = collect_enum_decl(expanded, k)
+                            set_enum(mut ex.decls, move edef)
+                            k = nk
+                            continue
+                        }
+                        k += 1
+                    }
                 }
                 // Splice in place so surrounding context (e.g. `let x = ...`) is preserved
                 // for statement-vs-expression checks on nested expansions.
