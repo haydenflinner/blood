@@ -1,0 +1,1715 @@
+namespace lina.check
+
+/// One lost change found inside a function: a by-value parameter (not `inout`, including
+/// `self`) or local binding that is changed here and never read afterwards on any path.
+@derive(Eq, Show)
+pub struct LostChange {
+    /// Index of the enclosing `Item.Fn` in `Module.items` (same order as `Checked.fns`).
+    pub fn_idx: u32
+    /// Name of the enclosing function.
+    pub fn_name: str
+    /// Source span of the changing statement or expression.
+    pub at: lina.syntax.Span
+    /// Name of the binding that was changed.
+    pub name: str
+    /// True when the binding is a parameter of the enclosing function (never `inout`).
+    pub is_param: bool
+    /// Index into the enclosing function's `params` list when `is_param` is true.
+    pub param_idx: u32
+    /// Display type of the parameter when known (empty when unannotated in parsed-only mode).
+    pub param_ty: str
+    /// True when the parameter type is a list (picks `&list` over `&value` in the hint).
+    pub is_list_param: bool
+    /// True when the change came from a mutating method/member call rather than assignment.
+    pub is_call: bool
+    /// Name of the mutating method/member, or `""` for assignment / `inout` forwarding.
+    pub method_name: str
+    /// Refusal message written for the programmer.
+    pub message: str
+}
+
+/// True when `name` is a built-in member that mutates its receiver in place.
+/// Mirrors every `recv: .Mut` entry in `members.blood` plus `hof.blood`'s `sort_by`.
+pub fn is_mutating_member_name(name: str) -> bool {
+    match name {
+        "add" | "push" | "extend" | "remove" | "remove_at" | "insert_at"
+        | "pop" | "reverse" | "sort_by" | "select" | "clear_selection"
+        | "replace_selected" | "remove_selected" | "insert" | "clear" | "sort" => true
+        _ => false
+    }
+}
+
+/// Formats a `TypeExpr` from a parsed AST for human-readable hints.
+pub fn type_expr_text(m: lina.syntax.Module, id: lina.syntax.TypeId) -> str {
+    let te = m.type_expr(id)
+    match te.kind {
+        .Name(n) => n.clone()
+        .Nullable(inner) => {
+            let s = type_expr_text(m, inner)
+            "$s?"
+        }
+        .List(inner) => {
+            let s = type_expr_text(m, inner)
+            "[$s]"
+        }
+        .Generic { owner, name, args } => {
+            let out = ""
+            if owner is .Some(o) {
+                out.push(o)
+                out.push("::")
+            }
+            out.push(name)
+            if args.len() > 0 {
+                out.push("<")
+                for i in 0..args.len() {
+                    if i > 0 { out.push(", ") }
+                    out.push(type_expr_text(m, args[i]))
+                }
+                out.push(">")
+            }
+            out
+        }
+        .Fn { params, ret } => {
+            let out = "("
+            for i in 0..params.len() {
+                if i > 0 { out.push(", ") }
+                out.push(type_expr_text(m, params[i]))
+            }
+            out.push(") -> ")
+            out.push(type_expr_text(m, ret))
+            out
+        }
+        .UnitQuotient { num, den } => {
+            let a = type_expr_text(m, num)
+            let b = type_expr_text(m, den)
+            "$a/$b"
+        }
+        .UnitProduct { lhs, rhs } => {
+            let a = type_expr_text(m, lhs)
+            let b = type_expr_text(m, rhs)
+            "$a*$b"
+        }
+        .Fallible(inner) => {
+            let s = type_expr_text(m, inner)
+            "$s!"
+        }
+        .Tuple(elems) => {
+            let out = "("
+            for i in 0..elems.len() {
+                if i > 0 { out.push(", ") }
+                out.push(type_expr_text(m, elems[i]))
+            }
+            out.push(")")
+            out
+        }
+        .Map { key, value } => {
+            let k = type_expr_text(m, key)
+            let v = type_expr_text(m, value)
+            "{$k: $v}"
+        }
+        .Set(inner) => {
+            let s = type_expr_text(m, inner)
+            "{$s}"
+        }
+        .Union(parts) => {
+            let out = ""
+            for i in 0..parts.len() {
+                if i > 0 { out.push(" | ") }
+                out.push(type_expr_text(m, parts[i]))
+            }
+            out
+        }
+        .Refined { base, .. } => type_expr_text(m, base)
+        .UnitPow { base, exp } => {
+            let s = type_expr_text(m, base)
+            "$s^$exp"
+        }
+        .FixedLit(n) => "#$n"
+        .Assoc { base, name } => {
+            let b = type_expr_text(m, base)
+            "$b::$name"
+        }
+        .Impl(bounds) => {
+            let out = "impl "
+            for i in 0..bounds.len() {
+                if i > 0 { out.push(" + ") }
+                out.push(type_expr_text(m, bounds[i]))
+            }
+            out
+        }
+        .Ref(inner) => {
+            let s = type_expr_text(m, inner)
+            "&$s"
+        }
+        .Array { elem, len } => {
+            let s = type_expr_text(m, elem)
+            "[$s; $len]"
+        }
+        .Simd { elem, lanes } => {
+            let s = type_expr_text(m, elem)
+            "simd<$s, $lanes>"
+        }
+    }
+}
+
+priv struct BindingInfo {
+    name: str
+    is_param: bool
+    param_idx: u32
+    is_inout: bool
+    ty_text: str
+    is_list: bool
+    /// Skip reporting (e.g. `Ty.Error`, read-only `span`, or `_` wildcard).
+    skip: bool
+}
+
+/// Resolved per-function facts consumed by the single backward observation walk.
+/// Works identically whether built from `Checked` or from a parsed-only `Module`.
+priv struct FnFacts {
+    fn_idx: u32
+    fn_name: str
+    /// `local_id -> BindingInfo`
+    locals: Vec<BindingInfo> = []
+    /// `ExprId.raw -> local_id` for every local variable reference.
+    expr_local: Map<u32, u32> = Map.new()
+    /// `StmtId.raw -> local_id` for every `let` statement.
+    let_local: Map<u32, u32> = Map.new()
+    /// `ExprId.raw -> (method_name, from_inout_call)` for every mutating method/member call.
+    mut_calls: Map<u32, (str, bool)> = Map.new()
+    /// `ExprId.raw -> [arg ExprId.raw]` for `&place` args passed to `inout` params.
+    inout_args: Map<u32, Vec<u32>> = Map.new()
+    /// `ExprId.raw -> [local_id]` for stored closure captures.
+    closure_captures: Map<u32, Vec<u32>> = Map.new()
+    /// `ExprId.raw -> body ExprId.raw` for inline closures (or lambdas in parsed mode).
+    lambda_bodies: Map<u32, u32> = Map.new()
+    /// `ExprId.raw -> [place ExprId.raw]` for lent `with P = &place` bindings.
+    with_lent_places: Map<u32, Vec<u32>> = Map.new()
+    /// `ExprId.raw -> [place ExprId.raw]` for direct `with P = place` reads.
+    with_direct_places: Map<u32, Vec<u32>> = Map.new()
+}
+
+priv fn set_add(mut s: Vec<u32>, id: u32) {
+    for x in s {
+        if x == id { return }
+    }
+    s.push(id)
+}
+
+priv fn set_remove(mut s: Vec<u32>, id: u32) {
+    let i: u64 = 0
+    while i < s.len() {
+        if s[i] == id {
+            let last = s.len() - 1
+            s[i] = s[last]
+            s.truncate(last)
+            return
+        }
+        i += 1
+    }
+}
+
+priv fn set_has(s: [u32], id: u32) -> bool {
+    for x in s {
+        if x == id { return true }
+    }
+    false
+}
+
+priv fn set_clone(s: [u32]) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for x in s { out.push(x) }
+    out
+}
+
+priv fn set_union(mut dst: Vec<u32>, src: [u32]) {
+    for x in src { set_add(mut dst, x) }
+}
+
+priv fn set_subset(sub: [u32], sup: [u32]) -> bool {
+    for x in sub {
+        if !set_has(sup, x) { return false }
+    }
+    true
+}
+
+priv fn place_root_expr(m: lina.syntax.Module, id: lina.syntax.ExprId) -> lina.syntax.ExprId {
+    let at = id
+    loop {
+        let e = m.expr(at)
+        match e.kind {
+            .Field { base, .. } => at = base
+            .Index { base, .. } => at = base
+            _ => break
+        }
+    }
+    at
+}
+
+priv fn unwrap_borrow(m: lina.syntax.Module, id: lina.syntax.ExprId) -> lina.syntax.ExprId {
+    let e = m.expr(id)
+    if e.kind is .Unary { op: .Borrow, operand } { operand } else { id }
+}
+
+priv fn format_lost_message(fn_name: str, info: BindingInfo) -> str {
+    let name = info.name
+    if !info.is_param {
+        return "`$name` is changed here and never used again"
+    }
+    if name == "self" {
+        return "`self` is changed here, but `$fn_name` never returns it and the caller keeps its own copy: return `self`, or declare `inout self`"
+    }
+    let sample = if info.is_list { "list" } else { "value" }
+    if info.ty_text.len() > 0 {
+        let ty = info.ty_text
+        "`$name` is changed here, but `$fn_name` never returns it and the caller keeps its own copy: return `$name`, or declare `inout $name: $ty` and call `$fn_name(&$sample)`"
+    } else {
+        "`$name` is changed here, but `$fn_name` never returns it and the caller keeps its own copy: return `$name`, or declare `inout $name` and call `$fn_name(&$sample)`"
+    }
+}
+
+priv struct LostCtx {
+    facts: FnFacts
+    /// Local IDs genuinely observed (read) at the head of the enclosing loop.
+    loop_head: Vec<u32> = []
+    /// Local IDs genuinely observed (read) after the enclosing loop exits.
+    loop_exit: Vec<u32> = []
+    /// Found lost changes during the recording pass.
+    found: Vec<LostChange> = []
+    /// `at.start` keys already recorded to avoid duplicate reports on the same span.
+    seen_spans: Vec<u32> = []
+}
+
+priv fn has_seen_span(seen: [u32], start: u32) -> bool {
+    for x in seen {
+        if x == start { return true }
+    }
+    false
+}
+
+/// Records a lost change if `id` is a non-`inout`, non-skipped local that is not in `obs_after`.
+/// When `from_inout_call` is true, only by-value parameters are flagged (a local passed to
+/// an `inout` helper such as `swap(&x, &y)` may be read or used for another argument/result).
+priv fn check_mutation(
+    mut ctx: LostCtx,
+    at: lina.syntax.Span,
+    id: u32,
+    obs_after: [u32],
+    is_call: bool,
+    method_name: str,
+    from_inout_call: bool,
+) {
+    if id.to_u64() >= ctx.facts.locals.len() { return }
+    let info = ctx.facts.locals[id]
+    if info.is_inout || info.skip { return }
+    if from_inout_call && !info.is_param { return }
+    if set_has(obs_after, id) { return }
+    if has_seen_span(ctx.seen_spans, at.start) { return }
+    ctx.seen_spans.push(at.start)
+    let message = format_lost_message(ctx.facts.fn_name, info)
+    ctx.found.push(LostChange {
+        fn_idx: ctx.facts.fn_idx
+        fn_name: ctx.facts.fn_name.clone()
+        at
+        name: info.name.clone()
+        is_param: info.is_param
+        param_idx: info.param_idx
+        param_ty: info.ty_text.clone()
+        is_list_param: info.is_list
+        is_call
+        method_name: method_name.clone()
+        message
+    })
+}
+
+/// Collects every local id referenced inside `expr` (for closures / lambdas in read position).
+priv fn collect_reads_expr(m: lina.syntax.Module, facts: FnFacts, id: lina.syntax.ExprId, mut obs: Vec<u32>) {
+    let e = m.expr(id)
+    match e.kind {
+        .Name(_) => {
+            if facts.expr_local.lookup(id.raw) is .Some(lid) { set_add(mut obs, lid) }
+        }
+        .Quantity { number, .. } => collect_reads_expr(m, facts, number, mut obs)
+        .Field { base, .. } | .OptionalField { base, .. } => collect_reads_expr(m, facts, base, mut obs)
+        .Index { base, index } | .OptionalIndex { base, index } => {
+            collect_reads_expr(m, facts, base, mut obs)
+            collect_reads_expr(m, facts, index, mut obs)
+        }
+        .Call { callee, args } | .GenericCall { callee, args, .. } => {
+            collect_reads_expr(m, facts, callee, mut obs)
+            for a in args { collect_reads_expr(m, facts, a.value, mut obs) }
+        }
+        .MethodCall { recv, args, .. } | .GenericMethodCall { recv, args, .. } => {
+            collect_reads_expr(m, facts, recv, mut obs)
+            for a in args { collect_reads_expr(m, facts, a.value, mut obs) }
+        }
+        .Unary { operand, .. } | .Try(operand) | .Unwrap(operand) | .Raise(operand)
+        | .Collect(operand) | .Is { value: operand, .. } | .PrefixGlyph { operand, .. }
+        | .PostfixGlyph { operand, .. } | .Norm(operand) => {
+            collect_reads_expr(m, facts, operand, mut obs)
+        }
+        .Binary { lhs, rhs, .. } | .NamedOp { lhs, rhs, .. } => {
+            collect_reads_expr(m, facts, lhs, mut obs)
+            collect_reads_expr(m, facts, rhs, mut obs)
+        }
+        .ChainCmp { first, steps } => {
+            collect_reads_expr(m, facts, first, mut obs)
+            for st in steps { collect_reads_expr(m, facts, st.rhs, mut obs) }
+        }
+        .If { cond, then, otherwise } => {
+            collect_reads_expr(m, facts, cond, mut obs)
+            collect_reads_block(m, facts, then, mut obs)
+            if otherwise is .Some(o) { collect_reads_expr(m, facts, o, mut obs) }
+        }
+        .IfLet { value, then, otherwise, .. } => {
+            collect_reads_expr(m, facts, value, mut obs)
+            collect_reads_block(m, facts, then, mut obs)
+            if otherwise is .Some(o) { collect_reads_expr(m, facts, o, mut obs) }
+        }
+        .Block(b) | .Loop(b) => collect_reads_block(m, facts, b, mut obs)
+        .While { cond, body } => {
+            collect_reads_expr(m, facts, cond, mut obs)
+            collect_reads_block(m, facts, body, mut obs)
+        }
+        .WhileLet { value, body, .. } => {
+            collect_reads_expr(m, facts, value, mut obs)
+            collect_reads_block(m, facts, body, mut obs)
+        }
+        .For { iter, body, guard, .. } => {
+            collect_reads_expr(m, facts, iter, mut obs)
+            if guard is .Some(g) { collect_reads_expr(m, facts, g, mut obs) }
+            collect_reads_expr(m, facts, body, mut obs)
+        }
+        .StructLit { fields, base, .. } | .PathStructLit { fields, base, .. } => {
+            for f in fields { collect_reads_expr(m, facts, f.value, mut obs) }
+            if base is .Some(b) { collect_reads_expr(m, facts, b, mut obs) }
+        }
+        .ListLit(items) | .Tuple(items) | .SetLit(items) => {
+            for item in items { collect_reads_expr(m, facts, item, mut obs) }
+        }
+        .MapLit(entries) => {
+            for en in entries {
+                collect_reads_expr(m, facts, en.key, mut obs)
+                collect_reads_expr(m, facts, en.value, mut obs)
+            }
+        }
+        .Match { scrutinee, arms, .. } => {
+            collect_reads_expr(m, facts, scrutinee, mut obs)
+            for arm in arms {
+                if arm.guard is .Some(g) { collect_reads_expr(m, facts, g, mut obs) }
+                collect_reads_expr(m, facts, arm.body, mut obs)
+            }
+        }
+        .Lambda { body, .. } | .TypedLambda { body, .. } => collect_reads_expr(m, facts, body, mut obs)
+        .With { bindings, body } => {
+            for b in bindings { collect_reads_expr(m, facts, b.value, mut obs) }
+            collect_reads_block(m, facts, body, mut obs)
+        }
+        .FStr(parts) => {
+            for p in parts {
+                match p {
+                    .Hole(h) => collect_reads_expr(m, facts, h, mut obs)
+                    .HoleSpec { expr: h, .. } => collect_reads_expr(m, facts, h, mut obs)
+                    _ => {}
+                }
+            }
+        }
+        .Return(v) | .Break(v) => {
+            if v is .Some(inner) { collect_reads_expr(m, facts, inner, mut obs) }
+        }
+        .Catch { body, handler, .. } | .Absolve { body, handler } => {
+            collect_reads_expr(m, facts, body, mut obs)
+            collect_reads_expr(m, facts, handler, mut obs)
+        }
+        .Range { start, end, .. } => {
+            if start is .Some(lo) { collect_reads_expr(m, facts, lo, mut obs) }
+            if end is .Some(hi) { collect_reads_expr(m, facts, hi, mut obs) }
+        }
+        _ => {}
+    }
+}
+
+priv fn collect_reads_block(m: lina.syntax.Module, facts: FnFacts, id: lina.syntax.BlockId, mut obs: Vec<u32>) {
+    let b = m.block(id)
+    for st in b.stmts { collect_reads_stmt(m, facts, st, mut obs) }
+    if b.tail is .Some(t) { collect_reads_expr(m, facts, t, mut obs) }
+}
+
+priv fn collect_reads_stmt(m: lina.syntax.Module, facts: FnFacts, id: lina.syntax.StmtId, mut obs: Vec<u32>) {
+    let st = m.stmt(id)
+    match st.kind {
+        .Let { value, otherwise, .. } | .LetPat { value, otherwise, .. } => {
+            collect_reads_expr(m, facts, value, mut obs)
+            if otherwise is .Some(b) { collect_reads_block(m, facts, b, mut obs) }
+        }
+        .Assign { target, value, .. } => {
+            collect_reads_expr(m, facts, target, mut obs)
+            collect_reads_expr(m, facts, value, mut obs)
+        }
+        .Expr(e) | .Check(e) | .Collect(e) | .Raise(e) | .Yield(e) => collect_reads_expr(m, facts, e, mut obs)
+        .Return(v) | .Break(v) => {
+            if v is .Some(e) { collect_reads_expr(m, facts, e, mut obs) }
+        }
+        .While { cond, body } => {
+            collect_reads_expr(m, facts, cond, mut obs)
+            collect_reads_block(m, facts, body, mut obs)
+        }
+        .WhileLet { value, body, .. } => {
+            collect_reads_expr(m, facts, value, mut obs)
+            collect_reads_block(m, facts, body, mut obs)
+        }
+        .Loop(b) => collect_reads_block(m, facts, b, mut obs)
+        .For { iter, body, guard, .. } => {
+            collect_reads_expr(m, facts, iter, mut obs)
+            if guard is .Some(g) { collect_reads_expr(m, facts, g, mut obs) }
+            collect_reads_block(m, facts, body, mut obs)
+        }
+        .ForCollect { iter, body, guard, .. } => {
+            collect_reads_expr(m, facts, iter, mut obs)
+            if guard is .Some(g) { collect_reads_expr(m, facts, g, mut obs) }
+            collect_reads_expr(m, facts, body, mut obs)
+        }
+        _ => {}
+    }
+}
+
+/// Reads index subexpressions of a place target (e.g. `i` in `a[i].f = v`) without
+/// marking the place root `a` itself as genuinely observed.
+priv fn obs_place_indices(
+    mut ctx: LostCtx,
+    m: lina.syntax.Module,
+    id: lina.syntax.ExprId,
+    move obs: Vec<u32>,
+    record: bool,
+) -> Vec<u32> {
+    let cur = obs
+    let at = id
+    loop {
+        let e = m.expr(at)
+        match e.kind {
+            .Field { base, .. } => at = base
+            .Index { base, index } => {
+                cur = obs_expr(mut ctx, m, index, move cur, record)
+                at = base
+            }
+            _ => break
+        }
+    }
+    cur
+}
+
+priv fn obs_loop_for(
+    mut ctx: LostCtx,
+    m: lina.syntax.Module,
+    body_block: Option<lina.syntax.BlockId>,
+    body_expr: Option<lina.syntax.ExprId>,
+    guard: Option<lina.syntax.ExprId>,
+    obs_after: [u32],
+    record: bool,
+) -> Vec<u32> {
+    let saved_head = std.mem.take(mut ctx.loop_head)
+    let saved_exit = std.mem.take(mut ctx.loop_exit)
+    let head = set_clone(obs_after)
+    ctx.loop_exit = set_clone(obs_after)
+    let iter: u64 = 0
+    while iter < 16 {
+        ctx.loop_head = set_clone(head)
+        let before = if body_block is .Some(b) {
+            obs_block(mut ctx, m, b, set_clone(head), false)
+        } else if body_expr is .Some(be) {
+            obs_expr(mut ctx, m, be, set_clone(head), false)
+        } else {
+            set_clone(head)
+        }
+        if guard is .Some(g) {
+            before = obs_expr(mut ctx, m, g, move before, false)
+        }
+        if set_subset(before, head) { break }
+        set_union(mut head, before)
+        iter += 1
+    }
+    ctx.loop_head = set_clone(head)
+    let final_before = if record {
+        let b = if body_block is .Some(blk) {
+            obs_block(mut ctx, m, blk, set_clone(head), true)
+        } else if body_expr is .Some(be) {
+            obs_expr(mut ctx, m, be, set_clone(head), true)
+        } else {
+            set_clone(head)
+        }
+        if guard is .Some(g) {
+            b = obs_expr(mut ctx, m, g, move b, true)
+        }
+        b
+    } else {
+        set_clone(head)
+    }
+    set_union(mut final_before, obs_after)
+    ctx.loop_head = saved_head
+    ctx.loop_exit = saved_exit
+    final_before
+}
+
+priv fn obs_loop_while(
+    mut ctx: LostCtx,
+    m: lina.syntax.Module,
+    cond: lina.syntax.ExprId,
+    body: lina.syntax.BlockId,
+    obs_after: [u32],
+    record: bool,
+) -> Vec<u32> {
+    let saved_head = std.mem.take(mut ctx.loop_head)
+    let saved_exit = std.mem.take(mut ctx.loop_exit)
+    let head = set_clone(obs_after)
+    ctx.loop_exit = set_clone(obs_after)
+    let iter: u64 = 0
+    while iter < 16 {
+        ctx.loop_head = set_clone(head)
+        let b_in = obs_block(mut ctx, m, body, set_clone(head), false)
+        set_union(mut b_in, obs_after)
+        let before_cond = obs_expr(mut ctx, m, cond, move b_in, false)
+        if set_subset(before_cond, head) { break }
+        set_union(mut head, before_cond)
+        iter += 1
+    }
+    ctx.loop_head = set_clone(head)
+    let out = if record {
+        let b_in = obs_block(mut ctx, m, body, set_clone(head), true)
+        set_union(mut b_in, obs_after)
+        obs_expr(mut ctx, m, cond, move b_in, true)
+    } else {
+        set_clone(head)
+    }
+    ctx.loop_head = saved_head
+    ctx.loop_exit = saved_exit
+    out
+}
+
+priv fn obs_loop_infinite(
+    mut ctx: LostCtx,
+    m: lina.syntax.Module,
+    body: lina.syntax.BlockId,
+    obs_after: [u32],
+    record: bool,
+) -> Vec<u32> {
+    let saved_head = std.mem.take(mut ctx.loop_head)
+    let saved_exit = std.mem.take(mut ctx.loop_exit)
+    let head: Vec<u32> = []
+    ctx.loop_exit = set_clone(obs_after)
+    let iter: u64 = 0
+    while iter < 16 {
+        ctx.loop_head = set_clone(head)
+        let b_in = obs_block(mut ctx, m, body, set_clone(head), false)
+        if set_subset(b_in, head) { break }
+        set_union(mut head, b_in)
+        iter += 1
+    }
+    ctx.loop_head = set_clone(head)
+    let out = if record {
+        obs_block(mut ctx, m, body, set_clone(head), true)
+    } else {
+        set_clone(head)
+    }
+    ctx.loop_head = saved_head
+    ctx.loop_exit = saved_exit
+    out
+}
+
+priv fn obs_expr(
+    mut ctx: LostCtx,
+    m: lina.syntax.Module,
+    id: lina.syntax.ExprId,
+    move obs: Vec<u32>,
+    record: bool,
+) -> Vec<u32> {
+    let e = m.expr(id)
+    match e.kind {
+        .Name(_) => {
+            if ctx.facts.expr_local.lookup(id.raw) is .Some(lid) { set_add(mut obs, lid) }
+            obs
+        }
+        .Quantity { number, .. } => obs_expr(mut ctx, m, number, move obs, record)
+        .Field { base, .. } | .OptionalField { base, .. } => obs_expr(mut ctx, m, base, move obs, record)
+        .Index { base, index } | .OptionalIndex { base, index } => {
+            let l1 = obs_expr(mut ctx, m, index, move obs, record)
+            obs_expr(mut ctx, m, base, move l1, record)
+        }
+        .Call { callee, args } | .GenericCall { callee, args, .. } => {
+            let io_list = ctx.facts.inout_args.lookup(id.raw) ?? []
+            let cur = obs
+            let i = args.len()
+            while i > 0 {
+                i -= 1
+                let a_val = args[i].value
+                if set_has(io_list, a_val.raw) {
+                    let place = unwrap_borrow(m, a_val)
+                    let root = place_root_expr(m, place)
+                    if ctx.facts.expr_local.lookup(root.raw) is .Some(lid) {
+                        if record {
+                            check_mutation(mut ctx, e.span, lid, cur, false, "", true)
+                        }
+                        // An `inout` call (such as `run_pure(..., &data)`) may read a local
+                        // through the borrow. Do NOT mark by-value parameters observed here,
+                        // so `fn f(xs: [int]) { xs.add(1); other(&xs) }` is still refused.
+                        if lid.to_u64() < ctx.facts.locals.len() && !ctx.facts.locals[lid].is_param {
+                            set_add(mut cur, lid)
+                        }
+                    }
+                    cur = obs_place_indices(mut ctx, m, place, move cur, record)
+                } else {
+                    cur = obs_expr(mut ctx, m, a_val, move cur, record)
+                }
+            }
+            obs_expr(mut ctx, m, callee, move cur, record)
+        }
+        .MethodCall { recv, args, .. } | .GenericMethodCall { recv, args, .. } => {
+            let io_list = ctx.facts.inout_args.lookup(id.raw) ?? []
+            let cur = obs
+            let is_mut = ctx.facts.mut_calls.lookup(id.raw)
+            // Check receiver mutation against `obs` AFTER this call (arguments run before
+            // the receiver changes, so reads of the receiver in arguments do not observe
+            // the mutation itself).
+            if record && is_mut is .Some((mname, from_io)) {
+                let root = place_root_expr(m, recv)
+                if ctx.facts.expr_local.lookup(root.raw) is .Some(lid) {
+                    check_mutation(mut ctx, e.span, lid, cur, true, mname, from_io)
+                }
+            }
+            let i = args.len()
+            while i > 0 {
+                i -= 1
+                let a_val = args[i].value
+                if set_has(io_list, a_val.raw) {
+                    let place = unwrap_borrow(m, a_val)
+                    let root = place_root_expr(m, place)
+                    if ctx.facts.expr_local.lookup(root.raw) is .Some(lid) {
+                        if record {
+                            check_mutation(mut ctx, e.span, lid, cur, false, "", true)
+                        }
+                        // An `inout` call (such as `run_pure(..., &data)`) may read a local
+                        // through the borrow. Do NOT mark by-value parameters observed here,
+                        // so `fn f(xs: [int]) { xs.add(1); other(&xs) }` is still refused.
+                        if lid.to_u64() < ctx.facts.locals.len() && !ctx.facts.locals[lid].is_param {
+                            set_add(mut cur, lid)
+                        }
+                    }
+                    cur = obs_place_indices(mut ctx, m, place, move cur, record)
+                } else {
+                    cur = obs_expr(mut ctx, m, a_val, move cur, record)
+                }
+            }
+            if is_mut is .Some(_) {
+                // Only index subexpressions are observed; the receiver itself is mutated
+                // in place, so a dead mutation must NOT keep itself observed in loops.
+                obs_place_indices(mut ctx, m, recv, move cur, record)
+            } else {
+                obs_expr(mut ctx, m, recv, move cur, record)
+            }
+        }
+        .Unary { operand, .. } | .Try(operand) | .Unwrap(operand) | .Raise(operand)
+        | .Collect(operand) | .Is { value: operand, .. } | .PrefixGlyph { operand, .. }
+        | .PostfixGlyph { operand, .. } | .Norm(operand) => {
+            obs_expr(mut ctx, m, operand, move obs, record)
+        }
+        .Binary { lhs, rhs, .. } | .NamedOp { lhs, rhs, .. } => {
+            let l1 = obs_expr(mut ctx, m, rhs, move obs, record)
+            obs_expr(mut ctx, m, lhs, move l1, record)
+        }
+        .ChainCmp { first, steps } => {
+            let cur = obs
+            let i = steps.len()
+            while i > 0 {
+                i -= 1
+                cur = obs_expr(mut ctx, m, steps[i].rhs, move cur, record)
+            }
+            obs_expr(mut ctx, m, first, move cur, record)
+        }
+        .If { cond, then, otherwise } => {
+            let l_then = obs_block(mut ctx, m, then, set_clone(obs), record)
+            let l_else = if otherwise is .Some(o) {
+                obs_expr(mut ctx, m, o, set_clone(obs), record)
+            } else {
+                obs
+            }
+            set_union(mut l_then, l_else)
+            obs_expr(mut ctx, m, cond, move l_then, record)
+        }
+        .IfLet { value, then, otherwise, .. } => {
+            let l_then = obs_block(mut ctx, m, then, set_clone(obs), record)
+            let l_else = if otherwise is .Some(o) {
+                obs_expr(mut ctx, m, o, set_clone(obs), record)
+            } else {
+                obs
+            }
+            set_union(mut l_then, l_else)
+            obs_expr(mut ctx, m, value, move l_then, record)
+        }
+        .Block(b) => obs_block(mut ctx, m, b, move obs, record)
+        .StructLit { fields, base, .. } | .PathStructLit { fields, base, .. } => {
+            let cur = if base is .Some(b) { obs_expr(mut ctx, m, b, move obs, record) } else { obs }
+            let i = fields.len()
+            while i > 0 {
+                i -= 1
+                cur = obs_expr(mut ctx, m, fields[i].value, move cur, record)
+            }
+            cur
+        }
+        .ListLit(items) | .Tuple(items) | .SetLit(items) => {
+            let cur = obs
+            let i = items.len()
+            while i > 0 {
+                i -= 1
+                cur = obs_expr(mut ctx, m, items[i], move cur, record)
+            }
+            cur
+        }
+        .MapLit(entries) => {
+            let cur = obs
+            let i = entries.len()
+            while i > 0 {
+                i -= 1
+                cur = obs_expr(mut ctx, m, entries[i].value, move cur, record)
+                cur = obs_expr(mut ctx, m, entries[i].key, move cur, record)
+            }
+            cur
+        }
+        .Lambda { .. } | .TypedLambda { .. } => {
+            if ctx.facts.closure_captures.lookup(id.raw) is .Some(caps) {
+                for lid in caps { set_add(mut obs, lid) }
+            } else if ctx.facts.lambda_bodies.lookup(id.raw) is .Some(body_raw) {
+                collect_reads_expr(m, ctx.facts, lina.syntax.ExprId { raw: body_raw }, mut obs)
+            }
+            obs
+        }
+        .Match { scrutinee, arms, .. } => {
+            let arms_obs: Vec<u32> = []
+            for arm in arms {
+                let l_arm = obs_expr(mut ctx, m, arm.body, set_clone(obs), record)
+                if arm.guard is .Some(g) {
+                    l_arm = obs_expr(mut ctx, m, g, move l_arm, record)
+                }
+                set_union(mut arms_obs, l_arm)
+            }
+            obs_expr(mut ctx, m, scrutinee, move arms_obs, record)
+        }
+        .With { bindings, body } => {
+            let cur = obs_block(mut ctx, m, body, move obs, record)
+            let lent = ctx.facts.with_lent_places.lookup(id.raw) ?? []
+            for p_raw in lent {
+                let place = lina.syntax.ExprId { raw: p_raw }
+                let root = place_root_expr(m, place)
+                if record {
+                    if ctx.facts.expr_local.lookup(root.raw) is .Some(lid) {
+                        check_mutation(mut ctx, m.expr(place).span, lid, cur, false, "", true)
+                    }
+                }
+                if ctx.facts.expr_local.lookup(root.raw) is .Some(lid) {
+                    if lid.to_u64() < ctx.facts.locals.len() && !ctx.facts.locals[lid].is_param {
+                        set_add(mut cur, lid)
+                    }
+                }
+                cur = obs_place_indices(mut ctx, m, place, move cur, record)
+            }
+            let direct = ctx.facts.with_direct_places.lookup(id.raw) ?? []
+            for p_raw in direct {
+                if ctx.facts.expr_local.lookup(p_raw) is .Some(lid) {
+                    set_add(mut cur, lid)
+                }
+            }
+            let i = bindings.len()
+            while i > 0 {
+                i -= 1
+                if !set_has(lent, unwrap_borrow(m, bindings[i].value).raw) {
+                    cur = obs_expr(mut ctx, m, bindings[i].value, move cur, record)
+                }
+            }
+            cur
+        }
+        .FStr(parts) => {
+            let cur = obs
+            let i = parts.len()
+            while i > 0 {
+                i -= 1
+                match parts[i] {
+                    .Hole(h) => { cur = obs_expr(mut ctx, m, h, move cur, record) }
+                    .HoleSpec { expr: h, .. } => { cur = obs_expr(mut ctx, m, h, move cur, record) }
+                    _ => {}
+                }
+            }
+            cur
+        }
+        .Return(v) => {
+            if v is .Some(inner) { obs_expr(mut ctx, m, inner, [], record) } else { [] }
+        }
+        .Break(v) => {
+            let after = set_clone(ctx.loop_exit)
+            if v is .Some(inner) { obs_expr(mut ctx, m, inner, move after, record) } else { after }
+        }
+        .Continue => set_clone(ctx.loop_head)
+        .While { cond, body } => obs_loop_while(mut ctx, m, cond, body, obs, record)
+        .WhileLet { value, body, .. } => obs_loop_while(mut ctx, m, value, body, obs, record)
+        .Loop(b) => obs_loop_infinite(mut ctx, m, b, obs, record)
+        .For { iter, body, guard, .. } => {
+            let be = m.expr(body)
+            let l_body = if be.kind is .Block(b) {
+                obs_loop_for(mut ctx, m, .Some(b), .None, guard, obs, record)
+            } else {
+                obs_loop_for(mut ctx, m, .None, .Some(body), guard, obs, record)
+            }
+            obs_expr(mut ctx, m, iter, move l_body, record)
+        }
+        .Catch { body, handler, .. } | .Absolve { body, handler } => {
+            let l_h = obs_expr(mut ctx, m, handler, set_clone(obs), record)
+            set_union(mut l_h, obs)
+            obs_expr(mut ctx, m, body, move l_h, record)
+        }
+        .Range { start, end, .. } => {
+            let cur = if end is .Some(hi) { obs_expr(mut ctx, m, hi, move obs, record) } else { obs }
+            if start is .Some(lo) { obs_expr(mut ctx, m, lo, move cur, record) } else { cur }
+        }
+        _ => obs
+    }
+}
+
+priv fn obs_stmt(
+    mut ctx: LostCtx,
+    m: lina.syntax.Module,
+    id: lina.syntax.StmtId,
+    move obs: Vec<u32>,
+    record: bool,
+) -> Vec<u32> {
+    let st = m.stmt(id)
+    match st.kind {
+        .Let { value, otherwise, .. } | .LetPat { value, otherwise, .. } => {
+            if ctx.facts.let_local.lookup(id.raw) is .Some(lid) {
+                set_remove(mut obs, lid)
+            }
+            let l_after = if otherwise is .Some(b) {
+                let l_else = obs_block(mut ctx, m, b, set_clone(obs), record)
+                set_union(mut obs, l_else)
+                obs
+            } else {
+                obs
+            }
+            obs_expr(mut ctx, m, value, move l_after, record)
+        }
+        .Assign { target, op, value } => {
+            let te = m.expr(target)
+            let root = place_root_expr(m, target)
+            if record {
+                if ctx.facts.expr_local.lookup(root.raw) is .Some(lid) {
+                    check_mutation(mut ctx, st.span, lid, obs, false, "", false)
+                }
+            }
+            let cur = obs
+            if op is .None && te.kind is .Name(_) {
+                if ctx.facts.expr_local.lookup(target.raw) is .Some(lid) {
+                    set_remove(mut cur, lid)
+                }
+            } else {
+                cur = obs_place_indices(mut ctx, m, target, move cur, record)
+            }
+            obs_expr(mut ctx, m, value, move cur, record)
+        }
+        .Expr(e) | .Check(e) | .Collect(e) | .Yield(e) => obs_expr(mut ctx, m, e, move obs, record)
+        .Raise(e) => obs_expr(mut ctx, m, e, [], record)
+        .Return(v) => {
+            if v is .Some(e) { obs_expr(mut ctx, m, e, [], record) } else { [] }
+        }
+        .Break(v) => {
+            let after = set_clone(ctx.loop_exit)
+            if v is .Some(e) { obs_expr(mut ctx, m, e, move after, record) } else { after }
+        }
+        .Continue => set_clone(ctx.loop_head)
+        .While { cond, body } => obs_loop_while(mut ctx, m, cond, body, obs, record)
+        .WhileLet { value, body, .. } => obs_loop_while(mut ctx, m, value, body, obs, record)
+        .Loop(b) => obs_loop_infinite(mut ctx, m, b, obs, record)
+        .For { iter, body, guard, .. } => {
+            let l_body = obs_loop_for(mut ctx, m, .Some(body), .None, guard, obs, record)
+            obs_expr(mut ctx, m, iter, move l_body, record)
+        }
+        .ForCollect { iter, body, guard, .. } => {
+            let l_body = obs_loop_for(mut ctx, m, .None, .Some(body), guard, obs, record)
+            obs_expr(mut ctx, m, iter, move l_body, record)
+        }
+        _ => obs
+    }
+}
+
+priv fn obs_block(
+    mut ctx: LostCtx,
+    m: lina.syntax.Module,
+    id: lina.syntax.BlockId,
+    move obs: Vec<u32>,
+    record: bool,
+) -> Vec<u32> {
+    let b = m.block(id)
+    let cur = if b.tail is .Some(t) {
+        obs_expr(mut ctx, m, t, move obs, record)
+    } else {
+        obs
+    }
+    let i = b.stmts.len()
+    while i > 0 {
+        i -= 1
+        cur = obs_stmt(mut ctx, m, b.stmts[i], move cur, record)
+    }
+    cur
+}
+
+priv fn sort_lost_changes(mut found: Vec<LostChange>) {
+    found.sort_by { a, b =>
+        if a.at.start < b.at.start {
+            .Less
+        } else if a.at.start > b.at.start {
+            .Greater
+        } else if a.at.end < b.at.end {
+            .Less
+        } else if a.at.end > b.at.end {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+}
+
+priv fn analyze_fn(m: lina.syntax.Module, move facts: FnFacts, body: lina.syntax.BlockId) -> Vec<LostChange> {
+    let ctx = LostCtx { facts }
+    let _ = obs_block(mut ctx, m, body, [], true)
+    sort_lost_changes(mut ctx.found)
+    ctx.found
+}
+
+// ---------------------------------------------------------------------------
+// Fact builder 1: from `Checked` (exact slots, types, member_of, inout)
+// ---------------------------------------------------------------------------
+
+priv fn checked_skip_ty(ty: Ty) -> bool {
+    ty is .Error || ty is .Span(_)
+}
+
+priv fn build_facts_checked_block(
+    m: lina.syntax.Module,
+    c: Checked,
+    id: lina.syntax.BlockId,
+    mut facts: FnFacts,
+) {
+    let b = m.block(id)
+    for st in b.stmts { build_facts_checked_stmt(m, c, st, mut facts) }
+    if b.tail is .Some(t) { build_facts_checked_expr(m, c, t, mut facts) }
+}
+
+priv fn build_facts_checked_stmt(
+    m: lina.syntax.Module,
+    c: Checked,
+    id: lina.syntax.StmtId,
+    mut facts: FnFacts,
+) {
+    let st = m.stmt(id)
+    match st.kind {
+        .Let { value, otherwise, .. } | .LetPat { value, otherwise, .. } => {
+            if c.let_slot[id.raw] is .Some(slot) {
+                facts.let_local.insert(id.raw, slot)
+            }
+            build_facts_checked_expr(m, c, value, mut facts)
+            if otherwise is .Some(b) { build_facts_checked_block(m, c, b, mut facts) }
+        }
+        .Assign { target, value, .. } => {
+            build_facts_checked_expr(m, c, target, mut facts)
+            build_facts_checked_expr(m, c, value, mut facts)
+        }
+        .Expr(e) | .Check(e) | .Collect(e) | .Raise(e) | .Yield(e) => build_facts_checked_expr(m, c, e, mut facts)
+        .Return(v) | .Break(v) => {
+            if v is .Some(e) { build_facts_checked_expr(m, c, e, mut facts) }
+        }
+        .While { cond, body } => {
+            build_facts_checked_expr(m, c, cond, mut facts)
+            build_facts_checked_block(m, c, body, mut facts)
+        }
+        .WhileLet { value, body, .. } => {
+            build_facts_checked_expr(m, c, value, mut facts)
+            build_facts_checked_block(m, c, body, mut facts)
+        }
+        .Loop(b) => build_facts_checked_block(m, c, b, mut facts)
+        .For { iter, body, guard, .. } => {
+            build_facts_checked_expr(m, c, iter, mut facts)
+            if guard is .Some(g) { build_facts_checked_expr(m, c, g, mut facts) }
+            build_facts_checked_block(m, c, body, mut facts)
+        }
+        .ForCollect { iter, body, guard, .. } => {
+            build_facts_checked_expr(m, c, iter, mut facts)
+            if guard is .Some(g) { build_facts_checked_expr(m, c, g, mut facts) }
+            build_facts_checked_expr(m, c, body, mut facts)
+        }
+        _ => {}
+    }
+}
+
+priv fn build_facts_checked_expr(
+    m: lina.syntax.Module,
+    c: Checked,
+    id: lina.syntax.ExprId,
+    mut facts: FnFacts,
+) {
+    let e = m.expr(id)
+    match e.kind {
+        .Name(_) => {
+            if c.target[id.raw] is .Local(slot) {
+                facts.expr_local.insert(id.raw, slot)
+            }
+        }
+        .Quantity { number, .. } => build_facts_checked_expr(m, c, number, mut facts)
+        .Field { base, .. } | .OptionalField { base, .. } => build_facts_checked_expr(m, c, base, mut facts)
+        .Index { base, index } | .OptionalIndex { base, index } => {
+            build_facts_checked_expr(m, c, base, mut facts)
+            build_facts_checked_expr(m, c, index, mut facts)
+        }
+        .Call { callee, args } | .GenericCall { callee, args, .. } => {
+            build_facts_checked_expr(m, c, callee, mut facts)
+            if c.target[id.raw] is .Fn(f) {
+                let io_list: Vec<u32> = []
+                for i in 0..args.len() {
+                    if i < c.fns[f].params.len() && c.fns[f].params[i].inout {
+                        io_list.push(args[i].value.raw)
+                    }
+                    build_facts_checked_expr(m, c, args[i].value, mut facts)
+                }
+                if io_list.len() > 0 { facts.inout_args.insert(id.raw, io_list) }
+            } else {
+                for a in args { build_facts_checked_expr(m, c, a.value, mut facts) }
+            }
+        }
+        .MethodCall { recv, name, args } | .GenericMethodCall { recv, name, args, .. } => {
+            build_facts_checked_expr(m, c, recv, mut facts)
+            match c.target[id.raw] {
+                .Member => {
+                    let rbase = c.unwrap_refined(c.expr_ty[recv.raw])
+                    if member_of(rbase, name) is .Some(mem) && mem.recv == .Mut {
+                        facts.mut_calls.insert(id.raw, (name.clone(), false))
+                    }
+                }
+                .Hof => {
+                    if name == "sort_by" {
+                        facts.mut_calls.insert(id.raw, (name.clone(), false))
+                    }
+                }
+                .Fn(f) => {
+                    if c.fns[f].params.len() > 0 && c.fns[f].params[0].inout {
+                        facts.mut_calls.insert(id.raw, (name.clone(), true))
+                    }
+                    let io_list: Vec<u32> = []
+                    for i in 0..args.len() {
+                        if i + 1 < c.fns[f].params.len() && c.fns[f].params[i + 1].inout {
+                            io_list.push(args[i].value.raw)
+                        }
+                    }
+                    if io_list.len() > 0 { facts.inout_args.insert(id.raw, io_list) }
+                }
+                _ => {}
+            }
+            for a in args { build_facts_checked_expr(m, c, a.value, mut facts) }
+        }
+        .Unary { operand, .. } | .Try(operand) | .Unwrap(operand) | .Raise(operand)
+        | .Collect(operand) | .Is { value: operand, .. } | .PrefixGlyph { operand, .. }
+        | .PostfixGlyph { operand, .. } | .Norm(operand) => {
+            build_facts_checked_expr(m, c, operand, mut facts)
+        }
+        .Binary { lhs, rhs, .. } | .NamedOp { lhs, rhs, .. } => {
+            build_facts_checked_expr(m, c, lhs, mut facts)
+            build_facts_checked_expr(m, c, rhs, mut facts)
+        }
+        .ChainCmp { first, steps } => {
+            build_facts_checked_expr(m, c, first, mut facts)
+            for st in steps { build_facts_checked_expr(m, c, st.rhs, mut facts) }
+        }
+        .If { cond, then, otherwise } => {
+            build_facts_checked_expr(m, c, cond, mut facts)
+            build_facts_checked_block(m, c, then, mut facts)
+            if otherwise is .Some(o) { build_facts_checked_expr(m, c, o, mut facts) }
+        }
+        .IfLet { value, then, otherwise, .. } => {
+            build_facts_checked_expr(m, c, value, mut facts)
+            build_facts_checked_block(m, c, then, mut facts)
+            if otherwise is .Some(o) { build_facts_checked_expr(m, c, o, mut facts) }
+        }
+        .Block(b) | .Loop(b) => build_facts_checked_block(m, c, b, mut facts)
+        .While { cond, body } => {
+            build_facts_checked_expr(m, c, cond, mut facts)
+            build_facts_checked_block(m, c, body, mut facts)
+        }
+        .WhileLet { value, body, .. } => {
+            build_facts_checked_expr(m, c, value, mut facts)
+            build_facts_checked_block(m, c, body, mut facts)
+        }
+        .For { iter, body, guard, .. } => {
+            build_facts_checked_expr(m, c, iter, mut facts)
+            if guard is .Some(g) { build_facts_checked_expr(m, c, g, mut facts) }
+            build_facts_checked_expr(m, c, body, mut facts)
+        }
+        .StructLit { fields, base, .. } | .PathStructLit { fields, base, .. } => {
+            for f in fields { build_facts_checked_expr(m, c, f.value, mut facts) }
+            if base is .Some(b) { build_facts_checked_expr(m, c, b, mut facts) }
+        }
+        .ListLit(items) | .Tuple(items) | .SetLit(items) => {
+            for item in items { build_facts_checked_expr(m, c, item, mut facts) }
+        }
+        .MapLit(entries) => {
+            for en in entries {
+                build_facts_checked_expr(m, c, en.key, mut facts)
+                build_facts_checked_expr(m, c, en.value, mut facts)
+            }
+        }
+        .Lambda { body, .. } | .TypedLambda { body, .. } => {
+            match c.target[id.raw] {
+                .Closure(k) => {
+                    let caps: Vec<u32> = []
+                    for s in c.closures[k].captures { caps.push(s) }
+                    facts.closure_captures.insert(id.raw, caps)
+                }
+                .InlineClosure(k) => {
+                    let body_id = lina.syntax.ExprId { raw: c.inline_closures[k].body }
+                    build_facts_checked_expr(m, c, body_id, mut facts)
+                    facts.lambda_bodies.insert(id.raw, body_id.raw)
+                }
+                _ => {
+                    build_facts_checked_expr(m, c, body, mut facts)
+                    facts.lambda_bodies.insert(id.raw, body.raw)
+                }
+            }
+        }
+        .Match { scrutinee, arms, .. } => {
+            build_facts_checked_expr(m, c, scrutinee, mut facts)
+            for arm in arms {
+                if arm.guard is .Some(g) { build_facts_checked_expr(m, c, g, mut facts) }
+                build_facts_checked_expr(m, c, arm.body, mut facts)
+            }
+        }
+        .With { bindings, body } => {
+            for b in bindings { build_facts_checked_expr(m, c, b.value, mut facts) }
+            build_facts_checked_block(m, c, body, mut facts)
+            if c.with_bindings.lookup(id.raw) is .Some(wb_list) {
+                let lent: Vec<u32> = []
+                let direct: Vec<u32> = []
+                for wb in wb_list {
+                    if wb.lent {
+                        lent.push(wb.place_expr)
+                    } else if wb.place_direct {
+                        direct.push(wb.place_expr)
+                    }
+                }
+                if lent.len() > 0 { facts.with_lent_places.insert(id.raw, lent) }
+                if direct.len() > 0 { facts.with_direct_places.insert(id.raw, direct) }
+            }
+        }
+        .FStr(parts) => {
+            for p in parts {
+                match p {
+                    .Hole(h) => build_facts_checked_expr(m, c, h, mut facts)
+                    .HoleSpec { expr: h, .. } => build_facts_checked_expr(m, c, h, mut facts)
+                    _ => {}
+                }
+            }
+        }
+        .Return(v) | .Break(v) => {
+            if v is .Some(inner) { build_facts_checked_expr(m, c, inner, mut facts) }
+        }
+        .Catch { body, handler, .. } | .Absolve { body, handler } => {
+            build_facts_checked_expr(m, c, body, mut facts)
+            build_facts_checked_expr(m, c, handler, mut facts)
+        }
+        .Range { start, end, .. } => {
+            if start is .Some(lo) { build_facts_checked_expr(m, c, lo, mut facts) }
+            if end is .Some(hi) { build_facts_checked_expr(m, c, hi, mut facts) }
+        }
+        _ => {}
+    }
+}
+
+/// Finds every lost change in a type-checked module.
+pub fn find_lost_changes_checked(m: lina.syntax.Module, c: Checked) -> Vec<LostChange> {
+    let all_found: Vec<LostChange> = []
+    let param_slot_map: Map<u32, u32> = Map.new()
+    let fn_idx: u64 = 0
+    for item in m.items {
+        if item is .Fn(def) {
+            if fn_idx >= c.fns.len() { break }
+            let finfo = c.fns[fn_idx]
+            if def.has_body {
+                param_slot_map.clear()
+                for pi in 0..finfo.params.len() {
+                    param_slot_map.insert(finfo.params[pi].slot, pi.to_u32())
+                }
+                let facts = FnFacts { fn_idx: fn_idx.to_u32(), fn_name: def.name.clone() }
+                for slot in 0..c.locals.len() {
+                    let loc = c.locals[slot]
+                    let p_idx: u32 = 0
+                    let is_p = false
+                    if param_slot_map.lookup(slot.to_u32()) is .Some(pi) {
+                        is_p = true
+                        p_idx = pi
+                    }
+                    let ty_text = if is_p { c.show_ty(loc.ty) } else { "" }
+                    let is_list = c.unwrap_refined(loc.ty) is .List(_)
+                    let skip = loc.name == "_" || checked_skip_ty(loc.ty)
+                    facts.locals.push(BindingInfo {
+                        name: loc.name.clone()
+                        is_param: is_p
+                        param_idx: p_idx
+                        is_inout: loc.inout
+                        ty_text
+                        is_list
+                        skip
+                    })
+                }
+                build_facts_checked_block(m, c, def.body, mut facts)
+                let found = analyze_fn(m, move facts, def.body)
+                for lc in move found { all_found.push(move lc) }
+            }
+            fn_idx += 1
+        }
+    }
+    all_found
+}
+
+priv fn fn_has_prior_diag(diags: [Diag], span: lina.syntax.Span) -> bool {
+    for d in diags {
+        if d.at.start >= span.start && d.at.end <= span.end {
+            return true
+        }
+    }
+    false
+}
+
+/// Runs lost-change checking inside `check()` and appends diagnostics to `c.out.diags`.
+/// Skips functions that already have a diagnostic in their span to avoid cascading noise.
+priv fn check_lost_changes(mut c: Checker, m: lina.syntax.Module) {
+    let found = find_lost_changes_checked(m, c.out)
+    let fn_spans: Vec<lina.syntax.Span> = []
+    for item in m.items {
+        if item is .Fn(def) { fn_spans.push(def.span) }
+    }
+    for lc in found {
+        let idx = lc.fn_idx.to_u64()
+        if idx < fn_spans.len() && fn_has_prior_diag(c.out.diags, fn_spans[idx]) {
+            continue
+        }
+        c.out.diags.push(Diag { at: lc.at, message: lc.message.clone() })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Fact builder 2: from a parsed-only `Module` (lexical scopes, no type info)
+// ---------------------------------------------------------------------------
+
+priv struct ParsedFnSig {
+    name: str
+    owner: Option<str>
+    inout_params: Vec<bool>
+}
+
+priv struct ParsedScope {
+    entries: Vec<(str, u32)> = []
+}
+
+priv fn scope_lookup(scopes: [ParsedScope], name: str) -> Option<u32> {
+    let si = scopes.len()
+    while si > 0 {
+        si -= 1
+        let entries = scopes[si].entries
+        let ei = entries.len()
+        while ei > 0 {
+            ei -= 1
+            if entries[ei].0 == name { return .Some(entries[ei].1) }
+        }
+    }
+    .None
+}
+
+priv fn scope_push_local(
+    mut scopes: Vec<ParsedScope>,
+    mut facts: FnFacts,
+    move name: str,
+    is_param: bool,
+    param_idx: u32,
+    is_inout: bool,
+    ty_text: str,
+    is_list: bool,
+) -> u32 {
+    let id = facts.locals.len().to_u32()
+    facts.locals.push(BindingInfo {
+        name: name.clone()
+        is_param
+        param_idx
+        is_inout
+        ty_text: ty_text.clone()
+        is_list
+        skip: name == "_"
+    })
+    let last = scopes.len() - 1
+    scopes[last].entries.push((name.clone(), id))
+    id
+}
+
+priv fn bind_pat_parsed(
+    pat: lina.syntax.Pat,
+    mut scopes: Vec<ParsedScope>,
+    mut facts: FnFacts,
+) {
+    match pat {
+        .Bind { name, .. } | .Optional { name, .. } => {
+            let _ = scope_push_local(mut scopes, mut facts, name.clone(), false, 0, false, "", false)
+        }
+        .Variant { args, .. } | .Tuple { elems: args, .. } => {
+            for a in args { bind_pat_parsed(a, mut scopes, mut facts) }
+        }
+        .List { elems, rest, .. } => {
+            for el in elems { bind_pat_parsed(el, mut scopes, mut facts) }
+            if rest is .Some(r) {
+                let _ = scope_push_local(mut scopes, mut facts, r.clone(), false, 0, false, "", false)
+            }
+        }
+        .Struct { fields, .. } => {
+            for f in fields {
+                if f.pat is .Some(fp) {
+                    bind_pat_parsed(fp, mut scopes, mut facts)
+                } else {
+                    let _ = scope_push_local(mut scopes, mut facts, f.name.clone(), false, 0, false, "", false)
+                }
+            }
+        }
+        .Or { alts, .. } => {
+            if alts.len() > 0 { bind_pat_parsed(alts[0], mut scopes, mut facts) }
+        }
+        _ => {}
+    }
+}
+
+priv fn find_parsed_fn_sig(sigs: [ParsedFnSig], name: str, is_method: bool) -> Option<u64> {
+    let i: u64 = 0
+    while i < sigs.len() {
+        let s = sigs[i]
+        if s.name == name {
+            if is_method && s.owner is .Some(_) { return .Some(i) }
+            if !is_method && s.owner is .None { return .Some(i) }
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn collect_parsed_fn_sigs(m: lina.syntax.Module) -> Vec<ParsedFnSig> {
+    let sigs: Vec<ParsedFnSig> = []
+    for item in m.items {
+        if item is .Fn(def) {
+            let ios: Vec<bool> = []
+            for p in def.params { ios.push(p.inout) }
+            sigs.push(ParsedFnSig { name: def.name.clone(), owner: def.owner.clone(), inout_params: ios })
+        }
+    }
+    sigs
+}
+
+priv fn build_facts_parsed_block(
+    m: lina.syntax.Module,
+    sigs: [ParsedFnSig],
+    id: lina.syntax.BlockId,
+    mut scopes: Vec<ParsedScope>,
+    mut facts: FnFacts,
+) {
+    scopes.push(ParsedScope {})
+    let b = m.block(id)
+    for st in b.stmts { build_facts_parsed_stmt(m, sigs, st, mut scopes, mut facts) }
+    if b.tail is .Some(t) { build_facts_parsed_expr(m, sigs, t, mut scopes, mut facts) }
+    scopes.truncate(scopes.len() - 1)
+}
+
+priv fn build_facts_parsed_stmt(
+    m: lina.syntax.Module,
+    sigs: [ParsedFnSig],
+    id: lina.syntax.StmtId,
+    mut scopes: Vec<ParsedScope>,
+    mut facts: FnFacts,
+) {
+    let st = m.stmt(id)
+    match st.kind {
+        .Let { name, value, otherwise, .. } => {
+            build_facts_parsed_expr(m, sigs, value, mut scopes, mut facts)
+            if otherwise is .Some(b) { build_facts_parsed_block(m, sigs, b, mut scopes, mut facts) }
+            let lid = scope_push_local(mut scopes, mut facts, name.clone(), false, 0, false, "", false)
+            facts.let_local.insert(id.raw, lid)
+        }
+        .LetPat { pat, value, otherwise, .. } => {
+            build_facts_parsed_expr(m, sigs, value, mut scopes, mut facts)
+            if otherwise is .Some(b) { build_facts_parsed_block(m, sigs, b, mut scopes, mut facts) }
+            bind_pat_parsed(pat, mut scopes, mut facts)
+        }
+        .Assign { target, value, .. } => {
+            build_facts_parsed_expr(m, sigs, target, mut scopes, mut facts)
+            build_facts_parsed_expr(m, sigs, value, mut scopes, mut facts)
+        }
+        .Expr(e) | .Check(e) | .Collect(e) | .Raise(e) | .Yield(e) => {
+            build_facts_parsed_expr(m, sigs, e, mut scopes, mut facts)
+        }
+        .Return(v) | .Break(v) => {
+            if v is .Some(e) { build_facts_parsed_expr(m, sigs, e, mut scopes, mut facts) }
+        }
+        .While { cond, body } => {
+            build_facts_parsed_expr(m, sigs, cond, mut scopes, mut facts)
+            build_facts_parsed_block(m, sigs, body, mut scopes, mut facts)
+        }
+        .WhileLet { pat, value, body } => {
+            build_facts_parsed_expr(m, sigs, value, mut scopes, mut facts)
+            scopes.push(ParsedScope {})
+            bind_pat_parsed(pat, mut scopes, mut facts)
+            build_facts_parsed_block(m, sigs, body, mut scopes, mut facts)
+            scopes.truncate(scopes.len() - 1)
+        }
+        .Loop(b) => build_facts_parsed_block(m, sigs, b, mut scopes, mut facts)
+        .For { binders, iter, body, guard, .. } => {
+            build_facts_parsed_expr(m, sigs, iter, mut scopes, mut facts)
+            scopes.push(ParsedScope {})
+            for bn in binders {
+                let _ = scope_push_local(mut scopes, mut facts, bn.clone(), false, 0, false, "", false)
+            }
+            if guard is .Some(g) { build_facts_parsed_expr(m, sigs, g, mut scopes, mut facts) }
+            build_facts_parsed_block(m, sigs, body, mut scopes, mut facts)
+            scopes.truncate(scopes.len() - 1)
+        }
+        .ForCollect { binders, iter, body, guard, .. } => {
+            build_facts_parsed_expr(m, sigs, iter, mut scopes, mut facts)
+            scopes.push(ParsedScope {})
+            for bn in binders {
+                let _ = scope_push_local(mut scopes, mut facts, bn.clone(), false, 0, false, "", false)
+            }
+            if guard is .Some(g) { build_facts_parsed_expr(m, sigs, g, mut scopes, mut facts) }
+            build_facts_parsed_expr(m, sigs, body, mut scopes, mut facts)
+            scopes.truncate(scopes.len() - 1)
+        }
+        _ => {}
+    }
+}
+
+priv fn build_facts_parsed_expr(
+    m: lina.syntax.Module,
+    sigs: [ParsedFnSig],
+    id: lina.syntax.ExprId,
+    mut scopes: Vec<ParsedScope>,
+    mut facts: FnFacts,
+) {
+    let e = m.expr(id)
+    match e.kind {
+        .Name(name) => {
+            if scope_lookup(scopes, name) is .Some(lid) {
+                facts.expr_local.insert(id.raw, lid)
+            }
+        }
+        .Quantity { number, .. } => build_facts_parsed_expr(m, sigs, number, mut scopes, mut facts)
+        .Field { base, .. } | .OptionalField { base, .. } => {
+            build_facts_parsed_expr(m, sigs, base, mut scopes, mut facts)
+        }
+        .Index { base, index } | .OptionalIndex { base, index } => {
+            build_facts_parsed_expr(m, sigs, base, mut scopes, mut facts)
+            build_facts_parsed_expr(m, sigs, index, mut scopes, mut facts)
+        }
+        .Call { callee, args } | .GenericCall { callee, args, .. } => {
+            build_facts_parsed_expr(m, sigs, callee, mut scopes, mut facts)
+            let io_list: Vec<u32> = []
+            if m.expr(callee).kind is .Name(cname) {
+                if find_parsed_fn_sig(sigs, cname, false) is .Some(si) {
+                    for i in 0..args.len() {
+                        if i < sigs[si].inout_params.len() && sigs[si].inout_params[i] && m.expr(args[i].value).kind is .Unary { op: .Borrow, .. } {
+                            io_list.push(args[i].value.raw)
+                        }
+                    }
+                }
+            }
+            for a in args {
+                if m.expr(a.value).kind is .Unary { op: .Borrow, .. } && !set_has(io_list, a.value.raw) {
+                    io_list.push(a.value.raw)
+                }
+                build_facts_parsed_expr(m, sigs, a.value, mut scopes, mut facts)
+            }
+            if io_list.len() > 0 { facts.inout_args.insert(id.raw, io_list) }
+        }
+        .MethodCall { recv, name, args } | .GenericMethodCall { recv, name, args, .. } => {
+            build_facts_parsed_expr(m, sigs, recv, mut scopes, mut facts)
+            let is_mut = is_mutating_member_name(name)
+            let from_io = false
+            if !is_mut {
+                if find_parsed_fn_sig(sigs, name, true) is .Some(si) {
+                    if sigs[si].inout_params.len() > 0 && sigs[si].inout_params[0] {
+                        is_mut = true
+                        from_io = true
+                    }
+                }
+            }
+            if is_mut { facts.mut_calls.insert(id.raw, (name.clone(), from_io)) }
+            let io_list: Vec<u32> = []
+            for a in args {
+                if m.expr(a.value).kind is .Unary { op: .Borrow, .. } {
+                    io_list.push(a.value.raw)
+                }
+                build_facts_parsed_expr(m, sigs, a.value, mut scopes, mut facts)
+            }
+            if io_list.len() > 0 { facts.inout_args.insert(id.raw, io_list) }
+        }
+        .Unary { operand, .. } | .Try(operand) | .Unwrap(operand) | .Raise(operand)
+        | .Collect(operand) | .Is { value: operand, .. } | .PrefixGlyph { operand, .. }
+        | .PostfixGlyph { operand, .. } | .Norm(operand) => {
+            build_facts_parsed_expr(m, sigs, operand, mut scopes, mut facts)
+        }
+        .Binary { lhs, rhs, .. } | .NamedOp { lhs, rhs, .. } => {
+            build_facts_parsed_expr(m, sigs, lhs, mut scopes, mut facts)
+            build_facts_parsed_expr(m, sigs, rhs, mut scopes, mut facts)
+        }
+        .ChainCmp { first, steps } => {
+            build_facts_parsed_expr(m, sigs, first, mut scopes, mut facts)
+            for st in steps { build_facts_parsed_expr(m, sigs, st.rhs, mut scopes, mut facts) }
+        }
+        .If { cond, then, otherwise } => {
+            build_facts_parsed_expr(m, sigs, cond, mut scopes, mut facts)
+            build_facts_parsed_block(m, sigs, then, mut scopes, mut facts)
+            if otherwise is .Some(o) { build_facts_parsed_expr(m, sigs, o, mut scopes, mut facts) }
+        }
+        .IfLet { pat, value, then, otherwise, .. } => {
+            build_facts_parsed_expr(m, sigs, value, mut scopes, mut facts)
+            scopes.push(ParsedScope {})
+            bind_pat_parsed(pat, mut scopes, mut facts)
+            build_facts_parsed_block(m, sigs, then, mut scopes, mut facts)
+            scopes.truncate(scopes.len() - 1)
+            if otherwise is .Some(o) { build_facts_parsed_expr(m, sigs, o, mut scopes, mut facts) }
+        }
+        .Block(b) | .Loop(b) => build_facts_parsed_block(m, sigs, b, mut scopes, mut facts)
+        .While { cond, body } => {
+            build_facts_parsed_expr(m, sigs, cond, mut scopes, mut facts)
+            build_facts_parsed_block(m, sigs, body, mut scopes, mut facts)
+        }
+        .WhileLet { pat, value, body } => {
+            build_facts_parsed_expr(m, sigs, value, mut scopes, mut facts)
+            scopes.push(ParsedScope {})
+            bind_pat_parsed(pat, mut scopes, mut facts)
+            build_facts_parsed_block(m, sigs, body, mut scopes, mut facts)
+            scopes.truncate(scopes.len() - 1)
+        }
+        .For { binders, iter, body, guard, .. } => {
+            build_facts_parsed_expr(m, sigs, iter, mut scopes, mut facts)
+            scopes.push(ParsedScope {})
+            for bn in binders {
+                let _ = scope_push_local(mut scopes, mut facts, bn.clone(), false, 0, false, "", false)
+            }
+            if guard is .Some(g) { build_facts_parsed_expr(m, sigs, g, mut scopes, mut facts) }
+            build_facts_parsed_expr(m, sigs, body, mut scopes, mut facts)
+            scopes.truncate(scopes.len() - 1)
+        }
+        .StructLit { fields, base, .. } | .PathStructLit { fields, base, .. } => {
+            for f in fields { build_facts_parsed_expr(m, sigs, f.value, mut scopes, mut facts) }
+            if base is .Some(b) { build_facts_parsed_expr(m, sigs, b, mut scopes, mut facts) }
+        }
+        .ListLit(items) | .Tuple(items) | .SetLit(items) => {
+            for item in items { build_facts_parsed_expr(m, sigs, item, mut scopes, mut facts) }
+        }
+        .MapLit(entries) => {
+            for en in entries {
+                build_facts_parsed_expr(m, sigs, en.key, mut scopes, mut facts)
+                build_facts_parsed_expr(m, sigs, en.value, mut scopes, mut facts)
+            }
+        }
+        .Lambda { params, body } => {
+            scopes.push(ParsedScope {})
+            for p in params {
+                let _ = scope_push_local(mut scopes, mut facts, p.clone(), false, 0, false, "", false)
+            }
+            build_facts_parsed_expr(m, sigs, body, mut scopes, mut facts)
+            scopes.truncate(scopes.len() - 1)
+            facts.lambda_bodies.insert(id.raw, body.raw)
+        }
+        .TypedLambda { params, body, .. } => {
+            scopes.push(ParsedScope {})
+            for p in params {
+                let _ = scope_push_local(mut scopes, mut facts, p.name.clone(), false, 0, false, "", false)
+            }
+            build_facts_parsed_expr(m, sigs, body, mut scopes, mut facts)
+            scopes.truncate(scopes.len() - 1)
+            facts.lambda_bodies.insert(id.raw, body.raw)
+        }
+        .Match { scrutinee, arms, .. } => {
+            build_facts_parsed_expr(m, sigs, scrutinee, mut scopes, mut facts)
+            for arm in arms {
+                scopes.push(ParsedScope {})
+                bind_pat_parsed(arm.pat, mut scopes, mut facts)
+                if arm.guard is .Some(g) { build_facts_parsed_expr(m, sigs, g, mut scopes, mut facts) }
+                build_facts_parsed_expr(m, sigs, arm.body, mut scopes, mut facts)
+                scopes.truncate(scopes.len() - 1)
+            }
+        }
+        .With { bindings, body } => {
+            let lent: Vec<u32> = []
+            for b in bindings {
+                if m.expr(b.value).kind is .Unary { op: .Borrow, operand } {
+                    lent.push(operand.raw)
+                    build_facts_parsed_expr(m, sigs, operand, mut scopes, mut facts)
+                } else {
+                    build_facts_parsed_expr(m, sigs, b.value, mut scopes, mut facts)
+                }
+            }
+            if lent.len() > 0 { facts.with_lent_places.insert(id.raw, lent) }
+            build_facts_parsed_block(m, sigs, body, mut scopes, mut facts)
+        }
+        .FStr(parts) => {
+            for p in parts {
+                match p {
+                    .Hole(h) => build_facts_parsed_expr(m, sigs, h, mut scopes, mut facts)
+                    .HoleSpec { expr: h, .. } => build_facts_parsed_expr(m, sigs, h, mut scopes, mut facts)
+                    _ => {}
+                }
+            }
+        }
+        .Return(v) | .Break(v) => {
+            if v is .Some(inner) { build_facts_parsed_expr(m, sigs, inner, mut scopes, mut facts) }
+        }
+        .Catch { body, binder, handler, .. } => {
+            build_facts_parsed_expr(m, sigs, body, mut scopes, mut facts)
+            scopes.push(ParsedScope {})
+            if binder is .Some(bn) {
+                let _ = scope_push_local(mut scopes, mut facts, bn.clone(), false, 0, false, "", false)
+            }
+            build_facts_parsed_expr(m, sigs, handler, mut scopes, mut facts)
+            scopes.truncate(scopes.len() - 1)
+        }
+        .Absolve { body, handler } => {
+            build_facts_parsed_expr(m, sigs, body, mut scopes, mut facts)
+            build_facts_parsed_expr(m, sigs, handler, mut scopes, mut facts)
+        }
+        .Range { start, end, .. } => {
+            if start is .Some(lo) { build_facts_parsed_expr(m, sigs, lo, mut scopes, mut facts) }
+            if end is .Some(hi) { build_facts_parsed_expr(m, sigs, hi, mut scopes, mut facts) }
+        }
+        _ => {}
+    }
+}
+
+/// Finds every lost change in a parsed module without requiring full type checking.
+/// Uses lexical name scopes and `is_mutating_member_name`, plus same-file `inout` signatures.
+pub fn find_lost_changes_parsed(m: lina.syntax.Module) -> Vec<LostChange> {
+    let all_found: Vec<LostChange> = []
+    let sigs = collect_parsed_fn_sigs(m)
+    let fn_idx: u64 = 0
+    for item in m.items {
+        if item is .Fn(def) {
+            if def.has_body {
+                let facts = FnFacts { fn_idx: fn_idx.to_u32(), fn_name: def.name.clone() }
+                let scopes: Vec<ParsedScope> = [ParsedScope {}]
+                for pi in 0..def.params.len() {
+                    let p = def.params[pi]
+                    let ty_text = if p.ty is .Some(t) { type_expr_text(m, t) } else { "" }
+                    let is_list = if p.ty is .Some(t) { m.type_expr(t).kind is .List(_) } else { false }
+                    let _ = scope_push_local(mut scopes, mut facts, p.name.clone(), true, pi.to_u32(), p.inout, ty_text, is_list)
+                }
+                build_facts_parsed_block(m, sigs, def.body, mut scopes, mut facts)
+                let found = analyze_fn(m, move facts, def.body)
+                for lc in move found { all_found.push(move lc) }
+            }
+            fn_idx += 1
+        }
+    }
+    all_found
+}
