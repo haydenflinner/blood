@@ -52,7 +52,7 @@ call.
 | Lina′ feature | Where it is decided | Elaborates to | Blood change needed |
 |---|---|---|---|
 | By-value mutation (`r.people.add(..); r`) | Lina′ checker + last-use analysis | `move` param, move or `.clone()` at call | none |
-| `T?`, `null`, narrowing, `??`, `let x? = .. else` | Lina′ checker | `Option<T>`, `if x is .Some(v)`, `let .Some(v) = .. else` | none |
+| `T?`, `null`, narrowing, `??`, `let x = ..? else` | Lina′ checker | `Option<T>`, `if x is .Some(v)`, `let .Some(v) = .. else` | none |
 | Postfix `?` on `T?`, bailing out to the state value | Lina′ checker | `let .Some(v) = e else { return r }` | none |
 | `.add` = `.push`, `+= [p]`, `.last`, properties without parens | Lina′ resolver + `lina.rt` | method calls | none |
 | `Selectable<T>` | library (`lina.rt`) | generic struct + methods | none |
