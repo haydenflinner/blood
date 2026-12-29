@@ -57,6 +57,61 @@ priv fn register_type_params(mut c: Checker, def_params: [lina.syntax.TypeParam]
     out
 }
 
+/// Builds `Struct(idx)` when `args` is empty, or `GenericStruct { idx, args }` otherwise.
+pub fn struct_ty(idx: u32, move args: Vec<Ty>) -> Ty {
+    if args.len() == 0 { .Struct(idx) } else { .GenericStruct { idx, args } }
+}
+
+/// Builds the list of `.Param { id, name }` types matching `params`.
+priv fn param_tys_of(params: [TypeParamInfo]) -> Vec<Ty> {
+    let out: Vec<Ty> = []
+    for i in 0..params.len() {
+        out.push(.Param { id: i.to_u32(), name: params[i].name.clone() })
+    }
+    out
+}
+
+/// Builds the `Self` type for a method on struct `o` using the method's active `tp_infos`.
+priv fn owner_self_ty(out: Checked, o: u32, tp_infos: [TypeParamInfo]) -> Ty {
+    let owner_n = out.structs[o].type_params.len()
+    if owner_n == 0 { return .Struct(o) }
+    let args: Vec<Ty> = []
+    for i in 0..owner_n {
+        if i < tp_infos.len() {
+            args.push(.Param { id: i.to_u32(), name: tp_infos[i].name.clone() })
+        }
+    }
+    .GenericStruct { idx: o, args }
+}
+
+/// Resolves type parameters for a function, putting enclosing `impl<T> Box<T>` parameters
+/// before any method-level parameters so indices align with `StructInfo.type_params`.
+priv fn fn_type_params_for_impl(mut c: Checker, owner: Option<u32>, def_params: [lina.syntax.TypeParam]) -> Vec<TypeParamInfo> {
+    let raw = register_type_params(mut c, def_params)
+    let .Some(o) = owner else { return raw }
+    let owner_n = c.out.structs[o].type_params.len()
+    if owner_n == 0 { return raw }
+    // `parse_impl` appends `impl_params` after method params; rotate them to the front.
+    if raw.len() >= owner_n {
+        let split = raw.len() - owner_n
+        let reordered: Vec<TypeParamInfo> = []
+        for i in split..raw.len() { reordered.push(raw[i].clone()) }
+        for i in 0..split { reordered.push(raw[i].clone()) }
+        return reordered
+    }
+    // `impl Box { ... }` without explicit `<T>`: inherit the struct's own type parameters.
+    let inherited: Vec<TypeParamInfo> = []
+    for tp in c.out.structs[o].type_params { inherited.push(tp.clone()) }
+    for mp in raw {
+        let dup = false
+        for prev in inherited {
+            if prev.name == mp.name { dup = true }
+        }
+        if !dup { inherited.push(mp.clone()) }
+    }
+    inherited
+}
+
 /// Substitutes concrete/caller types for `.Param { id, .. }` using `args`.
 pub fn subst_ty(t: Ty, args: [Ty]) -> Ty {
     match t {
@@ -67,6 +122,11 @@ pub fn subst_ty(t: Ty, args: [Ty]) -> Ty {
         .List(inner) => .List(subst_ty(inner, args))
         .Selectable(inner) => .Selectable(subst_ty(inner, args))
         .View(inner) => .View(subst_ty(inner, args))
+        .GenericStruct { idx, args: sargs } => {
+            let out: Vec<Ty> = []
+            for a in sargs { out.push(subst_ty(a, args)) }
+            .GenericStruct { idx, args: out }
+        }
         .Fn { params, ret } => {
             let ps: Vec<Ty> = []
             for p in params { ps.push(subst_ty(p, args)) }
@@ -89,6 +149,11 @@ priv fn subst_ty_opt(t: Ty, args: [Option<Ty>]) -> Ty {
         .List(inner) => .List(subst_ty_opt(inner, args))
         .Selectable(inner) => .Selectable(subst_ty_opt(inner, args))
         .View(inner) => .View(subst_ty_opt(inner, args))
+        .GenericStruct { idx, args: sargs } => {
+            let out: Vec<Ty> = []
+            for a in sargs { out.push(subst_ty_opt(a, args)) }
+            .GenericStruct { idx, args: out }
+        }
         .Fn { params, ret } => {
             let ps: Vec<Ty> = []
             for p in params { ps.push(subst_ty_opt(p, args)) }
@@ -103,6 +168,12 @@ pub fn has_param(t: Ty) -> bool {
     match t {
         .Param { .. } => true
         .Nullable(inner) | .List(inner) | .Selectable(inner) | .View(inner) => has_param(inner)
+        .GenericStruct { args, .. } => {
+            for a in args {
+                if has_param(a) { return true }
+            }
+            false
+        }
         .Fn { params, ret } => {
             for p in params {
                 if has_param(p) { return true }
@@ -120,6 +191,9 @@ priv fn collect_params(t: Ty, mut out: Vec<u32>) {
             if !out.contains(id) { out.push(id) }
         }
         .Nullable(inner) | .List(inner) | .Selectable(inner) | .View(inner) => collect_params(inner, mut out)
+        .GenericStruct { args, .. } => {
+            for a in args { collect_params(a, mut out) }
+        }
         .Fn { params, ret } => {
             for p in params { collect_params(p, mut out) }
             collect_params(ret, mut out)
@@ -309,6 +383,15 @@ priv fn unify_ty(
         .View(p) => {
             if actual is .View(a) { unify_ty(mut c, at, p, a, mut subst, params, allow_coerce) } else { false }
         }
+        .GenericStruct { idx: pi, args: pa } => {
+            let conflicted = false
+            if actual is .GenericStruct { idx: ai, args: aa } && pi == ai && pa.len() == aa.len() {
+                for i in 0..pa.len() {
+                    if unify_ty(mut c, at, pa[i], aa[i], mut subst, params, false) { conflicted = true }
+                }
+            }
+            conflicted
+        }
         .Fn { params: pp, ret: pr } => {
             let conflicted = false
             if actual is .Fn { params: ap, ret: ar } && pp.len() == ap.len() {
@@ -370,23 +453,36 @@ priv fn check_generic_call(
     explicit: [Ty],
     hint: Option<Ty>,
 ) -> Ty {
+    check_generic_call_with(mut c, m, at, call_id, args, f, skip, explicit, false, hint)
+}
+
+/// Wrapper for calling a generic function with optional receiver-supplied owner type arguments.
+priv fn check_generic_call_with(
+    mut c: Checker,
+    m: lina.syntax.Module,
+    at: lina.syntax.Span,
+    call_id: lina.syntax.ExprId,
+    args: [lina.syntax.Arg],
+    f: u32,
+    skip: u64,
+    explicit: [Ty],
+    from_receiver: bool,
+    hint: Option<Ty>,
+) -> Ty {
     let params = c.out.fns[f].type_params.clone()
     let n_tp = params.len()
     let want = c.out.fns[f].params.len() - skip
     let fname = c.out.fns[f].name.clone()
+    if !from_receiver && explicit.len() > 0 && explicit.len() != n_tp {
+        report(mut c, at, "`$fname` takes $n_tp type argument(s), found ${explicit.len()}")
+    }
     let subst: Vec<Option<Ty>> = Vec.filled(n_tp, .None)
-    if explicit.len() > 0 {
-        if explicit.len() != n_tp {
-            report(mut c, at, "`$fname` takes $n_tp type argument(s), found ${explicit.len()}")
-        }
-        for i in 0..n_tp {
-            if i < explicit.len() { subst[i] = .Some(explicit[i].clone()) }
-        }
+    for i in 0..explicit.len() {
+        if i < n_tp { subst[i] = .Some(explicit[i].clone()) }
     }
     if args.len() != want {
         report(mut c, at, "`$fname` takes $want argument(s), found ${args.len()}")
     }
-    // Pass 1: infer non-deferred arguments to fix type parameters.
     let got_tys: Vec<Ty> = Vec.filled(args.len(), .Error)
     let deferred: Vec<bool> = Vec.filled(args.len(), false)
     let conflicted: Vec<bool> = Vec.filled(args.len(), false)
@@ -414,12 +510,10 @@ priv fn check_generic_call(
             }
         }
     }
-    // Expected return type can also fix otherwise unfixed type parameters (e.g. `let x: int? = first([])`).
     if hint is .Some(h) {
         let ret_pat = c.out.fns[f].ret.clone()
         let _ = unify_ty(mut c, at, ret_pat, h, mut subst, params, true)
     }
-    // Pass 2: infer deferred arguments (`[]`, `null`, lambdas) with the filled substitution.
     for i in 0..args.len() {
         if !deferred[i] { continue }
         let p_hint: Option<Ty> = if i + skip < c.out.fns[f].params.len() {
@@ -438,7 +532,6 @@ priv fn check_generic_call(
             }
         }
     }
-    // Finalize substitution; refuse any parameter still unfixed.
     let resolved: Vec<Ty> = []
     for k in 0..n_tp {
         match subst[k] {
@@ -450,7 +543,6 @@ priv fn check_generic_call(
             }
         }
     }
-    // Check each argument fits its substituted parameter type and record coercions.
     for i in 0..args.len() {
         if i + skip >= c.out.fns[f].params.len() || conflicted[i] { continue }
         let want_ty = subst_ty(c.out.fns[f].params[i + skip].ty, resolved)
@@ -460,7 +552,6 @@ priv fn check_generic_call(
             report_mismatch(mut c, m.expr(args[i].value).span, got_tys[i], want_ty)
         }
     }
-    // Record edge for transitive bound propagation or defer concrete bound checking.
     if c.fn_idx is .Some(caller) {
         let mapping: Vec<Vec<u32>> = []
         for k in 0..n_tp {
@@ -471,11 +562,157 @@ priv fn check_generic_call(
         c.out.bound_edges.push(BoundEdge { caller, callee: f, mapping })
     }
     c.bound_checks.push(BoundCheck { at, callee: f, args: resolved.clone() })
-    // Emit explicit type arguments only when Blood cannot infer them from the call arguments.
-    if explicit.len() > 0 || blood_needs_type_args(m, c.out, f, skip, args) {
+    let need_explicit = (explicit.len() > 0 && !from_receiver) || (!from_receiver && blood_needs_type_args(m, c.out, f, skip, args))
+    if need_explicit {
         c.out.call_type_args.insert(call_id.raw, resolved.clone())
     }
     subst_ty(c.out.fns[f].ret, resolved)
+}
+
+/// Checks a generic struct literal, inferring its type arguments from field values, `..base`,
+/// and the expected type hint.
+priv fn check_generic_struct_lit(
+    mut c: Checker,
+    m: lina.syntax.Module,
+    at: lina.syntax.Span,
+    lit_id: lina.syntax.ExprId,
+    s: u32,
+    name: str,
+    fields: [lina.syntax.FieldInit],
+    base: Option<lina.syntax.ExprId>,
+    hint: Option<Ty>,
+) -> Ty {
+    let params = c.out.structs[s].type_params.clone()
+    let n_tp = params.len()
+    let subst: Vec<Option<Ty>> = Vec.filled(n_tp, .None)
+    if hint is .Some(.GenericStruct { idx: hi, args: ha }) && hi == s && ha.len() == n_tp {
+        for k in 0..n_tp { subst[k] = .Some(ha[k].clone()) }
+    }
+    let got_tys: Vec<Ty> = Vec.filled(fields.len(), .Error)
+    let deferred: Vec<bool> = Vec.filled(fields.len(), false)
+    let conflicted: Vec<bool> = Vec.filled(fields.len(), false)
+    for i in 0..fields.len() {
+        let f = fields[i]
+        let f_pat: Option<Ty> = .None
+        for def in c.out.structs[s].fields {
+            if def.name == f.name { f_pat = .Some(def.ty.clone()) }
+        }
+        if is_deferred_arg(m, f.value) {
+            deferred[i] = true
+            continue
+        }
+        let f_hint: Option<Ty> = if f_pat is .Some(fp) {
+            let partial = subst_ty_opt(fp, subst)
+            if has_param(partial) { .None } else { .Some(partial) }
+        } else {
+            .None
+        }
+        let got = infer(mut c, m, f.value, f_hint)
+        got_tys[i] = got.clone()
+        if f_pat is .Some(fp) {
+            if unify_ty(mut c, f.span, fp, got, mut subst, params, true) {
+                conflicted[i] = true
+            }
+        } else {
+            report(mut c, f.span, "`$name` has no field `${f.name}`")
+        }
+    }
+    if base is .Some(b) {
+        let bt = infer(mut c, m, b, .None)
+        let pat: Ty = .GenericStruct { idx: s, args: param_tys_of(params) }
+        let _ = unify_ty(mut c, m.expr(b).span, pat, bt, mut subst, params, true)
+    }
+    for i in 0..fields.len() {
+        if !deferred[i] { continue }
+        let f = fields[i]
+        let f_pat: Option<Ty> = .None
+        for def in c.out.structs[s].fields {
+            if def.name == f.name { f_pat = .Some(def.ty.clone()) }
+        }
+        let f_hint: Option<Ty> = if f_pat is .Some(fp) {
+            let partial = subst_ty_opt(fp, subst)
+            if has_param(partial) { .None } else { .Some(partial) }
+        } else {
+            .None
+        }
+        let got = infer(mut c, m, f.value, f_hint)
+        got_tys[i] = got.clone()
+        if f_pat is .Some(fp) {
+            if unify_ty(mut c, f.span, fp, got, mut subst, params, true) {
+                conflicted[i] = true
+            }
+        } else {
+            report(mut c, f.span, "`$name` has no field `${f.name}`")
+        }
+    }
+    let resolved: Vec<Ty> = []
+    for k in 0..n_tp {
+        match subst[k] {
+            .Some(t) => resolved.push(t.clone())
+            .None => {
+                let pname = params[k].name.clone()
+                report(mut c, at, "cannot infer type parameter `$pname` for `$name`; provide a field value or type annotation")
+                resolved.push(.Error)
+            }
+        }
+    }
+    for i in 0..fields.len() {
+        if conflicted[i] { continue }
+        let f = fields[i]
+        for def in c.out.structs[s].fields {
+            if def.name == f.name {
+                let want = subst_ty(def.ty, resolved)
+                if fits(got_tys[i], want) is .Some(co) {
+                    c.out.coerce[f.value.raw] = co
+                } else {
+                    report_mismatch(mut c, f.span, got_tys[i], want)
+                }
+            }
+        }
+    }
+    let want_self: Ty = .GenericStruct { idx: s, args: resolved.clone() }
+    if base is .Some(b) {
+        let bt = c.out.expr_ty[b.raw].clone()
+        if fits(bt, want_self) is .None {
+            report_mismatch(mut c, m.expr(b).span, bt, want_self)
+        }
+    } else {
+        for k in 0..c.out.structs[s].fields.len() {
+            let given = false
+            for f in fields {
+                if f.name == c.out.structs[s].fields[k].name { given = true }
+            }
+            if !given && !c.out.structs[s].fields[k].has_default {
+                let missing = c.out.structs[s].fields[k].name.clone()
+                report(mut c, at, "`$name` needs a value for its field `$missing`")
+            }
+        }
+    }
+    // Emit explicit type args when Blood cannot infer a type parameter from field expressions.
+    let seen: Vec<bool> = Vec.filled(n_tp, false)
+    for i in 0..fields.len() {
+        if is_unfixed_placeholder(got_tys[i]) || is_deferred_arg(m, fields[i].value) { continue }
+        for def in c.out.structs[s].fields {
+            if def.name == fields[i].name {
+                let ids: Vec<u32> = []
+                collect_params(def.ty, mut ids)
+                for id in ids {
+                    if id.to_u64() < n_tp { seen[id.to_u64()] = true }
+                }
+            }
+        }
+    }
+    if base is .Some(_) {
+        for k in 0..n_tp { seen[k] = true }
+    }
+    let need_targs = false
+    for ok in seen {
+        if !ok { need_targs = true }
+    }
+    if need_targs {
+        c.out.call_type_args.insert(lit_id.raw, resolved.clone())
+    }
+    want_self
 }
 
 /// Deferred bound check on a concrete generic call, run once transitive bound propagation finishes.
