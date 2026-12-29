@@ -1,0 +1,1977 @@
+/// Units of measure: the table, and the dimension algebra behind compile-time
+/// dimensional analysis. Port of lina `crates/shared/src/units.rs`.
+///
+/// lina-delta: Rust keeps the custom-unit table in `thread_local! CUSTOM`; Blood has no
+/// thread-locals, so `CustomUnits` is an explicit value its owner threads through, and the
+/// table-reading free functions and `Dim` methods are `CustomUnits` methods taking the
+/// `Dim` where they need one: `units::lookup(n)` -> `u.lookup(n)`, `d.name()` ->
+/// `u.dim_name(d)`, `d.is_integer()` -> `u.is_integer(d)`, `units::snapshot()` ->
+/// `u.clone()`, `units::install(&u)` -> `u = new_u.clone()`, `units::clear()` ->
+/// `u = CustomUnits.new()`.
+/// lina-delta: `CustomUnits.encode`/`decode` and `Shape::of_field` are dropped — they need
+/// `crate::codec` and `crate::Ty`, which `lina.parse` does not use.
+/// lina-delta: `Dim` has no `std.Show` impl (the Rust `Display` reads the ambient table);
+/// use `u.dim_name(d)` / `u.describe(d)`.
+/// lina-delta: the module constants carry a `UNITS_` prefix (`units::N` -> `UNITS_N`) so
+/// they read plainly inside the shared `lina.shared` namespace.
+namespace lina.shared
+
+/// Number of slots in a `Dim`: the base dimensions (builtins, then `unit`
+/// decls), then the axis parity slots.
+pub const UNITS_N: u64 = 38u64
+
+/// Where the axis slots start. An axis slot is a parity, not an exponent: a
+/// quantity *along x* flips sign when x is mirrored, and a product of two
+/// such quantities doesn't -- so `*`/`/` xor the axis slots where they add
+/// the exponent slots. See `Dim.axes`.
+pub const UNITS_AXIS0: u64 = 28u64
+
+/// Every slot that carries a unit exponent — builtin bases and `unit`
+/// decls alike, i.e. everything before the axis slots. Loops over a
+/// dim's "bare" part want this bound: `0..UNITS_FIRST_CUSTOM` silently skips
+/// declared units.
+pub const UNITS_UNIT_SLOTS: u64 = 28u64
+
+/// Axis slots: the four builtin axes (`x` `y` `z` `t`), four for `axis`
+/// decls, and two norm slots (`snorm`/`unorm`) at the end. Norm slots are
+/// parity-only namespaces — no direction words, not declarable — so a
+/// normalized channel gets the axis algebra (an untagged number adopts,
+/// two norms won't add) without spending a decl.
+pub const UNITS_MAX_AXES: u64 = 10u64
+priv const BUILTIN_AXES: u64 = 4u64
+
+/// Where the norm slots start: every slot below is an axis a program may
+/// declare or a builtin axis; slots at and above are fixed namespaces.
+priv const NORM0: u64 = 8u64
+/// The norm slots, by name and parity index: `snorm` a signed `[-1, 1]`
+/// channel, `unorm` an unsigned `[0, 1]` one — the GPU format spellings.
+priv const NORMS: [(str, u64); 2] = [("snorm", NORM0), ("unorm", 9u64)]
+
+/// Where a `unit tile;` declaration's base dimension sits in the `Dim`
+/// array -- the builtins occupy the slots before it.
+pub const UNITS_FIRST_CUSTOM: u64 = 20u64
+
+/// How many builtin slots the `dim_of` dim tables spell out. `row` and
+/// `col` sit after them; `dim_base` builds those two.
+priv const TABLE_SLOTS: u64 = 18u64
+
+/// How many new base dimensions (`unit tile;`) one program may declare.
+/// Derived decls (`unit league = 3mi;`) don't spend a slot -- they share
+/// the dimension of the unit they're scaled from.
+pub const UNITS_MAX_CUSTOM: u64 = 8u64
+
+/// The base dimensions, in `Dim` exponent order. The custom slots name
+/// themselves through `CustomUnits.declare`; the empty strings are the fallback for
+/// a `Dim` that outlives its compilation.
+pub const UNITS_BASES: [str; 38] = [
+    "m", "kg", "s", "A", "K", "mol", "cd", "usd", "px", "frame", "beat", "st", "b",
+    "index", "rad", "spx", "wpx", "sheet", "row", "col",
+    "", "", "", "", "", "", "", "",
+    "", "", "", "", "", "", "", "",
+    "", ""
+]
+
+/// An exponent per base dimension. All zeros is dimensionless.
+/// Slot values for the axis slots `e[UNITS_AXIS0..UNITS_N]`: 0 absent, 1 an
+/// unsigned axis tag, +2 the positive end, −2 the negative end.
+@derive(Copy, Eq, Hash)
+pub struct Dim {
+    pub e: [i8; 38]
+}
+
+/// `a * b` composes dimensions: exponent slots add, axis slots xor (a
+/// tag times itself cancels — `x→·x←` cancels like `x↔·x↔` does).
+pub fn Dim.mul(a: Dim, b: Dim) -> Dim {
+    let out: [i8; 38] = a.e
+    for i in 0u64..UNITS_AXIS0 {
+        out[i] = a.e[i] + b.e[i]
+    }
+    for i in UNITS_AXIS0..UNITS_N {
+        let x: i8 = a.e[i]
+        let y: i8 = b.e[i]
+        out[i] = if x == 0i8 || y == 0i8 { x + y } else { 0i8 }
+    }
+    Dim { e: out }
+}
+
+/// `a / b`.
+pub fn Dim.div(a: Dim, b: Dim) -> Dim {
+    let out: [i8; 38] = a.e
+    for i in 0u64..UNITS_AXIS0 {
+        out[i] = a.e[i] - b.e[i]
+    }
+    for i in UNITS_AXIS0..UNITS_N {
+        let x: i8 = a.e[i]
+        let y: i8 = b.e[i]
+        out[i] = if x == 0i8 || y == 0i8 { x + y } else { 0i8 }
+    }
+    Dim { e: out }
+}
+
+/// `d ^ n`.
+pub fn Dim.powi(d: Dim, n: i8) -> Dim {
+    let out: [i8; 38] = d.e
+    for i in 0u64..UNITS_AXIS0 {
+        out[i] = d.e[i] * n
+    }
+    for i in UNITS_AXIS0..UNITS_N {
+        out[i] = if n % 2i8 == 0i8 { 0i8 } else { d.e[i] }
+    }
+    Dim { e: out }
+}
+
+/// The square root, when every exponent is even (and nothing is along an axis).
+pub fn Dim.sqrt(d: Dim) -> Option<Dim> {
+    let out: [i8; 38] = d.e
+    for i in 0u64..UNITS_AXIS0 {
+        if d.e[i] % 2i8 != 0i8 {
+            return .None
+        }
+        out[i] = d.e[i] / 2i8
+    }
+    // an axis tag isn't an exponent — it can't halve; only an absent one roots
+    for i in UNITS_AXIS0..UNITS_N {
+        if d.e[i] == 1i8 {
+            return .None
+        }
+    }
+    .Some(Dim { e: out })
+}
+
+/// The axis slots as a bitmask: which axes this quantity is along (odd parity).
+pub fn Dim.axes(d: Dim) -> u64 {
+    let bits: u64 = 0u64
+    for i in 0u64..UNITS_MAX_AXES {
+        if d.e[UNITS_AXIS0 + i] != 0i8 {
+            bits = bits | (1u64 << i)
+        }
+    }
+    bits
+}
+
+/// This dimension with no axis: the exponents alone.
+pub fn Dim.bare(d: Dim) -> Dim {
+    let out: [i8; 38] = d.e
+    for i in UNITS_AXIS0..UNITS_N {
+        out[i] = 0i8
+    }
+    Dim { e: out }
+}
+
+/// A dimensionless quantity along one axis slot -- what a direction word tags.
+/// Slot values: 0 absent, 1 an unsigned axis tag (`↔`/`↕`), +2 the positive
+/// end (`→`/`↓`), −2 the negative end (`←`/`↑`).
+pub fn Dim.axis(slot: u64) -> Dim requires slot < UNITS_MAX_AXES {
+    let e: [i8; 38] = [0i8; 38]
+    e[UNITS_AXIS0 + slot] = 1i8
+    Dim { e: e }
+}
+
+/// The signed end of an axis slot: `→`/`↓`/`⊗`/`⏩` are +2, `←`/`↑`/`⊙`/`⏪`
+/// are −2. A direction *claim* on a type — `wpx↑` is world y measured
+/// up-positive — where `Dim.axis`'s unsigned tag accepts either
+/// convention. Opposite-signed scalars convert by negating the value;
+/// unsigned and absent sides still adopt.
+// r[impl lina.unit.direction.signed]
+pub fn Dim.axis_dir(slot: u64, negative: bool) -> Dim requires slot < UNITS_MAX_AXES {
+    let e: [i8; 38] = [0i8; 38]
+    e[UNITS_AXIS0 + slot] = if negative { -2i8 } else { 2i8 }
+    Dim { e: e }
+}
+
+/// Two dims that agree except for opposite axis signs — `wpx↑` vs `wpx↓`
+/// are conventions of the same quantity, convertible by negating a
+/// scalar value. Composite containers and places can't convert
+/// element-wise; the caller decides which it holds.
+pub fn Dim.sign_convertible(want: Dim, got: Dim) -> bool {
+    let axes = want.axes() == 0u64
+        || got.axes() == 0u64
+        || (want.axes() == got.axes() && {
+            let ok: bool = true
+            for i in 0u64..UNITS_MAX_AXES {
+                let w: i8 = want.e[UNITS_AXIS0 + i]
+                let g: i8 = got.e[UNITS_AXIS0 + i]
+                if !(w == 1i8 || g == 1i8 || i8_abs(w) == i8_abs(g)) {
+                    ok = false
+                }
+            }
+            ok
+        })
+    axes && (want.bare() == got.bare() || pixel_agree(want.bare(), got.bare()))
+}
+
+/// `a` holds the negative end of a slot `b` holds positive — `a` is
+/// the side a conversion negates. The pair's opposition is
+/// symmetric, but the flip belongs to `a`: `sign_opposed(a, b) ||
+/// sign_opposed(b, a)` answers "do these differ by convention".
+pub fn Dim.sign_opposed(a: Dim, b: Dim) -> bool {
+    for i in 0u64..UNITS_MAX_AXES {
+        if a.e[UNITS_AXIS0 + i] == -2i8 && b.e[UNITS_AXIS0 + i] == 2i8 {
+            return true
+        }
+    }
+    false
+}
+
+/// `got`'s value must negate to land in `want`'s convention: a
+/// value is stored reading its positive end wherever the slot
+/// doesn't claim the negative one, so the sign flips iff exactly
+/// one side claims it — `40↑` under `wpx`, `wpx↕` or `wpx↓` is −40;
+/// an unsigned value into a `wpx↑` slot is too.
+pub fn Dim.sign_flip(want: Dim, got: Dim) -> bool {
+    for i in 0u64..UNITS_MAX_AXES {
+        let w: i8 = want.e[UNITS_AXIS0 + i]
+        let g: i8 = got.e[UNITS_AXIS0 + i]
+        if (w == -2i8) != (g == -2i8) {
+            return true
+        }
+    }
+    false
+}
+
+/// `want` claims the negative end of a slot where `got` claims no
+/// end at all — an untagged or `↕` value bound for a `wpx↑` slot.
+/// The checker lets a quantity literal adopt that end as written
+/// and refuses a computed value, which reads its positive end.
+pub fn Dim.neg_end_over_endless(want: Dim, got: Dim) -> bool {
+    for i in 0u64..UNITS_MAX_AXES {
+        let w: i8 = want.e[UNITS_AXIS0 + i]
+        let g: i8 = got.e[UNITS_AXIS0 + i]
+        if w == -2i8 && g != 2i8 && g != -2i8 {
+            return true
+        }
+    }
+    false
+}
+
+/// `.to("px↓")` re-expresses the value in the named convention, so
+/// the number negates when the source reads the other end. A bare
+/// or unsigned target (`px`, `px↕`) names no end — `.to` returns
+/// the scalar in the value's own convention as stored.
+pub fn Dim.read_flip(want: Dim, got: Dim) -> bool {
+    for i in 0u64..UNITS_MAX_AXES {
+        let w: i8 = want.e[UNITS_AXIS0 + i]
+        let g: i8 = got.e[UNITS_AXIS0 + i]
+        if (w == 2i8 || w == -2i8) && ((w == -2i8) != (g == -2i8)) {
+            return true
+        }
+    }
+    false
+}
+
+/// Whether any slot carries the negative end — the factor a product
+/// or quotient normalizes before composing.
+pub fn Dim.has_neg_end(d: Dim) -> bool {
+    for i in 0u64..UNITS_MAX_AXES {
+        if d.e[UNITS_AXIS0 + i] == -2i8 {
+            return true
+        }
+    }
+    false
+}
+
+/// This dim with every signed axis read at its positive end — the
+/// convention mixed `x↓ + y↑` arithmetic reports its result in.
+pub fn Dim.pos_axes(d: Dim) -> Dim {
+    let out: [i8; 38] = d.e
+    for i in UNITS_AXIS0..UNITS_N {
+        if out[i] == -2i8 {
+            out[i] = 2i8
+        }
+    }
+    Dim { e: out }
+}
+
+/// This dim's axis claims written over `base`'s — the direction
+/// suffix's merge: `x↓` claims the y convention whatever the operand
+/// already carried there; an axis the suffix doesn't name is kept.
+pub fn Dim.with_axes(d: Dim, base: Dim) -> Dim {
+    let out: [i8; 38] = base.e
+    for i in 0u64..UNITS_MAX_AXES {
+        if d.e[UNITS_AXIS0 + i] != 0i8 {
+            out[UNITS_AXIS0 + i] = d.e[UNITS_AXIS0 + i]
+        }
+    }
+    Dim { e: out }
+}
+
+/// Whether two dimensions can meet in `+`, `-`, a comparison or a slot:
+/// the exponents must match — except inside the pixel family, where a
+/// bare `px` is *unspecified* and stands for any specific pixel space —
+/// and the axes must match unless one side has none: an untagged
+/// quantity adopts the other's axis (`b.x + BALL`), the way a plain
+/// number meets an `index`.
+// r[impl lina.unit.axis]
+// r[impl lina.unit.pixels]
+pub fn Dim.agree(a: Dim, b: Dim) -> bool {
+    (a.bare() == b.bare() || pixel_agree(a.bare(), b.bare()))
+        && (a.axes() == 0u64 || b.axes() == 0u64
+            || (a.axes() == b.axes() && signs_ok(a, b)))
+}
+
+/// Per-slot convention match under equal axis sets: same tag, or an
+/// unsigned `↔`/`↕` adopting a signed `→`/`←`. Opposite signs disagree —
+/// a scalar converts instead (`Dim.sign_convertible`), a composite clashes.
+priv fn signs_ok(a: Dim, b: Dim) -> bool {
+    for i in 0u64..UNITS_MAX_AXES {
+        let x: i8 = a.e[UNITS_AXIS0 + i]
+        let y: i8 = b.e[UNITS_AXIS0 + i]
+        if !(x == y || x == 1i8 || y == 1i8) {
+            return false
+        }
+    }
+    true
+}
+
+/// The dimension two agreeing values share: the tagged one's — and the
+/// specific pixel space's when the other side's pixels are unspecified.
+/// An unsigned axis adopts the signed side's convention.
+pub fn Dim.absorb(a: Dim, b: Dim) -> Dim {
+    let bare: Dim = if a.bare() == b.bare() || specific_px_mass(a.bare()) != 0i8 {
+        a.bare()
+    } else {
+        b.bare()
+    }
+    let out: [i8; 38] = bare.e
+    // agreeing axes are equal or one-sided, so the union is the
+    // adopted set — an unsigned slot takes the signed side's end
+    for i in 0u64..UNITS_MAX_AXES {
+        let x: i8 = a.e[UNITS_AXIS0 + i]
+        let y: i8 = b.e[UNITS_AXIS0 + i]
+        out[UNITS_AXIS0 + i] = if y != 0i8 && (x == 0i8 || x == 1i8) { y } else { x }
+    }
+    Dim { e: out }
+}
+
+/// The base dimension a `unit name;` declaration claims -- slot
+/// `UNITS_FIRST_CUSTOM + slot` alone, exponent 1.
+pub fn Dim.custom(slot: u64) -> Dim requires slot < UNITS_MAX_CUSTOM {
+    let e: [i8; 38] = [0i8; 38]
+    e[UNITS_FIRST_CUSTOM + slot] = 1i8
+    Dim { e: e }
+}
+
+/// For a pure custom base dim (`Dim.custom(3)`), the declared slot;
+/// `.None` for builtin dims and composites.
+priv fn Dim.custom_slot(d: Dim) -> Option<u64> {
+    let slot: Option<u64> = .None
+    for i in 0u64..UNITS_AXIS0 {
+        let e: i8 = d.e[i]
+        if e == 0i8 {
+        } else if e == 1i8 && i >= UNITS_FIRST_CUSTOM && slot is .None {
+            slot = .Some(i - UNITS_FIRST_CUSTOM)
+        } else {
+            return .None
+        }
+    }
+    slot
+}
+
+/// Whether a dim is dimensionless.
+pub fn Dim.is_none(d: Dim) -> bool {
+    d == Dim.NONE
+}
+
+// The dim tables write just the first `TABLE_SLOTS` builtin exponents —
+// `row`, `col` and the custom slots pad to 0.
+priv fn dim_of(e: [i8; 18]) -> Dim {
+    let out: [i8; 38] = [0i8; 38]
+    for i in 0u64..TABLE_SLOTS {
+        out[i] = e[i]
+    }
+    Dim { e: out }
+}
+
+/// The builtin base dimension in slot `i` alone, exponent 1.
+priv fn dim_base(i: u64) -> Dim requires i < UNITS_UNIT_SLOTS {
+    let e: [i8; 38] = [0i8; 38]
+    e[i] = 1i8
+    Dim { e: e }
+}
+
+// exponents:        m  kg  s  A  K mol cd usd px frame beat st bit index rad spx wpx sheet
+pub const Dim.NONE: Dim = dim_of([0i8; 18])
+pub const Dim.LENGTH: Dim = dim_of([1i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8])
+pub const Dim.MASS: Dim = dim_of([0i8, 1i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8])
+pub const Dim.TIME: Dim = dim_of([0i8, 0i8, 1i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8])
+pub const Dim.CURRENT: Dim = dim_of([0i8, 0i8, 0i8, 1i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8])
+pub const Dim.TEMP: Dim = dim_of([0i8, 0i8, 0i8, 0i8, 1i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8])
+pub const Dim.AMOUNT: Dim = dim_of([0i8, 0i8, 0i8, 0i8, 0i8, 1i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8])
+pub const Dim.LUMINOUS: Dim = dim_of([0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 1i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8])
+pub const Dim.MONEY: Dim = dim_of([0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 1i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8])
+pub const Dim.PIXELS: Dim = dim_of([0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 1i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8])
+pub const Dim.FRAMES: Dim = dim_of([0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 1i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8])
+pub const Dim.BEAT: Dim = dim_of([0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 1i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8])
+pub const Dim.PITCH: Dim = dim_of([0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 1i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8])
+pub const Dim.DATA: Dim = dim_of([0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 1i8, 0i8, 0i8, 0i8, 0i8, 0i8])
+/// A position into a collection: `i: index` is an `int` that can't be mixed
+/// with any quantity (`i + 3px` is an error). Plain numbers convert freely
+/// (`i += 1`, `i < xs.len()`) -- the dimension exists to keep *measurements*
+/// out of index variables, not to make counting verbose.
+pub const Dim.INDEX: Dim = dim_of([0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 1i8, 0i8, 0i8, 0i8, 0i8])
+/// An angle, in radians: `deg`, `turn`, `grad`, `arcmin`, `arcsec` and `mrad`
+/// are scaled spellings of it. Unlike `prob`/`pct`, an angle *does* compose —
+/// `angle / s` is angular velocity and `rad^2` is a solid angle.
+pub const Dim.ANGLE: Dim = dim_of([0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 1i8, 0i8, 0i8, 0i8])
+pub const Dim.FREQ: Dim = dim_of([0i8, 0i8, -1i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8])
+pub const Dim.FORCE: Dim = dim_of([1i8, 1i8, -2i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8])
+pub const Dim.PRESSURE: Dim = dim_of([-1i8, 1i8, -2i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8])
+pub const Dim.ENERGY: Dim = dim_of([2i8, 1i8, -2i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8])
+pub const Dim.POWER: Dim = dim_of([2i8, 1i8, -3i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8])
+pub const Dim.CHARGE: Dim = dim_of([0i8, 0i8, 1i8, 1i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8])
+pub const Dim.VOLTAGE: Dim = dim_of([2i8, 1i8, -3i8, -1i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8])
+/// A screen-space pixel: a coordinate the host measured in its own space
+/// (a browser point, a viewport extent, a sheet-plane position) and handed
+/// the page. `spx` is a *specific* pixel space — it never meets `wpx` in
+/// arithmetic or a typed slot; the page crosses deliberately through
+/// `game::to_world`/`game::to_screen`. Bare `px` is the pixel family's
+/// unspecified member: it meets any specific space and absorbs into it.
+pub const Dim.SCREEN_PX: Dim = dim_of([0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 1i8, 0i8, 0i8])
+/// A world-space pixel: a coordinate in the page's own world — the field,
+/// board or chart plane the camera looks at. `wpx` never meets `spx`;
+/// `game::to_world`/`game::to_screen` own the seam. A render or
+/// backbuffer pixel (`rpx`) would join the family as a fourth member if
+/// a native ever hands raster coords across the boundary.
+pub const Dim.WORLD_PX: Dim = dim_of([0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 1i8, 0i8])
+/// A sheet unit: a card's position and size on its page's sheet, the
+/// coordinates `page::Card` and `page::move` read and write. Its own base
+/// dimension, outside the pixel family, so a drawing `px` never meets a
+/// card coordinate without a written conversion. The sheet's y axis
+/// grows down, so a host native declares `sheet↓` for a card's y.
+// r[impl lina.unit.sheet]
+pub const Dim.SHEET: Dim = dim_of([0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 0i8, 1i8])
+/// A row of a grid or table: `3row` is the whole number 3, counted from
+/// the top. Its own base dimension, an integer unit like `index`, so a
+/// `col` never sits in a `row` slot (`cell(g, 1col, 0row)` is refused)
+/// while plain numbers still mix freely (`r + 1`, `r < g.cells.len()`).
+// r[impl lina.unit.row-col]
+pub const Dim.ROW: Dim = dim_base(TABLE_SLOTS)
+/// A column of a grid or table: `2col`, counted from the left. See `Dim.ROW`.
+pub const Dim.COL: Dim = dim_base(19u64)
+
+/// The pixel units: `Dim.PIXELS` (`px`) first — the family's *unspecified*
+/// member — then every specific pixel space. A render/backbuffer px
+/// (`rpx`) joins here if a native ever hands raster coords across.
+priv const PIXEL_UNITS: [Dim; 3] = [Dim.PIXELS, Dim.SCREEN_PX, Dim.WORLD_PX]
+
+/// The base slot a singleton dim occupies (`Dim.PIXELS` → the `px` slot).
+priv fn base_slot(u: Dim) -> u64 {
+    for i in 0u64..UNITS_FIRST_CUSTOM {
+        if u.e[i] != 0i8 {
+            return i
+        }
+    }
+    // lina-delta: Rust `.expect("a base unit")` — an invariant of the pixel tables.
+    assert false
+    0u64
+}
+
+/// The dim's exponent mass on the *specific* pixel spaces (`spx`, `wpx`),
+/// ignoring `px` itself: `wpx/s` → 1, `px/s` → 0.
+priv fn specific_px_mass(d: Dim) -> i8 {
+    let mass: i8 = 0i8
+    for i in 1u64..3u64 {
+        mass += d.e[base_slot(PIXEL_UNITS[i])]
+    }
+    mass
+}
+
+/// Pixel-family agreement for `Dim.agree`: non-pixel exponents must match
+/// exactly; on the pixel slots, each side's *specific* mass must either
+/// match the other's or be supplied entirely by the other's `px` mass.
+/// So `px` meets `wpx` and `px/s` meets `wpx/s` — the unspecified unit
+/// stands in for the space — while `wpx` and `spx` never meet, and a
+/// `px` mass too small to cover the other's specifics (or any leftovers)
+/// keeps the dims apart.
+// r[impl lina.unit.pixels]
+priv fn pixel_agree(a: Dim, b: Dim) -> bool {
+    let px_i: u64 = base_slot(Dim.PIXELS)
+    let pa: i8 = 0i8
+    let pb: i8 = 0i8
+    let spec_eq: bool = true
+    let sa: i8 = 0i8
+    let sb: i8 = 0i8
+    // every unit slot compares, custom units included — `tile` and
+    // `elixir` differ above UNITS_FIRST_CUSTOM and must not "agree" here
+    for i in 0u64..UNITS_UNIT_SLOTS {
+        let x: i8 = a.e[i]
+        let y: i8 = b.e[i]
+        if i == px_i {
+            pa = x
+            pb = y
+        } else if is_specific_px_slot(i) {
+            spec_eq = spec_eq && x == y
+            sa += x
+            sb += y
+        } else if x != y {
+            return false
+        }
+    }
+    if spec_eq {
+        pa == pb
+    } else {
+        (sa == 0i8 && pa == pb + sb) || (sb == 0i8 && pb == pa + sa)
+    }
+}
+
+/// Whether slot `i` is a specific pixel space (`spx` or `wpx`).
+priv fn is_specific_px_slot(i: u64) -> bool {
+    i == base_slot(Dim.SCREEN_PX) || i == base_slot(Dim.WORLD_PX)
+}
+
+/// |x| for i8.
+@inline(always)
+priv fn i8_abs(x: i8) -> i8 {
+    if x < 0i8 { 0i8 - x } else { x }
+}
+
+/// Dimension families, for error messages.
+priv const UNIT_FAMILIES: [(str, Dim); 26] = [
+    ("length", Dim.LENGTH)
+    ("volume", Dim.LENGTH.powi(3i8))
+    ("mass", Dim.MASS)
+    ("time", Dim.TIME)
+    ("current", Dim.CURRENT)
+    ("temperature", Dim.TEMP)
+    ("amount", Dim.AMOUNT)
+    ("luminous intensity", Dim.LUMINOUS)
+    ("money", Dim.MONEY)
+    ("pixels", Dim.PIXELS)
+    ("frames", Dim.FRAMES)
+    ("beats", Dim.BEAT)
+    ("pitch", Dim.PITCH)
+    ("data", Dim.DATA)
+    ("frequency", Dim.FREQ)
+    ("force", Dim.FORCE)
+    ("pressure", Dim.PRESSURE)
+    ("energy", Dim.ENERGY)
+    ("power", Dim.POWER)
+    ("charge", Dim.CHARGE)
+    ("voltage", Dim.VOLTAGE)
+    ("index", Dim.INDEX)
+    ("angle", Dim.ANGLE)
+    ("screen pixels", Dim.SCREEN_PX)
+    ("world pixels", Dim.WORLD_PX)
+    ("sheet units", Dim.SHEET)
+]
+
+/// The word for a dimension, when it has one.
+priv fn family(d: Dim) -> str {
+    for (f, fd) in UNIT_FAMILIES {
+        if fd == d {
+            return f.clone()
+        }
+    }
+    "quantity"
+}
+
+/// The coherent unit each family is kept in.
+priv const NAMED: [(str, Dim, f64); 27] = [
+    ("row", Dim.ROW, 1.0f64)
+    ("col", Dim.COL, 1.0f64)
+    ("m", Dim.LENGTH, 1.0f64)
+    ("kg", Dim.MASS, 1.0f64)
+    ("s", Dim.TIME, 1.0f64)
+    ("A", Dim.CURRENT, 1.0f64)
+    ("K", Dim.TEMP, 1.0f64)
+    ("mol", Dim.AMOUNT, 1.0f64)
+    ("cd", Dim.LUMINOUS, 1.0f64)
+    ("usd", Dim.MONEY, 1.0f64)
+    ("px", Dim.PIXELS, 1.0f64)
+    ("frame", Dim.FRAMES, 1.0f64)
+    ("b", Dim.DATA, 1.0f64)
+    ("beat", Dim.BEAT, 1.0f64)
+    ("st", Dim.PITCH, 1.0f64)
+    ("Hz", Dim.FREQ, 1.0f64)
+    ("N", Dim.FORCE, 1.0f64)
+    ("Pa", Dim.PRESSURE, 1.0f64)
+    ("J", Dim.ENERGY, 1.0f64)
+    ("W", Dim.POWER, 1.0f64)
+    ("C", Dim.CHARGE, 1.0f64)
+    ("V", Dim.VOLTAGE, 1.0f64)
+    ("idx", Dim.INDEX, 1.0f64)
+    ("rad", Dim.ANGLE, 1.0f64)
+    ("spx", Dim.SCREEN_PX, 1.0f64)
+    ("wpx", Dim.WORLD_PX, 1.0f64)
+    ("sheet", Dim.SHEET, 1.0f64)
+]
+
+/// A program's `unit` declarations: `unit tile;` claims a fresh base
+/// dimension; `unit league = 3mi;` names a scale of known units.
+///
+/// lina-delta: Rust's table is `thread_local!` and cleared when a new source
+/// starts compiling (`Parser::new` calls `units::clear()`; the files of one
+/// program parse under `Parser::new_extending` so they share it). A `Vm`
+/// snapshots it after solving and installs it before running, so `.to("tile")`
+/// at runtime resolves even when another program compiled in between. In Blood
+/// the table is a value the `Parser` owns.
+pub struct CustomUnits {
+    /// Every declared name -> (dimension, scale to coherent base).
+    priv names: Map<str, (Dim, f64)>
+    /// Declared base dims, in declaration order — entry `i` names the
+    /// `Dim` slot `UNITS_FIRST_CUSTOM + i`.
+    priv bases: Vec<str>
+    /// The base slots declared `unit node: int;` — integer units, as
+    /// `CustomUnits.is_integer` answers.
+    priv ints: Set<u64>
+    /// `axis flow (out, in);` decls: the axis name and its direction
+    /// words, negative first. Slot `BUILTIN_AXES + i`.
+    priv axes: Vec<AxisDecl>
+    /// A builtin axis redeclared with other words (`axis y (south, north);`):
+    /// slot -> (negative, positive). The old words stop being words.
+    priv renamed: Map<u64, DirWords>
+}
+
+/// An `axis name (neg, pos);` declaration row.
+priv struct AxisDecl {
+    name: str
+    neg: str
+    pos: str
+}
+
+/// A builtin axis's replacement direction words, negative first.
+priv struct DirWords {
+    neg: str
+    pos: str
+}
+
+/// An error declaring a `unit`/`axis`: the prose the parser forwards.
+pub struct UnitsError {
+    pub message: str
+}
+
+/// The empty declaration table.
+pub fn CustomUnits.new() -> CustomUnits {
+    CustomUnits {
+        names: Map.new()
+        bases: Vec.new()
+        ints: Set.new()
+        axes: Vec.new()
+        renamed: Map.new()
+    }
+}
+
+/// Register a `unit name` declaration: `spec` `.None` claims the next base
+/// dimension slot; `.Some((dim, scale))` derives from known units.
+/// Redeclaring a name *the same way* is a no-op; a different spec, a
+/// builtin name, or more than `UNITS_MAX_CUSTOM` base dims is an error.
+pub fn CustomUnits.declare(mut u: CustomUnits, name: str, spec: Option<(Dim, f64)>)
+    -> (Dim, f64) fails { UnitsError }
+{
+    declare_kind(mut u, name, spec, false)?
+}
+
+/// Register a `unit node: int;` declaration: a fresh base dimension whose
+/// numbers are whole, an integer unit like `row` (see `CustomUnits.is_integer`).
+// r[impl lina.unit.int-decl]
+pub fn CustomUnits.declare_int(mut u: CustomUnits, name: str) -> (Dim, f64) fails { UnitsError } {
+    declare_kind(mut u, name, .None, true)?
+}
+
+priv fn declare_kind(mut u: CustomUnits, name: str, spec: Option<(Dim, f64)>, int: bool)
+    -> (Dim, f64) fails { UnitsError }
+{
+    if lookup_builtin(name) is .Some(_) {
+        fail UnitsError { message: "`${name}` is a builtin unit already" }
+    }
+    if u.names.get_view(name) is .Some(existing) {
+        let ex_d: Dim = existing.0
+        let ex_s: f64 = existing.1
+        let same: bool = if spec is .Some(s) {
+            s.0 == ex_d && s.1 == ex_s
+        } else {
+            // `unit tile;` again is the same decl iff tile's base slot
+            // still says `tile`, and says it the same way (`: int` or not)
+            if ex_d.custom_slot() is .Some(i) {
+                u.bases[i] == name && u.ints.contains(i) == int
+            } else {
+                false
+            }
+        }
+        if same {
+            return (ex_d, ex_s)
+        }
+        fail UnitsError { message: "`${name}` is already declared as a different unit" }
+    }
+    let out: (Dim, f64) = if spec is .Some(s) {
+        s
+    } else {
+        if u.bases.len() >= UNITS_MAX_CUSTOM {
+            fail UnitsError {
+                message: "a program gets at most ${UNITS_MAX_CUSTOM} `unit` base dimensions"
+            }
+        }
+        let slot: u64 = u.bases.len()
+        if int {
+            u.ints.insert(slot)
+        }
+        u.bases.push(name.clone())
+        (Dim.custom(slot), 1.0f64)
+    }
+    u.names.insert(name.clone(), out)
+    out
+}
+
+/// The builtin axes: name, negative direction word, positive direction word,
+/// and the glyphs for the axis and its two directions. `y` is down-positive,
+/// as on a screen: every coordinate a Mimas program sees (game prims, the
+/// mouse, a touch, squish) has its origin at the top left and grows down.
+/// `z` is into the screen; `t` is time.
+// r[impl lina.unit.direction.postfix]
+priv const BUILTIN_AXIS: [(str, str, str, Option<str>, str, str); 4] = [
+    ("x", "left", "right", .Some("↔"), "←", "→")
+    ("y", "up", "down", .Some("↕"), "↑", "↓")
+    ("z", "outward", "inward", .None, "⊙", "⊗")
+    ("t", "earlier", "later", .None, "⏪", "⏩")
+]
+
+/// `axis NAME (NEG, POS);` -- a new axis with its two direction words, or a
+/// builtin axis renamed (`axis y (south, north);`). Redeclaring the same way
+/// is a no-op; a name that is a unit, or a fifth custom axis, is an error.
+pub fn CustomUnits.declare_axis(mut u: CustomUnits, name: str, neg: str, pos: str)
+    -> Dim fails { UnitsError }
+{
+    if lookup_builtin(name) is .Some(_) {
+        fail UnitsError { message: "`${name}` is a unit, not an axis" }
+    }
+    for slot in 0u64..BUILTIN_AXES {
+        if BUILTIN_AXIS[slot].0 == name {
+            u.renamed.insert(slot, DirWords { neg: neg.clone(), pos: pos.clone() })
+            return Dim.axis(slot)
+        }
+    }
+    for i in 0u64..u.axes.len() {
+        if u.axes[i].name == name {
+            if u.axes[i].neg == neg && u.axes[i].pos == pos {
+                return Dim.axis(BUILTIN_AXES + i)
+            }
+            fail UnitsError { message: "`${name}` is already an axis with other directions" }
+        }
+    }
+    if u.axes.len() >= NORM0 - BUILTIN_AXES {
+        fail UnitsError {
+            message: "a program gets at most ${NORM0 - BUILTIN_AXES} `axis` declarations"
+        }
+    }
+    u.axes.push(AxisDecl { name: name.clone(), neg: neg.clone(), pos: pos.clone() })
+    Dim.axis(BUILTIN_AXES + u.axes.len() - 1u64)
+}
+
+/// The axis a name denotes (`x`, or a declared one), as a dimension.
+pub fn CustomUnits.axis_lookup(u: CustomUnits, name: str) -> Option<Dim> {
+    for slot in 0u64..BUILTIN_AXES {
+        if BUILTIN_AXIS[slot].0 == name {
+            return .Some(Dim.axis(slot))
+        }
+    }
+    for (n, slot) in NORMS {
+        if n == name {
+            return .Some(Dim.axis(slot))
+        }
+    }
+    for i in 0u64..u.axes.len() {
+        if u.axes[i].name == name {
+            return .Some(Dim.axis(BUILTIN_AXES + i))
+        }
+    }
+    .None
+}
+
+/// The axis an axis glyph denotes: `↔` is x, `↕` is y.
+pub fn axis_of_glyph(c: u32) -> Option<Dim> {
+    for slot in 0u64..BUILTIN_AXES {
+        if BUILTIN_AXIS[slot].3 is .Some(g) {
+            if glyph_first(g) == c {
+                return .Some(Dim.axis(slot))
+            }
+        }
+    }
+    .None
+}
+
+/// The first codepoint of a glyph string.
+priv fn glyph_first(g: str) -> u32 {
+    if g.len == 0u64 {
+        return 0u32
+    }
+    std.text.decode_char(g, 0u64).c
+}
+
+/// A direction word or glyph: the axis it lies on and whether it is the
+/// negative end (`down` and `←` are; `up` and `→` are not). A glyph is a
+/// spelling of its builtin word — `↑` resolves wherever `up` does, so an
+/// `axis y (up, down)` rename that makes up the negative end flips `↑`
+/// with it. When a rename drops the word entirely (`axis y (south,
+/// north)`) the glyph keeps its builtin meaning.
+pub fn CustomUnits.direction(u: CustomUnits, word: str) -> Option<(Dim, bool)> {
+    // glyphs spell the builtin direction words
+    let glyph: bool = word == "←" || word == "→" || word == "↑" || word == "↓"
+        || word == "⊙" || word == "⊗" || word == "⏪" || word == "⏩"
+    let w: str = match word {
+        "←" => "left"
+        "→" => "right"
+        "↑" => "up"
+        "↓" => "down"
+        "⊙" => "outward"
+        "⊗" => "inward"
+        "⏪" => "earlier"
+        "⏩" => "later"
+        _ => word.clone()
+    }
+    for i in 0u64..u.axes.len() {
+        if w == u.axes[i].neg {
+            return .Some((Dim.axis_dir(BUILTIN_AXES + i, true), true))
+        }
+        if w == u.axes[i].pos {
+            return .Some((Dim.axis_dir(BUILTIN_AXES + i, false), false))
+        }
+    }
+    for slot in 0u64..BUILTIN_AXES {
+        let a = BUILTIN_AXIS[slot]
+        let neg: str = if u.renamed.get_view(slot) is .Some(r) { r.neg } else { a.1 }
+        let pos: str = if u.renamed.get_view(slot) is .Some(r) { r.pos } else { a.2 }
+        if w == neg {
+            return .Some((Dim.axis_dir(slot, true), true))
+        }
+        if w == pos {
+            return .Some((Dim.axis_dir(slot, false), false))
+        }
+    }
+    if !glyph {
+        return .None
+    }
+    // a rename that dropped the glyph's word entirely: the glyph keeps its
+    // builtin meaning
+    for slot in 0u64..BUILTIN_AXES {
+        let a = BUILTIN_AXIS[slot]
+        if w == a.1 {
+            return .Some((Dim.axis_dir(slot, true), true))
+        }
+        if w == a.2 {
+            return .Some((Dim.axis_dir(slot, false), false))
+        }
+    }
+    .None
+}
+
+/// The glyph a builtin direction word spells. `⊙`/`⊗` are the physics
+/// pair — out of the page, into it — now that tensor spells `⊠`.
+pub fn builtin_direction_glyph(word: str) -> Option<str> {
+    match word {
+        "left" => .Some("←")
+        "right" => .Some("→")
+        "up" => .Some("↑")
+        "down" => .Some("↓")
+        "outward" => .Some("⊙")
+        "inward" => .Some("⊗")
+        "earlier" => .Some("⏪")
+        "later" => .Some("⏩")
+        _ => .None
+    }
+}
+
+/// The closed range a norm parity promises, and its name — `snorm`
+/// is `[-1, 1]`, `unorm` is `[0, 1]`. Other axes and bare dims have none.
+pub fn norm_bounds(d: Dim) -> Option<(str, f64, f64)> {
+    let a: u64 = d.axes()
+    if a & (1u64 << NORM0) != 0u64 {
+        .Some(("snorm", -1.0f64, 1.0f64))
+    } else if a & (1u64 << (NORM0 + 1u64)) != 0u64 {
+        .Some(("unorm", 0.0f64, 1.0f64))
+    } else {
+        .None
+    }
+}
+
+/// The name of an axis slot: `x`, or the declared name.
+pub fn CustomUnits.axis_name(u: CustomUnits, slot: u64) -> str {
+    if slot < BUILTIN_AXES {
+        return BUILTIN_AXIS[slot].0
+    }
+    if slot >= NORM0 {
+        return NORMS[slot - NORM0].0
+    }
+    let i: u64 = slot - BUILTIN_AXES
+    if i < u.axes.len() {
+        u.axes[i].name.clone()
+    } else {
+        "?"
+    }
+}
+
+/// The name of an axis end for prose: `x`, `x→`, `flow`, `flow(inward)`.
+priv fn CustomUnits.axis_dir_name(u: CustomUnits, slot: u64, signed: i8) -> str {
+    if i8_abs(signed) != 2i8 {
+        return u.axis_name(slot)
+    }
+    if slot < BUILTIN_AXES {
+        let a = BUILTIN_AXIS[slot]
+        let g: str = if signed == 2i8 { a.5 } else { a.4 }
+        return "${a.0}${g}"
+    }
+    let i: u64 = slot - BUILTIN_AXES
+    if i < u.axes.len() {
+        let d: str = if signed == 2i8 { u.axes[i].pos } else { u.axes[i].neg }
+        "${u.axis_name(slot)}(${d})"
+    } else {
+        u.axis_name(slot)
+    }
+}
+
+/// The annotation spelling of an axis slot's claim: `↔`/`↕` unsigned,
+/// `→`/`↓` signed, `@name`/`@dir` where a glyph doesn't exist.
+priv fn CustomUnits.axis_dir_suffix(u: CustomUnits, slot: u64, signed: i8) -> str {
+    if slot < BUILTIN_AXES {
+        let a = BUILTIN_AXIS[slot]
+        let g: Option<str> = if signed == 2i8 {
+            .Some(a.5)
+        } else if signed == -2i8 {
+            .Some(a.4)
+        } else {
+            a.3
+        }
+        if g is .Some(s) {
+            return s
+        }
+    }
+    let word: str = if slot >= BUILTIN_AXES && slot - BUILTIN_AXES < u.axes.len() {
+        let a = u.axes[slot - BUILTIN_AXES]
+        if signed == 2i8 {
+            a.pos.clone()
+        } else if signed == -2i8 {
+            a.neg.clone()
+        } else {
+            a.name.clone()
+        }
+    } else {
+        u.axis_name(slot)
+    }
+    "@${word}"
+}
+
+/// A direction *glyph* as a signed axis claim: `wpx↓` is world y
+/// measured down-positive, `px→` right-positive x — the signed end the
+/// unsigned `axis_of_glyph` arrows (`↔`/`↕`) leave open.
+// r[impl lina.unit.direction.signed]
+pub fn dir_of_glyph(c: u32) -> Option<Dim> {
+    for slot in 0u64..BUILTIN_AXES {
+        let a = BUILTIN_AXIS[slot]
+        if glyph_first(a.4) == c {
+            return .Some(Dim.axis_dir(slot, true))
+        }
+        if glyph_first(a.5) == c {
+            return .Some(Dim.axis_dir(slot, false))
+        }
+    }
+    .None
+}
+
+/// The declared name behind a custom base-dimension slot.
+priv fn CustomUnits.custom_name(u: CustomUnits, slot: u64) -> Option<str> {
+    if slot < u.bases.len() {
+        .Some(u.bases[slot].clone())
+    } else {
+        .None
+    }
+}
+
+/// The declared name of a pure custom base dim (`tile` for `Dim.custom(0)`
+/// after `unit tile;`), else `.None`.
+priv fn CustomUnits.dim_custom_name(u: CustomUnits, d: Dim) -> Option<str> {
+    if d.custom_slot() is .Some(slot) {
+        u.custom_name(slot)
+    } else {
+        .None
+    }
+}
+
+/// The word for base-dimension slot `i` — builtins by name, custom slots
+/// by their declaration (or a placeholder for a `Dim` read outside its
+/// compilation).
+priv fn CustomUnits.base_name(u: CustomUnits, i: u64) -> str {
+    if i < UNITS_FIRST_CUSTOM {
+        UNITS_BASES[i]
+    } else if u.custom_name(i - UNITS_FIRST_CUSTOM) is .Some(name) {
+        name
+    } else {
+        "unit${i - UNITS_FIRST_CUSTOM}"
+    }
+}
+
+/// A lone arrow in a type position, `r: ↓`: an index position along that
+/// axis, counted from the edge the arrow leaves (r[impl lina.index.arrow]).
+pub fn is_arrow(name: str) -> bool {
+    name == "↑" || name == "↓" || name == "←" || name == "→" || name == "↕" || name == "↔"
+}
+
+/// Every unit name: (dimension, scale to the coherent base unit).
+/// Declared units answer alongside the builtins.
+// r[impl lina.unit.literal]
+// r[impl lina.unit.editor-list]
+pub fn CustomUnits.lookup(u: CustomUnits, name: str) -> Option<(Dim, f64)> {
+    // an axis in unit position: the glyph (`px↕`, `wpx↓`) or `@name`
+    // (`usd@flow`, `px@down`)
+    if name.starts_with("@") {
+        let rest = name[1u64..name.len]
+        if u.axis_lookup(rest) is .Some(d) {
+            return .Some((d, 1.0f64))
+        }
+        if u.direction(rest) is .Some((d, _)) {
+            return .Some((d, 1.0f64))
+        }
+        return .None
+    }
+    if name.len != 0u64 {
+        let dc = std.text.decode_char(name, 0u64)
+        if dc.len == name.len {
+            if axis_of_glyph(dc.c) is .Some(d) {
+                return .Some((d, 1.0f64))
+            }
+            if dir_of_glyph(dc.c) is .Some(d) {
+                return .Some((d, 1.0f64))
+            }
+        }
+    }
+    if lookup_builtin(name) is .Some(s) {
+        return .Some(s)
+    }
+    if u.names.get_view(name) is .Some(found) {
+        return .Some((found.0, found.1))
+    }
+    .None
+}
+
+/// Every builtin unit name: (dimension, scale to the coherent base unit).
+priv fn lookup_builtin(name: str) -> Option<(Dim, f64)> {
+    let d = match name {
+        // length
+        "m" => (Dim.LENGTH, 1.0f64)
+        "km" => (Dim.LENGTH, 1e3f64)
+        "cm" => (Dim.LENGTH, 1e-2f64)
+        "mm" => (Dim.LENGTH, 1e-3f64)
+        "inch" => (Dim.LENGTH, 0.0254f64)
+        "ft" => (Dim.LENGTH, 0.3048f64)
+        "mi" => (Dim.LENGTH, 1609.344f64)
+        "mile" => (Dim.LENGTH, 1609.344f64)
+        "miles" => (Dim.LENGTH, 1609.344f64)
+        // volume is length³ — no base dim of its own; US liquid gallon,
+        // 231 in³ = 3.785_411_784e-3 m³
+        "gal" => (Dim.LENGTH.powi(3i8), 3.785411784e-3f64)
+        "gallon" => (Dim.LENGTH.powi(3i8), 3.785411784e-3f64)
+        "gallons" => (Dim.LENGTH.powi(3i8), 3.785411784e-3f64)
+        // litre: 1e-3 m³ — `L` and `l` are both the SI symbol
+        "L" => (Dim.LENGTH.powi(3i8), 1e-3f64)
+        "l" => (Dim.LENGTH.powi(3i8), 1e-3f64)
+        "liter" => (Dim.LENGTH.powi(3i8), 1e-3f64)
+        "liters" => (Dim.LENGTH.powi(3i8), 1e-3f64)
+        "litre" => (Dim.LENGTH.powi(3i8), 1e-3f64)
+        "litres" => (Dim.LENGTH.powi(3i8), 1e-3f64)
+        "mL" => (Dim.LENGTH.powi(3i8), 1e-6f64)
+        "ml" => (Dim.LENGTH.powi(3i8), 1e-6f64)
+        // mass
+        "kg" => (Dim.MASS, 1.0f64)
+        "g" => (Dim.MASS, 1e-3f64)
+        "mg" => (Dim.MASS, 1e-6f64)
+        "lb" => (Dim.MASS, 0.45359237f64)
+        "tonne" => (Dim.MASS, 1e3f64)
+        // time
+        "s" => (Dim.TIME, 1.0f64)
+        "ms" => (Dim.TIME, 1e-3f64)
+        "us" => (Dim.TIME, 1e-6f64)
+        "min" => (Dim.TIME, 60.0f64)
+        "h" => (Dim.TIME, 3600.0f64)
+        "d" => (Dim.TIME, 86400.0f64)
+        "wk" => (Dim.TIME, 604800.0f64)
+        "yr" => (Dim.TIME, 31557600.0f64)
+        // electricity, heat, amount, light
+        "A" => (Dim.CURRENT, 1.0f64)
+        "mA" => (Dim.CURRENT, 1e-3f64)
+        "K" => (Dim.TEMP, 1.0f64)
+        "mol" => (Dim.AMOUNT, 1.0f64)
+        "cd" => (Dim.LUMINOUS, 1.0f64)
+        "V" => (Dim.VOLTAGE, 1.0f64)
+        "kV" => (Dim.VOLTAGE, 1e3f64)
+        "C" => (Dim.CHARGE, 1.0f64)
+        // mechanics and energy
+        "Hz" => (Dim.FREQ, 1.0f64)
+        "kHz" => (Dim.FREQ, 1e3f64)
+        "N" => (Dim.FORCE, 1.0f64)
+        "kN" => (Dim.FORCE, 1e3f64)
+        "Pa" => (Dim.PRESSURE, 1.0f64)
+        "kPa" => (Dim.PRESSURE, 1e3f64)
+        "J" => (Dim.ENERGY, 1.0f64)
+        "kJ" => (Dim.ENERGY, 1e3f64)
+        "MJ" => (Dim.ENERGY, 1e6f64)
+        "Wh" => (Dim.ENERGY, 3600.0f64)
+        "kWh" => (Dim.ENERGY, 3.6e6f64)
+        "MWh" => (Dim.ENERGY, 3.6e9f64)
+        "W" => (Dim.POWER, 1.0f64)
+        "mW" => (Dim.POWER, 1e-3f64)
+        "kW" => (Dim.POWER, 1e3f64)
+        "MW" => (Dim.POWER, 1e6f64)
+        // money and graphics: their own base dimensions. `spx` is a
+        // *host-space* pixel — browser/sheet coords a fixture or native
+        // hands the page — and `wpx` a *world-space* one. They never meet
+        // each other; bare `px` is the unspecified member that absorbs
+        // into whichever specific space it touches.
+        "usd" => (Dim.MONEY, 1.0f64)
+        "px" => (Dim.PIXELS, 1.0f64)
+        "spx" => (Dim.SCREEN_PX, 1.0f64)
+        "wpx" => (Dim.WORLD_PX, 1.0f64)
+        // a card coordinate on the page's sheet: its own dimension, not a
+        // pixel space, so `px` and `spx` never meet it
+        "sheet" => (Dim.SHEET, 1.0f64)
+        "frame" => (Dim.FRAMES, 1.0f64)
+        // index: an `int` position into a collection. its own dimension so a
+        // quantity can never pass for one (`xs[i] + 3px` fails), but plain
+        // ints still interconvert (`i += 1`, `i < xs.len()`) -- see
+        // `index_plain` in the dims pass. `_i` is the math notation
+        // spelling: `3_i` is `3index`, `i: _i` the annotated index.
+        "idx" => (Dim.INDEX, 1.0f64)
+        "index" => (Dim.INDEX, 1.0f64)
+        "_i" => (Dim.INDEX, 1.0f64)
+        // a grid's row and column: whole numbers like `index`, but two
+        // dimensions of their own, so `cell(g, 1col, 0row)` is refused
+        // while `r + 1` and `r < rows` still work. Not axes: a row counts
+        // down from the top and never meets `px↑`/`px↓`.
+        "row" => (Dim.ROW, 1.0f64)
+        "col" => (Dim.COL, 1.0f64)
+        // data: `b` is the bit — the base unit. Byte spellings follow IEC
+        // (`B`=8b, `kB`=10³B, `KiB`=2¹⁰B). The music stdlib also abuses
+        // `b` for beats in its mini-notation — although it is notation
+        // abuse, it is believed to reduce the abuse liability, in the
+        // "FDA"'s words.
+        "b" => (Dim.DATA, 1.0f64)
+        "bit" => (Dim.DATA, 1.0f64)
+        "B" => (Dim.DATA, 8.0f64)
+        "kB" => (Dim.DATA, 8e3f64)
+        "KiB" => (Dim.DATA, 8.0f64 * 1024.0f64)
+        "MB" => (Dim.DATA, 8e6f64)
+        "MiB" => (Dim.DATA, 8.0f64 * 1024.0f64 * 1024.0f64)
+        "GB" => (Dim.DATA, 8e9f64)
+        "GiB" => (Dim.DATA, 8.0f64 * 1024.0f64 * 1024.0f64 * 1024.0f64)
+        "TB" => (Dim.DATA, 8e12f64)
+        // music: `beat` is musical time, its own dimension — a tempo
+        // (`bpm`, or `cpm` counting measures) is beats per second.
+        // `meas` is a 4/4 measure, `phrase` four measures; `st`/`oct`
+        // measure pitch.
+        "beat" => (Dim.BEAT, 1.0f64)
+        "meas" => (Dim.BEAT, 4.0f64)
+        "phrase" => (Dim.BEAT, 16.0f64)
+        "bpm" => (Dim.BEAT.div(Dim.TIME), 1.0f64 / 60.0f64)
+        "cpm" => (Dim.BEAT.div(Dim.TIME), 4.0f64 / 60.0f64)
+        "st" => (Dim.PITCH, 1.0f64)
+        "oct" => (Dim.PITCH, 12.0f64)
+        // angles: a real dimension — `deg`/`rad` arithmetic checks, and
+        // `a.to("deg")` reads an angle back in degrees. `rad` is the base
+        // (1 turn = 2π); `grad`/`gon` the surveyor's 400-per-turn;
+        // `arcmin`/`arcsec` the astronomer's sixtieths of a degree; `mrad`
+        // the milliradian (not the NATO mil — 1/6400 of a turn, which
+        // nothing here calls by name).
+        // r[impl lina.unit.angle]
+        "rad" => (Dim.ANGLE, 1.0f64)
+        "deg" => (Dim.ANGLE, std.f64.PI / 180.0f64)
+        "turn" => (Dim.ANGLE, std.f64.TAU)
+        "rev" => (Dim.ANGLE, std.f64.TAU)
+        "grad" => (Dim.ANGLE, std.f64.PI / 200.0f64)
+        "gon" => (Dim.ANGLE, std.f64.PI / 200.0f64)
+        "arcmin" => (Dim.ANGLE, std.f64.PI / 10800.0f64)
+        "arcsec" => (Dim.ANGLE, std.f64.PI / 648000.0f64)
+        "mrad" => (Dim.ANGLE, 1e-3f64)
+        // dimensionless scales: `6pct` is a plain float. `prob`/`logit`
+        // scale 1 — they're intent annotations ("this number is a
+        // probability"), not new dimensions: probability doesn't compose
+        // under the dim algebra (`p * p` stays a probability, so a `prob`
+        // base dim would wrongly read `prob^2`, and `p / p` is odds, not
+        // dimensionless). `bp` is basis points — `25bp` is `0.0025`;
+        // spelled `bp`, not `bps`, so `b/s` keeps meaning bits per second.
+        "pct" => (Dim.NONE, 0.01f64)
+        "bp" => (Dim.NONE, 1e-4f64)
+        "prob" => (Dim.NONE, 1.0f64)
+        "logit" => (Dim.NONE, 1.0f64)
+        // `snorm`/`unorm`, the GPU spellings: a plain number along a
+        // norm parity — `pad.lx + lt` is a clash, `pad.lx + 0.5`
+        // adopts, `lx * lx` is dimensionless again. Still only intent:
+        // nothing keeps `2.0snorm` out but the contract.
+        // r[impl lina.unit.norm]
+        "snorm" => (Dim.axis(NORM0), 1.0f64)
+        "unorm" => (Dim.axis(9u64), 1.0f64)
+        _ => return .None
+    }
+    .Some(d)
+}
+
+/// A unit expression like `usd/kWh`, `m/s^2` or `W*h`: names joined by `*` and `/`, each
+/// with an optional `^n`. Multiplication and division associate left to right.
+pub fn CustomUnits.parse(u: CustomUnits, expr: str) -> Option<(Dim, f64)> {
+    let dim: Dim = Dim.NONE
+    let scale: f64 = 1.0f64
+    let rest: view str = expr[0u64..expr.len]
+    let op: u8 = '*'
+    while true {
+        let end: u64 = ident_len(rest)
+        let name: view str = rest[0u64..end]
+        let tail: view str = rest[end..rest.len]
+        let lu = u.lookup(name)
+        let .Some((lu_d, lu_s)) = lu else { return .None }
+        let exp: i8 = 1i8
+        let after: view str = tail
+        if tail.starts_with("^") {
+            let t: view str = tail[1u64..tail.len]
+            let neg: bool = t.starts_with("-")
+            let t2: view str = if neg { t[1u64..t.len] } else { t }
+            let digits: u64 = scan_digits(t2, 0u64)
+            let parsed = parse_i8_digits(t2[0u64..digits])
+            let .Some(n) = parsed else { return .None }
+            exp = if neg { 0i8 - n } else { n }
+            after = t2[digits..t2.len]
+        }
+        let d: Dim = lu_d.powi(exp)
+        let s: f64 = f64_powi(lu_s, exp.to_i64())
+        if op == '*' {
+            dim = dim.mul(d)
+            scale *= s
+        } else {
+            dim = dim.div(d)
+            scale /= s
+        }
+        if after.len == 0u64 {
+            return .Some((dim, scale))
+        }
+        let dc = std.text.decode_char(after, 0u64)
+        let c: u32 = dc.c
+        if c == '*' || c == '/' {
+            op = if c == '*' { '*' } else { '/' }
+            rest = after[1u64..after.len]
+        } else if axis_of_glyph(c) is .Some(_) || dir_of_glyph(c) is .Some(_) {
+            // a trailing axis: `px↕`, `px/s↔`, `wpx↓`, `usd@flow` -- ends the expression
+            let rest2: view str = after[dc.len..after.len]
+            let axis: Dim = if axis_of_glyph(c) is .Some(g) {
+                g
+            } else if dir_of_glyph(c) is .Some(g) {
+                g
+            } else {
+                Dim.NONE
+            }
+            if rest2.len == 0u64 {
+                return .Some((dim.mul(axis), scale))
+            }
+            return .None
+        } else if c == '@' {
+            let word: view str = after[1u64..after.len]
+            // an axis name tags unsigned; a direction word signs its end
+            if u.axis_lookup(word) is .Some(a) {
+                return .Some((dim.mul(a), scale))
+            }
+            if u.direction(word) is .Some((a, _)) {
+                return .Some((dim.mul(a), scale))
+            }
+            return .None
+        } else {
+            return .None
+        }
+    }
+    .None
+}
+
+/// The length of the unit suffix at the start of `rest` (what follows a number), if it opens
+/// with a unit: a unit name, then any `/name` continuations and `^n` exponents. A name only
+/// counts when it is *exactly* a unit, so `5kWhx` and `3x` stay the plain errors they were.
+/// Only `/` continues a literal's unit (a `*` would swallow `3m*s` where `s` is a variable).
+pub fn CustomUnits.scan_suffix(u: CustomUnits, rest: str) -> Option<u64> {
+    if rest.len == 0u64 || !std.text.is_ascii_alpha(rest.byte(0u64)) {
+        return .None
+    }
+    let end: u64 = ident_len(rest)
+    if u.lookup(rest[0u64..end]) is .None {
+        return .None
+    }
+    end += exponent_len(rest[end..rest.len])
+    while rest[end..rest.len].starts_with("/") {
+        let next: view str = rest[end + 1u64..rest.len]
+        let n: u64 = ident_len(next)
+        if next.len == 0u64 || !std.text.is_ascii_alpha(next.byte(0u64)) {
+            break
+        }
+        if u.lookup(next[0u64..n]) is .None {
+            break
+        }
+        end += 1u64 + n
+        end += exponent_len(rest[end..rest.len])
+    }
+    // a trailing axis rides the suffix: `40.0px↕`, `8.0wpx↓`, `3col@flow`
+    if end < rest.len {
+        let c: u32 = std.text.decode_char(rest, end).c
+        let clen: u64 = std.text.decode_char(rest, end).len
+        if axis_of_glyph(c) is .Some(_) || dir_of_glyph(c) is .Some(_) {
+            end += clen
+        } else if c == '@' {
+            let after = rest[end + 1u64..rest.len]
+            let n: u64 = ident_len(after)
+            let word = after[0u64..n]
+            // an axis name, or a direction word with no glyph (`@in`,
+            // `@north`) — a word that has a glyph stays for `at_suffix`,
+            // which refuses `@up` and points at `↑`
+            if n > 0u64
+                && (u.axis_lookup(word) is .Some(_)
+                    || (u.direction(word) is .Some(_)
+                        && builtin_direction_glyph(word) is .None))
+            {
+                end += 1u64 + n
+            }
+        }
+    }
+    .Some(end)
+}
+
+/// Bytes of the leading `[0-9A-Za-z_]` run of `s` (a `char::is_ascii_alphanumeric`/`_`
+/// boundary — non-ASCII bytes are not alphanumeric either way).
+priv fn ident_len(s: view str) -> u64 {
+    let i: u64 = 0u64
+    while i < s.len {
+        let b: u8 = s.byte(i)
+        if !(std.text.is_ascii_alnum(b) || b == '_') {
+            break
+        }
+        i += 1u64
+    }
+    i
+}
+
+/// Bytes of a `^[-]digits` exponent at the start of `s` (`0` when there is none).
+priv fn exponent_len(s: view str) -> u64 {
+    if !s.starts_with("^") {
+        return 0u64
+    }
+    let t = s[1u64..s.len]
+    let neg: u64 = if t.starts_with("-") { 1u64 } else { 0u64 }
+    let digits: u64 = scan_digits(t, neg)
+    if digits == 0u64 {
+        0u64
+    } else {
+        1u64 + neg + digits
+    }
+}
+
+/// Bytes of the leading ASCII digit run of `s` starting at `from`.
+priv fn scan_digits(s: view str, from: u64) -> u64 {
+    let i: u64 = from
+    while i < s.len && std.text.is_ascii_digit(s.byte(i)) {
+        i += 1u64
+    }
+    i - from
+}
+
+/// `i8::from_str` on a pure digit slice: `.None` on empty, non-digit, or out of
+/// `0..=127` (`^-128` overflows the unsigned half Rust parses before negating).
+priv fn parse_i8_digits(s: view str) -> Option<i8> {
+    if s.len == 0u64 {
+        return .None
+    }
+    let n: i64 = 0i64
+    for i in 0u64..s.len {
+        let b: u8 = s.byte(i)
+        if !std.text.is_ascii_digit(b) {
+            return .None
+        }
+        n = n * 10i64 + (b - '0').to_i64()
+        if n > 127i64 {
+            return .None
+        }
+    }
+    .Some(n.to_i8())
+}
+
+/// `f64::powi` by squaring (`n` is a `Dim` exponent: `|n| <= 127`).
+priv fn f64_powi(x: f64, n: i64) -> f64 {
+    let r: f64 = 1.0f64
+    let b: f64 = if n < 0i64 { 1.0f64 / x } else { x }
+    let e: u64 = if n < 0i64 { (0i64 - n).to_u64() } else { n.to_u64() }
+    for _i in 0u64..e {
+        r *= b
+    }
+    r
+}
+
+/// `x`, `y`, `x·y` -- the axes this is along, by name. A signed slot
+/// names its end: `y↓` reads "down-positive y".
+pub fn CustomUnits.along(u: CustomUnits, d: Dim) -> str {
+    let parts: Vec<str> = Vec.new()
+    for i in 0u64..UNITS_MAX_AXES {
+        if d.e[UNITS_AXIS0 + i] != 0i8 {
+            parts.push(u.axis_dir_name(i, d.e[UNITS_AXIS0 + i]))
+        }
+    }
+    join_strs(parts, "·")
+}
+
+/// The suffix a type annotation writes for the axes: `↔`, `↕`, `→`,
+/// `↓`, or `@name`/`@dir`.
+pub fn CustomUnits.axis_suffix(u: CustomUnits, d: Dim) -> str {
+    let parts: Vec<str> = Vec.new()
+    for i in 0u64..UNITS_MAX_AXES {
+        if d.e[UNITS_AXIS0 + i] != 0i8 {
+            parts.push(u.axis_dir_suffix(i, d.e[UNITS_AXIS0 + i]))
+        }
+    }
+    join_strs(parts, "")
+}
+
+/// The unit name for a type annotation — `px`, `px/s`, `kg*m^2/s^3` —
+/// unlike `describe`, which answers in prose (`pixels (px)`).
+pub fn CustomUnits.dim_name(u: CustomUnits, d: Dim) -> str {
+    if d.axes() != 0u64 {
+        return "${u.dim_name(d.bare())}${u.axis_suffix(d)}"
+    }
+    if d.is_none() {
+        return "float"
+    }
+    for (name, dim, scale) in NAMED {
+        if dim == d && scale == 1.0f64 {
+            return name.clone()
+        }
+    }
+    let n: str = u.dim_part(d, true)
+    let dn: str = u.dim_part(d, false)
+    if dn.len == 0u64 {
+        n
+    } else if n.len == 0u64 {
+        "1/${dn}"
+    } else {
+        "${n}/${dn}"
+    }
+}
+
+/// A reader-friendly name: a familiar unit when one fits (`kW`-ish things say `power (W)`),
+/// else the base composition (`kg*m^2/s^3`).
+pub fn CustomUnits.describe(u: CustomUnits, d: Dim) -> str {
+    // an index position reads as its arrow: "expected ↓, found →"
+    if d.bare() == Dim.INDEX && d.axes() != 0u64 {
+        return u.axis_suffix(d)
+    }
+    if d.axes() != 0u64 {
+        return "${u.describe(d.bare())} along ${u.along(d)}"
+    }
+    if d.is_none() {
+        return "a plain number"
+    }
+    // `unit tile;` -- the declared name is the whole story, and so is
+    // `row` or `col`: "expected row, found col" needs no family word
+    if u.dim_custom_name(d) is .Some(name) {
+        return name
+    }
+    if d == Dim.ROW || d == Dim.COL {
+        return u.dim_name(d)
+    }
+    for (name, dim, scale) in NAMED {
+        if dim == d && scale == 1.0f64 {
+            return "${family(d)} (${name})"
+        }
+    }
+    // a ratio or product of two familiar units reads better than raw base exponents:
+    // money per energy is `usd/J`, not `s^2*usd/m^2*kg`
+    for (an, ad, _) in NAMED {
+        for (bn, bd, _) in NAMED {
+            if ad.div(bd) == d && !bd.is_none() {
+                return "${an}/${bn}"
+            }
+        }
+    }
+    for (an, ad, _) in NAMED {
+        for (bn, bd, _) in NAMED {
+            if ad.mul(bd) == d && an <= bn {
+                // a unit times itself is its square: `px²`, not `px*px`
+                if an == bn {
+                    return "${an}²"
+                }
+                return "${an}*${bn}"
+            }
+        }
+    }
+    let n: str = u.dim_part(d, true)
+    let dn: str = u.dim_part(d, false)
+    if dn.len == 0u64 {
+        n
+    } else if n.len == 0u64 {
+        "1/${dn}"
+    } else {
+        "${n}/${dn}"
+    }
+}
+
+/// Like `CustomUnits.describe`, but names the unit the way it was written (`length (ft)`
+/// for `5ft`) instead of the dimension's coherent unit (`length (m)`).
+pub fn CustomUnits.describe_unit(u: CustomUnits, d: Dim, unit: str) -> str {
+    if d.axes() != 0u64 {
+        return "${u.describe_unit(d.bare(), unit)} along ${u.along(d)}"
+    }
+    if d.is_none() {
+        return "a plain number"
+    }
+    // `18tile` -- a custom base has no family name to add, nor do
+    // `row` and `col`
+    if u.dim_custom_name(d) is .Some(_) || d == Dim.ROW || d == Dim.COL {
+        return unit.clone()
+    }
+    "${family(d)} (${unit})"
+}
+
+/// The `part` closure of Rust's `name`/`describe`: the positive (`pos`) or
+/// negated exponent slots joined by `*`.
+priv fn CustomUnits.dim_part(u: CustomUnits, d: Dim, pos: bool) -> str {
+    let parts: Vec<str> = Vec.new()
+    for i in 0u64..UNITS_N {
+        let e: i8 = if pos { d.e[i] } else { 0i8 - d.e[i] }
+        if e > 0i8 {
+            let b: str = u.base_name(i)
+            if e == 1i8 {
+                parts.push(b)
+            } else {
+                parts.push("${b}^${e}")
+            }
+        }
+    }
+    join_strs(parts, "*")
+}
+
+/// An index position counted from an edge: an integer unit with an
+/// arrow, `4↓` (4 down from the top) or `0←` (the last column).
+// r[impl lina.index.arrow]
+pub fn CustomUnits.is_position(u: CustomUnits, d: Dim) -> bool {
+    u.is_integer(d.bare()) && d.axes() != 0u64
+}
+
+/// A position counted from the far edge: `↑` (up from the bottom) or
+/// `←` (left from the right edge). `xs[0↑]` and `xs[0←]` are the last
+/// item. A list starts at its top or its left edge, so `↓` and `→`
+/// count from the start (r[impl lina.index.arrow]).
+pub fn CustomUnits.from_end(u: CustomUnits, d: Dim) -> bool {
+    u.is_position(d) && (d.e[UNITS_AXIS0 + 1u64] == -2i8 || d.e[UNITS_AXIS0] == -2i8)
+}
+
+/// Whether this is an integer unit: `index`, `row`, `col`, or a base a
+/// page declared `unit node: int;`. A literal glued to one is an
+/// `int`, an annotation with one types an `int`, and a plain number
+/// mixes with it freely; two different integer units never meet.
+// r[impl lina.unit.integer]
+pub fn CustomUnits.is_integer(u: CustomUnits, d: Dim) -> bool {
+    let b: Dim = d.bare()
+    b == Dim.INDEX
+        || b == Dim.ROW
+        || b == Dim.COL
+        || if b.custom_slot() is .Some(slot) { u.ints.contains(slot) } else { false }
+}
+
+/// Join `parts` with `sep` (Rust `Vec<String>::join`).
+priv fn join_strs(parts: Vec<str>, sep: str) -> str {
+    let out: str = ""
+    let first: bool = true
+    for p in parts {
+        if !first {
+            out.push(sep)
+        }
+        out.push(p)
+        first = false
+    }
+    out
+}
+
+/// A dimension claim that may nest inside a container parameter: `Vec<Px>`
+/// checks as `[px]`, `Vec<(PxX, PxY)>` as `(px↔, px↕)` element-wise. Native
+/// signatures carry these in `param_dims`; the solver's `D` mirrors the same
+/// shape for values it infers itself.
+// r[impl lina.unit.nested]
+@derive(Eq)
+pub enum DimTree {
+    /// A measured quantity in this dimension (`Dim.NONE` = a plain number).
+    Q(Dim)
+    /// A list whose elements each satisfy this tree.
+    Arr(Box<DimTree>)
+    /// A tuple whose elements each satisfy the tree at their index.
+    Tup(Vec<DimTree>)
+}
+
+/// The unit spelling for a signature dump — `px`, `[px]`, `(px↔, px↕)`.
+pub fn CustomUnits.dim_tree_name(u: CustomUnits, t: DimTree) -> str {
+    match t {
+        DimTree.Q(d) => u.dim_name(d)
+        DimTree.Arr(inner) => "[${u.dim_tree_name(inner.view())}]"
+        DimTree.Tup(parts) => {
+            let names: Vec<str> = Vec.new()
+            for p in parts {
+                names.push(u.dim_tree_name(p))
+            }
+            "(${join_strs(names, ", ")})"
+        }
+    }
+}
+
+/// The scalar `Dim` this tree asserts, when it is one.
+pub fn DimTree.scalar(t: DimTree) -> Option<Dim> {
+    if t is DimTree.Q(d) {
+        .Some(d)
+    } else {
+        .None
+    }
+}
+
+/// How an echo shows a quantity: in the unit the program wrote for its
+/// dimension (`12lb` echoes `12 lb`, not `5.44 kg`), divided by `scale` (the
+/// unit's size in base units). `list` marks a list of such quantities, which
+/// echoes as `[12, 8, 3] lb`. r[impl lina.echo.unit]
+pub struct Shown {
+    pub name: str
+    pub scale: f64
+    pub list: bool
+}
+
+/// The static shape of a displayed value, where the runtime value cannot
+/// tell it: a tuple is a list at runtime, and a float does not carry its
+/// unit. The dims pass computes one per display site (`print`, an echo, an
+/// f-string hole) from the value's type and dimension; the renderer
+/// (`Ctx::render_shaped`) follows it. `Plain` is what the value alone says.
+/// r[impl lina.display.one]
+@derive(Eq)
+pub enum Shape {
+    Plain
+    /// A quantity in this dimension: `3 px`.
+    Q(Dim)
+    /// A list whose items have this shape. A list of quantities shows its
+    /// unit once, after the list: `[12, 8] lb`.
+    List(Box<Shape>)
+    /// A tuple, one shape per item: `("a", 1)`, `(2 px, 3 px)`.
+    Tuple(Vec<Shape>)
+    /// A dict whose values have this shape.
+    Dict(Box<Shape>)
+}
+
+/// Every dimension the shape names, appended to `out`.
+pub fn Shape.dims_into(s: Shape, mut out: Vec<Dim>) {
+    match s {
+        Shape.Plain => ()
+        Shape.Q(d) => out.push(d)
+        Shape.List(inner) => inner.view().dims_into(mut out)
+        Shape.Dict(inner) => inner.view().dims_into(mut out)
+        Shape.Tuple(ss) => {
+            for t in ss {
+                t.dims_into(mut out)
+            }
+        }
+    }
+}
+
+/// Whether this shape says anything the value alone does not.
+pub fn Shape.is_plain(s: Shape) -> bool {
+    match s {
+        Shape.Plain => true
+        Shape.List(inner) => inner.view().is_plain()
+        Shape.Dict(inner) => inner.view().is_plain()
+        _ => false
+    }
+}
+
+/// A float as an echo writes it beside a unit: at most 12 significant
+/// digits, trailing zeros dropped, so a value converted out of base units
+/// (`12lb` round-trips as `12.000000000000002`) reads `12`.
+pub fn shown_number(v: f64) -> str {
+    let out: str = ""
+    shown_number_into(mut out, v)
+    out
+}
+
+/// `shown_number`, appended to `out` (the renderer's buffer).
+pub fn shown_number_into(mut out: str, v: f64) {
+    // a whole number below 10^12 is its own 12-digit answer: print it as an
+    // integer, the commonest quantity (`3px`) and the cheapest print
+    if v.fract() == 0.0f64 && v.abs() < 1e12f64 && v != 0.0f64 {
+        out.push("${v.to_i64()}")
+        return
+    }
+    if !v.is_finite() || v == 0.0f64 {
+        if v == 0.0f64 {
+            out.push("0")
+        } else {
+            out.push_f64_shortest(v)
+        }
+        return
+    }
+    let mag: i64 = v.abs().log10().floor().to_i64()
+    let prec_i: i64 = 11i64 - mag
+    let prec: u64 = if prec_i < 0i64 {
+        0u64
+    } else if prec_i > 20i64 {
+        20u64
+    } else {
+        prec_i.to_u64()
+    }
+    if prec_i >= 0i64 && prec_i <= 20i64 {
+        let short: str = ""
+        push_f64_display(mut short, v)
+        let decimals: u64 = if std.text.find_byte_from(short, 0u64, { b => b == '.' }) is .Some(dot) {
+            short.len - dot - 1u64
+        } else {
+            0u64
+        }
+        // significant digits: first nonzero digit to last nonzero digit
+        let count: u64 = 0u64
+        let lead: u64 = 0u64
+        let trail: u64 = 0u64
+        let leading: bool = true
+        for i in 0u64..short.len {
+            let b: u8 = short.byte(i)
+            if std.text.is_ascii_digit(b) {
+                count += 1u64
+                if leading && b == '0' {
+                    lead += 1u64
+                } else {
+                    leading = false
+                }
+            }
+        }
+        let j: u64 = short.len
+        while j > 0u64 {
+            let b: u8 = short.byte(j - 1u64)
+            if std.text.is_ascii_digit(b) {
+                if b == '0' {
+                    trail += 1u64
+                    j -= 1u64
+                } else {
+                    break
+                }
+            } else {
+                j -= 1u64
+            }
+        }
+        let sig: u64 = if count > lead + trail { count - lead - trail } else { 0u64 }
+        if sig <= 12u64 && decimals <= prec {
+            out.push(short)
+            return
+        }
+    }
+    let s: str = fmt_fixed(v, prec)
+    let s2: view str = if std.text.find_byte_from(s, 0u64, { b => b == '.' }) is .Some(_) {
+        trim_fixed_zeros(s)
+    } else {
+        s
+    }
+    if s2 == "-0" {
+        out.push("0")
+    } else {
+        out.push(s2)
+    }
+}
+
+/// `format!("{v:.prec$}")`: `v` with exactly `prec` digits after the point, rounding
+/// the exact binary64 value ties-to-even. `prec` past 18 goes through
+/// `push_f64_fixed_exact` (`std.text` caps its own fixed print at 18).
+priv fn fmt_fixed(v: f64, prec: u64) -> str {
+    let out: str = ""
+    if prec <= 18u64 {
+        out.push_f64_ties_even(v, prec.to_u8())
+    } else {
+        push_f64_fixed_exact(mut out, v, prec)
+    }
+    out
+}
+
+/// Rust's `format!("{v}")`: the shortest round-trip digits rendered in plain
+/// decimal — Rust's `Display` never uses `e` notation where
+/// `push_f64_shortest` does (outside roughly [1e-4, 1e16)), and never keeps a
+/// trailing ".0".
+priv fn push_f64_display(mut out: str, v: f64) {
+    if !v.is_finite() {
+        out.push_f64_shortest(v)
+        return
+    }
+    let s: str = ""
+    s.push_f64_shortest(v)
+    let at: u64 = if s.starts_with("-") { 1u64 } else { 0u64 }
+    let e_at = std.text.find_byte_from(s, at, { b => b == 'e' })
+    if e_at is .Some(ei) {
+        // expand "d.dddde±k" to positional digits
+        let m: view str = s[at..ei]
+        let digits: str = ""
+        let int_digs: u64 = 0u64
+        let seen_dot: bool = false
+        for i in 0u64..m.len {
+            let b: u8 = m.byte(i)
+            if b == '.' {
+                seen_dot = true
+            } else if std.text.is_ascii_digit(b) {
+                digits.push_byte(b)
+                if !seen_dot {
+                    int_digs += 1u64
+                }
+            }
+        }
+        // the point sits after `p` digits: `int_digs` plus the exponent
+        let p: i64 = int_digs.to_i64() + parse_i64_span(s, ei + 1u64)
+        if at == 1u64 {
+            out.push("-")
+        }
+        if p <= 0i64 {
+            out.push("0.")
+            out.push(std.text.repeat("0", (0i64 - p).to_u64()))
+            out.push(digits)
+        } else if p.to_u64() >= digits.len {
+            out.push(digits)
+            out.push(std.text.repeat("0", p.to_u64() - digits.len))
+        } else {
+            out.push(digits[0u64..p.to_u64()])
+            out.push(".")
+            out.push(digits[p.to_u64()..digits.len])
+        }
+        return
+    }
+    if s.ends_with(".0") {
+        // Rust's `Display` drops the mark: "1.0" prints "1"
+        out.push(s[0u64..s.len - 2u64])
+        return
+    }
+    out.push(s)
+}
+
+/// Signed integer digits starting at `from` — the exponent tail of a
+/// `push_f64_shortest` spelling.
+priv fn parse_i64_span(s: str, from: u64) -> i64 {
+    let neg: bool = s.byte(from) == '-'
+    let i: u64 = if neg || s.byte(from) == '+' { from + 1u64 } else { from }
+    let n: i64 = 0i64
+    while i < s.len && std.text.is_ascii_digit(s.byte(i)) {
+        n = n * 10i64 + (s.byte(i) - '0').to_i64()
+        i += 1u64
+    }
+    if neg { 0i64 - n } else { n }
+}
+
+/// Trailing zeros of a fixed-point string, then a bare point.
+priv fn trim_fixed_zeros(s: str) -> view str from { s } {
+    let n: u64 = s.len
+    while n > 0u64 && s.byte(n - 1u64) == '0' {
+        n -= 1u64
+    }
+    if n > 0u64 && s.byte(n - 1u64) == '.' {
+        n -= 1u64
+    }
+    s[0u64..n]
+}
+
+/// Appends `x` with exactly `prec` digits after the point, rounding `x`'s exact
+/// binary64 value ties to even — `format!("{x:.prec$}")` past the 18-decimal cap
+/// of `std.text.push_f64`. `x = m * 2^k` prints exactly as the decimal digits of
+/// `m * 5^-k` when `k < 0`; the fraction is that integer's low `-k` digits.
+priv fn push_f64_fixed_exact(mut s: str, x: f64, prec: u64) {
+    let bits: u64 = x.to_bits()
+    let neg: bool = (bits >> 63u64) != 0u64
+    let ieee_exp: u64 = (bits >> 52u64) & 0x7ffu64
+    let ieee_mant: u64 = bits & 0x000f_ffff_ffff_ffffu64
+    if ieee_exp == 0x7ffu64 {
+        if ieee_mant != 0u64 {
+            s.push("NaN")
+        } else if neg {
+            s.push("-inf")
+        } else {
+            s.push("inf")
+        }
+        return
+    }
+    if neg {
+        s.push("-")
+    }
+    let m: u64 = if ieee_exp == 0u64 { ieee_mant } else { ieee_mant | 0x0010_0000_0000_0000u64 }
+    if m == 0u64 {
+        s.push("0")
+        if prec > 0u64 {
+            s.push(".")
+            s.push(std.text.repeat("0", prec))
+        }
+        return
+    }
+    let k: i64 = if ieee_exp == 0u64 { -1074i64 } else { ieee_exp.to_i64() - 1075i64 }
+    if k >= 0i64 {
+        // an integer: no fraction digits at all
+        let n: std.bigint.BigInt = std.bigint.BigInt.from_u64(m).shl(k.to_u64())
+        s.push(n.to_str())
+        if prec > 0u64 {
+            s.push(".")
+            s.push(std.text.repeat("0", prec))
+        }
+        return
+    }
+    let shift: u64 = (0i64 - k).to_u64()
+    let five: std.bigint.BigInt = std.bigint.BigInt.from_u64(5u64)
+    let n: std.bigint.BigInt = std.bigint.BigInt.from_u64(m).mul(five.pow(shift.to_u32()))
+    let digits: str = n.to_str()
+    // `x = digits * 10^-shift`: the integer part is the top `int_len` digits,
+    // the fraction the rest, left-padded to `shift` places
+    let int_len: u64 = if digits.len > shift { digits.len - shift } else { 0u64 }
+    let int_s: str = if int_len > 0u64 { digits[0u64..int_len] } else { "0" }
+    let frac: str = if int_len > 0u64 {
+        digits[int_len..digits.len]
+    } else {
+        "${std.text.repeat("0", shift - digits.len)}${digits}"
+    }
+    if prec >= frac.len {
+        // the expansion terminates before `prec`
+        s.push(int_s)
+        s.push(".")
+        s.push(frac)
+        s.push(std.text.repeat("0", prec - frac.len))
+        return
+    }
+    // round the first `prec` fraction digits, guard + sticky beyond
+    let head = frac[0u64..prec]
+    let guard: u8 = frac.byte(prec)
+    let sticky: bool = for i in prec + 1u64..frac.len {
+        if frac.byte(i) != '0' {
+            break true
+        }
+    } else {
+        false
+    }
+    // the last kept digit, for the tie
+    let last_odd: bool = if prec > 0u64 {
+        (head.byte(prec - 1u64) - '0') % 2u8 == 1u8
+    } else {
+        (int_s.byte(int_s.len - 1u64) - '0') % 2u8 == 1u8
+    }
+    let up: bool = guard > '5' || (guard == '5' && (sticky || last_odd))
+    if !up {
+        s.push(int_s)
+        if prec > 0u64 {
+            s.push(".")
+            s.push(head)
+        }
+        return
+    }
+    if prec == 0u64 {
+        s.push(inc_digits(int_s))
+        return
+    }
+    let h2: str = inc_digits(head)
+    if h2.len > prec {
+        // `0.999..9` rolls past the head into the integer part
+        s.push(inc_digits(int_s))
+        s.push(".")
+        s.push(h2[1u64..h2.len])
+    } else {
+        s.push(int_s)
+        s.push(".")
+        s.push(h2)
+    }
+}
+
+/// `d + 1` as decimal digits, growing on carry (`"999"` -> `"1000"`, `"009"` -> `"010"`).
+priv fn inc_digits(d: str) -> str {
+    let i: u64 = d.len
+    while i > 0u64 && d.byte(i - 1u64) == '9' {
+        i -= 1u64
+    }
+    if i == 0u64 {
+        return "1${std.text.repeat("0", d.len)}"
+    }
+    let out: str = d[0u64..i - 1u64].clone()
+    out.push_byte((d.byte(i - 1u64) + 1u8) & 127u8)
+    out.push(std.text.repeat("0", d.len - i))
+    out
+}
