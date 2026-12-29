@@ -1,0 +1,645 @@
+/// WOFF2 decoder (`https://www.w3.org/TR/WOFF2/`): reads the WOFF2 header and table directory,
+/// decompresses the single Brotli stream, reconstructs transformed `glyf`, `loca`, and `hmtx`
+/// tables, and emits a standard TrueType sfnt byte vector for `Ttf.parse`.
+/// PostScript (`CFF ` / `OTTO`) fonts are refused.
+namespace lina.tools.fontgen
+
+priv fn push_be16(mut out: Vec<u8>, v: u32) {
+    out.push(((v >> 8u32) & 255u32).to_u8())
+    out.push((v & 255u32).to_u8())
+}
+
+priv fn push_be16s(mut out: Vec<u8>, v: i64) {
+    let u: u32 = if v < 0 { (v + 65536).to_u32() } else { v.to_u32() }
+    push_be16(mut out, u)
+}
+
+priv fn push_be32(mut out: Vec<u8>, v: u64) {
+    out.push(((v >> 24u64) & 255u64).to_u8())
+    out.push(((v >> 16u64) & 255u64).to_u8())
+    out.push(((v >> 8u64) & 255u64).to_u8())
+    out.push((v & 255u64).to_u8())
+}
+
+priv fn push_tag(mut out: Vec<u8>, tag: str) {
+    for i in 0..4 { out.push(tag.byte(i)) }
+}
+
+priv fn tag_eq(a: str, b: str) -> bool {
+    a == b
+}
+
+/// True when `data` starts with the WOFF2 signature `"wOF2"`.
+pub fn is_woff2(data: [u8]) -> bool {
+    data.len() >= 4 && data[0] == 'w' && data[1] == 'O' && data[2] == 'F' && data[3] == '2'
+}
+
+/// The 63 known table tags defined in WOFF2 specification section 5.
+priv fn known_woff2_tag(idx: u32) -> Option<str> {
+    match idx {
+        0u32 => .Some("cmap")
+        1u32 => .Some("head")
+        2u32 => .Some("hhea")
+        3u32 => .Some("hmtx")
+        4u32 => .Some("maxp")
+        5u32 => .Some("name")
+        6u32 => .Some("OS/2")
+        7u32 => .Some("post")
+        8u32 => .Some("cvt ")
+        9u32 => .Some("fpgm")
+        10u32 => .Some("glyf")
+        11u32 => .Some("loca")
+        12u32 => .Some("prep")
+        13u32 => .Some("CFF ")
+        14u32 => .Some("VORG")
+        15u32 => .Some("EBDT")
+        16u32 => .Some("EBLC")
+        17u32 => .Some("gasp")
+        18u32 => .Some("hdmx")
+        19u32 => .Some("kern")
+        20u32 => .Some("LTSH")
+        21u32 => .Some("PCLT")
+        22u32 => .Some("VDMX")
+        23u32 => .Some("vhea")
+        24u32 => .Some("vmtx")
+        25u32 => .Some("BASE")
+        26u32 => .Some("GDEF")
+        27u32 => .Some("GPOS")
+        28u32 => .Some("GSUB")
+        29u32 => .Some("EBSC")
+        30u32 => .Some("JSTF")
+        31u32 => .Some("MATH")
+        32u32 => .Some("CBDT")
+        33u32 => .Some("CBLC")
+        34u32 => .Some("COLR")
+        35u32 => .Some("CPAL")
+        36u32 => .Some("SVG ")
+        37u32 => .Some("sbix")
+        38u32 => .Some("acnt")
+        39u32 => .Some("avar")
+        40u32 => .Some("bdat")
+        41u32 => .Some("bloc")
+        42u32 => .Some("bsln")
+        43u32 => .Some("cvar")
+        44u32 => .Some("fdsc")
+        45u32 => .Some("feat")
+        46u32 => .Some("fmtx")
+        47u32 => .Some("fvar")
+        48u32 => .Some("gvar")
+        49u32 => .Some("hsty")
+        50u32 => .Some("just")
+        51u32 => .Some("lcar")
+        52u32 => .Some("mort")
+        53u32 => .Some("morx")
+        54u32 => .Some("opbd")
+        55u32 => .Some("prop")
+        56u32 => .Some("trak")
+        57u32 => .Some("Zapf")
+        58u32 => .Some("Silf")
+        59u32 => .Some("Glat")
+        60u32 => .Some("Gloc")
+        61u32 => .Some("Feat")
+        62u32 => .Some("Sill")
+        _ => .None
+    }
+}
+
+/// Decodes a WOFF2 `UIntBase128` variable-length integer starting at `pos`.
+pub fn read_uint_base128(d: [u8], mut pos: u64) -> Option<u64> {
+    let accum: u64 = 0
+    for i in 0..5 {
+        if pos >= d.len() { return .None }
+        let b = d[pos].to_u64()
+        pos += 1
+        if i == 0 && b == 128 { return .None }
+        if (accum & 0xfe00_0000u64) != 0 { return .None }
+        accum = (accum << 7u64) | (b & 127u64)
+        if (b & 128u64) == 0 { return .Some(accum) }
+    }
+    .None
+}
+
+/// Decodes a WOFF2 `255UInt16` variable-length integer starting at `pos`.
+pub fn read_255uint16(d: [u8], mut pos: u64) -> Option<u64> {
+    if pos >= d.len() { return .None }
+    let code = d[pos].to_u64()
+    pos += 1
+    if code == 253 {
+        if pos + 2 > d.len() { return .None }
+        let v = be16(d, pos).to_u64()
+        pos += 2
+        return .Some(v)
+    }
+    if code == 255 {
+        if pos >= d.len() { return .None }
+        let v = d[pos].to_u64() + 253
+        pos += 1
+        return .Some(v)
+    }
+    if code == 254 {
+        if pos >= d.len() { return .None }
+        let v = d[pos].to_u64() + 506
+        pos += 1
+        return .Some(v)
+    }
+    .Some(code)
+}
+
+/// Decodes one WOFF2 simple-glyph point triplet `(dx, dy, on_curve)` per section 5.2.
+/// Returns `.None` if `glyph_data` is truncated.
+pub fn decode_woff2_triplet(flag: u32, glyph: [u8], mut pos: u64) -> Option<(i64, i64, bool)> {
+    let on = (flag & 128u32) == 0u32
+    let f = flag & 127u32
+    if f < 10u32 {
+        if pos >= glyph.len() { return .None }
+        let b0 = glyph[pos].to_i64()
+        pos += 1
+        let mag = ((f.to_i64() & 14) << 7) + b0
+        let dy = if (f & 1u32) != 0u32 { mag } else { 0 - mag }
+        return .Some((0, dy, on))
+    }
+    if f < 20u32 {
+        if pos >= glyph.len() { return .None }
+        let b0 = glyph[pos].to_i64()
+        pos += 1
+        let mag = (((f.to_i64() - 10) & 14) << 7) + b0
+        let dx = if (f & 1u32) != 0u32 { mag } else { 0 - mag }
+        return .Some((dx, 0, on))
+    }
+    if f < 84u32 {
+        if pos >= glyph.len() { return .None }
+        let b0 = glyph[pos].to_i64()
+        pos += 1
+        let f2 = f.to_i64() - 20
+        let xmag = 1 + (b0 >> 4) + ((f2 & 48) << 0)
+        let ymag = 1 + (b0 & 15) + ((f2 & 12) << 2)
+        let dx = if (f2 & 1) != 0 { xmag } else { 0 - xmag }
+        let dy = if (f2 & 2) != 0 { ymag } else { 0 - ymag }
+        return .Some((dx, dy, on))
+    }
+    if f < 120u32 {
+        if pos + 2 > glyph.len() { return .None }
+        let b0 = glyph[pos].to_i64()
+        let b1 = glyph[pos + 1].to_i64()
+        pos += 2
+        let f2 = f.to_i64() - 84
+        let xmag = 1 + b0 + ((f2 / 12) << 8)
+        let ymag = 1 + b1 + (((f2 % 12) >> 2) << 8)
+        let dx = if (f2 & 1) != 0 { xmag } else { 0 - xmag }
+        let dy = if (f2 & 2) != 0 { ymag } else { 0 - ymag }
+        return .Some((dx, dy, on))
+    }
+    if f < 124u32 {
+        if pos + 3 > glyph.len() { return .None }
+        let b0 = glyph[pos].to_i64()
+        let b1 = glyph[pos + 1].to_i64()
+        let b2 = glyph[pos + 2].to_i64()
+        pos += 3
+        let f2 = f.to_i64() - 120
+        let xmag = (b0 << 4) + (b1 >> 4)
+        let ymag = ((b1 & 15) << 8) + b2
+        let dx = if (f2 & 1) != 0 { xmag } else { 0 - xmag }
+        let dy = if (f2 & 2) != 0 { ymag } else { 0 - ymag }
+        return .Some((dx, dy, on))
+    }
+    if pos + 4 > glyph.len() { return .None }
+    let xmag = (glyph[pos].to_i64() << 8) + glyph[pos + 1].to_i64()
+    let ymag = (glyph[pos + 2].to_i64() << 8) + glyph[pos + 3].to_i64()
+    pos += 4
+    let f2 = f.to_i64() - 124
+    let dx = if (f2 & 1) != 0 { xmag } else { 0 - xmag }
+    let dy = if (f2 & 2) != 0 { ymag } else { 0 - ymag }
+    .Some((dx, dy, on))
+}
+
+priv struct Woff2Entry {
+    tag: str
+    orig_len: u64
+    transform_len: u64
+    transformed: bool
+    stream_off: u64
+}
+
+priv fn composite_arg_bytes(flags: u32) -> u64 {
+    let args_words = (flags & 1u32) != 0u32
+    let base: u64 = if args_words { 4 } else { 2 }
+    if (flags & 8u32) != 0u32 { return base + 2 }
+    if (flags & 64u32) != 0u32 { return base + 4 }
+    if (flags & 128u32) != 0u32 { return base + 8 }
+    base
+}
+
+priv fn append_simple_glyph_flags(xs: [i64], ys: [i64], ons: [bool], mut out: Vec<u8>) {
+    let x_bytes: Vec<u8> = []
+    let y_bytes: Vec<u8> = []
+    let prev_x: i64 = 0
+    let prev_y: i64 = 0
+    for i in 0..xs.len() {
+        let dx = xs[i] - prev_x
+        let dy = ys[i] - prev_y
+        prev_x = xs[i]
+        prev_y = ys[i]
+        let fl: u32 = if ons[i] { 1u32 } else { 0u32 }
+        if dx == 0 {
+            fl |= 16u32
+        } else if dx >= -255 && dx <= 255 {
+            fl |= 2u32
+            if dx > 0 {
+                fl |= 16u32
+                x_bytes.push(dx.to_u8())
+            } else {
+                x_bytes.push((0 - dx).to_u8())
+            }
+        } else {
+            push_be16s(mut x_bytes, dx)
+        }
+        if dy == 0 {
+            fl |= 32u32
+        } else if dy >= -255 && dy <= 255 {
+            fl |= 4u32
+            if dy > 0 {
+                fl |= 32u32
+                y_bytes.push(dy.to_u8())
+            } else {
+                y_bytes.push((0 - dy).to_u8())
+            }
+        } else {
+            push_be16s(mut y_bytes, dy)
+        }
+        out.push(fl.to_u8())
+    }
+    for b in x_bytes { out.push(b) }
+    for b in y_bytes { out.push(b) }
+}
+
+/// Reconstructs transformed `glyf` and `loca` tables and records per-glyph `xMin` values (for
+/// transformed `hmtx`). Returns `(glyf, loca, index_format, xmins)`.
+priv fn reconstruct_glyf_loca(src: [u8]) -> Result<(Vec<u8>, Vec<u8>, u32, Vec<i64>), str> {
+    if src.len() < 36 { return .Err("woff2: transformed glyf table is shorter than 36 bytes") }
+    let option_flags = be16(src, 2)
+    let num_glyphs = be16(src, 4).to_u64()
+    let index_fmt = be16(src, 6)
+    let n_contour_len = be32(src, 8)
+    let n_points_len = be32(src, 12)
+    let flag_len = be32(src, 16)
+    let glyph_len = be32(src, 20)
+    let composite_len = be32(src, 24)
+    let bbox_len = be32(src, 28)
+    let instr_len = be32(src, 32)
+    let off = 36u64
+    let n_contour_off = off
+    off += n_contour_len
+    let n_points_off = off
+    off += n_points_len
+    let flag_off = off
+    off += flag_len
+    let glyph_off = off
+    off += glyph_len
+    let composite_off = off
+    off += composite_len
+    let bbox_off = off
+    off += bbox_len
+    let instr_off = off
+    off += instr_len
+    if off > src.len() { return .Err("woff2: transformed glyf streams extend past table") }
+    let _ = option_flags
+    let bitmap_len = ((num_glyphs + 31) >> 5u64) << 2u64
+    if bitmap_len > bbox_len { return .Err("woff2: bbox bitmap extends past bbox stream") }
+    let bbox_data_pos = bbox_off + bitmap_len
+    let nc_pos = n_contour_off
+    let np_pos = n_points_off
+    let fl_pos = flag_off
+    let gl_pos = glyph_off
+    let cp_pos = composite_off
+    let in_pos = instr_off
+
+    let glyf_out: Vec<u8> = []
+    let offsets: Vec<u64> = []
+    let xmins: Vec<i64> = Vec.with_capacity(num_glyphs)
+    for gid in 0..num_glyphs {
+        offsets.push(glyf_out.len())
+        if nc_pos + 2 > n_contour_off + n_contour_len {
+            return .Err("woff2: nContour stream ended early")
+        }
+        let n_contours = be16s(src, nc_pos)
+        nc_pos += 2
+        let has_bbox = ((src[bbox_off + (gid >> 3u64)].to_u32() >> (7u32 - (gid & 7u64).to_u32())) & 1u32) != 0u32
+        let bx0: i64 = 0
+        let by0: i64 = 0
+        let bx1: i64 = 0
+        let by1: i64 = 0
+        if has_bbox {
+            if bbox_data_pos + 8 > bbox_off + bbox_len {
+                return .Err("woff2: bbox stream ended early")
+            }
+            bx0 = be16s(src, bbox_data_pos)
+            by0 = be16s(src, bbox_data_pos + 2)
+            bx1 = be16s(src, bbox_data_pos + 4)
+            by1 = be16s(src, bbox_data_pos + 6)
+            bbox_data_pos += 8
+        }
+        if n_contours == 0 {
+            xmins.push(0)
+            continue
+        }
+        if n_contours == -1 {
+            if !has_bbox { return .Err("woff2: composite glyph missing explicit bbox") }
+            xmins.push(bx0)
+            push_be16s(mut glyf_out, -1)
+            push_be16s(mut glyf_out, bx0)
+            push_be16s(mut glyf_out, by0)
+            push_be16s(mut glyf_out, bx1)
+            push_be16s(mut glyf_out, by1)
+            let have_instr = false
+            let more = true
+            while more {
+                if cp_pos + 4 > composite_off + composite_len {
+                    return .Err("woff2: composite stream ended early")
+                }
+                let cflags = be16(src, cp_pos)
+                let body = 4 + composite_arg_bytes(cflags)
+                if cp_pos + body > composite_off + composite_len {
+                    return .Err("woff2: composite component truncated")
+                }
+                for b in src[cp_pos..cp_pos + body] { glyf_out.push(b) }
+                cp_pos += body
+                if (cflags & 256u32) != 0u32 { have_instr = true }
+                more = (cflags & 32u32) != 0u32
+            }
+            if have_instr {
+                let .Some(il) = read_255uint16(src, mut gl_pos) else {
+                    return .Err("woff2: composite instruction length truncated")
+                }
+                if in_pos + il > instr_off + instr_len {
+                    return .Err("woff2: composite instruction bytes truncated")
+                }
+                push_be16(mut glyf_out, il.to_u32())
+                for b in src[in_pos..in_pos + il] { glyf_out.push(b) }
+                in_pos += il
+            }
+            if (glyf_out.len() & 1) != 0 { glyf_out.push(0u8) }
+            continue
+        }
+        if n_contours < -1 {
+            return .Err("woff2: invalid negative contour count $n_contours")
+        }
+        let end_pts: Vec<u32> = []
+        let total_pts: u64 = 0
+        for _ in 0..n_contours.to_u64() {
+            let .Some(cnt) = read_255uint16(src, mut np_pos) else {
+                return .Err("woff2: nPoints stream truncated")
+            }
+            total_pts += cnt
+            if total_pts == 0 { return .Err("woff2: empty contour in simple glyph") }
+            end_pts.push((total_pts - 1).to_u32())
+        }
+        let xs: Vec<i64> = Vec.with_capacity(total_pts)
+        let ys: Vec<i64> = Vec.with_capacity(total_pts)
+        let ons: Vec<bool> = Vec.with_capacity(total_pts)
+        let cx: i64 = 0
+        let cy: i64 = 0
+        for _ in 0..total_pts {
+            if fl_pos >= flag_off + flag_len { return .Err("woff2: flag stream ended early") }
+            let fl = src[fl_pos].to_u32()
+            fl_pos += 1
+            let .Some((dx, dy, on)) = decode_woff2_triplet(fl, src, mut gl_pos) else {
+                return .Err("woff2: glyph triplet stream truncated")
+            }
+            cx += dx
+            cy += dy
+            xs.push(cx)
+            ys.push(cy)
+            ons.push(on)
+        }
+        let .Some(il) = read_255uint16(src, mut gl_pos) else {
+            return .Err("woff2: simple glyph instruction length truncated")
+        }
+        if in_pos + il > instr_off + instr_len {
+            return .Err("woff2: simple glyph instruction bytes truncated")
+        }
+        if !has_bbox && total_pts > 0 {
+            bx0 = xs[0]
+            bx1 = xs[0]
+            by0 = ys[0]
+            by1 = ys[0]
+            for i in 1..total_pts {
+                if xs[i] < bx0 { bx0 = xs[i] }
+                if xs[i] > bx1 { bx1 = xs[i] }
+                if ys[i] < by0 { by0 = ys[i] }
+                if ys[i] > by1 { by1 = ys[i] }
+            }
+        }
+        xmins.push(bx0)
+        push_be16s(mut glyf_out, n_contours)
+        push_be16s(mut glyf_out, bx0)
+        push_be16s(mut glyf_out, by0)
+        push_be16s(mut glyf_out, bx1)
+        push_be16s(mut glyf_out, by1)
+        for ep in end_pts { push_be16(mut glyf_out, ep) }
+        push_be16(mut glyf_out, il.to_u32())
+        for b in src[in_pos..in_pos + il] { glyf_out.push(b) }
+        in_pos += il
+        append_simple_glyph_flags(xs.view_of(), ys.view_of(), ons.view_of(), mut glyf_out)
+        if (glyf_out.len() & 1) != 0 { glyf_out.push(0u8) }
+    }
+    offsets.push(glyf_out.len())
+    let use_long = index_fmt != 0u32 || glyf_out.len() > 131070
+    let loca_out: Vec<u8> = []
+    for o in offsets {
+        if use_long {
+            push_be32(mut loca_out, o)
+        } else {
+            push_be16(mut loca_out, (o / 2).to_u32())
+        }
+    }
+    .Ok((glyf_out, loca_out, if use_long { 1u32 } else { 0u32 }, xmins))
+}
+
+/// Reconstructs a transformed WOFF2 `hmtx` table (version 1) using per-glyph `xmins`.
+priv fn reconstruct_hmtx(src: [u8], num_glyphs: u64, num_hmetrics: u64, xmins: [i64]) -> Result<Vec<u8>, str> {
+    if src.len() < 1 { return .Err("woff2: transformed hmtx table is empty") }
+    let flags = src[0].to_u32()
+    let has_lsb = (flags & 1u32) == 0u32
+    let has_left = (flags & 2u32) == 0u32
+    let pos: u64 = 1
+    if pos + num_hmetrics * 2 > src.len() { return .Err("woff2: hmtx advances truncated") }
+    let advs: Vec<u32> = Vec.with_capacity(num_hmetrics)
+    for _ in 0..num_hmetrics {
+        advs.push(be16(src, pos))
+        pos += 2
+    }
+    let out: Vec<u8> = []
+    for i in 0..num_hmetrics {
+        push_be16(mut out, advs[i])
+        let lsb: i64 = if has_lsb {
+            if pos + 2 > src.len() { return .Err("woff2: hmtx lsb truncated") }
+            let v = be16s(src, pos)
+            pos += 2
+            v
+        } else if i < xmins.len() {
+            xmins[i]
+        } else {
+            0
+        }
+        push_be16s(mut out, lsb)
+    }
+    let extra = if num_glyphs > num_hmetrics { num_glyphs - num_hmetrics } else { 0 }
+    for j in 0..extra {
+        let gid = num_hmetrics + j
+        let lsb: i64 = if has_left {
+            if pos + 2 > src.len() { return .Err("woff2: hmtx left bearings truncated") }
+            let v = be16s(src, pos)
+            pos += 2
+            v
+        } else if gid < xmins.len() {
+            xmins[gid]
+        } else {
+            0
+        }
+        push_be16s(mut out, lsb)
+    }
+    .Ok(out)
+}
+
+priv fn find_entry(entries: [Woff2Entry], tag: str) -> Option<u64> {
+    for i in 0..entries.len() {
+        if tag_eq(entries[i].tag, tag) { return .Some(i) }
+    }
+    .None
+}
+
+priv struct OutTable {
+    tag: str
+    data: Vec<u8>
+}
+
+/// Decodes a WOFF2 file into a standard TrueType sfnt byte vector ready for `Ttf.parse`.
+pub fn decode_woff2(data: [u8]) -> Result<Vec<u8>, str> {
+    if data.len() < 48 { return .Err("woff2: file shorter than 48-byte header") }
+    if !is_woff2(data) { return .Err("woff2: missing wOF2 signature") }
+    let flavor = be32(data, 4)
+    if flavor == 0x4f54_544fu64 {
+        return .Err("woff2: PostScript/CFF outlines (`OTTO`) are not supported")
+    }
+    let num_tables = be16(data, 12).to_u64()
+    let comp_len = be32(data, 20)
+    let pos: u64 = 48
+    let entries: Vec<Woff2Entry> = []
+    let stream_total: u64 = 0
+    for _ in 0..num_tables {
+        if pos >= data.len() { return .Err("woff2: table directory truncated") }
+        let flags = data[pos].to_u32()
+        pos += 1
+        let tag_idx = flags & 63u32
+        let tver = (flags >> 6u32) & 3u32
+        let tag = if tag_idx == 63u32 {
+            if pos + 4 > data.len() { return .Err("woff2: custom table tag truncated") }
+            let s = std.text.from_utf8_lossy(data[pos..pos + 4])
+            pos += 4
+            s
+        } else {
+            let .Some(known) = known_woff2_tag(tag_idx) else {
+                return .Err("woff2: unknown table tag index $tag_idx")
+            }
+            known
+        }
+        let .Some(orig_len) = read_uint_base128(data, mut pos) else {
+            return .Err("woff2: origLength truncated for `$tag`")
+        }
+        if tag == "CFF " || tag == "CFF2" {
+            return .Err("woff2: PostScript/CFF outlines (`$tag`) are not supported")
+        }
+        let transformed = if tag == "glyf" || tag == "loca" {
+            tver == 0u32
+        } else {
+            tver != 0u32
+        }
+        let transform_len = if transformed {
+            let .Some(tl) = read_uint_base128(data, mut pos) else {
+                return .Err("woff2: transformLength truncated for `$tag`")
+            }
+            tl
+        } else {
+            orig_len
+        }
+        entries.push(Woff2Entry { tag, orig_len, transform_len, transformed, stream_off: stream_total })
+        stream_total += transform_len
+    }
+    if pos + comp_len > data.len() { return .Err("woff2: compressed stream extends past file") }
+    let max_out = stream_total + 64
+    let raw = match (try brotli.decompress(data[pos..pos + comp_len], max_out)) {
+        .Ok(b) => b
+        .Err(e) => return .Err("woff2: Brotli decompression failed: $e")
+    }
+    let raw_v = raw.view_of()
+    if raw_v.len() < stream_total { return .Err("woff2: decompressed stream shorter than table sum") }
+
+    let out_tables: Vec<OutTable> = []
+    let xmins: Vec<i64> = []
+    let loca_fmt: u32 = 0u32
+    let has_glyf_transform = false
+    if find_entry(entries.view_of(), "glyf") is .Some(gi) {
+        let ge = entries[gi]
+        if ge.transformed {
+            has_glyf_transform = true
+            let (glyf_b, loca_b, lfmt, xm) = reconstruct_glyf_loca(raw_v[ge.stream_off..ge.stream_off + ge.transform_len])?
+            loca_fmt = lfmt
+            xmins = xm
+            out_tables.push(OutTable { tag: "glyf", data: glyf_b })
+            out_tables.push(OutTable { tag: "loca", data: loca_b })
+        }
+    }
+    let num_glyphs: u64 = 0
+    let num_hmetrics: u64 = 0
+    if find_entry(entries.view_of(), "maxp") is .Some(mi) {
+        let me = entries[mi]
+        let ms = raw_v[me.stream_off..me.stream_off + me.transform_len]
+        if ms.len() >= 6 { num_glyphs = be16(ms, 4).to_u64() }
+    }
+    if find_entry(entries.view_of(), "hhea") is .Some(hi) {
+        let he = entries[hi]
+        let hs = raw_v[he.stream_off..he.stream_off + he.transform_len]
+        if hs.len() >= 36 { num_hmetrics = be16(hs, 34).to_u64() }
+    }
+    for e in entries {
+        if has_glyf_transform && (e.tag == "glyf" || e.tag == "loca") { continue }
+        let slice = raw_v[e.stream_off..e.stream_off + e.transform_len]
+        if e.tag == "hmtx" && e.transformed {
+            let hm = reconstruct_hmtx(slice, num_glyphs, num_hmetrics, xmins.view_of())?
+            out_tables.push(OutTable { tag: "hmtx", data: hm })
+            continue
+        }
+        let copied: Vec<u8> = slice.to_vec()
+        if e.tag == "head" && has_glyf_transform && copied.len() >= 52 {
+            copied[50] = ((loca_fmt >> 8u32) & 255u32).to_u8()
+            copied[51] = (loca_fmt & 255u32).to_u8()
+        }
+        out_tables.push(OutTable { tag: e.tag.clone(), data: copied })
+    }
+
+    // Build standard sfnt binary.
+    let n = out_tables.len()
+    let sfnt: Vec<u8> = []
+    push_be32(mut sfnt, 0x0001_0000u64)
+    push_be16(mut sfnt, n.to_u32())
+    push_be16(mut sfnt, 0u32)
+    push_be16(mut sfnt, 0u32)
+    push_be16(mut sfnt, 0u32)
+    let body_off = 12 + n * 16
+    for t in out_tables {
+        push_tag(mut sfnt, t.tag)
+        push_be32(mut sfnt, 0u64)
+        push_be32(mut sfnt, body_off)
+        push_be32(mut sfnt, t.data.len())
+        let padded = ((t.data.len() + 3) / 4) * 4
+        body_off += padded
+    }
+    for t in out_tables {
+        for b in t.data { sfnt.push(b) }
+        let rem = t.data.len() & 3
+        if rem != 0 {
+            for _ in 0..(4 - rem) { sfnt.push(0u8) }
+        }
+    }
+    .Ok(sfnt)
+}
