@@ -1,0 +1,1713 @@
+namespace lina.load
+
+/// Unqualified imports brought in by `use std::mod::Name;`, `use std::mod::{A, B};`,
+/// or `use std::mod::*;` for a loaded std kit.
+pub struct StdImportLink {
+    pub target_idx: u64
+    pub imports: Vec<str> = []
+    pub glob: bool = false
+}
+
+/// One parsed module ready to be merged into a program.
+pub struct LoadedUnit {
+    pub path: str
+    pub text: str
+    pub module: lina.syntax.Module
+    /// Alias written at the `use "..." as alias;` site, if any.
+    pub alias: Option<str> = .None
+    /// Unique internal prefix assigned to this unit when `alias` is set.
+    pub prefix: Option<str> = .None
+    /// True for the root entry file (keeps its top-level `check` statements).
+    pub is_root: bool = false
+    /// Maps each local `use "..." as k;` alias in this unit to the target unit index in `units`.
+    pub alias_targets: Map<str, u64> = Map.new()
+    /// Unqualified std-kit imports active in this unit.
+    pub std_imports: Vec<StdImportLink> = []
+}
+
+/// Top-level declaration names defined by one unit, used for alias rewriting.
+priv struct UnitDecls {
+    types: Set<str> = Set.new()
+    values: Set<str> = Set.new()
+    pacts: Set<str> = Set.new()
+    pub_types: Set<str> = Set.new()
+    pub_values: Set<str> = Set.new()
+    pub_pacts: Set<str> = Set.new()
+}
+
+priv fn collect_unit_decls(m: lina.syntax.Module) -> UnitDecls {
+    let d = UnitDecls {}
+    for item in m.items {
+        match item {
+            .Struct(def) => {
+                let _ = d.types.insert(def.name.clone())
+                if def.is_pub { let _ = d.pub_types.insert(def.name.clone()) }
+            }
+            .Enum(def) => {
+                let _ = d.types.insert(def.name.clone())
+                if def.is_pub { let _ = d.pub_types.insert(def.name.clone()) }
+            }
+            .TypeAlias(def) => {
+                let _ = d.types.insert(def.name.clone())
+                if def.is_pub { let _ = d.pub_types.insert(def.name.clone()) }
+            }
+            .ExternService(def) => {
+                let _ = d.types.insert(def.name.clone())
+                if def.is_pub { let _ = d.pub_types.insert(def.name.clone()) }
+            }
+            .Pact(def) => {
+                let _ = d.pacts.insert(def.name.clone())
+                if def.is_pub { let _ = d.pub_pacts.insert(def.name.clone()) }
+            }
+            .Fn(def) => {
+                if def.owner is .None && def.pact is .None {
+                    let _ = d.values.insert(def.name.clone())
+                    if def.is_pub { let _ = d.pub_values.insert(def.name.clone()) }
+                }
+            }
+            .Const(def) => {
+                if def.owner is .None && def.pact is .None {
+                    let _ = d.values.insert(def.name.clone())
+                    if def.is_pub { let _ = d.pub_values.insert(def.name.clone()) }
+                }
+            }
+            .Stmt(sid) => {
+                let st = m.stmt(sid)
+                if st.kind is .Let { name, .. } {
+                    let _ = d.values.insert(name.clone())
+                }
+            }
+            _ => {}
+        }
+    }
+    d
+}
+
+priv fn prefix_name(prefix: str, name: str) -> str {
+    let out = prefix.clone()
+    out.push("::")
+    out.push(name)
+    out
+}
+
+/// Per-unit merge context holding arena offsets, virtual span base, and alias tables.
+priv struct MergeCtx {
+    span_base: u32
+    expr_base: u32
+    stmt_base: u32
+    block_base: u32
+    type_base: u32
+    self_prefix: Option<str>
+    self_decls: UnitDecls
+    /// Maps local alias name `k` -> `(unique_prefix, target_decls)`.
+    alias_table: Map<str, (str, u64)>
+    /// Maps unqualified imported std-kit names -> prefixed target name (e.g. `"Value"` -> `"parse::Value"`).
+    unqual_types: Map<str, str>
+    unqual_values: Map<str, str>
+    all_decls: Vec<UnitDecls>
+}
+
+priv fn shift_span(c: MergeCtx, sp: lina.syntax.Span) -> lina.syntax.Span {
+    lina.syntax.Span {
+        start: sp.start + c.span_base
+        end: sp.end + c.span_base
+    }
+}
+
+priv fn map_expr(c: MergeCtx, id: lina.syntax.ExprId) -> lina.syntax.ExprId {
+    lina.syntax.ExprId { raw: id.raw + c.expr_base }
+}
+
+priv fn map_stmt(c: MergeCtx, id: lina.syntax.StmtId) -> lina.syntax.StmtId {
+    lina.syntax.StmtId { raw: id.raw + c.stmt_base }
+}
+
+priv fn map_block(c: MergeCtx, id: lina.syntax.BlockId) -> lina.syntax.BlockId {
+    lina.syntax.BlockId { raw: id.raw + c.block_base }
+}
+
+priv fn map_type(c: MergeCtx, id: lina.syntax.TypeId) -> lina.syntax.TypeId {
+    lina.syntax.TypeId { raw: id.raw + c.type_base }
+}
+
+/// Splits `owner` at its first `"::"` into `(head, rest)`.
+priv fn split_head(owner: str) -> Option<(str, str)> {
+    if (try owner.find("::")) is .Ok(at) {
+        .Some((owner[0..at].clone(), owner[at + 2..].clone()))
+    } else {
+        .None
+    }
+}
+
+/// Rewrites a type name reference (plain or qualified) according to `self_prefix` and `alias_table`.
+priv fn rewrite_type_name(c: MergeCtx, owner: Option<str>, name: str) -> (Option<str>, str) {
+    match owner {
+        .None => {
+            if c.self_prefix is .Some(p) {
+                if c.self_decls.types.contains(name) || c.self_decls.pacts.contains(name) {
+                    return (.None, prefix_name(p, name))
+                }
+            }
+            if !c.self_decls.types.contains(name) && !c.self_decls.pacts.contains(name) {
+                if c.unqual_types.get_cloned(name) is .Some(mapped) {
+                    return (.None, mapped)
+                }
+            }
+            (.None, name.clone())
+        }
+        .Some(o) => {
+            if split_head(o) is .Some((head, rest)) {
+                if c.alias_table.get_cloned(head) is .Some((target_prefix, _)) {
+                    let new_owner = prefix_name(target_prefix, rest)
+                    return (.Some(new_owner), name.clone())
+                }
+                if c.self_prefix is .Some(p) {
+                    if c.self_decls.types.contains(head) {
+                        return (.Some(prefix_name(p, o)), name.clone())
+                    }
+                }
+                return (.Some(o.clone()), name.clone())
+            }
+            if c.alias_table.get_cloned(o) is .Some((target_prefix, target_idx)) {
+                let td = c.all_decls[target_idx]
+                if td.types.contains(name) || td.pacts.contains(name) {
+                    return (.None, prefix_name(target_prefix, name))
+                }
+                return (.Some(o.clone()), name.clone())
+            }
+            if c.self_prefix is .Some(p) {
+                if c.self_decls.types.contains(o) || c.self_decls.pacts.contains(o) {
+                    return (.Some(prefix_name(p, o)), name.clone())
+                }
+            }
+            (.Some(o.clone()), name.clone())
+        }
+    }
+}
+
+/// Rewrites an owner path in an expression or pattern (e.g. `k::Color` -> `k__2::Color`).
+priv fn rewrite_path_owner(c: MergeCtx, owner: str) -> str {
+    if split_head(owner) is .Some((head, rest)) {
+        if c.alias_table.get_cloned(head) is .Some((target_prefix, _)) {
+            return prefix_name(target_prefix, rest)
+        }
+        if c.self_prefix is .Some(p) && c.self_decls.types.contains(head) {
+            return prefix_name(p, owner)
+        }
+        return owner.clone()
+    }
+    if c.alias_table.get_cloned(owner) is .Some((target_prefix, _)) {
+        return target_prefix.clone()
+    }
+    if c.self_prefix is .Some(p) {
+        if c.self_decls.types.contains(owner) || c.self_decls.pacts.contains(owner) {
+            return prefix_name(p, owner)
+        }
+    }
+    if !c.self_decls.types.contains(owner) && !c.self_decls.pacts.contains(owner) {
+        if c.unqual_types.get_cloned(owner) is .Some(mapped) {
+            return mapped
+        }
+    }
+    owner.clone()
+}
+
+/// Rewrites a `StructLit` / `PathStructLit` / `Pat.Struct` owner+name pair.
+priv fn rewrite_struct_ref(c: MergeCtx, owner: Option<str>, name: str) -> (Option<str>, str) {
+    match owner {
+        .None => {
+            if c.self_prefix is .Some(p) && c.self_decls.types.contains(name) {
+                return (.None, prefix_name(p, name))
+            }
+            if !c.self_decls.types.contains(name) {
+                if c.unqual_types.get_cloned(name) is .Some(mapped) {
+                    return (.None, mapped)
+                }
+            }
+            (.None, name.clone())
+        }
+        .Some(o) => {
+            if split_head(o) is .Some((head, rest)) {
+                if c.alias_table.get_cloned(head) is .Some((target_prefix, _)) {
+                    return (.Some(prefix_name(target_prefix, rest)), name.clone())
+                }
+                if c.self_prefix is .Some(p) && c.self_decls.types.contains(head) {
+                    return (.Some(prefix_name(p, o)), name.clone())
+                }
+                return (.Some(o.clone()), name.clone())
+            }
+            if c.alias_table.get_cloned(o) is .Some((target_prefix, target_idx)) {
+                if c.all_decls[target_idx].types.contains(name) {
+                    return (.None, prefix_name(target_prefix, name))
+                }
+                return (.Some(o.clone()), name.clone())
+            }
+            if c.self_prefix is .Some(p) && c.self_decls.types.contains(o) {
+                return (.Some(prefix_name(p, o)), name.clone())
+            }
+            (.Some(o.clone()), name.clone())
+        }
+    }
+}
+
+priv fn remap_field_pat(c: MergeCtx, move fp: lina.syntax.FieldPat) -> lina.syntax.FieldPat {
+    let pat: Option<lina.syntax.Pat> = if fp.pat is .Some(p) {
+        .Some(remap_pat(c, p.clone()))
+    } else {
+        .None
+    }
+    lina.syntax.FieldPat { name: fp.name, pat, span: shift_span(c, fp.span) }
+}
+
+priv fn remap_pat(c: MergeCtx, move pat: lina.syntax.Pat) -> lina.syntax.Pat {
+    match move pat {
+        .Wild(sp) => .Wild(shift_span(c, sp))
+        .Bind { name, span } => .Bind { name, span: shift_span(c, span) }
+        .Lit(e) => .Lit(map_expr(c, e))
+        .NegLit(e) => .NegLit(map_expr(c, e))
+        .Null(sp) => .Null(shift_span(c, sp))
+        .Atom { name, span } => .Atom { name, span: shift_span(c, span) }
+        .Path { owner, name, span } => {
+            .Path { owner: rewrite_path_owner(c, owner), name, span: shift_span(c, span) }
+        }
+        .Variant { owner, name, args, span } => {
+            let new_owner: Option<str> = if owner is .Some(o) {
+                .Some(rewrite_path_owner(c, o))
+            } else {
+                .None
+            }
+            let new_args: Vec<lina.syntax.Pat> = []
+            for a in move args { new_args.push(remap_pat(c, move a)) }
+            .Variant { owner: new_owner, name, args: new_args, span: shift_span(c, span) }
+        }
+        .Tuple { elems, span } => {
+            let out: Vec<lina.syntax.Pat> = []
+            for e in move elems { out.push(remap_pat(c, move e)) }
+            .Tuple { elems: out, span: shift_span(c, span) }
+        }
+        .List { elems, rest, span } => {
+            let out: Vec<lina.syntax.Pat> = []
+            for e in move elems { out.push(remap_pat(c, move e)) }
+            .List { elems: out, rest, span: shift_span(c, span) }
+        }
+        .Struct { owner, name, fields, rest, span } => {
+            let (new_owner, new_name) = rewrite_struct_ref(c, owner, name)
+            let new_fields: Vec<lina.syntax.FieldPat> = []
+            for f in move fields { new_fields.push(remap_field_pat(c, move f)) }
+            .Struct { owner: new_owner, name: new_name, fields: new_fields, rest, span: shift_span(c, span) }
+        }
+        .Or { alts, span } => {
+            let out: Vec<lina.syntax.Pat> = []
+            for a in move alts { out.push(remap_pat(c, move a)) }
+            .Or { alts: out, span: shift_span(c, span) }
+        }
+        .Range { lo, hi, inclusive, span } => {
+            .Range { lo: map_expr(c, lo), hi: map_expr(c, hi), inclusive, span: shift_span(c, span) }
+        }
+        .IsType { ty, span } => .IsType { ty: map_type(c, ty), span: shift_span(c, span) }
+        .Optional { name, span } => .Optional { name, span: shift_span(c, span) }
+        .LitOptional(e) => .LitOptional(map_expr(c, e))
+    }
+}
+
+priv fn collect_pat_binders(pat: lina.syntax.Pat, mut out: Set<str>) {
+    match pat {
+        .Bind { name, .. } | .Optional { name, .. } => { let _ = out.insert(name.clone()) }
+        .Variant { args, .. } => {
+            for a in args { collect_pat_binders(a, mut out) }
+        }
+        .Tuple { elems, .. } => {
+            for e in elems { collect_pat_binders(e, mut out) }
+        }
+        .List { elems, rest, .. } => {
+            for e in elems { collect_pat_binders(e, mut out) }
+            if rest is .Some(r) { let _ = out.insert(r.clone()) }
+        }
+        .Struct { fields, .. } => {
+            for f in fields {
+                if f.pat is .Some(p) {
+                    collect_pat_binders(p, mut out)
+                } else {
+                    let _ = out.insert(f.name.clone())
+                }
+            }
+        }
+        .Or { alts, .. } => {
+            for a in alts { collect_pat_binders(a, mut out) }
+        }
+        _ => {}
+    }
+}
+
+priv fn remap_attr(c: MergeCtx, a: lina.syntax.Attr) -> lina.syntax.Attr {
+    lina.syntax.Attr { name: a.name.clone(), args: a.args.clone(), span: shift_span(c, a.span) }
+}
+
+priv fn remap_attrs(c: MergeCtx, attrs: [lina.syntax.Attr]) -> Vec<lina.syntax.Attr> {
+    let out: Vec<lina.syntax.Attr> = []
+    for a in attrs { out.push(remap_attr(c, a)) }
+    out
+}
+
+priv fn remap_type_param(c: MergeCtx, tp: lina.syntax.TypeParam) -> lina.syntax.TypeParam {
+    let bounds: Vec<lina.syntax.TypeId> = []
+    for b in tp.bounds { bounds.push(map_type(c, b)) }
+    let default: Option<lina.syntax.TypeId> = if tp.default is .Some(d) { .Some(map_type(c, d)) } else { .None }
+    lina.syntax.TypeParam { name: tp.name.clone(), bounds, default, span: shift_span(c, tp.span) }
+}
+
+priv fn remap_type_params(c: MergeCtx, tps: [lina.syntax.TypeParam]) -> Vec<lina.syntax.TypeParam> {
+    let out: Vec<lina.syntax.TypeParam> = []
+    for tp in tps { out.push(remap_type_param(c, tp)) }
+    out
+}
+
+priv fn remap_param(c: MergeCtx, p: lina.syntax.Param) -> lina.syntax.Param {
+    let ty: Option<lina.syntax.TypeId> = if p.ty is .Some(t) { .Some(map_type(c, t)) } else { .None }
+    let default: Option<lina.syntax.ExprId> = if p.default is .Some(d) { .Some(map_expr(c, d)) } else { .None }
+    lina.syntax.Param { name: p.name.clone(), ty, inout: p.inout, span: shift_span(c, p.span), default }
+}
+
+priv fn remap_field_def(c: MergeCtx, f: lina.syntax.FieldDef) -> lina.syntax.FieldDef {
+    let default: Option<lina.syntax.ExprId> = if f.default is .Some(d) { .Some(map_expr(c, d)) } else { .None }
+    lina.syntax.FieldDef {
+        name: f.name.clone()
+        ty: map_type(c, f.ty)
+        default
+        span: shift_span(c, f.span)
+        attrs: remap_attrs(c, f.attrs)
+        doc: f.doc.clone()
+        is_pub: f.is_pub
+    }
+}
+
+priv fn remap_args(c: MergeCtx, args: [lina.syntax.Arg]) -> Vec<lina.syntax.Arg> {
+    let out: Vec<lina.syntax.Arg> = []
+    for a in args {
+        out.push(lina.syntax.Arg { name: a.name.clone(), value: map_expr(c, a.value) })
+    }
+    out
+}
+
+priv fn remap_field_inits(c: MergeCtx, fields: [lina.syntax.FieldInit]) -> Vec<lina.syntax.FieldInit> {
+    let out: Vec<lina.syntax.FieldInit> = []
+    for f in fields {
+        out.push(lina.syntax.FieldInit {
+            name: f.name.clone()
+            value: map_expr(c, f.value)
+            span: shift_span(c, f.span)
+        })
+    }
+    out
+}
+
+priv fn remap_type_expr(c: MergeCtx, move te: lina.syntax.TypeExpr) -> lina.syntax.TypeExpr {
+    let kind: lina.syntax.TypeKind = match move te.kind {
+        .Name(n) => {
+            let (_, new_name) = rewrite_type_name(c, .None, n)
+            .Name(new_name)
+        }
+        .Nullable(t) => .Nullable(map_type(c, t))
+        .List(t) => .List(map_type(c, t))
+        .Generic { owner, name, args } => {
+            let new_args: Vec<lina.syntax.TypeId> = []
+            for a in args { new_args.push(map_type(c, a)) }
+            let (new_owner, new_name) = rewrite_type_name(c, owner, name)
+            if new_owner is .None && new_args.len() == 0 {
+                .Name(new_name)
+            } else {
+                .Generic { owner: new_owner, name: new_name, args: new_args }
+            }
+        }
+        .Fn { params, ret } => {
+            let out: Vec<lina.syntax.TypeId> = []
+            for p in params { out.push(map_type(c, p)) }
+            .Fn { params: out, ret: map_type(c, ret) }
+        }
+        .UnitQuotient { num, den } => .UnitQuotient { num: map_type(c, num), den: map_type(c, den) }
+        .UnitProduct { lhs, rhs } => .UnitProduct { lhs: map_type(c, lhs), rhs: map_type(c, rhs) }
+        .Fallible(t) => .Fallible(map_type(c, t))
+        .Tuple(elems) => {
+            let out: Vec<lina.syntax.TypeId> = []
+            for e in elems { out.push(map_type(c, e)) }
+            .Tuple(out)
+        }
+        .Map { key, value } => .Map { key: map_type(c, key), value: map_type(c, value) }
+        .Set(t) => .Set(map_type(c, t))
+        .Union(elems) => {
+            let out: Vec<lina.syntax.TypeId> = []
+            for e in elems { out.push(map_type(c, e)) }
+            .Union(out)
+        }
+        .Refined { base, cond } => .Refined { base: map_type(c, base), cond: map_expr(c, cond) }
+        .UnitPow { base, exp } => .UnitPow { base: map_type(c, base), exp }
+        .FixedLit(s) => .FixedLit(s.clone())
+        .Assoc { base, name } => .Assoc { base: map_type(c, base), name: name.clone() }
+        .Impl(bounds) => {
+            let out: Vec<lina.syntax.TypeId> = []
+            for b in bounds { out.push(map_type(c, b)) }
+            .Impl(out)
+        }
+        .Ref(t) => .Ref(map_type(c, t))
+        .Array { elem, len } => .Array { elem: map_type(c, elem), len }
+        .Simd { elem, lanes } => .Simd { elem: map_type(c, elem), lanes }
+    }
+    lina.syntax.TypeExpr { kind, span: shift_span(c, te.span) }
+}
+
+priv fn remap_expr(c: MergeCtx, move ex: lina.syntax.Expr) -> lina.syntax.Expr {
+    let kind: lina.syntax.ExprKind = match move ex.kind {
+        .Int(v) => .Int(v)
+        .Float(v) => .Float(v)
+        .Str(s) => .Str(s)
+        .Bool(b) => .Bool(b)
+        .Null => .Null
+        .Quantity { number, unit } => .Quantity { number: map_expr(c, number), unit }
+        .Name(n) => .Name(n)
+        .Path { owner, name } => {
+            if split_head(owner) is .Some((head, rest)) {
+                if c.alias_table.get_cloned(head) is .Some((target_prefix, _)) {
+                    .Path { owner: prefix_name(target_prefix, rest), name }
+                } else if c.self_prefix is .Some(p) && c.self_decls.types.contains(head) {
+                    .Path { owner: prefix_name(p, owner), name }
+                } else {
+                    .Path { owner, name }
+                }
+            } else if c.alias_table.get_cloned(owner) is .Some((target_prefix, target_idx)) {
+                let td = c.all_decls[target_idx]
+                if td.values.contains(name) || td.types.contains(name) {
+                    .Name(prefix_name(target_prefix, name))
+                } else {
+                    .Path { owner, name }
+                }
+            } else if c.self_prefix is .Some(p) && (c.self_decls.types.contains(owner) || c.self_decls.pacts.contains(owner)) {
+                .Path { owner: prefix_name(p, owner), name }
+            } else {
+                .Path { owner, name }
+            }
+        }
+        .Field { base, name } => .Field { base: map_expr(c, base), name }
+        .Index { base, index } => .Index { base: map_expr(c, base), index: map_expr(c, index) }
+        .Call { callee, args } => .Call { callee: map_expr(c, callee), args: remap_args(c, args) }
+        .MethodCall { recv, name, args } => .MethodCall { recv: map_expr(c, recv), name, args: remap_args(c, args) }
+        .Unary { op, operand } => .Unary { op, operand: map_expr(c, operand) }
+        .Binary { op, lhs, rhs } => .Binary { op, lhs: map_expr(c, lhs), rhs: map_expr(c, rhs) }
+        .If { cond, then, otherwise } => {
+            let ow: Option<lina.syntax.ExprId> = if otherwise is .Some(o) { .Some(map_expr(c, o)) } else { .None }
+            .If { cond: map_expr(c, cond), then: map_block(c, then), otherwise: ow }
+        }
+        .Block(b) => .Block(map_block(c, b))
+        .StructLit { name, fields, base } => {
+            let (_, new_name) = rewrite_struct_ref(c, .None, name)
+            let b: Option<lina.syntax.ExprId> = if base is .Some(e) { .Some(map_expr(c, e)) } else { .None }
+            .StructLit { name: new_name, fields: remap_field_inits(c, fields), base: b }
+        }
+        .ListLit(elems) => {
+            let out: Vec<lina.syntax.ExprId> = []
+            for e in elems { out.push(map_expr(c, e)) }
+            .ListLit(out)
+        }
+        .Try(e) => .Try(map_expr(c, e))
+        .FStr(parts) => {
+            let out: Vec<lina.syntax.FPart> = []
+            for p in move parts {
+                match move p {
+                    .Text(s) => out.push(.Text(s))
+                    .Hole(e) => out.push(.Hole(map_expr(c, e)))
+                    .HoleSpec { expr, spec } => out.push(.HoleSpec { expr: map_expr(c, expr), spec })
+                }
+            }
+            .FStr(out)
+        }
+        .Lambda { params, body } => .Lambda { params, body: map_expr(c, body) }
+        .TypedLambda { params, ret, body } => {
+            let ps: Vec<lina.syntax.Param> = []
+            for p in params { ps.push(remap_param(c, p)) }
+            let r: Option<lina.syntax.TypeId> = if ret is .Some(t) { .Some(map_type(c, t)) } else { .None }
+            .TypedLambda { params: ps, ret: r, body: map_expr(c, body) }
+        }
+        .Match { scrutinee, arms, consuming, has_panic } => {
+            let out: Vec<lina.syntax.MatchArm> = []
+            for a in arms {
+                let g: Option<lina.syntax.ExprId> = if a.guard is .Some(ge) { .Some(map_expr(c, ge)) } else { .None }
+                out.push(lina.syntax.MatchArm {
+                    pat: remap_pat(c, a.pat.clone())
+                    guard: g
+                    body: map_expr(c, a.body)
+                    span: shift_span(c, a.span)
+                })
+            }
+            .Match { scrutinee: map_expr(c, scrutinee), arms: out, consuming, has_panic }
+        }
+        .Tuple(elems) => {
+            let out: Vec<lina.syntax.ExprId> = []
+            for e in elems { out.push(map_expr(c, e)) }
+            .Tuple(out)
+        }
+        .MapLit(entries) => {
+            let out: Vec<lina.syntax.MapEntry> = []
+            for e in entries {
+                out.push(lina.syntax.MapEntry {
+                    key: map_expr(c, e.key)
+                    value: map_expr(c, e.value)
+                    span: shift_span(c, e.span)
+                })
+            }
+            .MapLit(out)
+        }
+        .SetLit(elems) => {
+            let out: Vec<lina.syntax.ExprId> = []
+            for e in elems { out.push(map_expr(c, e)) }
+            .SetLit(out)
+        }
+        .Range { start, end, inclusive } => {
+            let s: Option<lina.syntax.ExprId> = if start is .Some(e) { .Some(map_expr(c, e)) } else { .None }
+            let en: Option<lina.syntax.ExprId> = if end is .Some(e) { .Some(map_expr(c, e)) } else { .None }
+            .Range { start: s, end: en, inclusive }
+        }
+        .Unwrap(e) => .Unwrap(map_expr(c, e))
+        .Raise(e) => .Raise(map_expr(c, e))
+        .Catch { body, binder, handler, is_try } => {
+            .Catch { body: map_expr(c, body), binder, handler: map_expr(c, handler), is_try }
+        }
+        .Absolve { body, handler } => {
+            .Absolve { body: map_expr(c, body), handler: map_expr(c, handler) }
+        }
+        .With { bindings, body } => {
+            let bs: Vec<lina.syntax.WithBinding> = []
+            for b in bindings {
+                bs.push(lina.syntax.WithBinding {
+                    name: rewrite_path_owner(c, b.name)
+                    value: map_expr(c, b.value)
+                    span: shift_span(c, b.span)
+                })
+            }
+            .With { bindings: bs, body: map_block(c, body) }
+        }
+        .IfLet { pat, value, unwrap, then, otherwise } => {
+            let ow: Option<lina.syntax.ExprId> = if otherwise is .Some(o) { .Some(map_expr(c, o)) } else { .None }
+            .IfLet { pat: remap_pat(c, pat.clone()), value: map_expr(c, value), unwrap, then: map_block(c, then), otherwise: ow }
+        }
+        .WhileLet { pat, value, body } => {
+            .WhileLet { pat: remap_pat(c, pat.clone()), value: map_expr(c, value), body: map_block(c, body) }
+        }
+        .While { cond, body } => .While { cond: map_expr(c, cond), body: map_block(c, body) }
+        .For { binders, iter, body, skip_null, guard, is_collect } => {
+            let g: Option<lina.syntax.ExprId> = if guard is .Some(ge) { .Some(map_expr(c, ge)) } else { .None }
+            .For { binders, iter: map_expr(c, iter), body: map_expr(c, body), skip_null, guard: g, is_collect }
+        }
+        .Loop(b) => .Loop(map_block(c, b))
+        .Break(v) => .Break(if v is .Some(e) { .Some(map_expr(c, e)) } else { .None })
+        .Continue => .Continue
+        .Return(v) => .Return(if v is .Some(e) { .Some(map_expr(c, e)) } else { .None })
+        .Collect(e) => .Collect(map_expr(c, e))
+        .Is { value, ty } => .Is { value: map_expr(c, value), ty: map_type(c, ty) }
+        .OptionalField { base, name } => .OptionalField { base: map_expr(c, base), name }
+        .OptionalIndex { base, index } => .OptionalIndex { base: map_expr(c, base), index: map_expr(c, index) }
+        .Atom(s) => .Atom(s)
+        .PathStructLit { owner, name, fields, base } => {
+            let (new_owner, new_name) = rewrite_struct_ref(c, .Some(owner), name)
+            let b: Option<lina.syntax.ExprId> = if base is .Some(e) { .Some(map_expr(c, e)) } else { .None }
+            let mapped_fields = remap_field_inits(c, fields)
+            match new_owner {
+                .None => .StructLit { name: new_name, fields: mapped_fields, base: b }
+                .Some(o) => .PathStructLit { owner: o, name: new_name, fields: mapped_fields, base: b }
+            }
+        }
+        .GenericCall { callee, type_args, args } => {
+            let tas: Vec<lina.syntax.TypeId> = []
+            for t in type_args { tas.push(map_type(c, t)) }
+            .GenericCall { callee: map_expr(c, callee), type_args: tas, args: remap_args(c, args) }
+        }
+        .GenericMethodCall { recv, name, type_args, args } => {
+            let tas: Vec<lina.syntax.TypeId> = []
+            for t in type_args { tas.push(map_type(c, t)) }
+            .GenericMethodCall { recv: map_expr(c, recv), name, type_args: tas, args: remap_args(c, args) }
+        }
+        .NamedOp { op, lhs, rhs } => .NamedOp { op, lhs: map_expr(c, lhs), rhs: map_expr(c, rhs) }
+        .PrefixGlyph { op, operand } => .PrefixGlyph { op, operand: map_expr(c, operand) }
+        .PostfixGlyph { op, operand } => .PostfixGlyph { op, operand: map_expr(c, operand) }
+        .Norm(e) => .Norm(map_expr(c, e))
+        .TStr(s) => .TStr(s)
+        .IntSuffix { value, width } => .IntSuffix { value, width }
+        .FloatSuffix { value, width } => .FloatSuffix { value, width }
+        .ChainCmp { first, steps } => {
+            let out: Vec<lina.syntax.ChainStep> = []
+            for st in steps {
+                out.push(lina.syntax.ChainStep { op: st.op, rhs: map_expr(c, st.rhs) })
+            }
+            .ChainCmp { first: map_expr(c, first), steps: out }
+        }
+    }
+    lina.syntax.Expr { kind, span: shift_span(c, ex.span) }
+}
+
+priv fn remap_stmt(c: MergeCtx, move st: lina.syntax.Stmt, is_top_let: bool) -> lina.syntax.Stmt {
+    let kind: lina.syntax.StmtKind = match move st.kind {
+        .Let { name, ty, value, unwrap, otherwise } => {
+            let final_name = if is_top_let {
+                if c.self_prefix is .Some(p) { prefix_name(p, name) } else { name }
+            } else {
+                name
+            }
+            let t: Option<lina.syntax.TypeId> = if ty is .Some(tid) { .Some(map_type(c, tid)) } else { .None }
+            let ow: Option<lina.syntax.BlockId> = if otherwise is .Some(b) { .Some(map_block(c, b)) } else { .None }
+            .Let { name: final_name, ty: t, value: map_expr(c, value), unwrap, otherwise: ow }
+        }
+        .Assign { target, op, value } => {
+            .Assign { target: map_expr(c, target), op, value: map_expr(c, value) }
+        }
+        .Expr(e) => .Expr(map_expr(c, e))
+        .Return(v) => .Return(if v is .Some(e) { .Some(map_expr(c, e)) } else { .None })
+        .Check(e) => .Check(map_expr(c, e))
+        .For { binders, iter, body, skip_null, guard } => {
+            let g: Option<lina.syntax.ExprId> = if guard is .Some(ge) { .Some(map_expr(c, ge)) } else { .None }
+            .For { binders, iter: map_expr(c, iter), body: map_block(c, body), skip_null, guard: g }
+        }
+        .While { cond, body } => .While { cond: map_expr(c, cond), body: map_block(c, body) }
+        .LetPat { pat, ty, value, otherwise } => {
+            let t: Option<lina.syntax.TypeId> = if ty is .Some(tid) { .Some(map_type(c, tid)) } else { .None }
+            let ow: Option<lina.syntax.BlockId> = if otherwise is .Some(b) { .Some(map_block(c, b)) } else { .None }
+            .LetPat { pat: remap_pat(c, pat.clone()), ty: t, value: map_expr(c, value), otherwise: ow }
+        }
+        .WhileLet { pat, value, body } => {
+            .WhileLet { pat: remap_pat(c, pat.clone()), value: map_expr(c, value), body: map_block(c, body) }
+        }
+        .ForCollect { binders, iter, body, skip_null, guard } => {
+            let g: Option<lina.syntax.ExprId> = if guard is .Some(ge) { .Some(map_expr(c, ge)) } else { .None }
+            .ForCollect { binders, iter: map_expr(c, iter), body: map_expr(c, body), skip_null, guard: g }
+        }
+        .Loop(b) => .Loop(map_block(c, b))
+        .Break(v) => .Break(if v is .Some(e) { .Some(map_expr(c, e)) } else { .None })
+        .Continue => .Continue
+        .Collect(e) => .Collect(map_expr(c, e))
+        .Raise(e) => .Raise(map_expr(c, e))
+        .Needs(ns) => .Needs(ns)
+        .Module(n) => .Module(n)
+        .Yield(e) => .Yield(map_expr(c, e))
+    }
+    lina.syntax.Stmt { kind, span: shift_span(c, st.span) }
+}
+
+priv fn remap_block(c: MergeCtx, b: lina.syntax.Block) -> lina.syntax.Block {
+    let stmts: Vec<lina.syntax.StmtId> = []
+    for s in b.stmts { stmts.push(map_stmt(c, s)) }
+    let tail: Option<lina.syntax.ExprId> = if b.tail is .Some(e) { .Some(map_expr(c, e)) } else { .None }
+    lina.syntax.Block { stmts, tail, span: shift_span(c, b.span) }
+}
+
+priv fn remap_subscript(c: MergeCtx, def: lina.syntax.SubscriptDef) -> lina.syntax.SubscriptDef {
+    let ps: Vec<lina.syntax.Param> = []
+    for p in def.params { ps.push(remap_param(c, p)) }
+    let arms: Vec<lina.syntax.SubscriptArm> = []
+    for a in def.arms {
+        arms.push(lina.syntax.SubscriptArm {
+            kind: a.kind.clone()
+            body: map_block(c, a.body)
+            span: shift_span(c, a.span)
+        })
+    }
+    let owner: Option<str> = if def.owner is .Some(o) {
+        let (_, no) = rewrite_type_name(c, .None, o)
+        .Some(no)
+    } else {
+        .None
+    }
+    let pact: Option<str> = if def.pact is .Some(p) {
+        let (_, np) = rewrite_type_name(c, .None, p)
+        .Some(np)
+    } else {
+        .None
+    }
+    lina.syntax.SubscriptDef {
+        name: def.name.clone()
+        params: ps
+        ret: map_type(c, def.ret)
+        arms
+        owner
+        pact
+        attrs: remap_attrs(c, def.attrs)
+        doc: def.doc.clone()
+        is_pub: def.is_pub
+        span: shift_span(c, def.span)
+    }
+}
+
+priv fn remap_fn(c: MergeCtx, def: lina.syntax.FnDef, rename_free: bool) -> lina.syntax.FnDef {
+    let ps: Vec<lina.syntax.Param> = []
+    for p in def.params { ps.push(remap_param(c, p)) }
+    let ret: Option<lina.syntax.TypeId> = if def.ret is .Some(t) { .Some(map_type(c, t)) } else { .None }
+    let wheres: Vec<lina.syntax.ExprId> = []
+    for w in def.where_clauses { wheres.push(map_expr(c, w)) }
+    let ensures_ids: Vec<lina.syntax.ExprId> = []
+    for e in def.ensures_clauses { ensures_ids.push(map_expr(c, e)) }
+    let owner: Option<str> = if def.owner is .Some(o) {
+        let (_, no) = rewrite_type_name(c, .None, o)
+        .Some(no)
+    } else {
+        .None
+    }
+    let pact: Option<str> = if def.pact is .Some(p) {
+        let (_, np) = rewrite_type_name(c, .None, p)
+        .Some(np)
+    } else {
+        .None
+    }
+    let name = if rename_free && def.owner is .None && def.pact is .None {
+        if c.self_prefix is .Some(p) { prefix_name(p, def.name) } else { def.name }
+    } else {
+        def.name
+    }
+    lina.syntax.FnDef {
+        name: name.clone()
+        owner
+        pact
+        params: ps
+        ret
+        body: map_block(c, def.body)
+        span: shift_span(c, def.span)
+        type_params: remap_type_params(c, def.type_params)
+        attrs: remap_attrs(c, def.attrs)
+        doc: def.doc.clone()
+        is_pub: def.is_pub
+        needs: def.needs.clone()
+        where_clauses: wheres
+        ensures_clauses: ensures_ids
+        has_body: def.has_body
+    }
+}
+
+/// Renames unqualified `.Name(n)` references to an aliased module's own top-level
+/// values/types inside `m`, respecting local variable shadowing.
+priv fn prefix_self_refs_expr(
+    mut m: lina.syntax.Module,
+    id: lina.syntax.ExprId,
+    prefix: str,
+    decls: UnitDecls,
+    bound: Set<str>,
+) {
+    let e = m.expr(id)
+    let kind = e.kind.clone()
+    match kind {
+        .Name(n) => {
+            if !bound.contains(n) && (decls.values.contains(n) || decls.types.contains(n)) {
+                m.exprs[id.raw].kind = .Name(prefix_name(prefix, n))
+            }
+        }
+        .Quantity { number, .. } => prefix_self_refs_expr(mut m, number, prefix, decls, bound)
+        .Field { base, .. } => prefix_self_refs_expr(mut m, base, prefix, decls, bound)
+        .Index { base, index } => {
+            prefix_self_refs_expr(mut m, base, prefix, decls, bound)
+            prefix_self_refs_expr(mut m, index, prefix, decls, bound)
+        }
+        .Call { callee, args } => {
+            prefix_self_refs_expr(mut m, callee, prefix, decls, bound)
+            for a in args { prefix_self_refs_expr(mut m, a.value, prefix, decls, bound) }
+        }
+        .MethodCall { recv, args, .. } => {
+            prefix_self_refs_expr(mut m, recv, prefix, decls, bound)
+            for a in args { prefix_self_refs_expr(mut m, a.value, prefix, decls, bound) }
+        }
+        .Unary { operand, .. } => prefix_self_refs_expr(mut m, operand, prefix, decls, bound)
+        .Binary { lhs, rhs, .. } => {
+            prefix_self_refs_expr(mut m, lhs, prefix, decls, bound)
+            prefix_self_refs_expr(mut m, rhs, prefix, decls, bound)
+        }
+        .If { cond, then, otherwise } => {
+            prefix_self_refs_expr(mut m, cond, prefix, decls, bound)
+            prefix_self_refs_block(mut m, then, prefix, decls, bound)
+            if otherwise is .Some(o) { prefix_self_refs_expr(mut m, o, prefix, decls, bound) }
+        }
+        .Block(b) => prefix_self_refs_block(mut m, b, prefix, decls, bound)
+        .StructLit { fields, base, .. } | .PathStructLit { fields, base, .. } => {
+            for f in fields { prefix_self_refs_expr(mut m, f.value, prefix, decls, bound) }
+            if base is .Some(b) { prefix_self_refs_expr(mut m, b, prefix, decls, bound) }
+        }
+        .ListLit(elems) | .SetLit(elems) | .Tuple(elems) => {
+            for el in elems { prefix_self_refs_expr(mut m, el, prefix, decls, bound) }
+        }
+        .MapLit(entries) => {
+            for en in entries {
+                prefix_self_refs_expr(mut m, en.key, prefix, decls, bound)
+                prefix_self_refs_expr(mut m, en.value, prefix, decls, bound)
+            }
+        }
+        .Try(x) | .Unwrap(x) | .Raise(x) | .Collect(x) | .Norm(x) | .PrefixGlyph { operand: x, .. } | .PostfixGlyph { operand: x, .. } => {
+            prefix_self_refs_expr(mut m, x, prefix, decls, bound)
+        }
+        .Return(v) | .Break(v) => {
+            if v is .Some(x) { prefix_self_refs_expr(mut m, x, prefix, decls, bound) }
+        }
+        .FStr(parts) => {
+            for p in parts {
+                match p {
+                    .Hole(x) | .HoleSpec { expr: x, .. } => prefix_self_refs_expr(mut m, x, prefix, decls, bound)
+                    _ => {}
+                }
+            }
+        }
+        .Lambda { params, body } => {
+            let inner = bound.clone()
+            for p in params { let _ = inner.insert(p.clone()) }
+            prefix_self_refs_expr(mut m, body, prefix, decls, inner)
+        }
+        .TypedLambda { params, body, .. } => {
+            let inner = bound.clone()
+            for p in params {
+                if p.default is .Some(d) { prefix_self_refs_expr(mut m, d, prefix, decls, bound) }
+                let _ = inner.insert(p.name.clone())
+            }
+            prefix_self_refs_expr(mut m, body, prefix, decls, inner)
+        }
+        .Match { scrutinee, arms, .. } => {
+            prefix_self_refs_expr(mut m, scrutinee, prefix, decls, bound)
+            for a in arms {
+                let inner = bound.clone()
+                collect_pat_binders(a.pat, mut inner)
+                if a.guard is .Some(g) { prefix_self_refs_expr(mut m, g, prefix, decls, inner) }
+                prefix_self_refs_expr(mut m, a.body, prefix, decls, inner)
+            }
+        }
+        .Range { start, end, .. } => {
+            if start is .Some(s) { prefix_self_refs_expr(mut m, s, prefix, decls, bound) }
+            if end is .Some(en) { prefix_self_refs_expr(mut m, en, prefix, decls, bound) }
+        }
+        .Catch { body, binder, handler, .. } => {
+            prefix_self_refs_expr(mut m, body, prefix, decls, bound)
+            let inner = bound.clone()
+            if binder is .Some(b) { let _ = inner.insert(b.clone()) }
+            prefix_self_refs_expr(mut m, handler, prefix, decls, inner)
+        }
+        .Absolve { body, handler } => {
+            prefix_self_refs_expr(mut m, body, prefix, decls, bound)
+            prefix_self_refs_expr(mut m, handler, prefix, decls, bound)
+        }
+        .With { bindings, body } => {
+            for b in bindings { prefix_self_refs_expr(mut m, b.value, prefix, decls, bound) }
+            prefix_self_refs_block(mut m, body, prefix, decls, bound)
+        }
+        .IfLet { pat, value, then, otherwise, .. } => {
+            prefix_self_refs_expr(mut m, value, prefix, decls, bound)
+            let inner = bound.clone()
+            collect_pat_binders(pat, mut inner)
+            prefix_self_refs_block(mut m, then, prefix, decls, inner)
+            if otherwise is .Some(o) { prefix_self_refs_expr(mut m, o, prefix, decls, bound) }
+        }
+        .WhileLet { pat, value, body } => {
+            prefix_self_refs_expr(mut m, value, prefix, decls, bound)
+            let inner = bound.clone()
+            collect_pat_binders(pat, mut inner)
+            prefix_self_refs_block(mut m, body, prefix, decls, inner)
+        }
+        .While { cond, body } => {
+            prefix_self_refs_expr(mut m, cond, prefix, decls, bound)
+            prefix_self_refs_block(mut m, body, prefix, decls, bound)
+        }
+        .For { binders, iter, body, guard, .. } => {
+            prefix_self_refs_expr(mut m, iter, prefix, decls, bound)
+            let inner = bound.clone()
+            for b in binders { let _ = inner.insert(b.clone()) }
+            if guard is .Some(g) { prefix_self_refs_expr(mut m, g, prefix, decls, inner) }
+            prefix_self_refs_expr(mut m, body, prefix, decls, inner)
+        }
+        .Loop(b) => prefix_self_refs_block(mut m, b, prefix, decls, bound)
+        .Is { value, .. } | .OptionalField { base: value, .. } => {
+            prefix_self_refs_expr(mut m, value, prefix, decls, bound)
+        }
+        .OptionalIndex { base, index } => {
+            prefix_self_refs_expr(mut m, base, prefix, decls, bound)
+            prefix_self_refs_expr(mut m, index, prefix, decls, bound)
+        }
+        .GenericCall { callee, args, .. } => {
+            prefix_self_refs_expr(mut m, callee, prefix, decls, bound)
+            for a in args { prefix_self_refs_expr(mut m, a.value, prefix, decls, bound) }
+        }
+        .GenericMethodCall { recv, args, .. } => {
+            prefix_self_refs_expr(mut m, recv, prefix, decls, bound)
+            for a in args { prefix_self_refs_expr(mut m, a.value, prefix, decls, bound) }
+        }
+        .NamedOp { lhs, rhs, .. } => {
+            prefix_self_refs_expr(mut m, lhs, prefix, decls, bound)
+            prefix_self_refs_expr(mut m, rhs, prefix, decls, bound)
+        }
+        .ChainCmp { first, steps } => {
+            prefix_self_refs_expr(mut m, first, prefix, decls, bound)
+            for st in steps { prefix_self_refs_expr(mut m, st.rhs, prefix, decls, bound) }
+        }
+        _ => {}
+    }
+}
+
+priv fn prefix_self_refs_stmt(
+    mut m: lina.syntax.Module,
+    sid: lina.syntax.StmtId,
+    prefix: str,
+    decls: UnitDecls,
+    mut bound: Set<str>,
+) {
+    let s = m.stmt(sid)
+    let kind = s.kind.clone()
+    match kind {
+        .Let { name, value, otherwise, .. } => {
+            prefix_self_refs_expr(mut m, value, prefix, decls, bound)
+            if otherwise is .Some(b) { prefix_self_refs_block(mut m, b, prefix, decls, bound) }
+            let _ = bound.insert(name.clone())
+        }
+        .LetPat { pat, value, otherwise, .. } => {
+            prefix_self_refs_expr(mut m, value, prefix, decls, bound)
+            if otherwise is .Some(b) { prefix_self_refs_block(mut m, b, prefix, decls, bound) }
+            collect_pat_binders(pat, mut bound)
+        }
+        .Assign { target, value, .. } => {
+            prefix_self_refs_expr(mut m, target, prefix, decls, bound)
+            prefix_self_refs_expr(mut m, value, prefix, decls, bound)
+        }
+        .Expr(e) | .Check(e) | .Collect(e) | .Raise(e) | .Yield(e) => {
+            prefix_self_refs_expr(mut m, e, prefix, decls, bound)
+        }
+        .Return(v) | .Break(v) => {
+            if v is .Some(e) { prefix_self_refs_expr(mut m, e, prefix, decls, bound) }
+        }
+        .For { binders, iter, body, guard, .. } => {
+            prefix_self_refs_expr(mut m, iter, prefix, decls, bound)
+            let inner = bound.clone()
+            for b in binders { let _ = inner.insert(b.clone()) }
+            if guard is .Some(g) { prefix_self_refs_expr(mut m, g, prefix, decls, inner) }
+            prefix_self_refs_block(mut m, body, prefix, decls, inner)
+        }
+        .ForCollect { binders, iter, body, guard, .. } => {
+            prefix_self_refs_expr(mut m, iter, prefix, decls, bound)
+            let inner = bound.clone()
+            for b in binders { let _ = inner.insert(b.clone()) }
+            if guard is .Some(g) { prefix_self_refs_expr(mut m, g, prefix, decls, inner) }
+            prefix_self_refs_expr(mut m, body, prefix, decls, inner)
+        }
+        .While { cond, body } => {
+            prefix_self_refs_expr(mut m, cond, prefix, decls, bound)
+            prefix_self_refs_block(mut m, body, prefix, decls, bound)
+        }
+        .WhileLet { pat, value, body } => {
+            prefix_self_refs_expr(mut m, value, prefix, decls, bound)
+            let inner = bound.clone()
+            collect_pat_binders(pat, mut inner)
+            prefix_self_refs_block(mut m, body, prefix, decls, inner)
+        }
+        .Loop(b) => prefix_self_refs_block(mut m, b, prefix, decls, bound)
+        _ => {}
+    }
+}
+
+priv fn prefix_self_refs_block(
+    mut m: lina.syntax.Module,
+    bid: lina.syntax.BlockId,
+    prefix: str,
+    decls: UnitDecls,
+    bound: Set<str>,
+) {
+    let local_bound = bound.clone()
+    let b = m.block(bid)
+    let stmts = b.stmts.clone()
+    let tail = b.tail
+    for sid in stmts {
+        prefix_self_refs_stmt(mut m, sid, prefix, decls, mut local_bound)
+    }
+    if tail is .Some(e) {
+        prefix_self_refs_expr(mut m, e, prefix, decls, local_bound)
+    }
+}
+
+/// Applies internal self-prefixing to every item body inside an aliased unit.
+priv fn prefix_self_refs_unit(mut m: lina.syntax.Module, prefix: str, decls: UnitDecls) {
+    let top_bound: Set<str> = Set.new()
+    for i in 0..m.items.len() {
+        let item = m.items[i].clone()
+        match item {
+            .Fn(def) => {
+                let bound: Set<str> = Set.new()
+                for p in def.params {
+                    if p.default is .Some(d) { prefix_self_refs_expr(mut m, d, prefix, decls, Set.new()) }
+                    let _ = bound.insert(p.name.clone())
+                }
+                for w in def.where_clauses { prefix_self_refs_expr(mut m, w, prefix, decls, bound) }
+                for e in def.ensures_clauses { prefix_self_refs_expr(mut m, e, prefix, decls, bound) }
+                if def.has_body { prefix_self_refs_block(mut m, def.body, prefix, decls, bound) }
+            }
+            .Const(def) => {
+                prefix_self_refs_expr(mut m, def.value, prefix, decls, Set.new())
+            }
+            .Struct(def) => {
+                for f in def.fields {
+                    if f.default is .Some(d) { prefix_self_refs_expr(mut m, d, prefix, decls, Set.new()) }
+                }
+            }
+            .Enum(def) => {
+                for v in def.variants {
+                    for f in v.named_fields {
+                        if f.default is .Some(d) { prefix_self_refs_expr(mut m, d, prefix, decls, Set.new()) }
+                    }
+                }
+            }
+            .Stmt(sid) => {
+                prefix_self_refs_stmt(mut m, sid, prefix, decls, mut top_bound)
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Applies internal self-prefixing and unqualified std-kit import rewriting to every
+/// item body inside a unit, respecting local variable shadowing.
+priv fn prefix_refs_unit(
+    mut m: lina.syntax.Module,
+    prefix: Option<str>,
+    decls: UnitDecls,
+    unqual_values: Map<str, str>,
+    unqual_types: Map<str, str>,
+) {
+    let eff_decls = decls.clone()
+    let eff_prefix = prefix.clone()
+    if eff_prefix is .Some(p) {
+        prefix_self_refs_unit(mut m, p, eff_decls)
+    }
+    if unqual_values.len() == 0 && unqual_types.len() == 0 {
+        return
+    }
+    let top_bound: Set<str> = Set.new()
+    for i in 0..m.items.len() {
+        let item = m.items[i].clone()
+        match item {
+            .Fn(def) => {
+                let bound: Set<str> = Set.new()
+                for p in def.params {
+                    if p.default is .Some(d) { rewrite_unqual_expr(mut m, d, unqual_values, unqual_types, decls, Set.new()) }
+                    let _ = bound.insert(p.name.clone())
+                }
+                for w in def.where_clauses { rewrite_unqual_expr(mut m, w, unqual_values, unqual_types, decls, bound) }
+                for e in def.ensures_clauses { rewrite_unqual_expr(mut m, e, unqual_values, unqual_types, decls, bound) }
+                if def.has_body { rewrite_unqual_block(mut m, def.body, unqual_values, unqual_types, decls, bound) }
+            }
+            .Const(def) => rewrite_unqual_expr(mut m, def.value, unqual_values, unqual_types, decls, Set.new())
+            .Struct(def) => {
+                for f in def.fields {
+                    if f.default is .Some(d) { rewrite_unqual_expr(mut m, d, unqual_values, unqual_types, decls, Set.new()) }
+                }
+            }
+            .Enum(def) => {
+                for v in def.variants {
+                    for f in v.named_fields {
+                        if f.default is .Some(d) { rewrite_unqual_expr(mut m, d, unqual_values, unqual_types, decls, Set.new()) }
+                    }
+                }
+            }
+            .Stmt(sid) => rewrite_unqual_stmt(mut m, sid, unqual_values, unqual_types, decls, mut top_bound)
+            _ => {}
+        }
+    }
+}
+
+priv fn rewrite_unqual_expr(
+    mut m: lina.syntax.Module,
+    id: lina.syntax.ExprId,
+    unqual_values: Map<str, str>,
+    unqual_types: Map<str, str>,
+    decls: UnitDecls,
+    bound: Set<str>,
+) {
+    let kind = m.expr(id).kind.clone()
+    match kind {
+        .Name(n) => {
+            if !bound.contains(n) && !decls.values.contains(n) && !decls.types.contains(n) {
+                if unqual_values.get_cloned(n) is .Some(mapped) {
+                    m.exprs[id.raw].kind = .Name(mapped)
+                } else if unqual_types.get_cloned(n) is .Some(mapped) {
+                    m.exprs[id.raw].kind = .Name(mapped)
+                }
+            }
+        }
+        .Quantity { number, .. } => rewrite_unqual_expr(mut m, number, unqual_values, unqual_types, decls, bound)
+        .Field { base, .. } => rewrite_unqual_expr(mut m, base, unqual_values, unqual_types, decls, bound)
+        .Index { base, index } => {
+            rewrite_unqual_expr(mut m, base, unqual_values, unqual_types, decls, bound)
+            rewrite_unqual_expr(mut m, index, unqual_values, unqual_types, decls, bound)
+        }
+        .Call { callee, args } => {
+            rewrite_unqual_expr(mut m, callee, unqual_values, unqual_types, decls, bound)
+            for a in args { rewrite_unqual_expr(mut m, a.value, unqual_values, unqual_types, decls, bound) }
+        }
+        .MethodCall { recv, args, .. } => {
+            rewrite_unqual_expr(mut m, recv, unqual_values, unqual_types, decls, bound)
+            for a in args { rewrite_unqual_expr(mut m, a.value, unqual_values, unqual_types, decls, bound) }
+        }
+        .Unary { operand, .. } => rewrite_unqual_expr(mut m, operand, unqual_values, unqual_types, decls, bound)
+        .Binary { lhs, rhs, .. } => {
+            rewrite_unqual_expr(mut m, lhs, unqual_values, unqual_types, decls, bound)
+            rewrite_unqual_expr(mut m, rhs, unqual_values, unqual_types, decls, bound)
+        }
+        .If { cond, then, otherwise } => {
+            rewrite_unqual_expr(mut m, cond, unqual_values, unqual_types, decls, bound)
+            rewrite_unqual_block(mut m, then, unqual_values, unqual_types, decls, bound)
+            if otherwise is .Some(o) { rewrite_unqual_expr(mut m, o, unqual_values, unqual_types, decls, bound) }
+        }
+        .Block(b) => rewrite_unqual_block(mut m, b, unqual_values, unqual_types, decls, bound)
+        .StructLit { fields, base, .. } | .PathStructLit { fields, base, .. } => {
+            for f in fields { rewrite_unqual_expr(mut m, f.value, unqual_values, unqual_types, decls, bound) }
+            if base is .Some(b) { rewrite_unqual_expr(mut m, b, unqual_values, unqual_types, decls, bound) }
+        }
+        .ListLit(elems) | .SetLit(elems) | .Tuple(elems) => {
+            for el in elems { rewrite_unqual_expr(mut m, el, unqual_values, unqual_types, decls, bound) }
+        }
+        .MapLit(entries) => {
+            for en in entries {
+                rewrite_unqual_expr(mut m, en.key, unqual_values, unqual_types, decls, bound)
+                rewrite_unqual_expr(mut m, en.value, unqual_values, unqual_types, decls, bound)
+            }
+        }
+        .Try(x) | .Unwrap(x) | .Raise(x) | .Collect(x) | .Norm(x) | .PrefixGlyph { operand: x, .. } | .PostfixGlyph { operand: x, .. } => {
+            rewrite_unqual_expr(mut m, x, unqual_values, unqual_types, decls, bound)
+        }
+        .Return(v) | .Break(v) => {
+            if v is .Some(x) { rewrite_unqual_expr(mut m, x, unqual_values, unqual_types, decls, bound) }
+        }
+        .FStr(parts) => {
+            for p in parts {
+                match p {
+                    .Hole(x) | .HoleSpec { expr: x, .. } => rewrite_unqual_expr(mut m, x, unqual_values, unqual_types, decls, bound)
+                    _ => {}
+                }
+            }
+        }
+        .Lambda { params, body } => {
+            let inner = bound.clone()
+            for p in params { let _ = inner.insert(p.clone()) }
+            rewrite_unqual_expr(mut m, body, unqual_values, unqual_types, decls, inner)
+        }
+        .TypedLambda { params, body, .. } => {
+            let inner = bound.clone()
+            for p in params {
+                if p.default is .Some(d) { rewrite_unqual_expr(mut m, d, unqual_values, unqual_types, decls, bound) }
+                let _ = inner.insert(p.name.clone())
+            }
+            rewrite_unqual_expr(mut m, body, unqual_values, unqual_types, decls, inner)
+        }
+        .Match { scrutinee, arms, .. } => {
+            rewrite_unqual_expr(mut m, scrutinee, unqual_values, unqual_types, decls, bound)
+            for a in arms {
+                let inner = bound.clone()
+                collect_pat_binders(a.pat, mut inner)
+                if a.guard is .Some(g) { rewrite_unqual_expr(mut m, g, unqual_values, unqual_types, decls, inner) }
+                rewrite_unqual_expr(mut m, a.body, unqual_values, unqual_types, decls, inner)
+            }
+        }
+        .Range { start, end, .. } => {
+            if start is .Some(s) { rewrite_unqual_expr(mut m, s, unqual_values, unqual_types, decls, bound) }
+            if end is .Some(en) { rewrite_unqual_expr(mut m, en, unqual_values, unqual_types, decls, bound) }
+        }
+        .Catch { body, binder, handler, .. } => {
+            rewrite_unqual_expr(mut m, body, unqual_values, unqual_types, decls, bound)
+            let inner = bound.clone()
+            if binder is .Some(b) { let _ = inner.insert(b.clone()) }
+            rewrite_unqual_expr(mut m, handler, unqual_values, unqual_types, decls, inner)
+        }
+        .Absolve { body, handler } => {
+            rewrite_unqual_expr(mut m, body, unqual_values, unqual_types, decls, bound)
+            rewrite_unqual_expr(mut m, handler, unqual_values, unqual_types, decls, bound)
+        }
+        .With { bindings, body } => {
+            for b in bindings { rewrite_unqual_expr(mut m, b.value, unqual_values, unqual_types, decls, bound) }
+            rewrite_unqual_block(mut m, body, unqual_values, unqual_types, decls, bound)
+        }
+        .IfLet { pat, value, then, otherwise, .. } => {
+            rewrite_unqual_expr(mut m, value, unqual_values, unqual_types, decls, bound)
+            let inner = bound.clone()
+            collect_pat_binders(pat, mut inner)
+            rewrite_unqual_block(mut m, then, unqual_values, unqual_types, decls, inner)
+            if otherwise is .Some(o) { rewrite_unqual_expr(mut m, o, unqual_values, unqual_types, decls, bound) }
+        }
+        .WhileLet { pat, value, body } => {
+            rewrite_unqual_expr(mut m, value, unqual_values, unqual_types, decls, bound)
+            let inner = bound.clone()
+            collect_pat_binders(pat, mut inner)
+            rewrite_unqual_block(mut m, body, unqual_values, unqual_types, decls, inner)
+        }
+        .While { cond, body } => {
+            rewrite_unqual_expr(mut m, cond, unqual_values, unqual_types, decls, bound)
+            rewrite_unqual_block(mut m, body, unqual_values, unqual_types, decls, bound)
+        }
+        .For { binders, iter, body, guard, .. } => {
+            rewrite_unqual_expr(mut m, iter, unqual_values, unqual_types, decls, bound)
+            let inner = bound.clone()
+            for b in binders { let _ = inner.insert(b.clone()) }
+            if guard is .Some(g) { rewrite_unqual_expr(mut m, g, unqual_values, unqual_types, decls, inner) }
+            rewrite_unqual_expr(mut m, body, unqual_values, unqual_types, decls, inner)
+        }
+        .Loop(b) => rewrite_unqual_block(mut m, b, unqual_values, unqual_types, decls, bound)
+        .Is { value, .. } | .OptionalField { base: value, .. } => {
+            rewrite_unqual_expr(mut m, value, unqual_values, unqual_types, decls, bound)
+        }
+        .OptionalIndex { base, index } => {
+            rewrite_unqual_expr(mut m, base, unqual_values, unqual_types, decls, bound)
+            rewrite_unqual_expr(mut m, index, unqual_values, unqual_types, decls, bound)
+        }
+        .GenericCall { callee, args, .. } => {
+            rewrite_unqual_expr(mut m, callee, unqual_values, unqual_types, decls, bound)
+            for a in args { rewrite_unqual_expr(mut m, a.value, unqual_values, unqual_types, decls, bound) }
+        }
+        .GenericMethodCall { recv, args, .. } => {
+            rewrite_unqual_expr(mut m, recv, unqual_values, unqual_types, decls, bound)
+            for a in args { rewrite_unqual_expr(mut m, a.value, unqual_values, unqual_types, decls, bound) }
+        }
+        .NamedOp { lhs, rhs, .. } => {
+            rewrite_unqual_expr(mut m, lhs, unqual_values, unqual_types, decls, bound)
+            rewrite_unqual_expr(mut m, rhs, unqual_values, unqual_types, decls, bound)
+        }
+        .ChainCmp { first, steps } => {
+            rewrite_unqual_expr(mut m, first, unqual_values, unqual_types, decls, bound)
+            for st in steps { rewrite_unqual_expr(mut m, st.rhs, unqual_values, unqual_types, decls, bound) }
+        }
+        _ => {}
+    }
+}
+
+priv fn rewrite_unqual_stmt(
+    mut m: lina.syntax.Module,
+    sid: lina.syntax.StmtId,
+    unqual_values: Map<str, str>,
+    unqual_types: Map<str, str>,
+    decls: UnitDecls,
+    mut bound: Set<str>,
+) {
+    let kind = m.stmt(sid).kind.clone()
+    match kind {
+        .Let { name, value, otherwise, .. } => {
+            rewrite_unqual_expr(mut m, value, unqual_values, unqual_types, decls, bound)
+            if otherwise is .Some(b) { rewrite_unqual_block(mut m, b, unqual_values, unqual_types, decls, bound) }
+            let _ = bound.insert(name.clone())
+        }
+        .LetPat { pat, value, otherwise, .. } => {
+            rewrite_unqual_expr(mut m, value, unqual_values, unqual_types, decls, bound)
+            if otherwise is .Some(b) { rewrite_unqual_block(mut m, b, unqual_values, unqual_types, decls, bound) }
+            collect_pat_binders(pat, mut bound)
+        }
+        .Assign { target, value, .. } => {
+            rewrite_unqual_expr(mut m, target, unqual_values, unqual_types, decls, bound)
+            rewrite_unqual_expr(mut m, value, unqual_values, unqual_types, decls, bound)
+        }
+        .Expr(e) | .Check(e) | .Collect(e) | .Raise(e) | .Yield(e) => {
+            rewrite_unqual_expr(mut m, e, unqual_values, unqual_types, decls, bound)
+        }
+        .Return(v) | .Break(v) => {
+            if v is .Some(e) { rewrite_unqual_expr(mut m, e, unqual_values, unqual_types, decls, bound) }
+        }
+        .For { binders, iter, body, guard, .. } => {
+            rewrite_unqual_expr(mut m, iter, unqual_values, unqual_types, decls, bound)
+            let inner = bound.clone()
+            for b in binders { let _ = inner.insert(b.clone()) }
+            if guard is .Some(g) { rewrite_unqual_expr(mut m, g, unqual_values, unqual_types, decls, inner) }
+            rewrite_unqual_block(mut m, body, unqual_values, unqual_types, decls, inner)
+        }
+        .ForCollect { binders, iter, body, guard, .. } => {
+            rewrite_unqual_expr(mut m, iter, unqual_values, unqual_types, decls, bound)
+            let inner = bound.clone()
+            for b in binders { let _ = inner.insert(b.clone()) }
+            if guard is .Some(g) { rewrite_unqual_expr(mut m, g, unqual_values, unqual_types, decls, inner) }
+            rewrite_unqual_expr(mut m, body, unqual_values, unqual_types, decls, inner)
+        }
+        .While { cond, body } => {
+            rewrite_unqual_expr(mut m, cond, unqual_values, unqual_types, decls, bound)
+            rewrite_unqual_block(mut m, body, unqual_values, unqual_types, decls, bound)
+        }
+        .WhileLet { pat, value, body } => {
+            rewrite_unqual_expr(mut m, value, unqual_values, unqual_types, decls, bound)
+            let inner = bound.clone()
+            collect_pat_binders(pat, mut inner)
+            rewrite_unqual_block(mut m, body, unqual_values, unqual_types, decls, inner)
+        }
+        .Loop(b) => rewrite_unqual_block(mut m, b, unqual_values, unqual_types, decls, bound)
+        _ => {}
+    }
+}
+
+priv fn rewrite_unqual_block(
+    mut m: lina.syntax.Module,
+    bid: lina.syntax.BlockId,
+    unqual_values: Map<str, str>,
+    unqual_types: Map<str, str>,
+    decls: UnitDecls,
+    bound: Set<str>,
+) {
+    let local_bound = bound.clone()
+    let b = m.block(bid)
+    let stmts = b.stmts.clone()
+    let tail = b.tail
+    for sid in stmts {
+        rewrite_unqual_stmt(mut m, sid, unqual_values, unqual_types, decls, mut local_bound)
+    }
+    if tail is .Some(e) {
+        rewrite_unqual_expr(mut m, e, unqual_values, unqual_types, decls, local_bound)
+    }
+}
+
+/// Builds unqualified type/value rewrite maps from a unit's `std_imports`.
+priv fn build_unqual_tables(
+    links: [StdImportLink],
+    units: [LoadedUnit],
+    all_decls: [UnitDecls],
+) -> (Map<str, str>, Map<str, str>) {
+    let ut: Map<str, str> = Map.new()
+    let uv: Map<str, str> = Map.new()
+    for link in links {
+        let .Some(target_prefix) = units[link.target_idx].prefix else { continue }
+        let td = all_decls[link.target_idx]
+        if link.glob {
+            for nm in td.pub_types.items_view() {
+                ut.insert(nm.clone(), prefix_name(target_prefix, nm))
+            }
+            for nm in td.pub_pacts.items_view() {
+                ut.insert(nm.clone(), prefix_name(target_prefix, nm))
+            }
+            for nm in td.pub_values.items_view() {
+                uv.insert(nm.clone(), prefix_name(target_prefix, nm))
+            }
+        }
+        for nm in link.imports {
+            if td.types.contains(nm) || td.pacts.contains(nm) {
+                ut.insert(nm.clone(), prefix_name(target_prefix, nm))
+            }
+            if td.values.contains(nm) {
+                uv.insert(nm.clone(), prefix_name(target_prefix, nm))
+            }
+        }
+    }
+    (ut, uv)
+}
+
+/// Assigns a unique internal prefix to each aliased unit (keeping `alias` verbatim when unique).
+pub fn assign_prefixes(mut units: Vec<LoadedUnit>) {
+    let used: Set<str> = Set.new()
+    for i in 0..units.len() {
+        if units[i].alias is .Some(a) {
+            let candidate = a.clone()
+            if !used.insert(candidate.clone()) {
+                let n: u64 = 2
+                loop {
+                    let alt = "${a}__$n"
+                    if used.insert(alt.clone()) {
+                        candidate = alt
+                        break
+                    }
+                    n += 1
+                }
+            }
+            units[i].prefix = .Some(candidate)
+        }
+    }
+}
+
+/// Merges `units` (dependencies first, root last) into one `lina.syntax.Module` and
+/// a `SourceMap` linking every virtual span back to its originating file.
+/// Top-level `check` statements from included files are omitted (matching Rust Lina's
+/// `module_source`); only the root file's `check` statements remain.
+pub fn merge_units(units: [LoadedUnit]) -> (lina.syntax.Module, SourceMap) {
+    let all_decls: Vec<UnitDecls> = []
+    for u in units {
+        all_decls.push(collect_unit_decls(u.module))
+    }
+
+    let out = lina.syntax.Module {}
+    let sm = SourceMap {}
+
+    for i in 0..units.len() {
+        let u = units[i]
+        let self_decls = all_decls[i].clone()
+        let span_base = sm.add(u.path, u.text, u.alias)
+        let expr_base = out.exprs.len().to_u32()
+        let stmt_base = out.stmts.len().to_u32()
+        let block_base = out.blocks.len().to_u32()
+        let type_base = out.types.len().to_u32()
+
+        let alias_table: Map<str, (str, u64)> = Map.new()
+        u.alias_targets.for_each { k, target_idx =>
+            if units[target_idx].prefix is .Some(p) {
+                alias_table.insert(k.clone(), (p.clone(), target_idx))
+            }
+        }
+
+        let (unqual_types, unqual_values) = build_unqual_tables(u.std_imports, units, all_decls)
+
+        let ctx = MergeCtx {
+            span_base
+            expr_base
+            stmt_base
+            block_base
+            type_base
+            self_prefix: u.prefix.clone()
+            self_decls: self_decls.clone()
+            alias_table
+            unqual_types: unqual_types.clone()
+            unqual_values: unqual_values.clone()
+            all_decls: all_decls.clone()
+        }
+
+        let um = u.module.clone()
+        prefix_refs_unit(mut um, u.prefix, self_decls, unqual_values, unqual_types)
+
+        let top_let_stmts: Set<u32> = Set.new()
+        for item in um.items {
+            if item is .Stmt(sid) {
+                if um.stmt(sid).kind is .Let { .. } {
+                    let _ = top_let_stmts.insert(sid.raw)
+                }
+            }
+        }
+
+        for ex in um.exprs {
+            out.exprs.push(remap_expr(ctx, ex.clone()))
+        }
+        for si in 0..um.stmts.len() {
+            let is_top_let = top_let_stmts.contains(si.to_u32())
+            out.stmts.push(remap_stmt(ctx, um.stmts[si].clone(), is_top_let))
+        }
+        for b in um.blocks {
+            out.blocks.push(remap_block(ctx, b))
+        }
+        for te in um.types {
+            out.types.push(remap_type_expr(ctx, te.clone()))
+        }
+        um.type_assoc_pins.for_each { tid_raw, pins =>
+            let mapped: Vec<(str, lina.syntax.TypeId)> = []
+            for pin in pins {
+                let (pname, ptid) = pin
+                mapped.push((pname.clone(), map_type(ctx, ptid)))
+            }
+            out.type_assoc_pins.insert(tid_raw + ctx.type_base, mapped)
+        }
+
+        let items = std.mem.take(mut um.items)
+        let idx: u32 = 0
+        for item in move items {
+            let cur_idx = idx
+            idx += 1
+            match move item {
+                .Struct(def) => {
+                    let name = if ctx.self_prefix is .Some(p) { prefix_name(p, def.name) } else { def.name }
+                    let fields: Vec<lina.syntax.FieldDef> = []
+                    for f in def.fields { fields.push(remap_field_def(ctx, f)) }
+                    let methods: Vec<lina.syntax.FnDef> = []
+                    for mf in def.methods { methods.push(remap_fn(ctx, mf, false)) }
+                    let subs: Vec<lina.syntax.SubscriptDef> = []
+                    for sd in def.subscripts { subs.push(remap_subscript(ctx, sd)) }
+                    out.items.push(.Struct(lina.syntax.StructDef {
+                        name
+                        fields
+                        span: shift_span(ctx, def.span)
+                        type_params: remap_type_params(ctx, def.type_params)
+                        attrs: remap_attrs(ctx, def.attrs)
+                        doc: def.doc
+                        linear: def.linear
+                        is_pub: def.is_pub
+                        methods
+                        subscripts: subs
+                        is_value: def.is_value
+                    }))
+                }
+                .Enum(def) => {
+                    let name = if ctx.self_prefix is .Some(p) { prefix_name(p, def.name) } else { def.name }
+                    let variants: Vec<lina.syntax.VariantDef> = []
+                    for v in move def.variants {
+                        let payload: Vec<lina.syntax.TypeId> = []
+                        for pty in v.payload { payload.push(map_type(ctx, pty)) }
+                        let nf: Vec<lina.syntax.FieldDef> = []
+                        for f in v.named_fields { nf.push(remap_field_def(ctx, f)) }
+                        variants.push(lina.syntax.VariantDef {
+                            name: v.name
+                            payload
+                            span: shift_span(ctx, v.span)
+                            named_fields: nf
+                            doc: v.doc
+                            attrs: remap_attrs(ctx, v.attrs)
+                            tag: v.tag
+                        })
+                    }
+                    out.items.push(.Enum(lina.syntax.EnumDef {
+                        name
+                        variants
+                        span: shift_span(ctx, def.span)
+                        type_params: remap_type_params(ctx, def.type_params)
+                        attrs: remap_attrs(ctx, def.attrs)
+                        doc: def.doc
+                        linear: def.linear
+                        is_pub: def.is_pub
+                    }))
+                }
+                .Fn(def) => {
+                    out.items.push(.Fn(remap_fn(ctx, def, true)))
+                }
+                .Const(def) => {
+                    let name = if def.owner is .None && def.pact is .None {
+                        if ctx.self_prefix is .Some(p) { prefix_name(p, def.name) } else { def.name }
+                    } else {
+                        def.name
+                    }
+                    let ty: Option<lina.syntax.TypeId> = if def.ty is .Some(t) { .Some(map_type(ctx, t)) } else { .None }
+                    let owner: Option<str> = if def.owner is .Some(o) {
+                        let (_, no) = rewrite_type_name(ctx, .None, o)
+                        .Some(no)
+                    } else {
+                        .None
+                    }
+                    let pact: Option<str> = if def.pact is .Some(p) {
+                        let (_, np) = rewrite_type_name(ctx, .None, p)
+                        .Some(np)
+                    } else {
+                        .None
+                    }
+                    out.items.push(.Const(lina.syntax.ConstDef {
+                        name
+                        ty
+                        value: map_expr(ctx, def.value)
+                        span: shift_span(ctx, def.span)
+                        attrs: remap_attrs(ctx, def.attrs)
+                        doc: def.doc
+                        is_pub: def.is_pub
+                        owner
+                        pact
+                    }))
+                }
+                .Stmt(sid) => {
+                    if !u.is_root && um.stmt(sid).kind is .Check(_) {
+                        continue
+                    }
+                    out.items.push(.Stmt(map_stmt(ctx, sid)))
+                }
+                .Use(raw) => {
+                    let new_idx = out.items.len().to_u32()
+                    if um.use_spans.lookup(cur_idx) is .Some(sp) {
+                        out.use_spans.insert(new_idx, shift_span(ctx, sp))
+                    }
+                    out.items.push(.Use(raw))
+                }
+                .Module(n) => {
+                    if u.is_root {
+                        out.items.push(.Module(n))
+                    }
+                }
+                .Pact(def) => {
+                    let name = if ctx.self_prefix is .Some(p) { prefix_name(p, def.name) } else { def.name }
+                    let supers: Vec<lina.syntax.TypeId> = []
+                    for s in def.supers { supers.push(map_type(ctx, s)) }
+                    let members: Vec<lina.syntax.PactMember> = []
+                    for mem in move def.members {
+                        match move mem {
+                            .Fn(fdef) => members.push(.Fn(remap_fn(ctx, fdef, false)))
+                            .Const { name: cn, ty, span, doc } => {
+                                members.push(.Const { name: cn, ty: map_type(ctx, ty), span: shift_span(ctx, span), doc })
+                            }
+                            .Type { name: tn, span, doc } => {
+                                members.push(.Type { name: tn, span: shift_span(ctx, span), doc })
+                            }
+                            .Subscript(sd) => members.push(.Subscript(remap_subscript(ctx, sd)))
+                        }
+                    }
+                    out.items.push(.Pact(lina.syntax.PactDef {
+                        name
+                        type_params: remap_type_params(ctx, def.type_params)
+                        supers
+                        members
+                        attrs: remap_attrs(ctx, def.attrs)
+                        doc: def.doc
+                        is_pub: def.is_pub
+                        span: shift_span(ctx, def.span)
+                    }))
+                }
+                .PactImpl(def) => {
+                    let (_, pact) = rewrite_type_name(ctx, .None, def.pact)
+                    let (_, target) = rewrite_type_name(ctx, .None, def.target)
+                    let pact_args: Vec<lina.syntax.TypeId> = []
+                    for a in def.pact_args { pact_args.push(map_type(ctx, a)) }
+                    let assoc: Vec<(str, lina.syntax.TypeId)> = []
+                    for ab in move def.assoc_bindings {
+                        let (an, at) = ab
+                        assoc.push((an, map_type(ctx, at)))
+                    }
+                    out.items.push(.PactImpl(lina.syntax.PactImplDef {
+                        pact
+                        pact_args
+                        target
+                        type_params: remap_type_params(ctx, def.type_params)
+                        assoc_bindings: assoc
+                        span: shift_span(ctx, def.span)
+                    }))
+                }
+                .TypeAlias(def) => {
+                    let name = if def.owner is .None && def.pact is .None {
+                        if ctx.self_prefix is .Some(p) { prefix_name(p, def.name) } else { def.name }
+                    } else {
+                        def.name
+                    }
+                    let wheres: Vec<lina.syntax.ExprId> = []
+                    for w in def.where_clauses { wheres.push(map_expr(ctx, w)) }
+                    let owner: Option<str> = if def.owner is .Some(o) {
+                        let (_, no) = rewrite_type_name(ctx, .None, o)
+                        .Some(no)
+                    } else {
+                        .None
+                    }
+                    let pact: Option<str> = if def.pact is .Some(p) {
+                        let (_, np) = rewrite_type_name(ctx, .None, p)
+                        .Some(np)
+                    } else {
+                        .None
+                    }
+                    out.items.push(.TypeAlias(lina.syntax.TypeAliasDef {
+                        name
+                        type_params: remap_type_params(ctx, def.type_params)
+                        ty: map_type(ctx, def.ty)
+                        where_clauses: wheres
+                        attrs: remap_attrs(ctx, def.attrs)
+                        doc: def.doc
+                        is_pub: def.is_pub
+                        owner
+                        pact
+                        span: shift_span(ctx, def.span)
+                    }))
+                }
+                .Subscript(def) => out.items.push(.Subscript(remap_subscript(ctx, def)))
+                .Machine(def) => {
+                    // The checker refuses `machine` declarations, so only the name, the state
+                    // type and the place are carried over: the bodies stay behind.
+                    let name = if ctx.self_prefix is .Some(p) { prefix_name(p, def.name) } else { def.name }
+                    out.items.push(.Machine(lina.syntax.MachineDef {
+                        name
+                        state_ty: map_type(ctx, def.state_ty)
+                        span: shift_span(ctx, def.span)
+                    }))
+                }
+                .Needs(ns) => out.items.push(.Needs(ns))
+                .ExternService(def) => {
+                    let name = if ctx.self_prefix is .Some(p) { prefix_name(p, def.name) } else { def.name }
+                    let ops: Vec<lina.syntax.ExternOpDef> = []
+                    for op in move def.ops {
+                        let ps: Vec<lina.syntax.Param> = []
+                        for p in op.params { ps.push(remap_param(ctx, p)) }
+                        let ret: Option<lina.syntax.TypeId> = if op.ret is .Some(t) { .Some(map_type(ctx, t)) } else { .None }
+                        ops.push(lina.syntax.ExternOpDef {
+                            name: op.name
+                            params: ps
+                            ret
+                            symbol: op.symbol
+                            span: shift_span(ctx, op.span)
+                        })
+                    }
+                    out.items.push(.ExternService(lina.syntax.ExternServiceDef {
+                        name
+                        ops
+                        is_pub: def.is_pub
+                        span: shift_span(ctx, def.span)
+                    }))
+                }
+            }
+        }
+    }
+
+    (out, sm)
+}

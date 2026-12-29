@@ -1,0 +1,283 @@
+namespace lina.sys
+
+priv fn merge_env_map(env: std.OrderedMap<str, str>) -> Option<std.sys.EnvMap> needs { std.sys.Env } {
+    if env.len() == 0 { return .None }
+    let merged = std.sys.Env.snapshot()
+    env.for_each { k, v =>
+        let cur = std.mem.replace(mut merged, std.sys.EnvMap.empty())
+        match (try std.sys.EnvMap.set(move cur, k, v)) {
+            .Ok(next) => merged = next
+            .Err(_) => {}
+        }
+    }
+    .Some(merged)
+}
+
+priv fn build_command(
+    cmd: str,
+    args: [str],
+    cwd: Option<str>,
+    env: std.OrderedMap<str, str>,
+) -> std.sys.Command needs { std.sys.Env } {
+    let c = std.sys.command(cmd)
+    for a in args { std.sys.arg(mut c, a) }
+    if cwd is .Some(dir) && dir.len() > 0 {
+        std.sys.in_dir(mut c, dir)
+    }
+    if merge_env_map(env) is .Some(merged) {
+        let entries: Vec<str> = []
+        for entry in merged.entries_bytes() {
+            let k = match (try entry.key.to_str()) {
+                .Ok(s) => s
+                .Err(_) => continue
+            }
+            let v = match (try entry.value.to_str()) {
+                .Ok(s) => s
+                .Err(_) => continue
+            }
+            let line = k
+            line.push("=")
+            line.push(v)
+            entries.push(line)
+        }
+        c.env = .Some(entries)
+    }
+    c
+}
+
+priv fn exit_code_of(status: std.sys.Exit) -> i64 {
+    match status {
+        .Code { code } => code.to_i64()
+        .Signal { .. } | .Unknown => -1i64
+    }
+}
+
+priv fn exit_signal_of(status: std.sys.Exit) -> Option<str> {
+    match status {
+        .Signal { number } => {
+            if std.sys.Signal.from_number(number.to_i32()) is .Some(sig) {
+                match sig {
+                    .Int => .Some("SIGINT")
+                    .Term => .Some("SIGTERM")
+                    .Hup => .Some("SIGHUP")
+                    .Quit => .Some("SIGQUIT")
+                    .Usr1 => .Some("SIGUSR1")
+                    .Usr2 => .Some("SIGUSR2")
+                }
+            } else {
+                .Some("SIG$number")
+            }
+        }
+        _ => .None
+    }
+}
+
+/// Runs `cmd` with `args`, optional `stdin`, `cwd`, and merged `env`.
+/// Returns `(code, stdout, stderr)`; non-zero exit does not fail.
+pub fn process_output(
+    cmd: str,
+    args: Vec<str>,
+    stdin: Option<str>,
+    cwd: Option<str>,
+    env: std.OrderedMap<str, str>,
+) -> Result<(i64, str, str), str> needs { std.sys.Process, std.sys.Env } {
+    let command = build_command(cmd, args.view_of(), cwd, env)
+    if stdin is .Some(input) {
+        let opts = std.sys.SpawnOptions {
+            stdin: .Pipe
+            stdout: .Capture
+            stderr: .Capture
+            own_group: false
+            reset_sigpipe: false
+            detached: false
+        }
+        let child = match (try std.sys.spawn_io(command, opts)) {
+            .Ok(ch) => ch
+            .Err(e) => return .Err("spawn `$cmd`: $e")
+        }
+        let _ = try child.write_all(input)
+        child.close_stdin()
+        match (try std.sys.IoChild.close(move child)) {
+            .Ok(out) => .Ok((exit_code_of(out.status), out.stdout, out.stderr))
+            .Err(e) => .Err("wait `$cmd`: $e")
+        }
+    } else {
+        match (try std.sys.Process.run_status(command)) {
+            .Ok(out) => .Ok((exit_code_of(out.status), out.stdout, out.stderr))
+            .Err(e) => .Err("spawn `$cmd`: $e")
+        }
+    }
+}
+
+/// Runs `cmd` with `args`, optional `stdin`, `cwd`, and merged `env`.
+/// Returns stdout on exit code 0; fails with stderr details on non-zero exit or spawn error.
+pub fn process_run(
+    cmd: str,
+    args: Vec<str>,
+    stdin: Option<str>,
+    cwd: Option<str>,
+    env: std.OrderedMap<str, str>,
+) -> Result<str, str> needs { std.sys.Process, std.sys.Env } {
+    let (code, stdout, stderr) = match process_output(cmd, args, stdin, cwd, env) {
+        .Ok(t) => t
+        .Err(e) => return .Err(e)
+    }
+    if code != 0i64 {
+        let msg = stderr.trim()
+        return .Err("`$cmd` exited with status $code: $msg")
+    }
+    .Ok(stdout)
+}
+
+/// Runs `cmd` with inherited stdin, stdout, and stderr, returning its exit code.
+pub fn process_run_attached(
+    cmd: str,
+    args: Vec<str>,
+    cwd: Option<str>,
+    env: std.OrderedMap<str, str>,
+) -> Result<i64, str> needs { std.sys.Process, std.sys.Env } {
+    let dir = match cwd {
+        .Some(d) => d.clone()
+        .None => ""
+    }
+    let argv: Vec<std.bytes.Bytes> = [std.bytes.Bytes.from_vec(std.bytes.of_str(cmd))]
+    for a in args {
+        argv.push(std.bytes.Bytes.from_vec(std.bytes.of_str(a)))
+    }
+    let raw = std.sys.RawCommand { argv, cwd: dir, env: merge_env_map(env), raw_win_args: .None }
+    let opts = std.sys.SpawnOptions {
+        stdin: .Inherit
+        stdout: .Inherit
+        stderr: .Inherit
+        own_group: false
+        reset_sigpipe: false
+        detached: false
+    }
+    match (try std.sys.run_raw_inherit(raw, opts)) {
+        .Ok(.Code { code }) => .Ok(code.to_i64())
+        .Ok(.Signal { number }) => .Err("`$cmd` was killed by signal $number")
+        .Ok(.Unknown) => .Err("`$cmd` exited with unknown status")
+        .Err(e) => .Err("spawn `$cmd`: $e")
+    }
+}
+
+/// Runs `cmd` with `args` and optional `stdin` bytes (values `0..=255`), returning
+/// `(code, signal, stdout_bytes, stderr_bytes)`.
+pub fn process_output_bytes(
+    cmd: str,
+    args: Vec<str>,
+    stdin: Option<Vec<i64>>,
+    cwd: Option<str>,
+    env: std.OrderedMap<str, str>,
+) -> Result<(i64, Option<str>, Vec<i64>, Vec<i64>), str> needs { std.sys.Process, std.sys.Env } {
+    let command = build_command(cmd, args.view_of(), cwd, env)
+    let opts = std.sys.SpawnOptions {
+        stdin: if stdin is .Some(_) { .Pipe } else { .Null }
+        stdout: .Capture
+        stderr: .Capture
+        own_group: false
+        reset_sigpipe: false
+        detached: false
+    }
+    let child = match (try std.sys.spawn_io(command, opts)) {
+        .Ok(ch) => ch
+        .Err(e) => return .Err("spawn `$cmd`: $e")
+    }
+    if stdin is .Some(in_ints) {
+        let in_bytes: Vec<u8> = Vec.with_capacity(in_ints.len())
+        for b in in_ints {
+            if b < 0i64 || b > 255i64 {
+                std.sys.IoChild.abort(move child)
+                return .Err("stdin byte $b is out of range 0..=255")
+            }
+            in_bytes.push(b.to_u8())
+        }
+        let _ = try child.write_all(in_bytes.view_of())
+        child.close_stdin()
+    }
+    let out_buf = std.bytes.Bytes.new()
+    let err_buf = std.bytes.Bytes.new()
+    let chunk = std.bytes.Bytes.new()
+    while true {
+        chunk.clear()
+        let n = match (try child.read_stdout_some(mut chunk)) {
+            .Ok(k) => k
+            .Err(e) => {
+                std.sys.IoChild.abort(move child)
+                return .Err("read stdout `$cmd`: $e")
+            }
+        }
+        if n == 0 { break }
+        out_buf.push_bytes(chunk.view_of())
+    }
+    while true {
+        chunk.clear()
+        let n = match (try child.read_stderr_some(mut chunk)) {
+            .Ok(k) => k
+            .Err(e) => {
+                std.sys.IoChild.abort(move child)
+                return .Err("read stderr `$cmd`: $e")
+            }
+        }
+        if n == 0 { break }
+        err_buf.push_bytes(chunk.view_of())
+    }
+    let status = match (try std.sys.IoChild.close_exit(move child)) {
+        .Ok(st) => st
+        .Err(e) => return .Err("wait `$cmd`: $e")
+    }
+    let out_ints: Vec<i64> = Vec.with_capacity(out_buf.len())
+    for b in out_buf.view_of() { out_ints.push(b.to_i64()) }
+    let err_ints: Vec<i64> = Vec.with_capacity(err_buf.len())
+    for b in err_buf.view_of() { err_ints.push(b.to_i64()) }
+    .Ok((exit_code_of(status), exit_signal_of(status), out_ints, err_ints))
+}
+
+priv fn parse_signal_name(sig: str) -> Result<i32, str> {
+    let upper = std.text.ascii_upper_str(sig)
+    match upper {
+        "SIGTERM" | "TERM" => .Ok(std.os.SIGTERM)
+        "SIGKILL" | "KILL" => .Ok(std.sys.SIGKILL)
+        "SIGINT" | "INT" => .Ok(std.os.SIGINT)
+        "SIGHUP" | "HUP" => .Ok(std.os.SIGHUP)
+        "SIGUSR1" | "USR1" => .Ok(std.os.SIGUSR1)
+        "SIGUSR2" | "USR2" => .Ok(std.os.SIGUSR2)
+        "SIGQUIT" | "QUIT" => .Ok(std.os.SIGQUIT)
+        "0" => .Ok(0i32)
+        _ => {
+            let parsed: Option<i64> = try std.num.parse_i64(sig)
+            match parsed {
+                .Some(n) if n >= 0i64 && n <= 127i64 => .Ok(n.to_i32())
+                _ => .Err("unsupported signal `$sig`")
+            }
+        }
+    }
+}
+
+/// Sends signal `sig` (name such as `"SIGTERM"`, `"SIGKILL"`, or `"0"`, or number) to `pid`.
+/// Returns `true` if delivered, `false` if the process does not exist (`ESRCH`).
+/// Negative PIDs (process groups) are not supported by `std.sys.Process.kill`.
+pub fn process_kill_pid(pid: i64, sig: str) -> Result<bool, str> needs { std.sys.Process } {
+    if pid <= 0i64 {
+        return .Err("process::kill_pid: positive pid required (got $pid; negative process-group kills are not supported by std.sys.Process.kill)")
+    }
+    let signum = match parse_signal_name(sig) {
+        .Ok(n) => n
+        .Err(e) => return .Err(e)
+    }
+    match (try std.sys.Process.kill(pid.to_u64(), signum)) {
+        .Ok(()) => .Ok(true)
+        .Err(std.os.Errno { code }) if code == std.os.ESRCH => .Ok(false)
+        .Err(e) => .Err("kill($pid, $sig): $e")
+    }
+}
+
+/// Returns `true` when process `pid` exists (signal 0 succeeds or fails with `EPERM`).
+pub fn process_pid_alive(pid: i64) -> bool needs { std.sys.Process } {
+    if pid <= 0i64 { return false }
+    match (try std.sys.Process.kill(pid.to_u64(), 0i32)) {
+        .Ok(()) => true
+        .Err(std.os.Errno { code }) if code == std.os.EPERM => true
+        .Err(_) => false
+    }
+}
