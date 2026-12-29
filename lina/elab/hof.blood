@@ -68,6 +68,30 @@ priv fn hof_fn_text(
     // Passing a generic function's callback parameter straight through requires no wrapper
     // unless an infallible callback is adapted to return `Result.Ok(...)`.
     if c.target[arg.raw] is .Local(slot) && lina.check.is_callback_param(c, slot) {
+        if o.spec_cbs.lookup(slot) is .Some(scb) {
+            let .Fn { params: p_tys, .. } = c.expr_ty[arg.raw] else {
+                let body = "${scb.fn_name}(${scb.cap_args})"
+                return if wrap_ok { "{ => Result.Ok($body) }" } else { "{ => $body }" }
+            }
+            let params_t = ""
+            let call_args = scb.cap_args.clone()
+            let sep = scb.has_caps
+            for i in 0..p_tys.len() {
+                if i > 0 { params_t.push(", ") }
+                if lina.check.fn_param_inout(c.expr_ty[arg.raw], i) {
+                    params_t.push("mut lina_a$i")
+                    if sep { call_args.push(", ") }
+                    call_args.push("mut lina_a$i")
+                } else {
+                    params_t.push("lina_a$i")
+                    if sep { call_args.push(", ") }
+                    call_args.push("lina_a$i")
+                }
+                sep = true
+            }
+            let call = "${scb.fn_name}($call_args)"
+            return if wrap_ok { "{ $params_t => Result.Ok($call) }" } else { "{ $params_t => $call }" }
+        }
         return forwarded_callback_text(c, arg, slot, [], wrap_ok)
     }
     if c.target[arg.raw] is .InlineClosure(ic_idx) {
@@ -574,4 +598,684 @@ priv fn filter_assign_text(
     let place = expr(mut o, m, c, target, false, depth)
     let pred = hof_fn_text(mut o, m, c, args[0].value, false, depth)
     .Some("lina.rt.list_retain(mut $place, $pred)")
+}
+
+/// One specialized callback parameter inside a `lina_spec_call_<id>` function.
+priv struct SpecCbRef {
+    fn_name: str
+    cap_args: str
+    param_count: u64
+    has_caps: bool
+}
+
+/// Plan to specialize a call whose sibling inline callback closures share a mutated local.
+priv struct CbSpecPlan {
+    call_raw: u32
+    f: u32
+    targs: Vec<lina.check.Ty>
+    /// `(param_idx, ic_idx)` pairs for inline closures replaced by helper functions.
+    spec_cbs: Vec<(u64, u32)>
+    /// Param indices specialized out of the callee signature.
+    spec_param_idxs: Vec<u64>
+    /// Outer local slots passed as extra parameters to the specialized callee.
+    cap_slots: Vec<u32>
+    /// Parallel to `cap_slots`: true when any specialized closure mutates the slot.
+    cap_is_mut: Vec<bool>
+}
+
+priv fn is_mutating_method_name(name: str) -> bool {
+    match name {
+        "push" | "pop" | "insert" | "remove" | "clear" | "extend" | "reverse" | "sort" => true
+        "swap" | "truncate" | "append" | "retain" | "set" | "put" | "delete" => true
+        "push_str" | "pop_front" | "push_front" | "splice" | "sort_by" | "dedup" => true
+        "update" | "merge" | "replace_at" | "add" | "discard" => true
+        _ => false
+    }
+}
+
+priv fn note_slot_use(slot: u32, floor: u32, mut uses: Vec<u32>) {
+    if slot < floor && !uses.contains(slot) {
+        uses.push(slot)
+    }
+}
+
+priv fn note_slot_mut(slot: u32, floor: u32, mut uses: Vec<u32>, mut muts: Vec<u32>) {
+    if slot < floor {
+        if !uses.contains(slot) { uses.push(slot) }
+        if !muts.contains(slot) { muts.push(slot) }
+    }
+}
+
+priv fn scan_block_uses(
+    m: lina.syntax.Module,
+    c: lina.check.Checked,
+    bid: lina.syntax.BlockId,
+    floor: u32,
+    mut uses: Vec<u32>,
+    mut muts: Vec<u32>,
+) {
+    let b = m.block(bid)
+    for sid in b.stmts {
+        scan_stmt_uses(m, c, sid, floor, mut uses, mut muts)
+    }
+    if b.tail is .Some(t) {
+        scan_expr_uses(m, c, t, floor, mut uses, mut muts)
+    }
+}
+
+priv fn scan_stmt_uses(
+    m: lina.syntax.Module,
+    c: lina.check.Checked,
+    sid: lina.syntax.StmtId,
+    floor: u32,
+    mut uses: Vec<u32>,
+    mut muts: Vec<u32>,
+) {
+    match m.stmt(sid).kind {
+        .Let { value, otherwise, .. } | .LetPat { value, otherwise, .. } => {
+            scan_expr_uses(m, c, value, floor, mut uses, mut muts)
+            if otherwise is .Some(b) { scan_block_uses(m, c, b, floor, mut uses, mut muts) }
+        }
+        .Assign { target, value, .. } => {
+            if place_root_local(c, m, target) is .Some(slot) {
+                note_slot_mut(slot, floor, mut uses, mut muts)
+            }
+            scan_expr_uses(m, c, target, floor, mut uses, mut muts)
+            scan_expr_uses(m, c, value, floor, mut uses, mut muts)
+        }
+        .Expr(e) | .Check(e) | .Collect(e) | .Raise(e) | .Yield(e) => {
+            scan_expr_uses(m, c, e, floor, mut uses, mut muts)
+        }
+        .Return(v) | .Break(v) => {
+            if v is .Some(e) { scan_expr_uses(m, c, e, floor, mut uses, mut muts) }
+        }
+        .While { cond, body } => {
+            scan_expr_uses(m, c, cond, floor, mut uses, mut muts)
+            scan_block_uses(m, c, body, floor, mut uses, mut muts)
+        }
+        .WhileLet { value, body, .. } => {
+            scan_expr_uses(m, c, value, floor, mut uses, mut muts)
+            scan_block_uses(m, c, body, floor, mut uses, mut muts)
+        }
+        .Loop(b) => scan_block_uses(m, c, b, floor, mut uses, mut muts)
+        .For { iter, guard, body, .. } => {
+            scan_expr_uses(m, c, iter, floor, mut uses, mut muts)
+            if guard is .Some(g) { scan_expr_uses(m, c, g, floor, mut uses, mut muts) }
+            scan_block_uses(m, c, body, floor, mut uses, mut muts)
+        }
+        .ForCollect { iter, guard, body, .. } => {
+            scan_expr_uses(m, c, iter, floor, mut uses, mut muts)
+            if guard is .Some(g) { scan_expr_uses(m, c, g, floor, mut uses, mut muts) }
+            scan_expr_uses(m, c, body, floor, mut uses, mut muts)
+        }
+        .Continue | .Needs(_) | .Module(_) => {}
+    }
+}
+
+priv fn scan_expr_uses(
+    m: lina.syntax.Module,
+    c: lina.check.Checked,
+    id: lina.syntax.ExprId,
+    floor: u32,
+    mut uses: Vec<u32>,
+    mut muts: Vec<u32>,
+) {
+    match m.expr(id).kind {
+        .Name(_) => {
+            if c.target[id.raw] is .Local(slot) {
+                note_slot_use(slot, floor, mut uses)
+            }
+        }
+        .Quantity { number, .. } => scan_expr_uses(m, c, number, floor, mut uses, mut muts)
+        .Field { base, .. } | .OptionalField { base, .. } => {
+            scan_expr_uses(m, c, base, floor, mut uses, mut muts)
+        }
+        .Index { base, index } | .OptionalIndex { base, index } => {
+            scan_expr_uses(m, c, base, floor, mut uses, mut muts)
+            scan_expr_uses(m, c, index, floor, mut uses, mut muts)
+        }
+        .Unary { op, operand } => {
+            if op == .Borrow {
+                if place_root_local(c, m, operand) is .Some(slot) {
+                    note_slot_mut(slot, floor, mut uses, mut muts)
+                }
+            }
+            scan_expr_uses(m, c, operand, floor, mut uses, mut muts)
+        }
+        .Binary { lhs, rhs, .. } | .NamedOp { lhs, rhs, .. } => {
+            scan_expr_uses(m, c, lhs, floor, mut uses, mut muts)
+            scan_expr_uses(m, c, rhs, floor, mut uses, mut muts)
+        }
+        .Call { callee, args } | .GenericCall { callee, args, .. } | .OptionalCall { callee, args } => {
+            scan_expr_uses(m, c, callee, floor, mut uses, mut muts)
+            for a in args { scan_expr_uses(m, c, a.value, floor, mut uses, mut muts) }
+        }
+        .MethodCall { recv, name, args } | .GenericMethodCall { recv, name, args, .. } => {
+            let mutates_recv = false
+            if c.target[id.raw] is .Fn(mf) && c.fns[mf].params.len() > 0 {
+                let s0 = c.fns[mf].params[0].slot
+                if c.locals[s0].inout || c.locals[s0].mutated { mutates_recv = true }
+            } else if is_mutating_method_name(name) {
+                mutates_recv = true
+            }
+            if mutates_recv {
+                if place_root_local(c, m, recv) is .Some(slot) {
+                    note_slot_mut(slot, floor, mut uses, mut muts)
+                }
+            }
+            scan_expr_uses(m, c, recv, floor, mut uses, mut muts)
+            for a in args { scan_expr_uses(m, c, a.value, floor, mut uses, mut muts) }
+        }
+        .If { cond, then, otherwise } => {
+            scan_expr_uses(m, c, cond, floor, mut uses, mut muts)
+            scan_block_uses(m, c, then, floor, mut uses, mut muts)
+            if otherwise is .Some(o) { scan_expr_uses(m, c, o, floor, mut uses, mut muts) }
+        }
+        .IfLet { value, then, otherwise, .. } => {
+            scan_expr_uses(m, c, value, floor, mut uses, mut muts)
+            scan_block_uses(m, c, then, floor, mut uses, mut muts)
+            if otherwise is .Some(o) { scan_expr_uses(m, c, o, floor, mut uses, mut muts) }
+        }
+        .Block(b) | .Loop(b) => scan_block_uses(m, c, b, floor, mut uses, mut muts)
+        .While { cond, body } => {
+            scan_expr_uses(m, c, cond, floor, mut uses, mut muts)
+            scan_block_uses(m, c, body, floor, mut uses, mut muts)
+        }
+        .WhileLet { value, body, .. } => {
+            scan_expr_uses(m, c, value, floor, mut uses, mut muts)
+            scan_block_uses(m, c, body, floor, mut uses, mut muts)
+        }
+        .For { iter, guard, body, .. } => {
+            scan_expr_uses(m, c, iter, floor, mut uses, mut muts)
+            if guard is .Some(g) { scan_expr_uses(m, c, g, floor, mut uses, mut muts) }
+            scan_expr_uses(m, c, body, floor, mut uses, mut muts)
+        }
+        .Match { scrutinee, arms, .. } => {
+            scan_expr_uses(m, c, scrutinee, floor, mut uses, mut muts)
+            for arm in arms {
+                if arm.guard is .Some(g) { scan_expr_uses(m, c, g, floor, mut uses, mut muts) }
+                scan_expr_uses(m, c, arm.body, floor, mut uses, mut muts)
+            }
+        }
+        .Lambda { body, .. } | .TypedLambda { body, .. } => {
+            scan_expr_uses(m, c, body, floor, mut uses, mut muts)
+        }
+        .Catch { body, handler, .. } | .Absolve { body, handler } => {
+            scan_expr_uses(m, c, body, floor, mut uses, mut muts)
+            scan_expr_uses(m, c, handler, floor, mut uses, mut muts)
+        }
+        .With { bindings, body } => {
+            for b in bindings { scan_expr_uses(m, c, b.value, floor, mut uses, mut muts) }
+            scan_block_uses(m, c, body, floor, mut uses, mut muts)
+        }
+        .ListLit(items) | .Tuple(items) | .SetLit(items) => {
+            for it in items { scan_expr_uses(m, c, it, floor, mut uses, mut muts) }
+        }
+        .MapLit(entries) => {
+            for en in entries {
+                scan_expr_uses(m, c, en.key, floor, mut uses, mut muts)
+                scan_expr_uses(m, c, en.value, floor, mut uses, mut muts)
+            }
+        }
+        .StructLit { fields, base, .. } | .PathStructLit { fields, base, .. } => {
+            for fi in fields { scan_expr_uses(m, c, fi.value, floor, mut uses, mut muts) }
+            if base is .Some(b) { scan_expr_uses(m, c, b, floor, mut uses, mut muts) }
+        }
+        .Range { start, end, .. } => {
+            if start is .Some(s) { scan_expr_uses(m, c, s, floor, mut uses, mut muts) }
+            if end is .Some(e) { scan_expr_uses(m, c, e, floor, mut uses, mut muts) }
+        }
+        .Try(x) | .Unwrap(x) | .Raise(x) | .Collect(x) | .Norm(x) | .Await(x) | .PrefixGlyph { operand: x, .. } | .PostfixGlyph { operand: x, .. } | .Is { value: x, .. } => {
+            scan_expr_uses(m, c, x, floor, mut uses, mut muts)
+        }
+        .Return(v) | .Break(v) => {
+            if v is .Some(x) { scan_expr_uses(m, c, x, floor, mut uses, mut muts) }
+        }
+        .FStr(parts) => {
+            for p in parts {
+                match p {
+                    .Hole(pe) | .HoleSpec { expr: pe, .. } => scan_expr_uses(m, c, pe, floor, mut uses, mut muts)
+                    .Text(_) => {}
+                }
+            }
+        }
+        .TStr { holes, .. } => {
+            for h in holes { scan_expr_uses(m, c, h.expr, floor, mut uses, mut muts) }
+        }
+        .ChainCmp { first, steps } => {
+            scan_expr_uses(m, c, first, floor, mut uses, mut muts)
+            for st in steps { scan_expr_uses(m, c, st.rhs, floor, mut uses, mut muts) }
+        }
+        _ => {}
+    }
+}
+
+priv fn expr_mentions_any_slot(m: lina.syntax.Module, c: lina.check.Checked, id: lina.syntax.ExprId, slots: [u32]) -> bool {
+    let uses: Vec<u32> = []
+    let muts: Vec<u32> = []
+    scan_expr_uses(m, c, id, 0xffffffffu32, mut uses, mut muts)
+    for s in slots {
+        if uses.contains(s) { return true }
+    }
+    false
+}
+
+/// Computes the specialization plan for call `id` to function `f` when two or more inline
+/// callback arguments share a mutated outer local.
+priv fn cb_spec_plan(
+    m: lina.syntax.Module,
+    c: lina.check.Checked,
+    id: lina.syntax.ExprId,
+    f: u32,
+    args: [lina.syntax.Arg],
+) -> Option<CbSpecPlan> {
+    if c.fns[f].owner is .Some(_) || c.fns[f].enum_owner is .Some(_) || c.fns[f].pact_impl is .Some(_) || c.fns[f].blood_bind is .Some(_) {
+        return .None
+    }
+    if uses_inout_tuple(c, f) { return .None }
+    if c.mono_json_calls.lookup(id.raw) is .Some(_) { return .None }
+    let n_params = c.fns[f].params.len()
+    let slot_expr: Vec<Option<lina.syntax.ExprId>> = Vec.filled(n_params, .None)
+    let pos: u64 = 0
+    for a in args {
+        if a.name is .Some(pname) {
+            if lina.check.find_param_slot(c.fns[f].params, 0, pname) is .Some(pidx) {
+                slot_expr[pidx] = .Some(a.value)
+            }
+        } else {
+            if pos < n_params { slot_expr[pos] = .Some(a.value) }
+            pos += 1
+        }
+    }
+    let cb_pidxs: Vec<u64> = []
+    let cb_ics: Vec<u32> = []
+    let cb_uses: Vec<Vec<u32>> = []
+    let cb_muts: Vec<Vec<u32>> = []
+    for k in 0..n_params {
+        let pslot = c.fns[f].params[k].slot
+        if !lina.check.is_callback_param(c, pslot) { continue }
+        let .Some(ae) = slot_expr[k] else { continue }
+        let .InlineClosure(ic_idx) = c.target[ae.raw] else { continue }
+        let ic = c.inline_closures[ic_idx]
+        let uses: Vec<u32> = []
+        let muts: Vec<u32> = []
+        scan_expr_uses(m, c, lina.syntax.ExprId { raw: ic.body }, ic.floor, mut uses, mut muts)
+        cb_pidxs.push(k)
+        cb_ics.push(ic_idx)
+        cb_uses.push(uses)
+        cb_muts.push(muts)
+    }
+    if cb_pidxs.len() < 2 { return .None }
+    let shared: Vec<u32> = []
+    for i in 0..cb_pidxs.len() {
+        for s in cb_muts[i] {
+            if shared.contains(s) { continue }
+            for j in 0..cb_pidxs.len() {
+                if i != j && cb_uses[j].contains(s) {
+                    shared.push(s)
+                    break
+                }
+            }
+        }
+    }
+    if shared.len() == 0 { return .None }
+    let spec_cbs: Vec<(u64, u32)> = []
+    let spec_param_idxs: Vec<u64> = []
+    let cap_slots: Vec<u32> = []
+    let cap_is_mut: Vec<bool> = []
+    for i in 0..cb_pidxs.len() {
+        let touches = false
+        for s in shared {
+            if cb_uses[i].contains(s) { touches = true }
+        }
+        if !touches { continue }
+        spec_cbs.push((cb_pidxs[i], cb_ics[i]))
+        spec_param_idxs.push(cb_pidxs[i])
+        for s in cb_uses[i] {
+            let is_m = cb_muts[i].contains(s)
+            let found = for ci in 0..cap_slots.len() {
+                if cap_slots[ci] == s {
+                    if is_m { cap_is_mut[ci] = true }
+                    break true
+                }
+            } else {
+                false
+            }
+            if !found {
+                cap_slots.push(s)
+                cap_is_mut.push(is_m)
+            }
+        }
+    }
+    if spec_cbs.len() == 0 || cap_slots.len() == 0 { return .None }
+    let targs: Vec<lina.check.Ty> = if c.call_type_args.lookup(id.raw) is .Some(ta) {
+        ta.clone()
+    } else {
+        []
+    }
+    .Some(CbSpecPlan {
+        call_raw: id.raw
+        f
+        targs
+        spec_cbs
+        spec_param_idxs
+        cap_slots
+        cap_is_mut
+    })
+}
+
+/// Emits a call expression targeting the specialized helper `lina_spec_call_<id>`.
+priv fn cb_spec_call_text(
+    mut o: Out,
+    m: lina.syntax.Module,
+    c: lina.check.Checked,
+    id: lina.syntax.ExprId,
+    plan: CbSpecPlan,
+    args: [lina.syntax.Arg],
+    depth: u64,
+) -> str {
+    let f = plan.f
+    let n_params = c.fns[f].params.len()
+    let slot_expr: Vec<Option<lina.syntax.ExprId>> = Vec.filled(n_params, .None)
+    let pos: u64 = 0
+    for a in args {
+        if a.name is .Some(pname) {
+            if lina.check.find_param_slot(c.fns[f].params, 0, pname) is .Some(pidx) {
+                slot_expr[pidx] = .Some(a.value)
+            }
+        } else {
+            if pos < n_params { slot_expr[pos] = .Some(a.value) }
+            pos += 1
+        }
+    }
+    let mut_caps: Vec<u32> = []
+    for i in 0..plan.cap_slots.len() {
+        if plan.cap_is_mut[i] { mut_caps.push(plan.cap_slots[i]) }
+    }
+    let wb_mark = o.narrow_inout_wbs.len()
+    let s = "lina_spec_call_${plan.call_raw}("
+    let arg_n: u64 = 0
+    let w_acc = c.world.fn_world(f)
+    let h_use = c.hub.fn_uses_hub(f)
+    let rx_use = c.rx_hub.fn_uses_hub(f)
+    let db_use = c.db_hub.fn_uses_hub(f)
+    let ws_use = c.ws_hub.fn_uses_hub(f)
+    let ui_use = c.ui_hub.fn_uses_hub(f)
+    let tty_use = c.tty_hub.fn_uses_hub(f)
+    let has_rest = plan.cap_slots.len() > 0 || n_params > plan.spec_param_idxs.len()
+    let lead = "${world_pass_arg(w_acc, h_use || rx_use || db_use || ws_use || ui_use || tty_use || has_rest)}${hub_pass_arg(h_use, rx_use || db_use || ws_use || ui_use || tty_use || has_rest)}${rx_pass_arg(rx_use, db_use || ws_use || ui_use || tty_use || has_rest)}${db_pass_arg(db_use, ws_use || ui_use || tty_use || has_rest)}${ws_pass_arg(ws_use, ui_use || tty_use || has_rest)}${ui_host_pass_arg(ui_use, tty_use || has_rest)}${tty_pass_arg(tty_use, has_rest)}"
+    s.push(lead)
+    for i in 0..plan.cap_slots.len() {
+        if arg_n > 0 { s.push(", ") }
+        let slot = plan.cap_slots[i]
+        let cname = ident(c.locals[slot].name)
+        if plan.cap_is_mut[i] {
+            s.push("mut $cname")
+        } else {
+            s.push(cname)
+        }
+        arg_n += 1
+    }
+    for k in 0..n_params {
+        if plan.spec_param_idxs.contains(k) { continue }
+        if arg_n > 0 { s.push(", ") }
+        if slot_expr[k] is .Some(ae) {
+            let t = arg_text(mut o, m, c, f, k, ae, depth)
+            let ps = c.fns[f].params[k].slot
+            t = shared_handle_arg(mut o, move t, h_use && !c.hub.callback_takes(ps), rx_use && !c.rx_hub.callback_takes(ps), db_use && !c.db_hub.callback_takes(ps), ws_use && !c.ws_hub.callback_takes(ps), tty_use && !c.tty_hub.callback_takes(ps))
+            if !lina.check.is_callback_param(c, ps) && !t.starts_with("mut ") && expr_mentions_any_slot(m, c, ae, mut_caps) {
+                o.next += 1
+                let tmp = "lina_${o.next}"
+                let moved = t.starts_with("move ")
+                let val = if moved { t[5..t.len()].clone() } else { t }
+                o.pre.push("let $tmp = $val")
+                t = if moved { "move $tmp" } else { tmp }
+            }
+            s.push(t)
+        } else if c.fns[f].params[k].default is .Some(d_raw) {
+            s.push(arg_text(mut o, m, c, f, k, lina.syntax.ExprId { raw: d_raw }, depth))
+        }
+        arg_n += 1
+    }
+    s.push(")")
+    wrap_narrow_inout_call(mut o, wb_mark, move s, c.expr_ty[id.raw] is .Unit, depth)
+}
+
+priv fn emit_one_cb_spec(
+    m: lina.syntax.Module,
+    c: lina.check.Checked,
+    plan: CbSpecPlan,
+    fn_caps: [u16],
+    global_caps: [u16],
+    cap_pacts: [bool],
+) -> str {
+    let f = plan.f
+    let fbody_opt: Option<lina.syntax.BlockId> = .None
+    let seen_fn: u32 = 0
+    for item in m.items {
+        if item is .Fn(def) {
+            if seen_fn == f {
+                fbody_opt = .Some(def.body)
+                break
+            }
+            seen_fn += 1
+        }
+    }
+    let .Some(fbody) = fbody_opt else { return "" }
+    let c_spec = if plan.targs.len() > 0 {
+        specialize_checked(c, plan.targs)
+    } else {
+        c.clone()
+    }
+    let out = ""
+    let spec_cbs_map: Map<u32, SpecCbRef> = Map.new()
+    let extra_caps: u16 = 0u16
+
+    for pair in plan.spec_cbs {
+        let (pidx, ic_idx) = pair
+        let ic = c_spec.inline_closures[ic_idx]
+        let cb_name = "lina_spec_cb_${plan.call_raw}_$pidx"
+        let ic_uses: Vec<u32> = []
+        let ic_muts: Vec<u32> = []
+        scan_expr_uses(m, c_spec, lina.syntax.ExprId { raw: ic.body }, ic.floor, mut ic_uses, mut ic_muts)
+        let cap_decl = ""
+        let cap_pass = ""
+        let n: u64 = 0
+        for ci in 0..plan.cap_slots.len() {
+            let slot = plan.cap_slots[ci]
+            if !ic_uses.contains(slot) { continue }
+            if n > 0 {
+                cap_decl.push(", ")
+                cap_pass.push(", ")
+            }
+            let local_name = ident(c_spec.locals[slot].name)
+            let param_name = "lina_cap_$ci"
+            let ty_s = ty_text(c_spec, c_spec.locals[slot].ty)
+            if ic_muts.contains(slot) {
+                cap_decl.push("mut $local_name: $ty_s")
+                cap_pass.push("mut $param_name")
+            } else {
+                cap_decl.push("$local_name: $ty_s")
+                cap_pass.push(param_name)
+            }
+            n += 1
+        }
+        let has_caps = n > 0
+        spec_cbs_map.insert(c_spec.fns[f].params[pidx].slot, SpecCbRef {
+            fn_name: cb_name.clone()
+            cap_args: cap_pass
+            param_count: ic.params.len()
+            has_caps
+        })
+        let user_decl = ""
+        for pi in 0..ic.params.len() {
+            if n > 0 { user_decl.push(", ") }
+            let pslot = ic.params[pi]
+            let pname = ident(c_spec.locals[pslot].name)
+            let pty = ty_text(c_spec, c_spec.locals[pslot].ty)
+            if c_spec.locals[pslot].inout {
+                user_decl.push("mut $pname: $pty")
+            } else if c_spec.locals[pslot].mutated {
+                user_decl.push("move $pname: $pty")
+            } else {
+                user_decl.push("$pname: $pty")
+            }
+            n += 1
+        }
+        let ret_ty = if plan.targs.len() > 0 {
+            lina.check.subst_ty(ic.ret, plan.targs)
+        } else {
+            ic.ret.clone()
+        }
+        let body_id = lina.syntax.ExprId { raw: ic.body }
+        let cb_caps = expr_cap_scan(m, c_spec, body_id, fn_caps, global_caps)
+        extra_caps |= cb_caps
+        let tail: Tail = if ret_ty is .Unit { .Discard } else { .Exit }
+        let ret_s = if ret_ty is .Unit { "" } else { " -> ${ty_text(c_spec, ret_ty)}" }
+        let cb_o = Out {
+            floor: ic.floor
+            move_matches: if m.expr(body_id).kind is .Block(b) { find_move_matches(m, c_spec, b, ic.floor) } else { [] }
+            ret_fallible_unit: ret_ty is .Fallible(.Unit)
+            cap_pacts: copy_cap_pacts(cap_pacts)
+        }
+        let head = "pub fn $cb_name($cap_decl$user_decl)$ret_s${cap_needs_text(cb_caps)}"
+        if m.expr(body_id).kind is .Block(b) {
+            out.push("$head ${block(mut cb_o, m, c_spec, b, tail, 0)}\n\n")
+        } else {
+            let line = tail_text(mut cb_o, m, c_spec, body_id, tail, 1)
+            out.push("$head {\n")
+            flush(mut cb_o, mut out, line, 1)
+            out.push("}\n\n")
+        }
+    }
+
+    let w_acc = c.world.fn_world(f)
+    let h_use = c.hub.fn_uses_hub(f)
+    let rx_use = c.rx_hub.fn_uses_hub(f)
+    let db_use = c.db_hub.fn_uses_hub(f)
+    let ws_use = c.ws_hub.fn_uses_hub(f)
+    let ui_use = c.ui_hub.fn_uses_hub(f)
+    let tty_use = c.tty_hub.fn_uses_hub(f)
+    let decl = "pub fn lina_spec_call_${plan.call_raw}("
+    let dn: u64 = 0
+    if w_acc.needs_world() {
+        decl.push(world_param_decl(w_acc))
+        dn += 1
+    }
+    if h_use {
+        if dn > 0 { decl.push(", ") }
+        decl.push(hub_param_decl(true))
+        dn += 1
+    }
+    if rx_use {
+        if dn > 0 { decl.push(", ") }
+        decl.push(rx_param_decl(true))
+        dn += 1
+    }
+    if db_use {
+        if dn > 0 { decl.push(", ") }
+        decl.push(db_param_decl(true))
+        dn += 1
+    }
+    if ws_use {
+        if dn > 0 { decl.push(", ") }
+        decl.push(ws_param_decl(true))
+        dn += 1
+    }
+    if ui_use {
+        if dn > 0 { decl.push(", ") }
+        decl.push(ui_host_param_decl(true))
+        dn += 1
+    }
+    if tty_use {
+        if dn > 0 { decl.push(", ") }
+        decl.push(tty_param_decl(true))
+        dn += 1
+    }
+    for ci in 0..plan.cap_slots.len() {
+        if dn > 0 { decl.push(", ") }
+        let slot = plan.cap_slots[ci]
+        let ty_s = ty_text(c_spec, c_spec.locals[slot].ty)
+        if plan.cap_is_mut[ci] {
+            decl.push("mut lina_cap_$ci: $ty_s")
+        } else {
+            decl.push("lina_cap_$ci: $ty_s")
+        }
+        dn += 1
+    }
+    for k in 0..c_spec.fns[f].params.len() {
+        if plan.spec_param_idxs.contains(k) { continue }
+        if dn > 0 { decl.push(", ") }
+        let pslot = c_spec.fns[f].params[k].slot
+        if c_spec.locals[pslot].inout {
+            decl.push("mut ")
+        } else if c_spec.locals[pslot].mutated {
+            decl.push("move ")
+        }
+        let raw_pty = if plan.targs.len() > 0 {
+            lina.check.subst_ty(c_spec.fns[f].params[k].ty, plan.targs)
+        } else {
+            c_spec.fns[f].params[k].ty.clone()
+        }
+        let pty_s = if lina.check.is_callback_param(c_spec, pslot) {
+            callback_param_ty_text(c_spec, callback_hub_names(c_spec, pslot), raw_pty)
+        } else {
+            ty_text(c_spec, raw_pty)
+        }
+        decl.push("${ident(c_spec.fns[f].params[k].name)}: $pty_s")
+        dn += 1
+    }
+    let fn_ret = if plan.targs.len() > 0 {
+        lina.check.subst_ty(c_spec.fns[f].ret, plan.targs)
+    } else {
+        c_spec.fns[f].ret.clone()
+    }
+    let ret_s = if fn_ret is .Unit { "" } else { " -> ${ty_text(c_spec, fn_ret)}" }
+    let needs_s = fn_needs_clause(c, f, fn_caps[f.to_u64()] | extra_caps)
+    let tail: Tail = if fn_ret is .Unit { .Discard } else { .Exit }
+    let fn_o = Out {
+        move_matches: find_move_matches(m, c_spec, fbody, 0)
+        move_exprs: find_move_exprs(m, c_spec, fbody, 0)
+        ret_fallible_unit: fn_ret is .Fallible(.Unit)
+        world_mode: if w_acc.needs_world() { .Field } else { .None }
+        cur_fn: .Some(f)
+        cap_pacts: copy_cap_pacts(cap_pacts)
+        spec_cbs: spec_cbs_map
+    }
+    let body_text = block(mut fn_o, m, c_spec, fbody, tail, 0)
+    body_text = wrap_fn_contracts(m, c_spec, f, fbody, body_text)
+    if fn_ret is .Fallible(.Unit) && m.block(fbody).tail is .None {
+        let len = body_text.len()
+        if len > 0 && body_text.byte(len - 1) == '}' {
+            body_text = body_text[0..(len - 1)].clone()
+            body_text.push("    Result.Ok(())\n}")
+        }
+    }
+    out.push("$decl)$ret_s$needs_s $body_text\n\n")
+    out
+}
+
+/// Emits specialized callees and callback helpers for every call where sibling inline
+/// callback closures share a mutated outer local.
+priv fn emit_cb_spec_fns(
+    m: lina.syntax.Module,
+    c: lina.check.Checked,
+    fn_caps: [u16],
+    global_caps: [u16],
+    cap_pacts: [bool],
+) -> str {
+    let out = ""
+    for raw in 0..m.exprs.len() {
+        let id = lina.syntax.ExprId { raw: raw.to_u32() }
+        let .Fn(f) = c.target[raw] else { continue }
+        match m.expr(id).kind {
+            .Call { args, .. } | .GenericCall { args, .. } => {
+                if cb_spec_plan(m, c, id, f, args) is .Some(plan) {
+                    out.push(emit_one_cb_spec(m, c, plan, fn_caps, global_caps, cap_pacts))
+                }
+            }
+            _ => {}
+        }
+    }
+    out
 }
