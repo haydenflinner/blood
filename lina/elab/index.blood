@@ -1,0 +1,420 @@
+namespace lina.elab
+
+@derive(Copy)
+priv struct NonNegAssign {
+    slot: u32
+    is_add: bool
+    value: u32
+}
+
+priv struct NonNegScan {
+    declared: Set<u32> = Set.new()
+    inits: Vec<(u32, u32)> = []
+    for_lo: Vec<(u32, u32)> = []
+    for_zero: Set<u32> = Set.new()
+    assigned: Set<u32> = Set.new()
+    disqualified: Set<u32> = Set.new()
+    assigns: Vec<NonNegAssign> = []
+}
+
+priv fn nonneg_is_int_local(c: lina.check.Checked, slot: u32) -> bool {
+    if slot.to_u64() >= c.locals.len() { return false }
+    if c.locals[slot].inout { return false }
+    let t = c.unwrap_refined(c.locals[slot].ty)
+    t is .Int || t is .IntQuantity(_)
+}
+
+priv fn nonneg_note_inout_arg(mut s: NonNegScan, m: lina.syntax.Module, c: lina.check.Checked, arg: lina.syntax.ExprId) {
+    let inner = if m.expr(arg).kind is .Unary { op: .Borrow, operand } { operand } else { arg }
+    if c.target[inner.raw] is .Local(slot) {
+        let _ = s.disqualified.insert(slot)
+    }
+}
+
+priv fn nonneg_is_enumerate_iter(c: lina.check.Checked, iter: lina.syntax.ExprId) -> bool {
+    match c.unwrap_refined(c.expr_ty[iter.raw]) {
+        .Str => true
+        .List(elem) => !(c.unwrap_refined(elem) is .Tuple(_))
+        .Span(elem) => !(c.unwrap_refined(elem) is .Tuple(_))
+        _ => false
+    }
+}
+
+priv fn nonneg_record_for(mut s: NonNegScan, m: lina.syntax.Module, c: lina.check.Checked, span_start: u32, binders: [str], iter: lina.syntax.ExprId) {
+    let .Some(slots) = c.loop_binders.lookup(span_start) else { return }
+    if slots.len() == 0 { return }
+    let ie = m.expr(iter)
+    if ie.kind is .Range { start: .Some(lo), end: .Some(_), .. } {
+        if nonneg_is_int_local(c, slots[0]) {
+            s.for_lo.push((slots[0], lo.raw))
+        }
+        return
+    }
+    let iter_ty = c.unwrap_refined(c.expr_ty[iter.raw])
+    if iter_ty is .Int || iter_ty is .IntQuantity(_) {
+        if nonneg_is_int_local(c, slots[0]) {
+            let _ = s.for_zero.insert(slots[0])
+        }
+        return
+    }
+    if binders.len() == 2 && slots.len() == 2 && nonneg_is_enumerate_iter(c, iter) && nonneg_is_int_local(c, slots[0]) {
+        let _ = s.for_zero.insert(slots[0])
+    }
+}
+
+priv fn nonneg_scan_expr(mut s: NonNegScan, m: lina.syntax.Module, c: lina.check.Checked, id: lina.syntax.ExprId, in_lambda: bool) {
+    let e = m.expr(id)
+    match e.kind {
+        .Index { base, index } | .OptionalIndex { base, index } => {
+            nonneg_scan_expr(mut s, m, c, base, in_lambda)
+            nonneg_scan_expr(mut s, m, c, index, in_lambda)
+        }
+        .MethodCall { recv, args, .. } => {
+            if c.target[id.raw] is .Fn(f) {
+                for i in 0..args.len() {
+                    if i + 1 < c.fns[f].params.len() && c.fns[f].params[i + 1].inout {
+                        nonneg_note_inout_arg(mut s, m, c, args[i].value)
+                    }
+                }
+            }
+            nonneg_scan_expr(mut s, m, c, recv, in_lambda)
+            for a in args { nonneg_scan_expr(mut s, m, c, a.value, in_lambda) }
+        }
+        .Call { callee, args } => {
+            let call_fn: Option<u32> = if c.target[callee.raw] is .Fn(f) { .Some(f) } else if c.target[id.raw] is .Fn(f) { .Some(f) } else { .None }
+            if call_fn is .Some(f) {
+                for i in 0..args.len() {
+                    if i < c.fns[f].params.len() && c.fns[f].params[i].inout {
+                        nonneg_note_inout_arg(mut s, m, c, args[i].value)
+                    }
+                }
+            }
+            nonneg_scan_expr(mut s, m, c, callee, in_lambda)
+            for a in args { nonneg_scan_expr(mut s, m, c, a.value, in_lambda) }
+        }
+        .GenericCall { callee, args, .. } => {
+            nonneg_scan_expr(mut s, m, c, callee, in_lambda)
+            for a in args { nonneg_scan_expr(mut s, m, c, a.value, in_lambda) }
+        }
+        .GenericMethodCall { recv, args, .. } => {
+            nonneg_scan_expr(mut s, m, c, recv, in_lambda)
+            for a in args { nonneg_scan_expr(mut s, m, c, a.value, in_lambda) }
+        }
+        .Field { base, .. } | .OptionalField { base, .. } => nonneg_scan_expr(mut s, m, c, base, in_lambda)
+        .Unary { op: .Borrow, operand } => {
+            nonneg_note_inout_arg(mut s, m, c, operand)
+            nonneg_scan_expr(mut s, m, c, operand, in_lambda)
+        }
+        .Unary { operand, .. } | .Try(operand) | .Unwrap(operand) | .Collect(operand) => {
+            nonneg_scan_expr(mut s, m, c, operand, in_lambda)
+        }
+        .Binary { lhs, rhs, .. } => {
+            nonneg_scan_expr(mut s, m, c, lhs, in_lambda)
+            nonneg_scan_expr(mut s, m, c, rhs, in_lambda)
+        }
+        .ChainCmp { first, steps } => {
+            nonneg_scan_expr(mut s, m, c, first, in_lambda)
+            for st in steps { nonneg_scan_expr(mut s, m, c, st.rhs, in_lambda) }
+        }
+        .Range { start, end, .. } => {
+            if start is .Some(a) { nonneg_scan_expr(mut s, m, c, a, in_lambda) }
+            if end is .Some(b) { nonneg_scan_expr(mut s, m, c, b, in_lambda) }
+        }
+        .If { cond, then, otherwise } => {
+            nonneg_scan_expr(mut s, m, c, cond, in_lambda)
+            nonneg_scan_block(mut s, m, c, then, in_lambda)
+            if otherwise is .Some(o) { nonneg_scan_expr(mut s, m, c, o, in_lambda) }
+        }
+        .IfLet { value, then, otherwise, .. } => {
+            nonneg_scan_expr(mut s, m, c, value, in_lambda)
+            nonneg_scan_block(mut s, m, c, then, in_lambda)
+            if otherwise is .Some(o) { nonneg_scan_expr(mut s, m, c, o, in_lambda) }
+        }
+        .Block(b) => nonneg_scan_block(mut s, m, c, b, in_lambda)
+        .StructLit { fields, base, .. } => {
+            for f in fields { nonneg_scan_expr(mut s, m, c, f.value, in_lambda) }
+            if base is .Some(b) { nonneg_scan_expr(mut s, m, c, b, in_lambda) }
+        }
+        .ListLit(items) | .Tuple(items) => {
+            for item in items { nonneg_scan_expr(mut s, m, c, item, in_lambda) }
+        }
+        .MapLit(entries) => {
+            for entry in entries {
+                nonneg_scan_expr(mut s, m, c, entry.key, in_lambda)
+                nonneg_scan_expr(mut s, m, c, entry.value, in_lambda)
+            }
+        }
+        .Match { scrutinee, arms } => {
+            nonneg_scan_expr(mut s, m, c, scrutinee, in_lambda)
+            for arm in arms {
+                if arm.guard is .Some(g) { nonneg_scan_expr(mut s, m, c, g, in_lambda) }
+                nonneg_scan_expr(mut s, m, c, arm.body, in_lambda)
+            }
+        }
+        .Catch { body, handler, .. } | .Absolve { body, handler } => {
+            nonneg_scan_expr(mut s, m, c, body, in_lambda)
+            nonneg_scan_expr(mut s, m, c, handler, in_lambda)
+        }
+        .With { bindings, body } => {
+            for b in bindings { nonneg_scan_expr(mut s, m, c, b.value, in_lambda) }
+            nonneg_scan_block(mut s, m, c, body, in_lambda)
+        }
+        .Return(v) | .Break(v) => {
+            if v is .Some(inner) { nonneg_scan_expr(mut s, m, c, inner, in_lambda) }
+        }
+        .While { cond, body } => {
+            nonneg_scan_expr(mut s, m, c, cond, in_lambda)
+            nonneg_scan_block(mut s, m, c, body, in_lambda)
+        }
+        .WhileLet { value, body, .. } => {
+            nonneg_scan_expr(mut s, m, c, value, in_lambda)
+            nonneg_scan_block(mut s, m, c, body, in_lambda)
+        }
+        .Loop(b) => nonneg_scan_block(mut s, m, c, b, in_lambda)
+        .For { binders, iter, body, guard, .. } => {
+            if !in_lambda {
+                nonneg_record_for(mut s, m, c, e.span.start, binders, iter)
+            }
+            nonneg_scan_expr(mut s, m, c, iter, in_lambda)
+            if guard is .Some(g) { nonneg_scan_expr(mut s, m, c, g, in_lambda) }
+            nonneg_scan_expr(mut s, m, c, body, in_lambda)
+        }
+        .FStr(parts) => {
+            for p in parts {
+                if p is .Hole(h) { nonneg_scan_expr(mut s, m, c, h, in_lambda) }
+            }
+        }
+        .Lambda { body, .. } => {
+            nonneg_scan_expr(mut s, m, c, body, true)
+        }
+        _ => {}
+    }
+}
+
+priv fn nonneg_scan_stmt(mut s: NonNegScan, m: lina.syntax.Module, c: lina.check.Checked, id: lina.syntax.StmtId, in_lambda: bool) {
+    let st = m.stmt(id)
+    match st.kind {
+        .Let { value, unwrap, otherwise, .. } => {
+            if !in_lambda && !unwrap {
+                if c.let_slot[id.raw] is .Some(slot) && nonneg_is_int_local(c, slot) {
+                    let _ = s.declared.insert(slot)
+                    s.inits.push((slot, value.raw))
+                }
+            }
+            nonneg_scan_expr(mut s, m, c, value, in_lambda)
+            if otherwise is .Some(b) { nonneg_scan_block(mut s, m, c, b, in_lambda) }
+        }
+        .LetPat { value, otherwise, .. } => {
+            nonneg_scan_expr(mut s, m, c, value, in_lambda)
+            if otherwise is .Some(b) { nonneg_scan_block(mut s, m, c, b, in_lambda) }
+        }
+        .Assign { target, op, value } => {
+            if c.target[target.raw] is .Local(slot) {
+                let _ = s.assigned.insert(slot)
+                if in_lambda {
+                    let _ = s.disqualified.insert(slot)
+                } else if op is .None {
+                    s.assigns.push(NonNegAssign { slot, is_add: false, value: value.raw })
+                } else if op is .Some(.Add) {
+                    s.assigns.push(NonNegAssign { slot, is_add: true, value: value.raw })
+                } else {
+                    let _ = s.disqualified.insert(slot)
+                }
+            }
+            nonneg_scan_expr(mut s, m, c, target, in_lambda)
+            nonneg_scan_expr(mut s, m, c, value, in_lambda)
+        }
+        .Expr(e) | .Check(e) | .Collect(e) => nonneg_scan_expr(mut s, m, c, e, in_lambda)
+        .Return(v) | .Break(v) => {
+            if v is .Some(e) { nonneg_scan_expr(mut s, m, c, e, in_lambda) }
+        }
+        .While { cond, body } => {
+            nonneg_scan_expr(mut s, m, c, cond, in_lambda)
+            nonneg_scan_block(mut s, m, c, body, in_lambda)
+        }
+        .WhileLet { value, body, .. } => {
+            nonneg_scan_expr(mut s, m, c, value, in_lambda)
+            nonneg_scan_block(mut s, m, c, body, in_lambda)
+        }
+        .Loop(b) => nonneg_scan_block(mut s, m, c, b, in_lambda)
+        .For { binders, iter, body, guard, inout, .. } => {
+            if !in_lambda && !inout {
+                nonneg_record_for(mut s, m, c, st.span.start, binders, iter)
+            }
+            nonneg_scan_expr(mut s, m, c, iter, in_lambda)
+            if guard is .Some(g) { nonneg_scan_expr(mut s, m, c, g, in_lambda) }
+            nonneg_scan_block(mut s, m, c, body, in_lambda)
+        }
+        .ForCollect { binders, iter, body, guard, .. } => {
+            if !in_lambda {
+                nonneg_record_for(mut s, m, c, st.span.start, binders, iter)
+            }
+            nonneg_scan_expr(mut s, m, c, iter, in_lambda)
+            if guard is .Some(g) { nonneg_scan_expr(mut s, m, c, g, in_lambda) }
+            nonneg_scan_expr(mut s, m, c, body, in_lambda)
+        }
+        _ => {}
+    }
+}
+
+priv fn nonneg_scan_block(mut s: NonNegScan, m: lina.syntax.Module, c: lina.check.Checked, id: lina.syntax.BlockId, in_lambda: bool) {
+    let b = m.block(id)
+    for st in b.stmts {
+        nonneg_scan_stmt(mut s, m, c, st, in_lambda)
+    }
+    if b.tail is .Some(t) {
+        nonneg_scan_expr(mut s, m, c, t, in_lambda)
+    }
+}
+
+priv fn nonneg_is_u_to_int(m: lina.syntax.Module, c: lina.check.Checked, id: lina.syntax.ExprId) -> Option<lina.syntax.ExprId> {
+    if c.coerce[id.raw] != .None || c.inline_refined_checks.lookup(id.raw) is .Some(_) {
+        return .None
+    }
+    if !(c.target[id.raw] is .NumConv) { return .None }
+    let .MethodCall { recv, name, args } = m.expr(id).kind else { return .None }
+    if name != "to_int" || args.len() != 0 { return .None }
+    let rty = c.unwrap_refined(c.expr_ty[recv.raw])
+    if rty is .Num(.U8) || rty is .Num(.U16) || rty is .Num(.U32) {
+        .Some(recv)
+    } else {
+        .None
+    }
+}
+
+priv fn nonneg_is_len_call(m: lina.syntax.Module, c: lina.check.Checked, id: lina.syntax.ExprId) -> bool {
+    if !(c.target[id.raw] is .Member) { return false }
+    let .MethodCall { recv, name, args } = m.expr(id).kind else { return false }
+    if name != "len" || args.len() != 0 { return false }
+    let rty = c.unwrap_refined(c.expr_ty[recv.raw])
+    rty is .List(_) || rty is .Str || rty is .Dict(_, _) || rty is .Set(_) || rty is .Span(_)
+}
+
+priv fn nonneg_expr_ok(m: lina.syntax.Module, c: lina.check.Checked, id: lina.syntax.ExprId, known: Set<u32>) -> bool {
+    if c.coerce[id.raw] != .None || c.inline_refined_checks.lookup(id.raw) is .Some(_) {
+        return false
+    }
+    let ty = c.unwrap_refined(c.expr_ty[id.raw])
+    if !(ty is .Int || ty is .IntQuantity(_)) { return false }
+    let k = m.expr(id).kind
+    match k {
+        .Int(v) => v >= 0
+        .Name(_) => {
+            if c.target[id.raw] is .Local(slot) {
+                known.contains(slot)
+            } else {
+                false
+            }
+        }
+        .MethodCall { .. } => {
+            nonneg_is_u_to_int(m, c, id) is .Some(_) || nonneg_is_len_call(m, c, id)
+        }
+        .Binary { op, lhs, rhs } => {
+            match op {
+                .BitAnd => nonneg_expr_ok(m, c, lhs, known) || nonneg_expr_ok(m, c, rhs, known)
+                .Add | .Mul | .Div | .FloorDiv => nonneg_expr_ok(m, c, lhs, known) && nonneg_expr_ok(m, c, rhs, known)
+                .Shr => {
+                    if !nonneg_expr_ok(m, c, lhs, known) { return false }
+                    if m.expr(rhs).kind is .Int(sh) { sh >= 0 && sh < 64 } else { false }
+                }
+                _ => false
+            }
+        }
+        _ => false
+    }
+}
+
+priv fn nonneg_is_same_local(c: lina.check.Checked, id: lina.syntax.ExprId, slot: u32) -> bool {
+    c.target[id.raw] is .Local(s) && s == slot
+}
+
+priv fn nonneg_assign_ok(m: lina.syntax.Module, c: lina.check.Checked, a: NonNegAssign, known: Set<u32>) -> bool {
+    let vid = lina.syntax.ExprId { raw: a.value }
+    if nonneg_expr_ok(m, c, vid, known) { return true }
+    if !a.is_add {
+        if m.expr(vid).kind is .Binary { op: .Add, lhs, rhs } {
+            if nonneg_is_same_local(c, lhs, a.slot) && nonneg_expr_ok(m, c, rhs, known) { return true }
+            if nonneg_is_same_local(c, rhs, a.slot) && nonneg_expr_ok(m, c, lhs, known) { return true }
+        }
+    }
+    false
+}
+
+/// Returns local slots provably non-negative (`>= 0`) at every read within `body`:
+/// - `for` loop binders over `lo..hi` / `lo..=hi` with provably non-negative `lo`, over `0..n`,
+///   or enumerate index `(i, x)` over non-tuple lists/strings/spans;
+/// - immutable `let` locals initialized from a provably non-negative expression;
+/// - monotonic mutable `let` locals initialized `>= 0` and only updated by `+= k` (`k >= 0`),
+///   `= nonneg`, or `= self + k` (`k >= 0`), never `inout`, borrowed, or mutated in a closure.
+priv fn find_nonneg_slots(m: lina.syntax.Module, c: lina.check.Checked, body: lina.syntax.BlockId) -> Set<u32> {
+    let scan = NonNegScan {}
+    for cl in c.closures {
+        for slot in cl.changes {
+            let _ = scan.disqualified.insert(slot)
+        }
+    }
+    nonneg_scan_block(mut scan, m, c, body, false)
+    let known: Set<u32> = Set.new()
+    scan.for_zero.for_each { slot =>
+        if !scan.disqualified.contains(slot) && !scan.assigned.contains(slot) {
+            let _ = known.insert(slot)
+        }
+    }
+    let changed = true
+    while changed {
+        changed = false
+        for pair in scan.for_lo {
+            let (slot, lo_raw) = pair
+            if known.contains(slot) || scan.disqualified.contains(slot) || scan.assigned.contains(slot) { continue }
+            if nonneg_expr_ok(m, c, lina.syntax.ExprId { raw: lo_raw }, known) {
+                let _ = known.insert(slot)
+                changed = true
+            }
+        }
+        for pair in scan.inits {
+            let (slot, init_raw) = pair
+            if known.contains(slot) || scan.disqualified.contains(slot) { continue }
+            if !nonneg_expr_ok(m, c, lina.syntax.ExprId { raw: init_raw }, known) { continue }
+            let ok = for a in scan.assigns {
+                if a.slot == slot && !nonneg_assign_ok(m, c, a, known) {
+                    break false
+                }
+            } else { true }
+            if ok {
+                let _ = known.insert(slot)
+                changed = true
+            }
+        }
+    }
+    known
+}
+
+/// Emits an index expression as a `u64` value for Blood slice/Vec/array indexing.
+/// Uses direct `u64` conversion (`.cast_unsigned()`, `Nu64`, or `u8/u16/u32.to_u64()`) when
+/// non-negativity is proven; otherwise keeps checked `.to_u64()` so negative indices trap.
+/// Blood still bounds-checks `[u64]` in all cases.
+priv fn index_u64_text(mut o: Out, m: lina.syntax.Module, c: lina.check.Checked, id: lina.syntax.ExprId, depth: u64) -> str {
+    if c.coerce[id.raw] == .None && c.inline_refined_checks.lookup(id.raw) is .None {
+        let ty = c.unwrap_refined(c.expr_ty[id.raw])
+        if ty is .Int || ty is .IntQuantity(_) {
+            if m.expr(id).kind is .Int(v) && v >= 0 {
+                return "${v}u64"
+            }
+            if nonneg_is_u_to_int(m, c, id) is .Some(recv) {
+                let r = expr(mut o, m, c, recv, false, depth)
+                return "$r.to_u64()"
+            }
+            if o.nonneg_slots.len() > 0 || !(m.expr(id).kind is .Name(_)) {
+                if o.var_overrides.lookup(id.raw) is .None && nonneg_expr_ok(m, c, id, o.nonneg_slots) {
+                    let i = expr(mut o, m, c, id, false, depth)
+                    return match m.expr(id).kind {
+                        .Name(_) | .MethodCall { .. } | .Index { .. } => "$i.cast_unsigned()"
+                        _ => "($i).cast_unsigned()"
+                    }
+                }
+            }
+        }
+    }
+    let i = expr(mut o, m, c, id, false, depth)
+    "$i.to_u64()"
+}
