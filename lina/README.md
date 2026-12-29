@@ -17,6 +17,14 @@ lina run timer.lina             # run top-level statements (or `lina build -o ou
 
 Colors turn on only for a terminal and honor `NO_COLOR`.
 
+`lina test` also runs the top level of a script. A file is a script when its top level has a
+statement that does something other than `print`: a call such as `main()`, an `if`, a loop.
+The script is then one more check, named `top level`, which holds when the program runs to
+its end, so a script that raises or exits with a failure fails its test. A top-level `let`
+whose value prints or reaches the host (files, processes, the clock) is worked out once, in
+its place; any other top-level `let` is worked out where it is read.
+See `lina/examples/script_top_level.lina`.
+
 ## The language in one file
 
 `lina/examples/tour.lina` walks through the language with 23 checks; the other files in `lina/examples/` each show one area. The short version:
