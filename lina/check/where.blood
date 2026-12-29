@@ -1,0 +1,598 @@
+namespace lina.check
+
+/// One `where` predicate attached to a function, either directly on the function
+/// (`fn f(n: int) where n > 0`) or lifted from a parameter refinement
+/// (`fn f(n: int where it > 0)`), where `param_idx` names that parameter.
+pub struct WhereClause {
+    pub expr: lina.syntax.ExprId
+    pub param_idx: Option<u32>
+    pub param_name: str
+}
+
+/// A compile-time constant value extracted from a literal argument or predicate.
+@derive(Eq, Show)
+priv enum WhereVal {
+    Int(i64)
+    Float(f64)
+    Bool(bool)
+    Str(str)
+}
+
+/// A fact known to hold at function entry from the enclosing function's `where` clauses.
+priv enum WhereFact {
+    Cmp { slot: u32, op: lina.syntax.BinOp, rhs: WhereVal }
+    CmpLocal { lhs: u32, op: lina.syntax.BinOp, rhs: u32 }
+    LenCmp { slot: u32, op: lina.syntax.BinOp, rhs: i64 }
+    BoolVar { slot: u32, want: bool }
+}
+
+/// Static verdict when checking one `where` predicate atom at a call site.
+priv enum WhereProof {
+    Proved
+    Disproved(str)
+    Unknown
+}
+
+/// Resolves a function parameter type, unwrapping a `T where cond` refinement to its
+/// underlying runtime type (the refinement itself is lifted into `Checked.fn_wheres`).
+priv fn resolve_param_type(mut c: Checker, m: lina.syntax.Module, id: lina.syntax.TypeId) -> Ty {
+    let te = m.type_expr(id)
+    if te.kind is .Refined { base, .. } {
+        return resolve_type(mut c, m, base)
+    }
+    resolve_type(mut c, m, id)
+}
+
+/// Collects parameter refinements and function-level `where` clauses for `def`.
+priv fn collect_fn_wheres(m: lina.syntax.Module, def: lina.syntax.FnDef) -> Vec<WhereClause> {
+    let out: Vec<WhereClause> = []
+    for k in 0..def.params.len() {
+        if def.params[k].ty is .Some(tid) {
+            if m.type_expr(tid).kind is .Refined { cond, .. } {
+                out.push(WhereClause { expr: cond, param_idx: .Some(k.to_u32()), param_name: def.params[k].name.clone() })
+            }
+        }
+    }
+    for w in def.where_clauses {
+        out.push(WhereClause { expr: w, param_idx: .None, param_name: "" })
+    }
+    out
+}
+
+/// Type-checks every `where` clause of function `f` in parameter scope and records
+/// static facts for checking calls inside `f`'s body. Parameter refinement `it` is
+/// bound only while checking its own predicate and never leaks into the body.
+priv fn check_fn_wheres(mut c: Checker, m: lina.syntax.Module, f: u32) {
+    c.where_facts.clear()
+    let clauses = c.out.fn_wheres[f].clone()
+    for wc in clauses {
+        let mark = c.locals.len()
+        if wc.param_idx is .Some(k) {
+            let pslot = c.out.fns[f].params[k.to_u64()].slot
+            c.locals.push(Local { name: "it", slot: pslot })
+        }
+        expect(mut c, m, wc.expr, .Bool)
+        extract_where_facts(c.out, m, wc.expr, mut c.where_facts)
+        c.locals.truncate(mark)
+    }
+}
+
+/// Removes any active `where` fact referencing `slot` once it may be modified.
+priv fn invalidate_where_facts(mut c: Checker, slot: u32) {
+    let taken = std.mem.take(mut c.where_facts)
+    let keep: Vec<WhereFact> = []
+    for fact in move taken {
+        let touches = match fact {
+            .Cmp { slot: s, .. } => s == slot
+            .CmpLocal { lhs, rhs, .. } => lhs == slot || rhs == slot
+            .LenCmp { slot: s, .. } => s == slot
+            .BoolVar { slot: s, .. } => s == slot
+        }
+        if !touches { keep.push(move fact) }
+    }
+    c.where_facts = keep
+}
+
+priv fn flip_cmp(op: lina.syntax.BinOp) -> lina.syntax.BinOp {
+    match op {
+        .Lt => .Gt
+        .Le => .Ge
+        .Gt => .Lt
+        .Ge => .Le
+        _ => op
+    }
+}
+
+priv fn is_cmp_op(op: lina.syntax.BinOp) -> bool {
+    match op {
+        .Eq | .Ne | .Lt | .Le | .Gt | .Ge => true
+        _ => false
+    }
+}
+
+priv fn negate_cmp(op: lina.syntax.BinOp) -> Option<lina.syntax.BinOp> {
+    match op {
+        .Eq => .Some(.Ne)
+        .Ne => .Some(.Eq)
+        .Lt => .Some(.Ge)
+        .Le => .Some(.Gt)
+        .Gt => .Some(.Le)
+        .Ge => .Some(.Lt)
+        _ => .None
+    }
+}
+
+priv fn eval_int_cmp(op: lina.syntax.BinOp, a: i64, b: i64) -> Option<bool> {
+    match op {
+        .Eq => .Some(a == b)
+        .Ne => .Some(a != b)
+        .Lt => .Some(a < b)
+        .Le => .Some(a <= b)
+        .Gt => .Some(a > b)
+        .Ge => .Some(a >= b)
+        _ => .None
+    }
+}
+
+priv fn eval_float_cmp(op: lina.syntax.BinOp, a: f64, b: f64) -> Option<bool> {
+    match op {
+        .Eq => .Some(a == b)
+        .Ne => .Some(a != b)
+        .Lt => .Some(a < b)
+        .Le => .Some(a <= b)
+        .Gt => .Some(a > b)
+        .Ge => .Some(a >= b)
+        _ => .None
+    }
+}
+
+priv fn eval_val_cmp(op: lina.syntax.BinOp, a: WhereVal, b: WhereVal) -> Option<bool> {
+    match (a, b) {
+        (.Int(x), .Int(y)) => eval_int_cmp(op, x, y)
+        (.Float(x), .Float(y)) => eval_float_cmp(op, x, y)
+        (.Int(x), .Float(y)) => eval_float_cmp(op, x.to_f64(), y)
+        (.Float(x), .Int(y)) => eval_float_cmp(op, x, y.to_f64())
+        (.Bool(x), .Bool(y)) => match op {
+            .Eq => .Some(x == y)
+            .Ne => .Some(x != y)
+            _ => .None
+        }
+        (.Str(x), .Str(y)) => match op {
+            .Eq => .Some(x == y)
+            .Ne => .Some(x != y)
+            _ => .None
+        }
+        _ => .None
+    }
+}
+
+priv fn const_where_val(m: lina.syntax.Module, id: lina.syntax.ExprId) -> Option<WhereVal> {
+    let e = m.expr(id)
+    match e.kind {
+        .Int(v) => .Some(.Int(v))
+        .Float(v) => .Some(.Float(v))
+        .Bool(v) => .Some(.Bool(v))
+        .Str(v) => .Some(.Str(v.clone()))
+        .Unary { op: .Neg, operand } => match const_where_val(m, operand) {
+            .Some(.Int(v)) => .Some(.Int(-v))
+            .Some(.Float(v)) => .Some(.Float(-v))
+            _ => .None
+        }
+        .Quantity { number, .. } => const_where_val(m, number)
+        _ => .None
+    }
+}
+
+priv fn format_where_val(v: WhereVal) -> str {
+    match v {
+        .Int(n) => "$n"
+        .Float(x) => "$x"
+        .Bool(b) => if b { "true" } else { "false" }
+        .Str(s) => "\"$s\""
+    }
+}
+
+priv fn cmp_text(op: lina.syntax.BinOp) -> str {
+    match op {
+        .Eq => "=="
+        .Ne => "!="
+        .Lt => "<"
+        .Le => "<="
+        .Gt => ">"
+        .Ge => ">="
+        .And => "&&"
+        .Or => "||"
+        .Add => "+"
+        .Sub => "-"
+        .Mul => "*"
+        .Div => "/"
+        .Rem => "%"
+        _ => "?"
+    }
+}
+
+/// Renders a `where` predicate expression as readable Lina′ source text, replacing `it`
+/// with `it_name` when non-empty (for parameter refinements).
+pub fn show_where_expr(m: lina.syntax.Module, id: lina.syntax.ExprId, it_name: str) -> str {
+    let e = m.expr(id)
+    match e.kind {
+        .Int(v) => "$v"
+        .Float(v) => "$v"
+        .Bool(b) => if b { "true" } else { "false" }
+        .Str(s) => "\"$s\""
+        .Null => "null"
+        .Name(n) => if it_name.len() > 0 && n == "it" { it_name.clone() } else { n.clone() }
+        .Field { base, name } => "${show_where_expr(m, base, it_name)}.$name"
+        .MethodCall { recv, name, args } => {
+            let s = "${show_where_expr(m, recv, it_name)}.$name("
+            for i in 0..args.len() {
+                if i > 0 { s.push(", ") }
+                s.push(show_where_expr(m, args[i].value, it_name))
+            }
+            s.push(")")
+            s
+        }
+        .Unary { op, operand } => {
+            let inner = show_where_expr(m, operand, it_name)
+            if op == .Not { "!$inner" } else { "-$inner" }
+        }
+        .Binary { op, lhs, rhs } => {
+            let l = show_where_expr(m, lhs, it_name)
+            let r = show_where_expr(m, rhs, it_name)
+            "$l ${cmp_text(op)} $r"
+        }
+        .Quantity { number, unit } => "${show_where_expr(m, number, it_name)}$unit"
+        _ => "<predicate>"
+    }
+}
+
+priv fn format_fact(c: Checked, fact: WhereFact) -> str {
+    match fact {
+        .Cmp { slot, op, rhs } => "${c.locals[slot].name} ${cmp_text(op)} ${format_where_val(rhs)}"
+        .CmpLocal { lhs, op, rhs } => "${c.locals[lhs].name} ${cmp_text(op)} ${c.locals[rhs].name}"
+        .LenCmp { slot, op, rhs } => "${c.locals[slot].name}.len() ${cmp_text(op)} $rhs"
+        .BoolVar { slot, want } => if want { c.locals[slot].name.clone() } else { "!${c.locals[slot].name}" }
+    }
+}
+
+priv fn local_slot_of(c: Checked, id: lina.syntax.ExprId) -> Option<u32> {
+    if c.target[id.raw] is .Local(slot) { .Some(slot) } else { .None }
+}
+
+priv fn len_call_slot(c: Checked, m: lina.syntax.Module, id: lina.syntax.ExprId) -> Option<u32> {
+    match m.expr(id).kind {
+        .MethodCall { recv, name, args } if name == "len" && args.len() == 0 => local_slot_of(c, recv)
+        _ => .None
+    }
+}
+
+priv fn extract_where_facts(out_tbl: Checked, m: lina.syntax.Module, id: lina.syntax.ExprId, mut out: Vec<WhereFact>) {
+    let e = m.expr(id)
+    match e.kind {
+        .Binary { op: .And, lhs, rhs } => {
+            extract_where_facts(out_tbl, m, lhs, mut out)
+            extract_where_facts(out_tbl, m, rhs, mut out)
+        }
+        .Binary { op, lhs, rhs } if is_cmp_op(op) => {
+            if local_slot_of(out_tbl, lhs) is .Some(ls) && const_where_val(m, rhs) is .Some(rv) {
+                out.push(.Cmp { slot: ls, op, rhs: rv })
+                return
+            }
+            if local_slot_of(out_tbl, rhs) is .Some(rs) && const_where_val(m, lhs) is .Some(lv) {
+                out.push(.Cmp { slot: rs, op: flip_cmp(op), rhs: lv })
+                return
+            }
+            if local_slot_of(out_tbl, lhs) is .Some(ls) && local_slot_of(out_tbl, rhs) is .Some(rs) {
+                out.push(.CmpLocal { lhs: ls, op, rhs: rs })
+                return
+            }
+            if len_call_slot(out_tbl, m, lhs) is .Some(ls) && const_where_val(m, rhs) is .Some(.Int(rv)) {
+                out.push(.LenCmp { slot: ls, op, rhs: rv })
+                return
+            }
+            if len_call_slot(out_tbl, m, rhs) is .Some(rs) && const_where_val(m, lhs) is .Some(.Int(lv)) {
+                out.push(.LenCmp { slot: rs, op: flip_cmp(op), rhs: lv })
+            }
+        }
+        .Unary { op: .Not, operand } => {
+            if local_slot_of(out_tbl, operand) is .Some(s) {
+                out.push(.BoolVar { slot: s, want: false })
+            } else if m.expr(operand).kind is .Binary { op, lhs, rhs } {
+                if negate_cmp(op) is .Some(nop) {
+                    if local_slot_of(out_tbl, lhs) is .Some(ls) && const_where_val(m, rhs) is .Some(rv) {
+                        out.push(.Cmp { slot: ls, op: nop, rhs: rv })
+                    } else if local_slot_of(out_tbl, rhs) is .Some(rs) && const_where_val(m, lhs) is .Some(lv) {
+                        out.push(.Cmp { slot: rs, op: flip_cmp(nop), rhs: lv })
+                    }
+                }
+            }
+        }
+        _ => {
+            if local_slot_of(out_tbl, id) is .Some(s) {
+                out.push(.BoolVar { slot: s, want: true })
+            }
+        }
+    }
+}
+
+/// Checks whether known fact `a op known` implies `a want_op want` (for integers).
+priv fn int_fact_implies(fop: lina.syntax.BinOp, fv: i64, wop: lina.syntax.BinOp, wv: i64) -> bool {
+    if fop == wop && fv == wv { return true }
+    match (fop, wop) {
+        (.Eq, _) => eval_int_cmp(wop, fv, wv) == .Some(true)
+        (.Gt, .Gt) => fv >= wv
+        (.Gt, .Ge) => fv >= wv - 1
+        (.Gt, .Ne) => fv >= wv
+        (.Ge, .Ge) => fv >= wv
+        (.Ge, .Gt) => fv > wv
+        (.Ge, .Ne) => fv > wv
+        (.Lt, .Lt) => fv <= wv
+        (.Lt, .Le) => fv <= wv + 1
+        (.Lt, .Ne) => fv <= wv
+        (.Le, .Le) => fv <= wv
+        (.Le, .Lt) => fv < wv
+        (.Le, .Ne) => fv < wv
+        _ => false
+    }
+}
+
+/// Checks whether known fact `a fop fv` contradicts `a wop wv` (for integers).
+priv fn int_fact_contradicts(fop: lina.syntax.BinOp, fv: i64, wop: lina.syntax.BinOp, wv: i64) -> bool {
+    if negate_cmp(wop) is .Some(neg) {
+        return int_fact_implies(fop, fv, neg, wv)
+    }
+    false
+}
+
+priv fn val_fact_implies(fop: lina.syntax.BinOp, fv: WhereVal, wop: lina.syntax.BinOp, wv: WhereVal) -> bool {
+    match (fv, wv) {
+        (.Int(a), .Int(b)) => int_fact_implies(fop, a, wop, b)
+        _ => fop == wop && fv == wv
+    }
+}
+
+priv fn val_fact_contradicts(fop: lina.syntax.BinOp, fv: WhereVal, wop: lina.syntax.BinOp, wv: WhereVal) -> bool {
+    match (fv, wv) {
+        (.Int(a), .Int(b)) => int_fact_contradicts(fop, a, wop, b)
+        (.Str(a), .Str(b)) => {
+            if fop == .Eq && wop == .Ne { return a == b }
+            if fop == .Ne && wop == .Eq { return a == b }
+            if fop == .Eq && wop == .Eq { return a != b }
+            false
+        }
+        (.Bool(a), .Bool(b)) => {
+            if fop == .Eq && wop == .Ne { return a == b }
+            if fop == .Ne && wop == .Eq { return a == b }
+            if fop == .Eq && wop == .Eq { return a != b }
+            false
+        }
+        _ => false
+    }
+}
+
+priv fn check_cmp_against_facts(c: Checker, slot: u32, op: lina.syntax.BinOp, rhs: WhereVal) -> WhereProof {
+    for fact in c.where_facts {
+        if fact is .Cmp { slot: fs, op: fop, rhs: fv } && fs == slot {
+            if val_fact_implies(fop, fv, op, rhs) { return .Proved }
+            if val_fact_contradicts(fop, fv, op, rhs) {
+                return .Disproved("contradicts `${format_fact(c.out, fact)}`")
+            }
+        }
+    }
+    .Unknown
+}
+
+priv fn check_len_against_facts(c: Checker, slot: u32, op: lina.syntax.BinOp, rhs: i64) -> WhereProof {
+    for fact in c.where_facts {
+        if fact is .LenCmp { slot: fs, op: fop, rhs: fv } && fs == slot {
+            if int_fact_implies(fop, fv, op, rhs) { return .Proved }
+            if int_fact_contradicts(fop, fv, op, rhs) {
+                return .Disproved("contradicts `${format_fact(c.out, fact)}`")
+            }
+        }
+    }
+    .Unknown
+}
+
+priv fn check_local_cmp_against_facts(c: Checker, ls: u32, op: lina.syntax.BinOp, rs: u32) -> WhereProof {
+    for fact in c.where_facts {
+        if fact is .CmpLocal { lhs: fl, op: fop, rhs: fr } {
+            if fl == ls && fr == rs {
+                if fop == op { return .Proved }
+                if negate_cmp(op) == .Some(fop) {
+                    return .Disproved("contradicts `${format_fact(c.out, fact)}`")
+                }
+            }
+            if fl == rs && fr == ls {
+                let flipped = flip_cmp(fop)
+                if flipped == op { return .Proved }
+                if negate_cmp(op) == .Some(flipped) {
+                    return .Disproved("contradicts `${format_fact(c.out, fact)}`")
+                }
+            }
+        }
+    }
+    .Unknown
+}
+
+/// Maps a parameter referenced inside a callee's `where` clause (by name, or `it` for a
+/// parameter refinement) to its call-site argument. Works even for forward calls before
+/// the callee's own body has been checked.
+priv fn call_arg_for_name(c: Checked, f: u32, name: str, it_name: str, recv: Option<lina.syntax.ExprId>, args: [lina.syntax.Arg], skip: u64) -> Option<(str, lina.syntax.ExprId)> {
+    let want = if it_name.len() > 0 && name == "it" { it_name } else { name }
+    let params = c.fns[f].params
+    for k in 0..params.len() {
+        if params[k].name == want {
+            if k == 0 && skip == 1 {
+                if recv is .Some(r) { return .Some((params[k].name.clone(), r)) }
+                return .None
+            }
+            let idx = k - skip
+            if idx < args.len() { return .Some((params[k].name.clone(), args[idx].value)) }
+            return .None
+        }
+    }
+    .None
+}
+
+priv fn call_arg_for_expr(c: Checked, m: lina.syntax.Module, f: u32, id: lina.syntax.ExprId, it_name: str, recv: Option<lina.syntax.ExprId>, args: [lina.syntax.Arg], skip: u64) -> Option<(str, lina.syntax.ExprId)> {
+    if m.expr(id).kind is .Name(n) {
+        return call_arg_for_name(c, f, n, it_name, recv, args, skip)
+    }
+    .None
+}
+
+priv fn eval_arg_const(c: Checked, m: lina.syntax.Module, f: u32, id: lina.syntax.ExprId, it_name: str, recv: Option<lina.syntax.ExprId>, args: [lina.syntax.Arg], skip: u64) -> Option<(WhereVal, str)> {
+    let e = m.expr(id)
+    if const_where_val(m, id) is .Some(v) { return .Some((v, "")) }
+    if call_arg_for_expr(c, m, f, id, it_name, recv, args, skip) is .Some((pname, arg_id)) {
+        if const_where_val(m, arg_id) is .Some(v) {
+            return .Some((v, "$pname = ${format_where_val(v)}"))
+        }
+    }
+    if e.kind is .MethodCall { recv: r_id, name, args: margs } && name == "len" && margs.len() == 0 {
+        if call_arg_for_expr(c, m, f, r_id, it_name, recv, args, skip) is .Some((pname, arg_id)) {
+            if m.expr(arg_id).kind is .Str(s) {
+                let n: i64 = 0
+                for _ in s.chars() { n += 1 }
+                return .Some((.Int(n), "$pname = \"$s\""))
+            }
+            if m.expr(arg_id).kind is .ListLit(items) {
+                let n = items.len().to_i64()
+                return .Some((.Int(n), "$pname has length $n"))
+            }
+        }
+    }
+    if e.kind is .MethodCall { recv: r_id, name, args: margs } && margs.len() == 1 {
+        if call_arg_for_expr(c, m, f, r_id, it_name, recv, args, skip) is .Some((pname, arg_id)) {
+            if m.expr(arg_id).kind is .Str(s) && m.expr(margs[0].value).kind is .Str(pat) {
+                if name == "contains" {
+                    return .Some((.Bool(s.contains(pat)), "$pname = \"$s\""))
+                }
+                if name == "starts_with" {
+                    return .Some((.Bool(s.starts_with(pat)), "$pname = \"$s\""))
+                }
+                if name == "ends_with" {
+                    return .Some((.Bool(s.ends_with(pat)), "$pname = \"$s\""))
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn prove_where_atom(c: Checker, m: lina.syntax.Module, f: u32, atom: lina.syntax.ExprId, it_name: str, recv: Option<lina.syntax.ExprId>, args: [lina.syntax.Arg], skip: u64) -> WhereProof {
+    let e = m.expr(atom)
+    // Pure constant/literal evaluation (supports `n > 0`, `s.len() > 0`, `s.contains("@")`, etc.).
+    if eval_arg_const(c.out, m, f, atom, it_name, recv, args, skip) is .Some((.Bool(b), note)) {
+        if b { return .Proved }
+        if note.len() > 0 { return .Disproved("is false for `$note`") }
+        return .Disproved("is false")
+    }
+    match e.kind {
+        .Unary { op: .Not, operand } => {
+            if eval_arg_const(c.out, m, f, operand, it_name, recv, args, skip) is .Some((.Bool(b), note)) {
+                if !b { return .Proved }
+                if note.len() > 0 { return .Disproved("is false for `$note`") }
+                return .Disproved("is false")
+            }
+            if call_arg_for_expr(c.out, m, f, operand, it_name, recv, args, skip) is .Some((_, arg_id)) {
+                if local_slot_of(c.out, arg_id) is .Some(arg_slot) {
+                    for fact in c.where_facts {
+                        if fact is .BoolVar { slot: fs, want } && fs == arg_slot {
+                            if !want { return .Proved }
+                            return .Disproved("contradicts `${format_fact(c.out, fact)}`")
+                        }
+                    }
+                }
+            }
+            .Unknown
+        }
+        .Binary { op, lhs, rhs } if is_cmp_op(op) => {
+            let lconst = eval_arg_const(c.out, m, f, lhs, it_name, recv, args, skip)
+            let rconst = eval_arg_const(c.out, m, f, rhs, it_name, recv, args, skip)
+            if lconst is .Some((lv, ln)) && rconst is .Some((rv, rn)) {
+                if eval_val_cmp(op, lv, rv) is .Some(res) {
+                    if res { return .Proved }
+                    let detail = ""
+                    if ln.len() > 0 { detail.push(ln) }
+                    if rn.len() > 0 {
+                        if detail.len() > 0 { detail.push(", ") }
+                        detail.push(rn)
+                    }
+                    if detail.len() > 0 { return .Disproved("is false for `$detail`") }
+                    return .Disproved("is false")
+                }
+            }
+            // Check caller's active `where` facts when arguments are local bindings.
+            if call_arg_for_expr(c.out, m, f, lhs, it_name, recv, args, skip) is .Some((_, arg_id)) && rconst is .Some((rv, _)) {
+                if local_slot_of(c.out, arg_id) is .Some(arg_slot) {
+                    return check_cmp_against_facts(c, arg_slot, op, rv)
+                }
+            }
+            if call_arg_for_expr(c.out, m, f, rhs, it_name, recv, args, skip) is .Some((_, arg_id)) && lconst is .Some((lv, _)) {
+                if local_slot_of(c.out, arg_id) is .Some(arg_slot) {
+                    return check_cmp_against_facts(c, arg_slot, flip_cmp(op), lv)
+                }
+            }
+            if call_arg_for_expr(c.out, m, f, lhs, it_name, recv, args, skip) is .Some((_, la)) && call_arg_for_expr(c.out, m, f, rhs, it_name, recv, args, skip) is .Some((_, ra)) {
+                if local_slot_of(c.out, la) is .Some(lslot) && local_slot_of(c.out, ra) is .Some(rslot) {
+                    return check_local_cmp_against_facts(c, lslot, op, rslot)
+                }
+            }
+            if m.expr(lhs).kind is .MethodCall { recv: lr, name: ln, args: la } && ln == "len" && la.len() == 0 && rconst is .Some((.Int(rv), _)) {
+                if call_arg_for_expr(c.out, m, f, lr, it_name, recv, args, skip) is .Some((_, arg_id)) {
+                    if local_slot_of(c.out, arg_id) is .Some(arg_slot) {
+                        return check_len_against_facts(c, arg_slot, op, rv)
+                    }
+                }
+            }
+            if m.expr(rhs).kind is .MethodCall { recv: rr, name: rn, args: ra } && rn == "len" && ra.len() == 0 && lconst is .Some((.Int(lv), _)) {
+                if call_arg_for_expr(c.out, m, f, rr, it_name, recv, args, skip) is .Some((_, arg_id)) {
+                    if local_slot_of(c.out, arg_id) is .Some(arg_slot) {
+                        return check_len_against_facts(c, arg_slot, flip_cmp(op), lv)
+                    }
+                }
+            }
+            .Unknown
+        }
+        _ => {
+            if call_arg_for_expr(c.out, m, f, atom, it_name, recv, args, skip) is .Some((_, arg_id)) {
+                if local_slot_of(c.out, arg_id) is .Some(arg_slot) {
+                    for fact in c.where_facts {
+                        if fact is .BoolVar { slot: fs, want } && fs == arg_slot {
+                            if want { return .Proved }
+                            return .Disproved("contradicts `${format_fact(c.out, fact)}`")
+                        }
+                    }
+                }
+            }
+            .Unknown
+        }
+    }
+}
+
+priv fn check_where_expr_at_call(mut c: Checker, m: lina.syntax.Module, at: lina.syntax.Span, f: u32, id: lina.syntax.ExprId, it_name: str, recv: Option<lina.syntax.ExprId>, args: [lina.syntax.Arg], skip: u64) {
+    if m.expr(id).kind is .Binary { op: .And, lhs, rhs } {
+        check_where_expr_at_call(mut c, m, at, f, lhs, it_name, recv, args, skip)
+        check_where_expr_at_call(mut c, m, at, f, rhs, it_name, recv, args, skip)
+        return
+    }
+    if prove_where_atom(c, m, f, id, it_name, recv, args, skip) is .Disproved(reason) {
+        let fn_name = c.out.fns[f].name.clone()
+        let clause = show_where_expr(m, id, it_name)
+        report(mut c, at, "`$fn_name` requires `$clause`, which $reason")
+    }
+}
+
+/// Checks every `where` clause of `f` against the arguments passed at a call site.
+/// Provably false clauses are refused at compile time; unproven clauses stay checked
+/// at function entry by emitted runtime guards.
+priv fn check_call_wheres(mut c: Checker, m: lina.syntax.Module, at: lina.syntax.Span, f: u32, recv: Option<lina.syntax.ExprId>, args: [lina.syntax.Arg], skip: u64) {
+    if c.out.fn_wheres[f].len() == 0 { return }
+    if args.len() + skip != c.out.fns[f].params.len() { return }
+    let clauses = c.out.fn_wheres[f].clone()
+    for wc in clauses {
+        check_where_expr_at_call(mut c, m, at, f, wc.expr, wc.param_name, recv, args, skip)
+    }
+}
