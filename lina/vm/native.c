@@ -11,9 +11,10 @@ enum { rows = 1025 };
 static double data[3 * rows];
 static size_t calls;
 
-int32_t lina_plugin(uint32_t id, uint32_t method, double *column, size_t n) {
+int32_t lina_plugin(uint64_t id, uint32_t method, const uint8_t *request, size_t size, double *column, size_t n) {
     ++calls;
-    if (id != 7 || method != 255) return 1;
+    (void)request;
+    if (size || id != 7 || method != 255) return 1;
     CHECK(n == rows);
     column[0] += 1;
     return 0;

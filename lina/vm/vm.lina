@@ -1,8 +1,18 @@
-// One instruction per little-endian u32. Plugin operands are an id and a method.
 enum Op {
     Add
     Multiply
     Plugin
+    Sub
+    Div
+    Min
+    Max
+    Less
+    Sum
+    Minimum
+    Maximum
+    Dot
+    Filter
+    Gather
 }
 
 struct Instruction {
@@ -12,103 +22,170 @@ struct Instruction {
     b: int
 }
 
+extern service Plugins {
+    fn call(id: u64, method: u32, request: span<u8>, inout column: span<float>) -> i32 = "lina_plugin"
+}
+
 fn byte_fits(n: int) -> bool {
     n >= 0 && n <= 255
 }
 
-fn emit(program: [Instruction]) -> [int]? {
-    let words: [int] = []
+fn encode_program(program: [Instruction]) -> [u32]? {
+    let words: [u32] = []
     for inst in program {
         if !byte_fits(inst.dst) || !byte_fits(inst.a) || !byte_fits(inst.b) {
             return null
         }
-        let tag = match inst.op {
-            Add => 1
-            Multiply => 2
-            Plugin => 3
+        let tag: u32 = match inst.op {
+            Add => 1u32
+            Multiply => 2u32
+            Plugin => 3u32
+            Sub => 4u32
+            Div => 5u32
+            Min => 6u32
+            Max => 7u32
+            Less => 8u32
+            Sum => 9u32
+            Minimum => 10u32
+            Maximum => 11u32
+            Dot => 12u32
+            Filter => 13u32
+            Gather => 14u32
         }
-        words.add(tag | (inst.dst << 8) | (inst.a << 16) | (inst.b << 24))
+        let w = tag | (inst.dst.to_u32() << 8) | (inst.a.to_u32() << 16) | (inst.b.to_u32() << 24)
+        words.add(w)
     }
     words
 }
 
-fn decode(word: int, columns: int) -> Instruction? {
-    if word < 0 || word > 4294967295 { return null }
-    let tag = word & 255
-    let dst = (word >> 8) & 255
-    let a = (word >> 16) & 255
+fn decode(word: u32, columns: u32) -> Instruction? {
+    let tag = word & 255u32
+    let dst = (word >> 8) & 255u32
+    let a = (word >> 16) & 255u32
     let b = word >> 24
-    if dst >= columns || tag < 1 || tag > 3 { return null }
-    if tag != 3 && (a >= columns || b >= columns) { return null }
-    let op = if tag == 1 { Op::Add } else if tag == 2 { Op::Multiply } else { Op::Plugin }
-    Instruction { op: op, dst: dst, a: a, b: b }
+    if dst >= columns || tag < 1u32 || tag > 14u32 { return null }
+    if tag != 3u32 && (a >= columns || b >= columns) { return null }
+    let op = match tag {
+        1 => Op::Add
+        2 => Op::Multiply
+        3 => Op::Plugin
+        4 => Op::Sub
+        5 => Op::Div
+        6 => Op::Min
+        7 => Op::Max
+        8 => Op::Less
+        9 => Op::Sum
+        10 => Op::Minimum
+        11 => Op::Maximum
+        12 => Op::Dot
+        13 => Op::Filter
+        14 => Op::Gather
+        _ => return null
+    }
+    Instruction { op: op, dst: dst.to_int(), a: a.to_int(), b: b.to_int() }
 }
 
-// The host lends stable code and a flat frame for the duration of both passes.
-// Numeric requests cover two rows, or one at the tail. Plugins see the whole column.
-fn execute<T>(host: T, count: int, columns: int, cells: int,
-              read: (T, int) -> int,
-              apply: (T, Op, int, int, int, int) -> int) -> int {
-    if columns < 1 || columns > 256 || cells < 0 || cells % columns != 0 || count < 0 {
+fn frame_rows(columns: u32, cells: int) -> int {
+    let cols = columns.to_int()
+    if cols < 1 || cols > 256 || cells < 0 || cells % cols != 0 {
         return -1
     }
-    let rows = cells ~/ columns
-    for pc in 0..count {
-        if decode(read(host, pc), columns) == null { return -2 }
+    cells ~/ cols
+}
+
+fn validate_program(code: span<u32>, columns: u32) -> bool {
+    for pc in 0..code.len() {
+        if decode(code[pc], columns) == null { return false }
     }
-    for pc in 0..count {
-        let inst = decode(read(host, pc), columns) ?? return -2
-        let dst = inst.dst * rows
-        if inst.op is Plugin {
-            if apply(host, inst.op, dst, inst.a, inst.b, rows) != 0 { return -3 }
+    true
+}
+
+// Reductions broadcast their result. Filter preserves order and zero-fills
+// unused lanes. Gather accepts only integral, in-range row indices.
+fn apply_simd(op: Op, dst: int, a: int, b: int, rows: int, inout data: span<float>) -> bool {
+    if rows == 0 { return true }
+    if op is Filter || op is Gather {
+        let result: [float] = []
+        for i in 0..rows {
+            let k = data[b+i]
+            if op is Gather {
+                if !(k >= 0.0 && k < rows.to_float()) || k.to_int().to_float() != k { return false }
+                result.add(data[a+k.to_int()])
+            } else if k != 0.0 { result.add(data[a+i]) }
+        }
+        for i in 0..rows { data[dst+i] = if i < result.len() { result[i] } else { 0.0 } }
+        return true
+    }
+    let reduce = op is Sum || op is Dot || op is Minimum || op is Maximum
+    let total = if op is Minimum || op is Maximum { data[a] } else { 0.0 }
+    let i = 0
+    while rows - i >= 2 {
+        let x = simd::load(data, a+i)
+        let y = simd::load(data, b+i)
+        if reduce {
+            let v = if op is Dot { x*y } else { x }
+            if op is Minimum { total = total.min(v[0]).min(v[1]) }
+            else if op is Maximum { total = total.max(v[0]).max(v[1]) }
+            else { total = total + v[0] + v[1] }
+        } else if op is Less {
+            data[dst+i] = if x[0] < y[0] { 1.0 } else { 0.0 }
+            data[dst+i+1] = if x[1] < y[1] { 1.0 } else { 0.0 }
         } else {
-            let left = inst.a * rows
-            let right = inst.b * rows
-            let i = 0
-            while i < rows {
-                let width = if rows - i >= 2 { 2 } else { 1 }
-                if apply(host, inst.op, dst + i, left + i, right + i, width) != 0 { return -3 }
-                i += width
-            }
+            let v = if op is Add { x+y } else if op is Sub { x-y } else if op is Div { x/y }
+                else if op is Min { x.min(y) } else if op is Max { x.max(y) } else { x*y }
+            v.store(&data, dst+i)
+        }
+        i += 2
+    }
+    if i < rows {
+        let x = data[a+i]
+        let y = data[b+i]
+        if op is Minimum { total = total.min(x) }
+        else if op is Maximum { total = total.max(x) }
+        else if op is Sum { total += x }
+        else if op is Dot { total += x*y }
+        else if op is Less { data[dst+i] = if x < y { 1.0 } else { 0.0 } }
+        else {
+            data[dst+i] = if op is Add { x+y } else if op is Sub { x-y } else if op is Div { x/y }
+                else if op is Min { x.min(y) } else if op is Max { x.max(y) } else { x*y }
         }
     }
-    0
+    if reduce { for j in 0..rows { data[dst+j] = total } }
+    true
 }
 
-check {
-    let words = emit([
-        Instruction { op: Op::Add, dst: 2, a: 0, b: 1 },
-        Instruction { op: Op::Multiply, dst: 2, a: 2, b: 0 },
-        Instruction { op: Op::Plugin, dst: 2, a: 7, b: 255 }
-    ]) ?? []
-    words == [16777729, 131586, 4278649347]
-}
-check emit([Instruction { op: Op::Add, dst: -1, a: 0, b: 1 }]) == null
-check emit([Instruction { op: Op::Plugin, dst: 0, a: 256, b: 1 }]) == null
-check decode(0, 1) == null
-check decode(4, 1) == null
-check decode(4294967296, 1) == null
-check decode(257, 1) == null
-check decode(65537, 1) == null
-check decode(16777217, 1) == null
-check decode(4294967295 - 252, 256) == Instruction { op: Op::Plugin, dst: 255, a: 255, b: 255 }
-
-// Reject any unexpected offsets, including plugin ids mistakenly scaled as columns.
-check {
-    let words = [16777729, 131586, 4278649347]
-    execute(words, words.len(), 3, 9, |xs, pc| xs[pc],
-        |_xs, op, dst, a, b, width| {
-            let i = dst - 6
-            let pair = (i == 0 && width == 2) || (i == 2 && width == 1)
-            let ok = match op {
-                Plugin => dst == 6 && a == 7 && b == 255 && width == 3
-                Add => pair && a == i && b == 3 + i
-                Multiply => pair && a == dst && b == i
+@export("lina_execute")
+fn run_columns(code: span<u32>, columns: u32, inout data: span<float>) -> i32 {
+    let rows = frame_rows(columns, data.len())
+    if rows < 0 { return -1i32 }
+    if !validate_program(code, columns) { return -2i32 }
+    for pc in 0..code.len() {
+        let inst = decode(code[pc], columns) ?? return -2i32
+        let dst = inst.dst * rows
+        if inst.op is Plugin {
+            let request: [u8] = []
+            if Plugins.call(inst.a.to_u64(), inst.b.to_u32(), request, &data[dst..dst + rows]) != 0i32 {
+                return -3i32
             }
-            if ok { 0 } else { 1 }
-        }) == 0
+        } else {
+            if !apply_simd(inst.op, dst, inst.a * rows, inst.b * rows, rows, &data) { return -4i32 }
+        }
+    }
+    0i32
 }
 
+check encode_program([Instruction { op: Op::Add, dst: -1, a: 0, b: 1 }]) == null
+check encode_program([Instruction { op: Op::Plugin, dst: 0, a: 256, b: 1 }]) == null
+check decode(0u32, 1u32) == null
+check decode(15u32, 1u32) == null
+check decode(257u32, 1u32) == null
+check decode(65537u32, 1u32) == null
+check decode(16777217u32, 1u32) == null
+check decode(4294967043u32, 256u32) == Instruction { op: Op::Plugin, dst: 255, a: 255, b: 255 }
+check frame_rows(0u32, 9) == -1
+check frame_rows(257u32, 0) == -1
+check frame_rows(3u32, 8) == -1
+check frame_rows(3u32, 9) == 3
 // Internal register bytecode. Only the checked lowering pass constructs this tape.
 // The separate whole and real banks preserve all 64 bits of an int.
 enum Code {

@@ -1,9 +1,9 @@
 // Shared browser and Node embedding. The module owns parsing through execution.
 export function load(bytes, dispatch) {
     const module = new WebAssembly.Module(bytes)
-    function lina_plugin(id, method, ptr, rows) {
+    function lina_plugin(id, method, request, size, ptr, rows) {
         const data = new Float64Array(vm.memory.buffer, ptr >>> 0, rows)
-        return dispatch(id, method, data)
+        return dispatch(id, method, data, new Uint8Array(vm.memory.buffer, request >>> 0, size))
     }
     const vm = new WebAssembly.Instance(module, { env: { lina_plugin } }).exports
     vm.__wasm_call_ctors?.()
@@ -29,8 +29,8 @@ export function load(bytes, dispatch) {
     }
 }
 
-export function plugin(id, method, data) {
-    if (id !== 7 || method !== 255) return 1
+export function plugin(id, method, data, request) {
+    if (request.length || id !== 7n || method !== 255) return 1
     if (data.length) data[0]++
     return 0
 }

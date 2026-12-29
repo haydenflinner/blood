@@ -9,10 +9,10 @@ const rows = 1025
 const program = [16777729, 131586, 4278649347] // golden assembly in vm.lina
 let calls = 0
 let lastLength
-function lina_plugin(id, method, ptr, n) {
+function lina_plugin(id, method, request, size, ptr, n) {
     calls++
     lastLength = n
-    if (id !== 7 || method !== 255) return 1
+    if (size || id !== 7n || method !== 255) return 1
     if (n) new Float64Array(vm.memory.buffer, ptr >>> 0, n)[0]++
     return 0
 }
@@ -93,21 +93,30 @@ assert.equal(vm.lina_execute(pc, 3, 3, frame, 4), -1)
 
 // Exercise odd and even tails, exact aliases, and both operand orders.
 for (let n = 0; n <= 17; n++) {
-    for (const tag of [1, 2]) {
+    for (const tag of [1, 2, 4, 5, 6, 7, 8]) {
         for (const dst of [0, 1, 2]) {
             code[0] = tag | (dst << 8) | (1 << 16)
-            for (let i = 0; i < 3 * n; i++) data[i] = i / 4 - 2
+            for (let i = 0; i < 3 * n; i++) data[i] = i / 4 + 1
             data[3 * n] = 999
             const expected = data.slice(0, 3 * n + 1)
             for (let i = 0; i < n; i++) {
                 const a = data[n + i], b = data[i]
-                expected[n * dst + i] = tag === 1 ? a + b : a * b
+                expected[n * dst + i] = [0, a+b, a*b, 0, a-b, a/b, Math.min(a,b), Math.max(a,b), Number(a<b)][tag]
             }
             assert.equal(vm.lina_execute(pc, 1, 3, frame, 3 * n), 0)
             assert.deepEqual(data.subarray(0, 3 * n + 1), expected)
         }
     }
 }
+for (const [tag, result] of [[9,[9,9,9]], [10,[2,2,2]], [11,[4,4,4]], [12,[10,10,10]], [13,[4,2,0]], [14,[2,4,3]]]) {
+    code[0] = tag | (1 << 24)
+    data.set([4,3,2,2,0,1])
+    assert.equal(vm.lina_execute(pc, 1, 2, frame, 6), 0)
+    assert.deepEqual(Array.from(data.slice(0,3)), result)
+}
+data.set([4,3,2,2,0,1.5])
+assert.equal(vm.lina_execute(pc, 1, 2, frame, 6), -4)
+assert.equal(data[0], 4)
 vm.blood_free(frame, 24 * rows)
 vm.blood_free(pc, 12)
 console.log(`column setup ${(done - start).toFixed(3)} ms, first ${((done - ready) * 1000).toFixed(3)} us, warm ${mean.toFixed(3)} us`)
