@@ -1,0 +1,698 @@
+namespace lina.elab
+
+/// Mutable state carried by the backward liveness pass that finds last-use moves.
+priv struct LiveCtx {
+    floor: u32
+    /// Slots owned in emitted Blood: `move` parameters and `let`-bound locals.
+    owned_slots: Vec<u32>
+    /// Live set at the enclosing loop's head (reached by `continue`).
+    loop_head: Vec<u32>
+    /// Live set after the enclosing loop exits (reached by `break`).
+    loop_exit: Vec<u32>
+    /// `ExprId.raw` values of non-Copy owned local reads that may move instead of cloning.
+    moves: Vec<u32>
+}
+
+priv fn add_move_expr(mut moves: Vec<u32>, raw: u32) {
+    if !has_live(moves, raw) {
+        moves.push(raw)
+    }
+}
+
+priv fn live_subset(sub: [u32], sup: [u32]) -> bool {
+    for s in sub {
+        if !has_live(sup, s) { return false }
+    }
+    true
+}
+
+priv fn collect_owned_slots(m: lina.syntax.Module, c: lina.check.Checked, body: lina.syntax.BlockId, floor: u32) -> Vec<u32> {
+    let owned: Vec<u32> = []
+    let s: u64 = floor.to_u64()
+    while s < c.locals.len() {
+        if c.locals[s].param && c.locals[s].mutated {
+            add_live(mut owned, s.to_u32())
+        }
+        s += 1
+    }
+    collect_let_slots_block(m, c, body, mut owned)
+    owned
+}
+
+priv fn collect_let_slots_block(m: lina.syntax.Module, c: lina.check.Checked, id: lina.syntax.BlockId, mut owned: Vec<u32>) {
+    let b = m.block(id)
+    for st in b.stmts {
+        collect_let_slots_stmt(m, c, st, mut owned)
+    }
+    if b.tail is .Some(t) {
+        collect_let_slots_expr(m, c, t, mut owned)
+    }
+}
+
+priv fn collect_let_slots_stmt(m: lina.syntax.Module, c: lina.check.Checked, id: lina.syntax.StmtId, mut owned: Vec<u32>) {
+    let st = m.stmt(id)
+    match st.kind {
+        .Let { value, otherwise, .. } | .LetPat { value, otherwise, .. } => {
+            if c.let_slot[id.raw] is .Some(slot) {
+                add_live(mut owned, slot)
+            }
+            collect_let_slots_expr(m, c, value, mut owned)
+            if otherwise is .Some(b) { collect_let_slots_block(m, c, b, mut owned) }
+        }
+        .Assign { target, value, .. } => {
+            collect_let_slots_expr(m, c, target, mut owned)
+            collect_let_slots_expr(m, c, value, mut owned)
+        }
+        .Expr(e) | .Check(e) | .Collect(e) | .Raise(e) => collect_let_slots_expr(m, c, e, mut owned)
+        .Return(v) | .Break(v) => {
+            if v is .Some(e) { collect_let_slots_expr(m, c, e, mut owned) }
+        }
+        .While { cond, body } => {
+            collect_let_slots_expr(m, c, cond, mut owned)
+            collect_let_slots_block(m, c, body, mut owned)
+        }
+        .WhileLet { value, body, .. } => {
+            collect_let_slots_expr(m, c, value, mut owned)
+            collect_let_slots_block(m, c, body, mut owned)
+        }
+        .Loop(b) => collect_let_slots_block(m, c, b, mut owned)
+        .For { iter, body, guard, .. } => {
+            collect_let_slots_expr(m, c, iter, mut owned)
+            if guard is .Some(g) { collect_let_slots_expr(m, c, g, mut owned) }
+            collect_let_slots_block(m, c, body, mut owned)
+        }
+        .ForCollect { iter, body, guard, .. } => {
+            collect_let_slots_expr(m, c, iter, mut owned)
+            if guard is .Some(g) { collect_let_slots_expr(m, c, g, mut owned) }
+            collect_let_slots_expr(m, c, body, mut owned)
+        }
+        _ => {}
+    }
+}
+
+priv fn collect_let_slots_expr(m: lina.syntax.Module, c: lina.check.Checked, id: lina.syntax.ExprId, mut owned: Vec<u32>) {
+    let e = m.expr(id)
+    match e.kind {
+        .Field { base, .. } | .OptionalField { base, .. } => collect_let_slots_expr(m, c, base, mut owned)
+        .Index { base, index } | .OptionalIndex { base, index } => {
+            collect_let_slots_expr(m, c, base, mut owned)
+            collect_let_slots_expr(m, c, index, mut owned)
+        }
+        .Call { callee, args } | .GenericCall { callee, args, .. } => {
+            collect_let_slots_expr(m, c, callee, mut owned)
+            for a in args { collect_let_slots_expr(m, c, a.value, mut owned) }
+        }
+        .MethodCall { recv, args, .. } | .GenericMethodCall { recv, args, .. } => {
+            collect_let_slots_expr(m, c, recv, mut owned)
+            for a in args { collect_let_slots_expr(m, c, a.value, mut owned) }
+        }
+        .Unary { operand, .. } | .Try(operand) | .Unwrap(operand) | .Raise(operand) | .Collect(operand) | .Is { value: operand, .. } => {
+            collect_let_slots_expr(m, c, operand, mut owned)
+        }
+        .Binary { lhs, rhs, .. } => {
+            collect_let_slots_expr(m, c, lhs, mut owned)
+            collect_let_slots_expr(m, c, rhs, mut owned)
+        }
+        .ChainCmp { first, steps } => {
+            collect_let_slots_expr(m, c, first, mut owned)
+            for st in steps { collect_let_slots_expr(m, c, st.rhs, mut owned) }
+        }
+        .If { cond, then, otherwise } => {
+            collect_let_slots_expr(m, c, cond, mut owned)
+            collect_let_slots_block(m, c, then, mut owned)
+            if otherwise is .Some(o) { collect_let_slots_expr(m, c, o, mut owned) }
+        }
+        .IfLet { value, then, otherwise, .. } => {
+            collect_let_slots_expr(m, c, value, mut owned)
+            collect_let_slots_block(m, c, then, mut owned)
+            if otherwise is .Some(o) { collect_let_slots_expr(m, c, o, mut owned) }
+        }
+        .Block(b) | .Loop(b) => collect_let_slots_block(m, c, b, mut owned)
+        .While { cond, body } => {
+            collect_let_slots_expr(m, c, cond, mut owned)
+            collect_let_slots_block(m, c, body, mut owned)
+        }
+        .WhileLet { value, body, .. } => {
+            collect_let_slots_expr(m, c, value, mut owned)
+            collect_let_slots_block(m, c, body, mut owned)
+        }
+        .For { iter, body, guard, .. } => {
+            collect_let_slots_expr(m, c, iter, mut owned)
+            if guard is .Some(g) { collect_let_slots_expr(m, c, g, mut owned) }
+            collect_let_slots_expr(m, c, body, mut owned)
+        }
+        .StructLit { fields, base, .. } | .PathStructLit { fields, base, .. } => {
+            for f in fields { collect_let_slots_expr(m, c, f.value, mut owned) }
+            if base is .Some(b) { collect_let_slots_expr(m, c, b, mut owned) }
+        }
+        .ListLit(items) | .Tuple(items) => {
+            for item in items { collect_let_slots_expr(m, c, item, mut owned) }
+        }
+        .MapLit(entries) => {
+            for en in entries {
+                collect_let_slots_expr(m, c, en.key, mut owned)
+                collect_let_slots_expr(m, c, en.value, mut owned)
+            }
+        }
+        .Match { scrutinee, arms, .. } => {
+            collect_let_slots_expr(m, c, scrutinee, mut owned)
+            for arm in arms {
+                if arm.guard is .Some(g) { collect_let_slots_expr(m, c, g, mut owned) }
+                collect_let_slots_expr(m, c, arm.body, mut owned)
+            }
+        }
+        .FStr(parts) => {
+            for p in parts {
+                match p {
+                    .Hole(h) => collect_let_slots_expr(m, c, h, mut owned)
+                    .HoleSpec { expr: h, .. } => collect_let_slots_expr(m, c, h, mut owned)
+                    _ => {}
+                }
+            }
+        }
+        .Return(v) | .Break(v) => {
+            if v is .Some(inner) { collect_let_slots_expr(m, c, inner, mut owned) }
+        }
+        .Catch { body, handler, .. } | .Absolve { body, handler } => {
+            collect_let_slots_expr(m, c, body, mut owned)
+            collect_let_slots_expr(m, c, handler, mut owned)
+        }
+        .Range { start, end, .. } => {
+            if start is .Some(lo) { collect_let_slots_expr(m, c, lo, mut owned) }
+            if end is .Some(hi) { collect_let_slots_expr(m, c, hi, mut owned) }
+        }
+        _ => {}
+    }
+}
+
+priv fn fn_param_kept(c: lina.check.Checked, f: u32, idx: u64) -> bool {
+    if idx >= c.fns[f].params.len() { return false }
+    let slot = c.fns[f].params[idx].slot
+    !lina.check.is_callback_param(c, slot) && c.locals[slot].mutated
+}
+
+priv fn live_loop_fixed_for(
+    mut ctx: LiveCtx,
+    m: lina.syntax.Module,
+    c: lina.check.Checked,
+    body_block: Option<lina.syntax.BlockId>,
+    body_expr: Option<lina.syntax.ExprId>,
+    guard: Option<lina.syntax.ExprId>,
+    live_after: [u32],
+    record: bool,
+) -> Vec<u32> {
+    let saved_head = std.mem.take(mut ctx.loop_head)
+    let saved_exit = std.mem.take(mut ctx.loop_exit)
+    let head = clone_live(live_after)
+    ctx.loop_exit = clone_live(live_after)
+    let iter: u64 = 0
+    while iter < 16 {
+        ctx.loop_head = clone_live(head)
+        let before = if body_block is .Some(b) {
+            live_val_block(mut ctx, m, c, b, .Discard, clone_live(head), false)
+        } else if body_expr is .Some(be) {
+            live_val_expr(mut ctx, m, c, be, false, clone_live(head), false)
+        } else {
+            clone_live(head)
+        }
+        if guard is .Some(g) {
+            before = live_val_expr(mut ctx, m, c, g, false, move before, false)
+        }
+        if live_subset(before, head) { break }
+        union_live(mut head, before)
+        iter += 1
+    }
+    ctx.loop_head = clone_live(head)
+    let final_before = if record {
+        let b = if body_block is .Some(blk) {
+            live_val_block(mut ctx, m, c, blk, .Discard, clone_live(head), true)
+        } else if body_expr is .Some(be) {
+            live_val_expr(mut ctx, m, c, be, false, clone_live(head), true)
+        } else {
+            clone_live(head)
+        }
+        if guard is .Some(g) {
+            b = live_val_expr(mut ctx, m, c, g, false, move b, true)
+        }
+        b
+    } else {
+        clone_live(head)
+    }
+    union_live(mut final_before, live_after)
+    ctx.loop_head = saved_head
+    ctx.loop_exit = saved_exit
+    final_before
+}
+
+priv fn live_loop_fixed_while(
+    mut ctx: LiveCtx,
+    m: lina.syntax.Module,
+    c: lina.check.Checked,
+    cond: lina.syntax.ExprId,
+    body: lina.syntax.BlockId,
+    live_after: [u32],
+    record: bool,
+) -> Vec<u32> {
+    let saved_head = std.mem.take(mut ctx.loop_head)
+    let saved_exit = std.mem.take(mut ctx.loop_exit)
+    let head = clone_live(live_after)
+    ctx.loop_exit = clone_live(live_after)
+    let iter: u64 = 0
+    while iter < 16 {
+        ctx.loop_head = clone_live(head)
+        let b_in = live_val_block(mut ctx, m, c, body, .Discard, clone_live(head), false)
+        union_live(mut b_in, live_after)
+        let before_cond = live_val_expr(mut ctx, m, c, cond, false, move b_in, false)
+        if live_subset(before_cond, head) { break }
+        union_live(mut head, before_cond)
+        iter += 1
+    }
+    ctx.loop_head = clone_live(head)
+    let out = if record {
+        let b_in = live_val_block(mut ctx, m, c, body, .Discard, clone_live(head), true)
+        union_live(mut b_in, live_after)
+        live_val_expr(mut ctx, m, c, cond, false, move b_in, true)
+    } else {
+        clone_live(head)
+    }
+    ctx.loop_head = saved_head
+    ctx.loop_exit = saved_exit
+    out
+}
+
+priv fn live_loop_fixed_infinite(
+    mut ctx: LiveCtx,
+    m: lina.syntax.Module,
+    c: lina.check.Checked,
+    body: lina.syntax.BlockId,
+    live_after: [u32],
+    record: bool,
+) -> Vec<u32> {
+    let saved_head = std.mem.take(mut ctx.loop_head)
+    let saved_exit = std.mem.take(mut ctx.loop_exit)
+    let head: Vec<u32> = []
+    ctx.loop_exit = clone_live(live_after)
+    let iter: u64 = 0
+    while iter < 16 {
+        ctx.loop_head = clone_live(head)
+        let b_in = live_val_block(mut ctx, m, c, body, .Discard, clone_live(head), false)
+        if live_subset(b_in, head) { break }
+        union_live(mut head, b_in)
+        iter += 1
+    }
+    ctx.loop_head = clone_live(head)
+    let out = if record {
+        live_val_block(mut ctx, m, c, body, .Discard, clone_live(head), true)
+    } else {
+        clone_live(head)
+    }
+    ctx.loop_head = saved_head
+    ctx.loop_exit = saved_exit
+    out
+}
+
+priv fn live_val_expr(
+    mut ctx: LiveCtx,
+    m: lina.syntax.Module,
+    c: lina.check.Checked,
+    id: lina.syntax.ExprId,
+    kept: bool,
+    move live: Vec<u32>,
+    record: bool,
+) -> Vec<u32> {
+    let how = c.coerce[id.raw]
+    let inner_kept = kept || how == .Wrap || how == .Select || how == .OkWrap
+    let e = m.expr(id)
+    match e.kind {
+        .Name(_) => {
+            if c.target[id.raw] is .Local(slot) {
+                let is_narrow = c.narrow_reads.lookup(id.raw) is .Some(_)
+                if record && inner_kept && !is_narrow && has_live(ctx.owned_slots, slot) && slot >= ctx.floor && !is_copy(c, c.expr_ty[id.raw], 0) && !has_live(live, slot) {
+                    add_move_expr(mut ctx.moves, id.raw)
+                }
+                add_live(mut live, slot)
+            }
+            live
+        }
+        .Field { base, .. } => live_val_expr(mut ctx, m, c, base, false, move live, record)
+        .OptionalField { base, .. } => live_val_expr(mut ctx, m, c, base, false, move live, record)
+        .Index { base, index } => {
+            let l1 = live_val_expr(mut ctx, m, c, index, false, move live, record)
+            live_val_expr(mut ctx, m, c, base, false, move l1, record)
+        }
+        .OptionalIndex { base, index } => {
+            let l1 = live_val_expr(mut ctx, m, c, index, false, move live, record)
+            live_val_expr(mut ctx, m, c, base, false, move l1, record)
+        }
+        .Call { callee, args } | .GenericCall { callee, args, .. } => {
+            let cur = live
+            match c.target[id.raw] {
+                .Fn(f) => {
+                    let i = args.len()
+                    while i > 0 {
+                        i -= 1
+                        let k_arg = fn_param_kept(c, f, i)
+                        cur = live_val_expr(mut ctx, m, c, args[i].value, k_arg, move cur, record)
+                    }
+                    cur
+                }
+                .Variant(_, _) => {
+                    let i = args.len()
+                    while i > 0 {
+                        i -= 1
+                        cur = live_val_expr(mut ctx, m, c, args[i].value, true, move cur, record)
+                    }
+                    cur
+                }
+                .CallValue => {
+                    let i = args.len()
+                    while i > 0 {
+                        i -= 1
+                        cur = live_val_expr(mut ctx, m, c, args[i].value, true, move cur, record)
+                    }
+                    let is_cb = c.target[callee.raw] is .Local(slot) && lina.check.is_callback_param(c, slot)
+                    live_val_expr(mut ctx, m, c, callee, !is_cb, move cur, record)
+                }
+                .Builtin(.DeepClone) => {
+                    if args.len() == 1 {
+                        live_val_expr(mut ctx, m, c, args[0].value, false, move cur, record)
+                    } else {
+                        cur
+                    }
+                }
+                _ => {
+                    let i = args.len()
+                    while i > 0 {
+                        i -= 1
+                        cur = live_val_expr(mut ctx, m, c, args[i].value, false, move cur, record)
+                    }
+                    live_val_expr(mut ctx, m, c, callee, false, move cur, record)
+                }
+            }
+        }
+        .MethodCall { recv, name, args } | .GenericMethodCall { recv, name, args, .. } => {
+            let cur = live
+            match c.target[id.raw] {
+                .Fn(f) => {
+                    let i = args.len()
+                    while i > 0 {
+                        i -= 1
+                        let k_arg = fn_param_kept(c, f, i + 1)
+                        cur = live_val_expr(mut ctx, m, c, args[i].value, k_arg, move cur, record)
+                    }
+                    let k_recv = fn_param_kept(c, f, 0)
+                    live_val_expr(mut ctx, m, c, recv, k_recv, move cur, record)
+                }
+                .Member => {
+                    let mem = lina.check.member_of(c.unwrap_refined(c.expr_ty[recv.raw]), name)
+                    let i = args.len()
+                    while i > 0 {
+                        i -= 1
+                        let k_arg = if mem is .Some(mm) && i < mm.passes.len() { mm.passes[i] == .Move } else { false }
+                        cur = live_val_expr(mut ctx, m, c, args[i].value, k_arg, move cur, record)
+                    }
+                    let k_recv = if mem is .Some(mm) { mm.recv == .Move } else { false }
+                    live_val_expr(mut ctx, m, c, recv, k_recv, move cur, record)
+                }
+                .Hof => {
+                    let i = args.len()
+                    while i > 0 {
+                        i -= 1
+                        let k_arg = name == "fold" && i == 0
+                        cur = live_val_expr(mut ctx, m, c, args[i].value, k_arg, move cur, record)
+                    }
+                    live_val_expr(mut ctx, m, c, recv, false, move cur, record)
+                }
+                .CallValue => {
+                    let i = args.len()
+                    while i > 0 {
+                        i -= 1
+                        cur = live_val_expr(mut ctx, m, c, args[i].value, true, move cur, record)
+                    }
+                    live_val_expr(mut ctx, m, c, recv, false, move cur, record)
+                }
+                _ => {
+                    let i = args.len()
+                    while i > 0 {
+                        i -= 1
+                        cur = live_val_expr(mut ctx, m, c, args[i].value, false, move cur, record)
+                    }
+                    live_val_expr(mut ctx, m, c, recv, false, move cur, record)
+                }
+            }
+        }
+        .Unary { operand, .. } => live_val_expr(mut ctx, m, c, operand, false, move live, record)
+        .Binary { op, lhs, rhs } => {
+            let k_both = op == .Coalesce
+            let l1 = live_val_expr(mut ctx, m, c, rhs, k_both, move live, record)
+            live_val_expr(mut ctx, m, c, lhs, k_both, move l1, record)
+        }
+        .ChainCmp { first, steps } => {
+            let cur = live
+            let i = steps.len()
+            while i > 0 {
+                i -= 1
+                cur = live_val_expr(mut ctx, m, c, steps[i].rhs, false, move cur, record)
+            }
+            live_val_expr(mut ctx, m, c, first, false, move cur, record)
+        }
+        .If { cond, then, otherwise } => {
+            let tail: Tail = if inner_kept { .Value } else { .Discard }
+            let l_then = live_val_block(mut ctx, m, c, then, tail, clone_live(live), record)
+            let l_else = if otherwise is .Some(o) {
+                live_val_expr(mut ctx, m, c, o, inner_kept, clone_live(live), record)
+            } else {
+                live
+            }
+            union_live(mut l_then, l_else)
+            live_val_expr(mut ctx, m, c, cond, false, move l_then, record)
+        }
+        .IfLet { pat, value, unwrap, then, otherwise } => {
+            let tail: Tail = if inner_kept { .Value } else { .Discard }
+            let l_then = live_val_block(mut ctx, m, c, then, tail, clone_live(live), record)
+            let l_else = if otherwise is .Some(o) {
+                live_val_expr(mut ctx, m, c, o, inner_kept, clone_live(live), record)
+            } else {
+                live
+            }
+            union_live(mut l_then, l_else)
+            let k_val = pat is .Bind { .. } && !unwrap
+            live_val_expr(mut ctx, m, c, value, k_val, move l_then, record)
+        }
+        .Block(b) => {
+            let tail: Tail = if inner_kept { .Value } else { .Discard }
+            live_val_block(mut ctx, m, c, b, tail, move live, record)
+        }
+        .StructLit { fields, base, .. } | .PathStructLit { fields, base, .. } => {
+            let cur = if base is .Some(b) { live_val_expr(mut ctx, m, c, b, true, move live, record) } else { live }
+            let i = fields.len()
+            while i > 0 {
+                i -= 1
+                cur = live_val_expr(mut ctx, m, c, fields[i].value, true, move cur, record)
+            }
+            cur
+        }
+        .ListLit(items) | .Tuple(items) => {
+            let cur = live
+            let i = items.len()
+            while i > 0 {
+                i -= 1
+                cur = live_val_expr(mut ctx, m, c, items[i], true, move cur, record)
+            }
+            cur
+        }
+        .MapLit(entries) => {
+            let cur = live
+            let i = entries.len()
+            while i > 0 {
+                i -= 1
+                cur = live_val_expr(mut ctx, m, c, entries[i].value, true, move cur, record)
+                cur = live_val_expr(mut ctx, m, c, entries[i].key, true, move cur, record)
+            }
+            cur
+        }
+        .Lambda { .. } | .TypedLambda { .. } => {
+            if c.target[id.raw] is .Closure(k) {
+                for slot in c.closures[k].captures { add_live(mut live, slot) }
+            } else if c.target[id.raw] is .InlineClosure(k) {
+                // Inline closures passed to list_map/filter/count may run multiple times,
+                // so any outer local they reference must stay live (never record a move).
+                let body_id = lina.syntax.ExprId { raw: c.inline_closures[k].body }
+                live = live_val_expr(mut ctx, m, c, body_id, false, move live, false)
+            }
+            live
+        }
+        .Try(inner) => {
+            if c.target[id.raw] is .BailWith(slot) { add_live(mut live, slot) }
+            live_val_expr(mut ctx, m, c, inner, true, move live, record)
+        }
+        .Unwrap(inner) | .Raise(inner) => live_val_expr(mut ctx, m, c, inner, false, move live, record)
+        .Collect(inner) => live_val_expr(mut ctx, m, c, inner, true, move live, record)
+        .Match { scrutinee, arms, .. } => {
+            let arms_live: Vec<u32> = []
+            for arm in arms {
+                let l_arm = live_val_expr(mut ctx, m, c, arm.body, inner_kept, clone_live(live), record)
+                if arm.guard is .Some(g) {
+                    l_arm = live_val_expr(mut ctx, m, c, g, false, move l_arm, record)
+                }
+                union_live(mut arms_live, l_arm)
+            }
+            live_val_expr(mut ctx, m, c, scrutinee, false, move arms_live, record)
+        }
+        .Is { value, .. } => live_val_expr(mut ctx, m, c, value, false, move live, record)
+        .FStr(parts) => {
+            let cur = live
+            let i = parts.len()
+            while i > 0 {
+                i -= 1
+                match parts[i] {
+                    .Hole(h) => { cur = live_val_expr(mut ctx, m, c, h, false, move cur, record) }
+                    .HoleSpec { expr: h, .. } => { cur = live_val_expr(mut ctx, m, c, h, false, move cur, record) }
+                    _ => {}
+                }
+            }
+            cur
+        }
+        .Return(v) => {
+            if v is .Some(inner) { live_val_expr(mut ctx, m, c, inner, true, [], record) } else { [] }
+        }
+        .Break(v) => {
+            let after = clone_live(ctx.loop_exit)
+            if v is .Some(inner) { live_val_expr(mut ctx, m, c, inner, true, move after, record) } else { after }
+        }
+        .Continue => clone_live(ctx.loop_head)
+        .While { cond, body } => live_loop_fixed_while(mut ctx, m, c, cond, body, live, record)
+        .WhileLet { value, body, .. } => live_loop_fixed_while(mut ctx, m, c, value, body, live, record)
+        .Loop(b) => live_loop_fixed_infinite(mut ctx, m, c, b, live, record)
+        .For { iter, body, guard, .. } => {
+            let l_body = if m.expr(body).kind is .Block(b) {
+                live_loop_fixed_for(mut ctx, m, c, .Some(b), .None, guard, live, record)
+            } else {
+                live_loop_fixed_for(mut ctx, m, c, .None, .Some(body), guard, live, record)
+            }
+            live_val_expr(mut ctx, m, c, iter, false, move l_body, record)
+        }
+        .Catch { body, handler, .. } | .Absolve { body, handler } => {
+            let l_h = live_val_expr(mut ctx, m, c, handler, false, clone_live(live), record)
+            union_live(mut l_h, live)
+            live_val_expr(mut ctx, m, c, body, false, move l_h, record)
+        }
+        .Range { start, end, .. } => {
+            let cur = if end is .Some(hi) { live_val_expr(mut ctx, m, c, hi, false, move live, record) } else { live }
+            if start is .Some(lo) { live_val_expr(mut ctx, m, c, lo, false, move cur, record) } else { cur }
+        }
+        _ => live
+    }
+}
+
+priv fn live_val_stmt(
+    mut ctx: LiveCtx,
+    m: lina.syntax.Module,
+    c: lina.check.Checked,
+    id: lina.syntax.StmtId,
+    move live: Vec<u32>,
+    record: bool,
+) -> Vec<u32> {
+    let st = m.stmt(id)
+    match st.kind {
+        .Let { value, otherwise, .. } | .LetPat { value, otherwise, .. } => {
+            if c.let_slot[id.raw] is .Some(slot) { remove_live(mut live, slot) }
+            let l_after = if otherwise is .Some(b) {
+                let l_else = live_val_block(mut ctx, m, c, b, .Discard, clone_live(live), record)
+                union_live(mut live, l_else)
+                live
+            } else {
+                live
+            }
+            live_val_expr(mut ctx, m, c, value, true, move l_after, record)
+        }
+        .Assign { target, op, value } => {
+            let te = m.expr(target)
+            if op is .None && te.kind is .Index { base, index } && c.expr_ty[base.raw] is .Dict(_, _) {
+                // dict_set_text evaluates: base, index (moved), value (moved).
+                let l1 = live_val_expr(mut ctx, m, c, value, true, move live, record)
+                let l2 = live_val_expr(mut ctx, m, c, index, true, move l1, record)
+                return live_val_expr(mut ctx, m, c, base, false, move l2, record)
+            }
+            let cur = live
+            if op is .None && te.kind is .Name(_) && c.target[target.raw] is .Local(slot) {
+                remove_live(mut cur, slot)
+            } else {
+                cur = live_val_expr(mut ctx, m, c, target, false, move cur, record)
+            }
+            live_val_expr(mut ctx, m, c, value, true, move cur, record)
+        }
+        .Expr(e) => live_val_expr(mut ctx, m, c, e, false, move live, record)
+        .Check(e) => live_val_expr(mut ctx, m, c, e, false, move live, record)
+        .Collect(e) => live_val_expr(mut ctx, m, c, e, true, move live, record)
+        .Raise(e) => live_val_expr(mut ctx, m, c, e, false, move live, record)
+        .Return(v) => {
+            if v is .Some(e) { live_val_expr(mut ctx, m, c, e, true, [], record) } else { [] }
+        }
+        .Break(v) => {
+            let after = clone_live(ctx.loop_exit)
+            if v is .Some(e) { live_val_expr(mut ctx, m, c, e, true, move after, record) } else { after }
+        }
+        .Continue => clone_live(ctx.loop_head)
+        .While { cond, body } => live_loop_fixed_while(mut ctx, m, c, cond, body, live, record)
+        .WhileLet { value, body, .. } => live_loop_fixed_while(mut ctx, m, c, value, body, live, record)
+        .Loop(b) => live_loop_fixed_infinite(mut ctx, m, c, b, live, record)
+        .For { iter, body, guard, .. } => {
+            let l_body = live_loop_fixed_for(mut ctx, m, c, .Some(body), .None, guard, live, record)
+            live_val_expr(mut ctx, m, c, iter, false, move l_body, record)
+        }
+        .ForCollect { iter, body, guard, .. } => {
+            let l_body = live_loop_fixed_for(mut ctx, m, c, .None, .Some(body), guard, live, record)
+            live_val_expr(mut ctx, m, c, iter, false, move l_body, record)
+        }
+        _ => live
+    }
+}
+
+priv fn live_val_block(
+    mut ctx: LiveCtx,
+    m: lina.syntax.Module,
+    c: lina.check.Checked,
+    id: lina.syntax.BlockId,
+    tail: Tail,
+    move live: Vec<u32>,
+    record: bool,
+) -> Vec<u32> {
+    let b = m.block(id)
+    let cur = if b.tail is .Some(t) {
+        let kept = tail != .Discard
+        live_val_expr(mut ctx, m, c, t, kept, move live, record)
+    } else {
+        live
+    }
+    let i = b.stmts.len()
+    while i > 0 {
+        i -= 1
+        cur = live_val_stmt(mut ctx, m, c, b.stmts[i], move cur, record)
+    }
+    cur
+}
+
+/// Returns the `ExprId.raw` values of non-Copy owned local reads in `body` that are the
+/// last use on every control-flow path and sit in a keeping context, so the emitter can
+/// move instead of cloning them.
+pub fn find_move_exprs(m: lina.syntax.Module, c: lina.check.Checked, body: lina.syntax.BlockId, floor: u32) -> Vec<u32> {
+    let owned_slots = collect_owned_slots(m, c, body, floor)
+    let ctx = LiveCtx {
+        floor
+        owned_slots
+        loop_head: []
+        loop_exit: []
+        moves: []
+    }
+    let _ = live_val_block(mut ctx, m, c, body, .Exit, [], true)
+    ctx.moves
+}
+
+/// Whether expression `raw` should move its owned local instead of cloning it.
+priv fn should_move_expr(o: Out, raw: u32) -> bool {
+    for id in o.move_exprs {
+        if id == raw { return true }
+    }
+    false
+}
