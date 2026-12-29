@@ -1,0 +1,250 @@
+namespace lina.lsp
+
+/// Cached parse and type-check state for one open `.lina` document.
+pub struct DocState {
+    pub text: str
+    pub version: i64
+    pub module: Option<lina.syntax.Module>
+    pub checked: Option<lina.check.Checked>
+    pub parse_err: Option<lina.syntax.Error>
+}
+
+/// Parses and type-checks `text` in-process, returning the cached state and LSP diagnostics.
+pub fn analyze_doc(text: str, version: i64) -> (DocState, Vec<Diagnostic>) {
+    let diags: Vec<Diagnostic> = []
+    let parsed = try lina.syntax.parse(text)
+    match parsed {
+        .Err(e) => {
+            diags.push(Diagnostic {
+                range: span_to_range(text, e.at)
+                severity: DIAG_ERROR
+                source: DIAG_SOURCE_LINA
+                message: e.message.clone()
+            })
+            (DocState {
+                text: text.clone()
+                version
+                module: .None
+                checked: .None
+                parse_err: .Some(e)
+            }, diags)
+        }
+        .Ok(m) => {
+            let checked = lina.check.check(m)
+            for d in checked.diags {
+                let msg = d.message.clone()
+                if d.help is .Some(h) && h.len() > 0 {
+                    msg.push("\nhelp: ")
+                    msg.push(h)
+                }
+                diags.push(Diagnostic {
+                    range: span_to_range(text, d.at)
+                    severity: DIAG_ERROR
+                    source: DIAG_SOURCE_LINA
+                    message: msg
+                })
+            }
+            (DocState {
+                text: text.clone()
+                version
+                module: .Some(m)
+                checked: .Some(checked)
+                parse_err: .None
+            }, diags)
+        }
+    }
+}
+
+/// Stateful JSON-RPC handler implementing the Lina′ Language Server Protocol.
+pub struct Handler {
+    pub docs: Map<str, DocState>
+    pub outbox: Vec<str>
+    pub initialized: bool
+    pub shutdown: bool
+    pub exit_requested: bool
+    pub exit_code: u8
+}
+
+/// Creates a fresh `Handler` with no open documents.
+pub fn Handler.new() -> Handler {
+    Handler {
+        docs: Map.new()
+        outbox: []
+        initialized: false
+        shutdown: false
+        exit_requested: false
+        exit_code: 0u8
+    }
+}
+
+priv fn queue_publish_diagnostics(mut h: Handler, move uri: str, version: Option<i64>, move diagnostics: Vec<Diagnostic>) {
+    let params = PublishDiagnosticsParams { uri, version, diagnostics }
+    let buf = std.bytes.Bytes.new()
+    let ok = try {
+        jsonrpc.encode_notification_typed_into<PublishDiagnosticsParams>("textDocument/publishDiagnostics", params, mut buf)?
+        true
+    }
+    if ok is .Ok(true) {
+        let converted = try buf.to_str()
+        if converted is .Ok(s) {
+            h.outbox.push(s)
+        }
+    }
+}
+
+priv fn initialize_result() -> InitializeResult {
+    InitializeResult {
+        capabilities: ServerCapabilities {
+            position_encoding: ENCODING_UTF16
+            text_document_sync: TextDocumentSyncOptions {
+                open_close: true
+                change: SYNC_FULL
+            }
+        }
+        server_info: ServerInfo {
+            name: "lina-lsp"
+            version: "0.1.0"
+        }
+    }
+}
+
+impl jsonrpc.Handler for Handler {
+    fn call(mut h: Self, req: jsonrpc.RequestView, mut out: jsonrpc.ResultWriter) fails { jsonrpc.RpcError } {
+        if req.method_eq("initialize") {
+            h.initialized = true
+            out.value<InitializeResult>(initialize_result())
+            return
+        }
+        if req.method_eq("shutdown") {
+            h.shutdown = true
+            out.null()
+            return
+        }
+        if h.shutdown {
+            fail jsonrpc.RpcError.new(ERR_INVALID_REQUEST, "server is shutting down")
+        }
+        let method = try req.method_str()
+        let name = match method {
+            .Ok(m) => m
+            .Err(_) => "<unknown>"
+        }
+        fail jsonrpc.RpcError.new(ERR_METHOD_NOT_FOUND, "method not found: $name")
+    }
+
+    fn notify(mut h: Self, req: jsonrpc.RequestView) {
+        if req.method_eq("initialized") || req.method_eq("$/cancelRequest") {
+            return
+        }
+        if req.method_eq("exit") {
+            h.exit_requested = true
+            h.exit_code = if h.shutdown { 0u8 } else { 1u8 }
+            return
+        }
+        if req.method_eq("textDocument/didOpen") {
+            let parsed = try req.decode_params<DidOpenTextDocumentParams>()
+            let .Ok(params) = parsed else { return }
+            let uri = params.text_document.uri
+            let version = params.text_document.version
+            let (state, diags) = analyze_doc(params.text_document.text, version)
+            h.docs.insert(uri.clone(), move state)
+            queue_publish_diagnostics(mut h, move uri, .Some(version), move diags)
+            return
+        }
+        if req.method_eq("textDocument/didChange") {
+            let parsed = try req.decode_params<DidChangeTextDocumentParams>()
+            let .Ok(params) = parsed else { return }
+            if params.content_changes.len() == 0 { return }
+            let last_idx = params.content_changes.len() - 1
+            let text = params.content_changes[last_idx].text.clone()
+            let uri = params.text_document.uri
+            let version = params.text_document.version
+            let (state, diags) = analyze_doc(text, version)
+            h.docs.insert(uri.clone(), move state)
+            queue_publish_diagnostics(mut h, move uri, .Some(version), move diags)
+            return
+        }
+        if req.method_eq("textDocument/didClose") {
+            let parsed = try req.decode_params<DidCloseTextDocumentParams>()
+            let .Ok(params) = parsed else { return }
+            let uri = params.text_document.uri
+            let _ = h.docs.remove(uri)
+            queue_publish_diagnostics(mut h, move uri, .None, [])
+            return
+        }
+    }
+}
+
+/// Processes one JSON-RPC message body through `srv`, returning every outgoing JSON body
+/// (the response if any, followed by queued notifications such as `publishDiagnostics`).
+pub fn handle_message(move srv: jsonrpc.Server<Handler>, body: str) -> (jsonrpc.Server<Handler>, Vec<str>) {
+    let msgs: Vec<str> = []
+    let resp_buf = std.bytes.Bytes.new()
+    let has_resp = srv.handle_into(body, mut resp_buf)
+    if has_resp {
+        let converted = try resp_buf.to_str()
+        if converted is .Ok(s) {
+            msgs.push(s)
+        }
+    }
+    let h = srv.into_handler()
+    let outbox = std.mem.take(mut h.outbox)
+    for m in move outbox {
+        msgs.push(move m)
+    }
+    (jsonrpc.Server.new<Handler>(move h), msgs)
+}
+
+/// Pure end-to-end entry point: feeds `Content-Length`-framed LSP input and returns all
+/// `Content-Length`-framed responses and notifications concatenated.
+pub fn serve(input: str) -> str {
+    let reader = FrameReader.new()
+    reader.push_str(input)
+    let srv = jsonrpc.Server.new<Handler>(Handler.new())
+    let out = std.bytes.Bytes.new()
+    loop {
+        let polled = try reader.try_pop()
+        match polled {
+            .Ok(.Frame { body }) => {
+                let (next_srv, responses) = handle_message(move srv, body)
+                srv = move next_srv
+                for r in responses {
+                    encode_frame_into(mut out, r)
+                }
+                if srv.handler().exit_requested {
+                    break
+                }
+            }
+            _ => break
+        }
+    }
+    let text = try out.to_str()
+    match text {
+        .Ok(s) => s
+        .Err(_) => ""
+    }
+}
+
+/// Runs the Lina′ LSP server over stdin/stdout until `exit` or EOF.
+pub fn run_stdio() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let reader = FrameReader.new()
+    let srv = jsonrpc.Server.new<Handler>(Handler.new())
+    loop {
+        let next = read_stdio_frame(mut reader) catch {
+            FrameError { .. } => return 1u8
+            _ => ?
+        }
+        match next {
+            .Some(body) => {
+                let (next_srv, responses) = handle_message(move srv, body)
+                srv = move next_srv
+                for r in responses {
+                    write_stdio_frame(r)?
+                }
+                if srv.handler().exit_requested {
+                    return srv.handler().exit_code
+                }
+            }
+            .None => return srv.handler().exit_code
+        }
+    }
+}

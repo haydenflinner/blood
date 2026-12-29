@@ -1,0 +1,126 @@
+namespace lina.lsp
+
+priv fn frame_all(bodies: [str]) -> str {
+    let out = ""
+    for b in bodies {
+        out.push(encode_frame_str(b))
+    }
+    out
+}
+
+priv fn decode_all_frames(stream: str) -> Vec<str> {
+    let reader = FrameReader.new()
+    reader.push_str(stream)
+    let out: Vec<str> = []
+    loop {
+        let polled = try reader.try_pop()
+        match polled {
+            .Ok(.Frame { body }) => out.push(body)
+            _ => break
+        }
+    }
+    out
+}
+
+test "byte_to_pos and pos_to_byte handle ASCII, CRLF, 2-byte, 3-byte, and 4-byte UTF-8" {
+    let src = "aé中😀b\r\nxyz"
+    // Byte layout:
+    // 'a'  : 0..1 (UTF-16 col 0..1)
+    // 'é'  : 1..3 (UTF-16 col 1..2)
+    // '中' : 3..6 (UTF-16 col 2..3)
+    // '😀' : 6..10 (UTF-16 col 3..5, surrogate pair!)
+    // 'b'  : 10..11 (UTF-16 col 5..6)
+    // '\r\n': 11..13
+    // 'x'  : 13..14 (line 1, col 0)
+    assert byte_to_pos(src, 0) == Position { line: 0, character: 0 }
+    assert byte_to_pos(src, 1) == Position { line: 0, character: 1 }
+    assert byte_to_pos(src, 3) == Position { line: 0, character: 2 }
+    assert byte_to_pos(src, 6) == Position { line: 0, character: 3 }
+    assert byte_to_pos(src, 10) == Position { line: 0, character: 5 }
+    assert byte_to_pos(src, 11) == Position { line: 0, character: 6 }
+    assert byte_to_pos(src, 13) == Position { line: 1, character: 0 }
+    assert byte_to_pos(src, 16) == Position { line: 1, character: 3 }
+    assert byte_to_pos(src, 999) == Position { line: 1, character: 3 }
+
+    // Round-trip back to byte offsets
+    assert pos_to_byte(src, Position { line: 0, character: 0 }) == .Some(0)
+    assert pos_to_byte(src, Position { line: 0, character: 1 }) == .Some(1)
+    assert pos_to_byte(src, Position { line: 0, character: 2 }) == .Some(3)
+    assert pos_to_byte(src, Position { line: 0, character: 3 }) == .Some(6)
+    // Inside surrogate pair maps to start of emoji
+    assert pos_to_byte(src, Position { line: 0, character: 4 }) == .Some(6)
+    assert pos_to_byte(src, Position { line: 0, character: 5 }) == .Some(10)
+    assert pos_to_byte(src, Position { line: 0, character: 6 }) == .Some(11)
+    assert pos_to_byte(src, Position { line: 1, character: 0 }) == .Some(13)
+    assert pos_to_byte(src, Position { line: 1, character: 3 }) == .Some(16)
+    assert pos_to_byte(src, Position { line: 1, character: 4 }) == .None
+    assert pos_to_byte(src, Position { line: 2, character: 0 }) == .None
+
+    let sp = lina.syntax.Span { start: 6u32, end: 11u32 }
+    assert span_to_range(src, sp) == Range {
+        start: Position { line: 0, character: 3 }
+        end: Position { line: 0, character: 6 }
+    }
+}
+
+test "frame reader decodes split chunks and extra headers" {
+    let body = "{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}"
+    let raw = "Content-Type: application/vscode-jsonrpc; charset=utf-8\r\nContent-Length: ${body.len()}\r\n\r\n$body"
+    let r = FrameReader.new()
+    r.push_str(raw[0..10])
+    assert (try r.try_pop()) == .Ok(.NeedMore)
+    r.push_str(raw[10..raw.len()])
+    assert (try r.try_pop()) == .Ok(.Frame { body })
+    assert (try r.try_pop()) == .Ok(.NeedMore)
+    assert (try r.finish_eof()) is .Ok(_)
+}
+
+test "serve handles lifecycle, didOpen with parse and type errors, didChange fix, and didClose" {
+    let input = frame_all([
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"capabilities\":{}}}",
+        "{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}",
+        "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"file:///a.lina\",\"languageId\":\"lina\",\"version\":1,\"text\":\"let x: int = \\\"oops\\\"\\n\"}}}",
+        "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{\"textDocument\":{\"uri\":\"file:///a.lina\",\"version\":2},\"contentChanges\":[{\"text\":\"let x: int = 42\\n\"}]}}",
+        "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"file:///b.lina\",\"languageId\":\"lina\",\"version\":1,\"text\":\"fn broken(\\n\"}}}",
+        "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didClose\",\"params\":{\"textDocument\":{\"uri\":\"file:///a.lina\"}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"workspace/nope\",\"params\":{}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"shutdown\"}",
+        "{\"jsonrpc\":\"2.0\",\"method\":\"exit\"}",
+    ])
+    let output = serve(input)
+    let frames = decode_all_frames(output)
+    assert frames.len() == 7
+
+    // initialize response
+    assert frames[0].contains("\"id\":1")
+    assert frames[0].contains("\"positionEncoding\":\"utf-16\"")
+    assert frames[0].contains("\"textDocumentSync\"")
+    assert frames[0].contains("\"change\":1")
+
+    // didOpen type error diagnostics (line 0, UTF-16 column)
+    assert frames[1].contains("\"method\":\"textDocument/publishDiagnostics\"")
+    assert frames[1].contains("\"uri\":\"file:///a.lina\"")
+    assert frames[1].contains("\"version\":1")
+    assert frames[1].contains("expected `int`, found `str`")
+
+    // didChange fixes error -> empty diagnostics
+    assert frames[2].contains("\"uri\":\"file:///a.lina\"")
+    assert frames[2].contains("\"version\":2")
+    assert frames[2].contains("\"diagnostics\":[]")
+
+    // didOpen parse error diagnostics
+    assert frames[3].contains("\"uri\":\"file:///b.lina\"")
+    assert frames[3].contains("\"diagnostics\":[{")
+
+    // didClose clears diagnostics
+    assert frames[4].contains("\"uri\":\"file:///a.lina\"")
+    assert frames[4].contains("\"diagnostics\":[]")
+
+    // unknown method returns -32601
+    assert frames[5].contains("\"id\":2")
+    assert frames[5].contains("-32601")
+
+    // shutdown returns null
+    assert frames[6].contains("\"id\":3")
+    assert frames[6].contains("\"result\":null")
+}

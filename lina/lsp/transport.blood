@@ -1,0 +1,267 @@
+namespace lina.lsp
+
+/// Maximum LSP message body size in bytes (16 MiB).
+pub const MAX_FRAME_BYTES: u64 = 16_777_216u64
+
+/// Maximum LSP header block size in bytes, excluding the terminating `\r\n\r\n` (8 KiB).
+pub const MAX_HEADER_BYTES: u64 = 8_192u64
+
+priv const CR: u8 = '\r'
+priv const LF: u8 = '\n'
+priv const COLON: u8 = ':'
+priv const SPACE: u8 = ' '
+priv const TAB: u8 = '\t'
+
+/// Why an incoming LSP frame could not be decoded.
+@derive(Copy, Eq, Show)
+pub enum FrameErrorKind {
+    MissingContentLength
+    InvalidContentLength
+    DuplicateContentLength
+    MalformedHeader
+    HeaderTooLarge
+    BodyTooLarge
+    TruncatedFrame
+    InvalidUtf8
+}
+
+/// A transport-level framing error on the LSP byte stream.
+@derive(Eq, Show)
+pub struct FrameError {
+    pub kind: FrameErrorKind
+    pub message: str
+}
+
+/// Outcome of trying to pop one complete frame from `FrameReader`.
+@derive(Eq, Show)
+pub enum FramePoll {
+    NeedMore
+    Frame { body: str }
+}
+
+/// Incremental, bounded `Content-Length` frame decoder.
+pub struct FrameReader {
+    pub buf: std.bytes.Bytes
+    priv max_frame_bytes: u64
+    priv max_header_bytes: u64
+}
+
+priv fn frame_err(kind: FrameErrorKind, move message: str) -> FrameError {
+    FrameError { kind, message }
+}
+
+priv fn is_ows(b: u8) -> bool {
+    b == SPACE || b == TAB
+}
+
+priv fn find_header_end(data: [u8]) -> Option<u64> {
+    let n = data.len()
+    if n < 4 { return .None }
+    let lim = n - 3
+    let i: u64 = 0
+    while i < lim {
+        if data[i] == CR && data[i + 1] == LF && data[i + 2] == CR && data[i + 3] == LF {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn can_complete_header_end(data: [u8], max_header_bytes: u64) -> bool {
+    let total = data.len()
+    if total <= max_header_bytes { return true }
+    let excess = total - max_header_bytes
+    if excess > 3 { return false }
+    if excess <= 1 && data[total - 1] == CR { return true }
+    if excess <= 2 && total >= 2 && data[total - 2] == CR && data[total - 1] == LF { return true }
+    total >= 3 && data[total - 3] == CR && data[total - 2] == LF && data[total - 1] == CR
+}
+
+/// Parses an LSP header block (without trailing `\r\n\r\n`) and returns its `Content-Length`.
+pub fn parse_content_length(headers: [u8]) -> u64 fails { FrameError } {
+    let n = headers.len()
+    let pos: u64 = 0
+    let has_len = false
+    let content_len: u64 = 0
+    while pos < n {
+        let j = pos
+        let line_end = n
+        while j < n {
+            let b = headers[j]
+            if b == CR {
+                if j + 1 < n && headers[j + 1] == LF {
+                    line_end = j
+                    break
+                }
+                fail frame_err(.MalformedHeader, "bare CR in LSP header")
+            }
+            if b == LF {
+                fail frame_err(.MalformedHeader, "bare LF in LSP header")
+            }
+            j += 1
+        }
+        if line_end == pos {
+            fail frame_err(.MalformedHeader, "empty LSP header line")
+        }
+        let colon = std.bytes.find_byte(headers, pos, line_end, COLON)
+        if colon == line_end || colon == pos {
+            fail frame_err(.MalformedHeader, "missing ':' or empty LSP header name")
+        }
+        let k = pos
+        while k < colon {
+            if is_ows(headers[k]) {
+                fail frame_err(.MalformedHeader, "whitespace in LSP header name")
+            }
+            k += 1
+        }
+        if std.bytes.eq_ignore_ascii_case(headers, pos, colon, "content-length") {
+            if has_len {
+                fail frame_err(.DuplicateContentLength, "duplicate Content-Length header")
+            }
+            let val_lo = colon + 1
+            while val_lo < line_end && is_ows(headers[val_lo]) {
+                val_lo += 1
+            }
+            let val_hi = line_end
+            while val_hi > val_lo && is_ows(headers[val_hi - 1]) {
+                val_hi -= 1
+            }
+            if val_lo >= val_hi || !std.text.is_ascii_digit(headers[val_lo]) {
+                fail frame_err(.InvalidContentLength, "Content-Length must be a non-negative integer")
+            }
+            let cur = val_lo
+            let parsed = try {
+                std.bytes.parse_u64(headers, 10u8, mut cur)?
+            } catch {
+                std.Malformed { .. } => fail frame_err(.InvalidContentLength, "invalid Content-Length")
+                std.Overflow { .. } => fail frame_err(.InvalidContentLength, "Content-Length overflow")
+            }
+            if cur != val_hi {
+                fail frame_err(.InvalidContentLength, "trailing bytes in Content-Length")
+            }
+            content_len = parsed
+            has_len = true
+        }
+        pos = if line_end < n { line_end + 2 } else { n }
+    }
+    if !has_len {
+        fail frame_err(.MissingContentLength, "missing Content-Length header")
+    }
+    content_len
+}
+
+/// Creates a `FrameReader` with default byte caps.
+pub fn FrameReader.new() -> FrameReader {
+    FrameReader.with_limits(MAX_FRAME_BYTES, MAX_HEADER_BYTES)
+}
+
+/// Creates a `FrameReader` with explicit byte caps for headers and bodies.
+pub fn FrameReader.with_limits(max_frame_bytes: u64, max_header_bytes: u64) -> FrameReader {
+    FrameReader {
+        buf: std.bytes.Bytes.new()
+        max_frame_bytes
+        max_header_bytes
+    }
+}
+
+/// Appends raw bytes into the reader buffer.
+pub fn FrameReader.push_str(mut r: FrameReader, chunk: str) {
+    r.buf.push_str(chunk)
+}
+
+/// Attempts to decode and remove the next complete UTF-8 frame from `r`.
+pub fn FrameReader.try_pop(mut r: FrameReader) -> FramePoll fails { FrameError } {
+    let total = r.buf.len()
+    let sep_opt = find_header_end(r.buf.view_of())
+    let sep = match sep_opt {
+        .Some(v) => v
+        .None => {
+            if total > r.max_header_bytes && !can_complete_header_end(r.buf.view_of(), r.max_header_bytes) {
+                r.buf.clear()
+                fail frame_err(.HeaderTooLarge, "LSP header exceeds limit")
+            }
+            return .NeedMore
+        }
+    }
+    if sep > r.max_header_bytes {
+        r.buf.clear()
+        fail frame_err(.HeaderTooLarge, "LSP header exceeds limit")
+    }
+    let content_len = try {
+        parse_content_length(r.buf.view_range(0, sep))?
+    } catch {
+        FrameError { kind, message } => {
+            r.buf.clear()
+            fail FrameError { kind, message }
+        }
+    }
+    if content_len > r.max_frame_bytes {
+        r.buf.clear()
+        fail frame_err(.BodyTooLarge, "LSP Content-Length exceeds limit")
+    }
+    let body_start = sep + 4
+    if total - body_start < content_len {
+        return .NeedMore
+    }
+    let body_end = body_start + content_len
+    let body = try {
+        r.buf.to_str_range(body_start, body_end)?
+    } catch {
+        std.Malformed { .. } => {
+            r.buf.clear()
+            fail frame_err(.InvalidUtf8, "LSP frame body is not valid UTF-8")
+        }
+    }
+    r.buf.consume(body_end)
+    .Frame { body }
+}
+
+/// Checks that no partial frame remains buffered when input reaches EOF.
+pub fn FrameReader.finish_eof(mut r: FrameReader) fails { FrameError } {
+    if r.buf.len() > 0 {
+        r.buf.clear()
+        fail frame_err(.TruncatedFrame, "unexpected EOF inside LSP frame")
+    }
+}
+
+/// Appends `Content-Length: <len>\r\n\r\n<body>` into `out`.
+pub fn encode_frame_into(mut out: std.bytes.Bytes, body: str) {
+    let header = "Content-Length: ${body.len()}\r\n\r\n"
+    out.push_str(header)
+    out.push_str(body)
+}
+
+/// Encodes `body` as a `Content-Length`-framed LSP byte buffer.
+pub fn encode_frame(body: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(body.len() + 32)
+    encode_frame_into(mut out, body)
+    out
+}
+
+/// Encodes `body` as a `Content-Length`-framed UTF-8 string.
+pub fn encode_frame_str(body: str) -> str {
+    "Content-Length: ${body.len()}\r\n\r\n$body"
+}
+
+/// Reads the next complete frame from stdin, or `.None` on clean EOF.
+pub fn read_stdio_frame(mut reader: FrameReader) -> Option<str> needs { std.sys.Stdio } fails { FrameError, std.sys.IoError } {
+    loop {
+        match reader.try_pop()? {
+            .Frame { body } => return .Some(body)
+            .NeedMore => {
+                let got = std.sys.Stdio.read_in(mut reader.buf)?
+                if got == 0 {
+                    reader.finish_eof()?
+                    return .None
+                }
+            }
+        }
+    }
+}
+
+/// Writes one `Content-Length`-framed JSON message to stdout.
+pub fn write_stdio_frame(body: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let framed = encode_frame(body)
+    std.sys.Stdio.write_out(framed.view_of())?
+}
