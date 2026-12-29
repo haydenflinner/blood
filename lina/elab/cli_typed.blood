@@ -1,0 +1,311 @@
+namespace lina.elab
+
+priv fn find_cli_struct_def(m: lina.syntax.Module, name: str) -> Option<lina.syntax.StructDef> {
+    for item in m.items {
+        if item is .Struct(def) && def.name == name {
+            return .Some(def.clone())
+        }
+    }
+    .None
+}
+
+priv fn field_attr_flag(attrs: [lina.syntax.Attr], attr_name: str) -> bool {
+    for a in attrs {
+        if a.name == attr_name { return true }
+    }
+    false
+}
+
+priv fn field_attr_str(attrs: [lina.syntax.Attr], attr_name: str) -> str {
+    for a in attrs {
+        if a.name == attr_name && a.args.len() > 0 { return a.args[0].clone() }
+    }
+    ""
+}
+
+priv fn cli_scalar_init(ty: lina.check.Ty) -> str {
+    match ty {
+        .Bool => "false"
+        .Str => "\"\""
+        .Int => "0i64"
+        .Float => "0.0"
+        .Nullable(_) => "Option.None"
+        .List(_) => "[]"
+        _ => "0i64"
+    }
+}
+
+priv fn cli_default_expr_text(m: lina.syntax.Module, eid: lina.syntax.ExprId, ty: lina.check.Ty) -> Option<str> {
+    let e = m.expr(eid)
+    match e.kind {
+        .Bool(b) => .Some(if b { "true" } else { "false" })
+        .Int(v) => .Some("${v}i64")
+        .Float(v) => .Some("$v")
+        .Str(s) => .Some("\"${escaped(s)}\"")
+        .Null => .Some("Option.None")
+        .Unary { op: .Neg, operand } => {
+            let oe = m.expr(operand)
+            match oe.kind {
+                .Int(v) => .Some("-${v}i64")
+                .Float(v) => .Some("-$v")
+                _ => .None
+            }
+        }
+        .ListLit(elems) => {
+            if elems.len() == 0 { return .Some("[]") }
+            let parts: Vec<str> = []
+            for el in elems {
+                let .Some(t) = cli_default_expr_text(m, el, if ty is .List(inner) { inner } else { .Error }) else {
+                    return .None
+                }
+                parts.push(t)
+            }
+            .Some("[${std.text.join(parts, ", ")}].to_vec()")
+        }
+        _ => .None
+    }
+}
+
+priv fn cli_parse_scalar_stmt(kind: lina.check.Ty, raw_var: str, label_expr: str, assign_target: str, is_opt: bool, is_list: bool) -> str {
+    let store = if is_list {
+        "$assign_target.push(v)"
+    } else if is_opt {
+        "$assign_target = Option.Some(v)"
+    } else {
+        "$assign_target = v"
+    }
+    match kind {
+        .Str => {
+            if is_list { "$assign_target.push($raw_var.clone())" }
+            else if is_opt { "$assign_target = Option.Some($raw_var.clone())" }
+            else { "$assign_target = $raw_var.clone()" }
+        }
+        .Int => "match lina.rt.str_to_int($raw_var) { .Some(v) => $store, .None => return Result.Err((false, \"invalid int for `$$$label_expr`: `$$$raw_var`\")) }"
+        .Float => "match lina.rt.str_to_float($raw_var) { .Some(v) => $store, .None => return Result.Err((false, \"invalid float for `$$$label_expr`: `$$$raw_var`\")) }"
+        .Bool => "match $raw_var { \"true\" | \"1\" | \"yes\" => { let v = true; $store }, \"false\" | \"0\" | \"no\" => { let v = false; $store }, _ => return Result.Err((false, \"invalid bool for `$$$label_expr`: `$$$raw_var`\")) }"
+        _ => ""
+    }
+}
+
+priv fn cli_base_ty(c: lina.check.Checked, ty: lina.check.Ty) -> (lina.check.Ty, bool, bool) {
+    let u = c.unwrap_refined(ty)
+    if u is .Nullable(inner) {
+        return (c.unwrap_refined(inner), true, false)
+    }
+    if u is .List(elem) {
+        return (c.unwrap_refined(elem), false, true)
+    }
+    (u, false, false)
+}
+
+/// Emits Blood parser helpers for every struct used with typed `cli::parse` / `cli::parse_or_exit`.
+priv fn emit_cli_helpers(m: lina.syntax.Module, c: lina.check.Checked) -> str {
+    if c.cli_parse_tys.len() == 0 { return "" }
+    let emitted_raw: Set<u32> = Set.new()
+    let emitted_parse: Set<u32> = Set.new()
+    let emitted_exit: Set<u32> = Set.new()
+    let out = ""
+    for k in c.cli_parse_tys.keys_view() {
+        let .Some(site) = c.cli_parse_tys.lookup(k) else { continue }
+        let si = site.struct_idx
+        let sn = ident(c.structs[si].name)
+        let raw_name = "lina_cli_parse_raw_$si"
+        if emitted_raw.insert(si) {
+            let def_opt = find_cli_struct_def(m, c.structs[si].name)
+            let help_lines: Vec<str> = []
+            let field_decls = ""
+            let neg_arms = ""
+            let flag_arms = ""
+            let pos_arms = ""
+            let pos_idx: u64 = 0
+            let req_checks = ""
+            let ctor_fields = ""
+
+            for i in 0..c.structs[si].fields.len() {
+                let fi = c.structs[si].fields[i]
+                let fdef_attrs: Vec<lina.syntax.Attr> = []
+                let fdef_expr: Option<lina.syntax.ExprId> = .None
+                if def_opt is .Some(def) {
+                    for fd in def.fields {
+                        if fd.name == fi.name {
+                            fdef_attrs = fd.attrs.clone()
+                            fdef_expr = fd.default
+                        }
+                    }
+                }
+                let flag = lina.check.cli_flag_name(fi.name)
+                let short = field_attr_str(fdef_attrs, "short")
+                let help = field_attr_str(fdef_attrs, "help")
+                let is_pos = field_attr_flag(fdef_attrs, "positional")
+                let (base, is_opt, is_list) = cli_base_ty(c, fi.ty)
+                let is_bool = !is_opt && !is_list && base is .Bool
+                let fty_text = ty_text(c, fi.ty)
+                let init = if fdef_expr is .Some(de) {
+                    cli_default_expr_text(m, de, c.unwrap_refined(fi.ty)) ?? cli_scalar_init(c.unwrap_refined(fi.ty))
+                } else {
+                    cli_scalar_init(c.unwrap_refined(fi.ty))
+                }
+                if is_opt && fdef_expr is .Some(de) && !(m.expr(de).kind is .Null) {
+                    if cli_default_expr_text(m, de, base) is .Some(dtxt) {
+                        init = "Option.Some($dtxt)"
+                    }
+                }
+                field_decls.push("    let f_$i: $fty_text = $init\n")
+                field_decls.push("    let f_${i}_seen: bool = false\n")
+                if !fi.has_default && !is_bool && !is_opt && !is_list {
+                    if is_pos {
+                        req_checks.push("    if !f_${i}_seen { return Result.Err((false, \"missing required argument `<${escaped(fi.name)}>`\")) }\n")
+                    } else {
+                        req_checks.push("    if !f_${i}_seen { return Result.Err((false, \"missing required flag `--${escaped(flag)}`\")) }\n")
+                    }
+                }
+                if i > 0 { ctor_fields.push(", ") }
+                ctor_fields.push("${ident(fi.name)}: f_$i")
+
+                let help_lbl = if is_pos {
+                    "<${escaped(fi.name)}>"
+                } else if short.len() > 0 {
+                    "-${escaped(short)}, --${escaped(flag)}"
+                } else {
+                    "--${escaped(flag)}"
+                }
+                if help.len() > 0 {
+                    help_lines.push("  $help_lbl  ${escaped(help)}")
+                } else {
+                    help_lines.push("  $help_lbl")
+                }
+
+                if is_pos {
+                    if is_list {
+                        let st = cli_parse_scalar_stmt(base, "tok", "tok", "f_$i", false, true)
+                        pos_arms.push("            $st\n            f_${i}_seen = true\n            i += 1\n            continue\n")
+                    } else {
+                        let st = cli_parse_scalar_stmt(base, "tok", "tok", "f_$i", is_opt, false)
+                        pos_arms.push("            if pos_i == ${pos_idx}u64 { $st; f_${i}_seen = true; pos_i += 1u64; i += 1; continue }\n")
+                        pos_idx += 1
+                    }
+                }
+                if is_bool {
+                    neg_arms.push("            \"${escaped(flag)}\" => { f_$i = false; f_${i}_seen = true; i += 1; continue }\n")
+                    if flag != fi.name {
+                        neg_arms.push("            \"${escaped(fi.name)}\" => { f_$i = false; f_${i}_seen = true; i += 1; continue }\n")
+                    }
+                    let cond = if short.len() > 0 {
+                        "(!is_long && name == \"${escaped(short)}\") || (is_long && (name == \"${escaped(flag)}\" || name == \"${escaped(fi.name)}\"))"
+                    } else {
+                        "is_long && (name == \"${escaped(flag)}\" || name == \"${escaped(fi.name)}\")"
+                    }
+                    let bparse = cli_parse_scalar_stmt(.Bool, "raw", "label", "f_$i", false, false)
+                    flag_arms.push("        if $cond {\n            let raw: str = match inline_val { .Some(iv) => iv.clone(), .None => \"true\" }\n            $bparse\n            f_${i}_seen = true\n            i += 1\n            continue\n        }\n")
+                } else if !is_pos || flag.len() > 0 {
+                    let cond = if short.len() > 0 {
+                        "(!is_long && name == \"${escaped(short)}\") || (is_long && (name == \"${escaped(flag)}\" || name == \"${escaped(fi.name)}\"))"
+                    } else {
+                        "is_long && (name == \"${escaped(flag)}\" || name == \"${escaped(fi.name)}\")"
+                    }
+                    let vparse = cli_parse_scalar_stmt(base, "raw", "label", "f_$i", is_opt, is_list)
+                    flag_arms.push("        if $cond {\n            let raw: str = match inline_val {\n                .Some(iv) => { i += 1; iv.clone() }\n                .None => {\n                    if i + 1 >= argv.len() { return Result.Err((false, \"missing value for `$$label`\")) }\n                    let next_v = argv[i + 1].clone()\n                    i += 2\n                    next_v\n                }\n            }\n            $vparse\n            f_${i}_seen = true\n            continue\n        }\n")
+                }
+            }
+
+            let help_body = std.text.join(help_lines, "\\n")
+            let pos_handler = if pos_arms.len() > 0 {
+                pos_arms
+            } else {
+                "            return Result.Err((false, \"unexpected argument `$$tok`\"))\n"
+            }
+            out.push("priv fn $raw_name(prog: str, about: str, argv: [str]) -> Result<$sn, (bool, str)> {\n")
+            out.push(field_decls)
+            out.push("    let i: u64 = 0\n")
+            out.push("    let pos_i: u64 = 0\n")
+            out.push("    let passthrough = false\n")
+            out.push("    while i < argv.len() {\n")
+            out.push("        let tok = argv[i]\n")
+            out.push("        if passthrough || tok == \"-\" || !tok.starts_with(\"-\") {\n")
+            out.push(pos_handler)
+            out.push("        }\n")
+            out.push("        if tok == \"--\" { passthrough = true; i += 1; continue }\n")
+            out.push("        if tok == \"-h\" || tok == \"--help\" {\n")
+            out.push("            let msg = \"usage: $$prog [options]\\n$$about\\n\\noptions:\\n$help_body\"\n")
+            out.push("            return Result.Err((true, msg))\n")
+            out.push("        }\n")
+            if neg_arms.len() > 0 {
+                out.push("        if tok.starts_with(\"--no-\") {\n")
+                out.push("            let neg = tok[5..tok.len()]\n")
+                out.push("            match neg {\n")
+                out.push(neg_arms)
+                out.push("                _ => {}\n")
+                out.push("            }\n")
+                out.push("        }\n")
+            }
+            out.push("        let is_long = tok.starts_with(\"--\")\n")
+            out.push("        let body = if is_long { tok[2..tok.len()].clone() } else { tok[1..tok.len()].clone() }\n")
+            out.push("        let name = body.clone()\n")
+            out.push("        let inline_val: Option<str> = Option.None\n")
+            out.push("        if is_long {\n")
+            out.push("            if lina.rt.str_split_once(body, \"=\") is .Some((kk, vv)) {\n")
+            out.push("                name = kk\n")
+            out.push("                inline_val = Option.Some(vv)\n")
+            out.push("            }\n")
+            out.push("        }\n")
+            out.push("        let label = if is_long { \"--$$name\" } else { \"-$$name\" }\n")
+            out.push(flag_arms)
+            out.push("        return Result.Err((false, \"unknown flag `$$label` (run `$$prog --help`)\"))\n")
+            out.push("    }\n")
+            out.push(req_checks)
+            out.push("    Result.Ok($sn { $ctor_fields })\n")
+            out.push("}\n\n")
+        }
+        if !site.is_exit && emitted_parse.insert(si) {
+            out.push("priv fn lina_cli_parse_$si(argv: [str]) -> Result<$sn, str> {\n")
+            out.push("    match $raw_name(\"\", \"\", argv) {\n")
+            out.push("        .Ok(v) => Result.Ok(v)\n")
+            out.push("        .Err((_, msg)) => Result.Err(msg)\n")
+            out.push("    }\n")
+            out.push("}\n\n")
+        }
+        if site.is_exit && emitted_exit.insert(si) {
+            out.push("priv fn lina_cli_parse_exit_$si(prog: str, about: str, argv: [str]) -> $sn needs { std.sys.Stdio, std.sys.Process } {\n")
+            out.push("    match $raw_name(prog, about, argv) {\n")
+            out.push("        .Ok(v) => v\n")
+            out.push("        .Err((is_help, msg)) => {\n")
+            out.push("            if is_help {\n")
+            out.push("                let line = \"$$msg\\n\"\n")
+            out.push("                let _ = (try std.sys.Stdio.write_out(line))\n")
+            out.push("                std.sys.Process.exit(0u8)\n")
+            out.push("            } else {\n")
+            out.push("                std.sys.Stdio.eprintln(\"$$prog: $$msg\")\n")
+            out.push("                std.sys.Process.exit(2u8)\n")
+            out.push("            }\n")
+            out.push("            assert false\n")
+            out.push("            lina_cli_parse_exit_$si(prog, about, argv)\n")
+            out.push("        }\n")
+            out.push("    }\n")
+            out.push("}\n\n")
+        }
+    }
+    out
+}
+
+/// Emits a call to the generated typed CLI parser for `id`, if recorded.
+priv fn cli_call_text(
+    mut o: Out,
+    m: lina.syntax.Module,
+    c: lina.check.Checked,
+    id: lina.syntax.ExprId,
+    args: [lina.syntax.Arg],
+    depth: u64,
+) -> Option<str> {
+    let .Some(site) = c.cli_parse_tys.lookup(id.raw) else { return .None }
+    if site.is_exit && args.len() == 3 {
+        let p = expr(mut o, m, c, args[0].value, false, depth)
+        let a = expr(mut o, m, c, args[1].value, false, depth)
+        let av = expr(mut o, m, c, args[2].value, false, depth)
+        return .Some("lina_cli_parse_exit_${site.struct_idx}($p, $a, $av)")
+    }
+    if !site.is_exit && args.len() == 1 {
+        let av = expr(mut o, m, c, args[0].value, false, depth)
+        return .Some("lina_cli_parse_${site.struct_idx}($av)")
+    }
+    .None
+}
