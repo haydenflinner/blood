@@ -162,6 +162,124 @@ priv fn pat_has_float(m: lina.syntax.Module, pat: lina.syntax.Pat, ty: lina.chec
     }
 }
 
+priv fn pat_is_float_lit(m: lina.syntax.Module, eid: lina.syntax.ExprId, ty: lina.check.Ty) -> bool {
+    let k = m.expr(eid).kind
+    k is .Float(_) || k is .Quantity { .. } || ty is .Float || ty is .Quantity(_)
+}
+
+/// Whether a pattern contains a range or a nested float/quantity literal requiring guard lowering.
+priv fn pat_needs_guard_lowering(m: lina.syntax.Module, c: lina.check.Checked, pat: lina.syntax.Pat, ty: lina.check.Ty, nested: bool) -> bool {
+    match pat {
+        .Range { .. } => true
+        .Lit(eid) | .NegLit(eid) | .LitOptional(eid) => nested && pat_is_float_lit(m, eid, ty)
+        .Tuple { elems, .. } => {
+            for i in 0..elems.len() {
+                let ety: lina.check.Ty = if ty is .Tuple(ts) && i < ts.len() { ts[i].clone() } else { .Error }
+                if pat_needs_guard_lowering(m, c, elems[i], ety, true) { return true }
+            }
+            false
+        }
+        .Variant { name, args, .. } => {
+            let vidx: Option<u64> = if ty is .Enum(e) {
+                let found: Option<u64> = .None
+                for k in 0..c.enums[e].variants.len() {
+                    if c.enums[e].variants[k].name == name { found = .Some(k) }
+                }
+                found
+            } else {
+                .None
+            }
+            for i in 0..args.len() {
+                let aty: lina.check.Ty = if ty is .Enum(e) && vidx is .Some(v) {
+                    if i < c.enums[e].variants[v].payload.len() {
+                        c.enums[e].variants[v].payload[i].clone()
+                    } else if i < c.enums[e].variants[v].fields.len() {
+                        c.enums[e].variants[v].fields[i].ty.clone()
+                    } else {
+                        .Error
+                    }
+                } else {
+                    .Error
+                }
+                if pat_needs_guard_lowering(m, c, args[i], aty, true) { return true }
+            }
+            false
+        }
+        .Struct { name, fields, .. } => {
+            for fp in fields {
+                if fp.pat is .Some(sub) {
+                    let fty: lina.check.Ty = if ty is .Struct(s) {
+                        let found: lina.check.Ty = .Error
+                        for fd in c.structs[s].fields {
+                            if fd.name == fp.name { found = fd.ty.clone() }
+                        }
+                        found
+                    } else if ty is .Enum(e) {
+                        let found: lina.check.Ty = .Error
+                        for v in c.enums[e].variants {
+                            if v.name == name {
+                                for fd in v.fields {
+                                    if fd.name == fp.name { found = fd.ty.clone() }
+                                }
+                            }
+                        }
+                        found
+                    } else {
+                        .Error
+                    }
+                    if pat_needs_guard_lowering(m, c, sub, fty, true) { return true }
+                }
+            }
+            false
+        }
+        .Or { alts, .. } => {
+            for a in alts {
+                if pat_needs_guard_lowering(m, c, a, ty, nested) { return true }
+            }
+            false
+        }
+        _ => false
+    }
+}
+
+priv fn range_bound_text(m: lina.syntax.Module, c: lina.check.Checked, eid: lina.syntax.ExprId, neg: bool) -> str {
+    let e = m.expr(eid)
+    match e.kind {
+        .Unary { op: .Neg, operand } => range_bound_text(m, c, operand, !neg)
+        .Int(v) => {
+            let n = if neg { -v } else { v }
+            if c.coerce[eid.raw] == .IntToFloat { float_lit(n.to_f64()) } else if n < 0 { "(${n}i64)" } else { "${n}i64" }
+        }
+        .Float(v) => {
+            let f = if neg { -v } else { v }
+            float_lit(f)
+        }
+        .Quantity { number, .. } => {
+            if c.expr_ty[eid.raw] is .IntQuantity(_) {
+                let scale: i64 = if c.target[eid.raw] is .Unit(s) { s.to_i64() } else { 1 }
+                let n = m.expr(number)
+                let base: i64 = match n.kind {
+                    .Int(iv) => iv
+                    _ => 0
+                }
+                let val = if neg { -(base * scale) } else { base * scale }
+                if val < 0 { "(${val}i64)" } else { "${val}i64" }
+            } else {
+                let scale: f64 = if c.target[eid.raw] is .Unit(s) { s } else { 1.0 }
+                let n = m.expr(number)
+                let base: f64 = match n.kind {
+                    .Int(iv) => iv.to_f64()
+                    .Float(fv) => fv
+                    _ => 0.0
+                }
+                let val = if neg { -(base * scale) } else { base * scale }
+                float_lit(val)
+            }
+        }
+        _ => "0i64"
+    }
+}
+
 priv fn pat_lit_text(m: lina.syntax.Module, c: lina.check.Checked, eid: lina.syntax.ExprId, neg: bool) -> str {
     let e = m.expr(eid)
     let text = match e.kind {
@@ -191,15 +309,53 @@ priv fn pat_lit_text(m: lina.syntax.Module, c: lina.check.Checked, eid: lina.syn
     text
 }
 
-/// Emits a Blood pattern corresponding to `pat` at expected type `ty`.
-priv fn pat_text(m: lina.syntax.Module, c: lina.check.Checked, pat: lina.syntax.Pat, ty: lina.check.Ty) -> str {
+/// Emits a Blood pattern corresponding to `pat` at expected type `ty`. When `guards`
+/// is active (via `pat_text_guarded`), ranges and float literals bind a temporary and
+/// push a boolean guard condition.
+priv fn pat_text_guarded(mut o: Out, m: lina.syntax.Module, c: lina.check.Checked, pat: lina.syntax.Pat, ty: lina.check.Ty, guard_floats: bool, mut guards: Vec<str>) -> str {
     match pat {
         .Wild(_) => "_"
         .Null(_) => "Option.None"
         .Optional { name, .. } => "Option.Some(${ident(name)})"
-        .LitOptional(eid) => "Option.Some(${pat_lit_text(m, c, eid, false)})"
-        .Lit(eid) => pat_lit_text(m, c, eid, false)
-        .NegLit(eid) => pat_lit_text(m, c, eid, true)
+        .LitOptional(eid) => {
+            let lit = pat_lit_text(m, c, eid, false)
+            if guard_floats && pat_is_float_lit(m, eid, ty) {
+                o.next += 1
+                let tmp = "lina_p${o.next}"
+                guards.push("($tmp == $lit)")
+                return "Option.Some($tmp)"
+            }
+            "Option.Some($lit)"
+        }
+        .Lit(eid) => {
+            let lit = pat_lit_text(m, c, eid, false)
+            if guard_floats && pat_is_float_lit(m, eid, ty) {
+                o.next += 1
+                let tmp = "lina_p${o.next}"
+                guards.push("($tmp == $lit)")
+                return tmp
+            }
+            lit
+        }
+        .NegLit(eid) => {
+            let lit = pat_lit_text(m, c, eid, true)
+            if guard_floats && pat_is_float_lit(m, eid, ty) {
+                o.next += 1
+                let tmp = "lina_p${o.next}"
+                guards.push("($tmp == $lit)")
+                return tmp
+            }
+            lit
+        }
+        .Range { lo, hi, inclusive, .. } => {
+            o.next += 1
+            let tmp = "lina_p${o.next}"
+            let lo_t = range_bound_text(m, c, lo, false)
+            let hi_t = range_bound_text(m, c, hi, false)
+            let op = if inclusive { "<=" } else { "<" }
+            guards.push("(($tmp >= $lo_t) && ($tmp $op $hi_t))")
+            tmp
+        }
         .Bind { name, .. } => {
             if ty is .Enum(e) && name.len() > 0 && name.byte(0) >= 'A' && name.byte(0) <= 'Z' {
                 for v in 0..c.enums[e].variants.len() {
@@ -232,7 +388,7 @@ priv fn pat_text(m: lina.syntax.Module, c: lina.check.Checked, pat: lina.syntax.
                         if i < c.enums[e].variants[v].fields.len() {
                             let fname = ident(c.enums[e].variants[v].fields[i].name)
                             let fty = c.enums[e].variants[v].fields[i].ty.clone()
-                            s.push("$fname: ${pat_text(m, c, args[i], fty)}")
+                            s.push("$fname: ${pat_text_guarded(mut o, m, c, args[i], fty, guard_floats, mut guards)}")
                         }
                     }
                     s.push(" }")
@@ -246,7 +402,7 @@ priv fn pat_text(m: lina.syntax.Module, c: lina.check.Checked, pat: lina.syntax.
                     } else {
                         .Error
                     }
-                    s.push(pat_text(m, c, args[i], aty))
+                    s.push(pat_text_guarded(mut o, m, c, args[i], aty, guard_floats, mut guards))
                 }
                 s.push(")")
                 return s
@@ -254,6 +410,30 @@ priv fn pat_text(m: lina.syntax.Module, c: lina.check.Checked, pat: lina.syntax.
             "_"
         }
         .Struct { name, fields, rest, .. } => {
+            if ty is .Struct(si) {
+                let sn = ident(c.structs[si].name)
+                let s = "$sn { "
+                let n: u64 = 0
+                for fp in fields {
+                    if n > 0 { s.push(", ") }
+                    let fty: lina.check.Ty = .Error
+                    for fd in c.structs[si].fields {
+                        if fd.name == fp.name { fty = fd.ty.clone() }
+                    }
+                    if fp.pat is .Some(sub) {
+                        s.push("${ident(fp.name)}: ${pat_text_guarded(mut o, m, c, sub, fty, guard_floats, mut guards)}")
+                    } else {
+                        s.push(ident(fp.name))
+                    }
+                    n += 1
+                }
+                if rest {
+                    if n > 0 { s.push(", ") }
+                    s.push("..")
+                }
+                s.push(" }")
+                return s
+            }
             if ty is .Enum(e) {
                 let en = ident(c.enums[e].name)
                 let vn = ident(name)
@@ -272,7 +452,7 @@ priv fn pat_text(m: lina.syntax.Module, c: lina.check.Checked, pat: lina.syntax.
                         }
                     }
                     if fp.pat is .Some(sub) {
-                        s.push("${ident(fp.name)}: ${pat_text(m, c, sub, fty)}")
+                        s.push("${ident(fp.name)}: ${pat_text_guarded(mut o, m, c, sub, fty, guard_floats, mut guards)}")
                     } else {
                         s.push(ident(fp.name))
                     }
@@ -291,7 +471,7 @@ priv fn pat_text(m: lina.syntax.Module, c: lina.check.Checked, pat: lina.syntax.
             let s = ""
             for i in 0..alts.len() {
                 if i > 0 { s.push(" | ") }
-                s.push(pat_text(m, c, alts[i], ty))
+                s.push(pat_text_guarded(mut o, m, c, alts[i], ty, guard_floats, mut guards))
             }
             s
         }
@@ -301,13 +481,20 @@ priv fn pat_text(m: lina.syntax.Module, c: lina.check.Checked, pat: lina.syntax.
             for i in 0..elems.len() {
                 if i > 0 { s.push(", ") }
                 let ety: lina.check.Ty = if ty is .Tuple(ts) && i < ts.len() { ts[i].clone() } else { .Error }
-                s.push(pat_text(m, c, elems[i], ety))
+                s.push(pat_text_guarded(mut o, m, c, elems[i], ety, guard_floats, mut guards))
             }
             s.push(")")
             s
         }
         _ => "_"
     }
+}
+
+/// Emits a Blood pattern corresponding to `pat` at expected type `ty`.
+priv fn pat_text(m: lina.syntax.Module, c: lina.check.Checked, pat: lina.syntax.Pat, ty: lina.check.Ty) -> str {
+    let o = Out {}
+    let guards: Vec<str> = []
+    pat_text_guarded(mut o, m, c, pat, ty, false, mut guards)
 }
 
 /// Emits the body of one `match` arm, isolating any hoisted `?` statements inside a block.
@@ -410,9 +597,15 @@ priv fn match_text(mut o: Out, m: lina.syntax.Module, c: lina.check.Checked, id:
     let .Match { scrutinee, arms, .. } = e.kind else { return "()" }
     let scrut_ty = c.expr_ty[scrutinee.raw].clone()
     let scrut = expr(mut o, m, c, scrutinee, true, depth)
-    let uses_float = false
+    let use_guards = false
     for arm in arms {
-        if pat_has_float(m, arm.pat, scrut_ty) { uses_float = true }
+        if pat_needs_guard_lowering(m, c, arm.pat, scrut_ty, false) { use_guards = true }
+    }
+    let uses_float = false
+    if !use_guards {
+        for arm in arms {
+            if pat_has_float(m, arm.pat, scrut_ty) { uses_float = true }
+        }
     }
     if uses_float {
         return float_match_text(mut o, m, c, scrut, arms, tail, depth)
@@ -420,12 +613,20 @@ priv fn match_text(mut o: Out, m: lina.syntax.Module, c: lina.check.Checked, id:
     let s = "match $scrut {\n"
     for arm in arms {
         s.push(pad(depth + 1))
-        s.push(pat_text(m, c, arm.pat, scrut_ty))
+        let guards: Vec<str> = []
+        s.push(pat_text_guarded(mut o, m, c, arm.pat, scrut_ty, use_guards, mut guards))
         if arm.guard is .Some(g) {
             let outer = std.mem.take(mut o.pre)
             let gt = expr(mut o, m, c, g, false, depth + 1)
             o.pre = outer
-            s.push(" if $gt")
+            guards.push(gt)
+        }
+        if guards.len() > 0 {
+            s.push(" if ")
+            for i in 0..guards.len() {
+                if i > 0 { s.push(" && ") }
+                s.push(guards[i])
+            }
         }
         s.push(" => ")
         s.push(arm_body_text(mut o, m, c, arm.body, tail, depth + 1))
