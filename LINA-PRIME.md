@@ -274,6 +274,18 @@ Language:
     `use std::regex;`).
   - `tools/lib/pyjson.lina:339` and `:424` (calls mutate a parameter across an
     aliasing or non-place site that `lina migrate` notes and leaves unchanged).
+- **`for inout x in xs` changes the items in place.** In a plain
+  `for b in blocks`, `b` is the loop's own copy, so `b.gen = gen` is refused
+  as a lost change (Lina writes through to the list). `for inout b in blocks
+  { b.gen = gen }` makes `b` the item itself: it can be assigned, changed
+  through fields and indexes, and passed as `&b`. The list must be a place
+  that can be changed (a local, a field or index of one, an `inout`
+  parameter, a top-level `let`); a by-value parameter still has to be
+  returned. The body may not name the list (`blocks`), and the loop has one
+  variable and builds no list; an index loop covers the rest. `lina migrate`
+  still writes index loops; 6 of the 8 loops it rewrites under `tools/`
+  could be `for inout`. The VM and the TypeScript generator do not have
+  this loop yet.
 - **One level of null.** `T??` is `T?`. A variant pattern matches a `T?`
   value directly.
 - **Float `==` is refused.** Compare with a tolerance or an ordering.
