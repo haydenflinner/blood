@@ -318,7 +318,18 @@ Language:
   outright leave the caller's set (`{Locked, OverQuota}` after
   `StoreError::Missing { .. } => ..`), so a later `catch` neither needs nor
   accepts an arm for them, and in a function that cannot fail it must handle
-  every error. The TypeScript generator refuses it and typed raises. Because a
+  every error. The TypeScript generator refuses it and typed raises. The
+  `std::fs` and `std::Path` kits raise `fs::IoError` (`NotFound`, `Denied`,
+  `Exists`, `NotDir`, `IsDir`, `NotEmpty`, `Busy`, `Invalid`, `Other`, each
+  with the `path` the call named and the host `message`), `Sqlite` raises
+  `sqlite::SqlError` (`Constraint`, `NotFound`, `Syntax { at }`, `Busy`,
+  `Closed`, `ReadOnly`, `Io { path }`, `Invalid`, `Other`) and `std::http`
+  raises `http::HttpError` (`Status { url, status, body }`, `Connect`, `Tls`,
+  `Timeout`, `Invalid`, `Server`, `Other`), so a caller writes
+  `IoError::NotFound { path, .. } => ..` instead of `e.contains(..)`;
+  `json::decode` and `cli::parse` still raise `str`; a `str`
+  method on a typed error is refused with that hint, and `f"{e}"` still gives
+  the old message. Because a
   raised template is rendered to `str` where raised, `e is Template` and
   `e.holes()` on a caught error remain refused (`host/web/lessons/tyro-kit.lina`,
   the block at lines 988-990 and the `check _bad_flag_holes == 2` line).
