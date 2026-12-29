@@ -1,0 +1,309 @@
+namespace lina.check
+
+/// One narrowed field-path or dict-index site recorded for the emitter.
+pub struct NarrowSite {
+    /// For field paths, the field expression (`cfg.port`); for dicts, the dict expression (`d`).
+    pub target: lina.syntax.ExprId
+    /// For dict narrowing, the key expression (`k` in `k in d`); `None` for field paths.
+    pub key: Option<lina.syntax.ExprId>
+    /// Generated Blood binding name (e.g. `lina_n1`).
+    pub shadow: str
+}
+
+/// Active narrowing of a field path (`cfg.port`) or dict lookup (`d[k]`).
+priv enum NarrowPlace {
+    FieldPath {
+        root_slot: u32
+        path_key: str
+        inner: Ty
+        shadow: str
+        reason: str
+    }
+    DictEntry {
+        dict_slot: u32
+        key_slot: Option<u32>
+        key_key: str
+        val_ty: Ty
+        shadow: str
+        reason: str
+    }
+}
+
+/// Active narrowing of a local enum binding from `if x is Variant { .. }`.
+priv struct NarrowVariantInfo {
+    slot: u32
+    name: str
+    enum_idx: u32
+    enum_args: Vec<Ty>
+    var_idx: u32
+    var_name: str
+    cond_id: u32
+}
+
+/// Extracts a canonical key and root local slot for a field chain (`cfg.port`, `a.b.c`).
+priv fn field_path_info(c: Checker, m: lina.syntax.Module, id: lina.syntax.ExprId) -> Option<(u32, str)> {
+    let e = m.expr(id)
+    if !(e.kind is .Field { .. }) { return .None }
+    let segs: Vec<str> = []
+    let cur = id
+    loop {
+        match m.expr(cur).kind {
+            .Field { base, name } => {
+                segs.push(name.clone())
+                cur = base
+            }
+            .Name(root) => {
+                let .Some(slot) = find_local(c, root) else { return .None }
+                let key = root.clone()
+                let i = segs.len()
+                while i > 0 {
+                    i -= 1
+                    key.push(".")
+                    key.push(segs[i])
+                }
+                return .Some((slot, key))
+            }
+            _ => return .None
+        }
+    }
+}
+
+/// Extracts a canonical key (and optional local slot) for a dict lookup key.
+priv fn dict_key_info(c: Checker, m: lina.syntax.Module, id: lina.syntax.ExprId) -> Option<(Option<u32>, str)> {
+    let e = m.expr(id)
+    match e.kind {
+        .Name(n) => {
+            if find_local(c, n) is .Some(slot) {
+                return .Some((.Some(slot), "L:$slot"))
+            }
+            .None
+        }
+        .Str(s) => .Some((.None, "S:$s"))
+        .Int(v) => .Some((.None, "I:$v"))
+        .Bool(b) => .Some((.None, if b { "B:true" } else { "B:false" }))
+        _ => .None
+    }
+}
+
+/// Looks up an active field-path narrowing matching `id` (`cfg.port`).
+priv fn find_narrow_field(c: Checker, m: lina.syntax.Module, id: lina.syntax.ExprId) -> Option<(str, Ty)> {
+    if c.narrow_places.len() == 0 { return .None }
+    let .Some((root_slot, path_key)) = field_path_info(c, m, id) else { return .None }
+    let i = c.narrow_places.len()
+    while i > 0 {
+        i -= 1
+        if c.narrow_places[i] is .FieldPath { root_slot: rs, path_key: pk, inner, shadow, .. } {
+            if rs == root_slot && pk == path_key {
+                return .Some((shadow.clone(), inner.clone()))
+            }
+        }
+    }
+    .None
+}
+
+/// Looks up an active dict-entry narrowing matching `base[index]`.
+priv fn find_narrow_dict(c: Checker, m: lina.syntax.Module, base: lina.syntax.ExprId, index: lina.syntax.ExprId) -> Option<(str, Ty)> {
+    if c.narrow_places.len() == 0 { return .None }
+    let .Name(dname) = m.expr(base).kind else { return .None }
+    let .Some(dslot) = find_local(c, dname) else { return .None }
+    let .Some((_, kkey)) = dict_key_info(c, m, index) else { return .None }
+    let i = c.narrow_places.len()
+    while i > 0 {
+        i -= 1
+        if c.narrow_places[i] is .DictEntry { dict_slot, key_key, val_ty, shadow, .. } {
+            if dict_slot == dslot && key_key == kkey {
+                return .Some((shadow.clone(), val_ty.clone()))
+            }
+        }
+    }
+    .None
+}
+
+/// Looks up an active `is Variant` narrowing on local `base`.
+priv fn find_narrow_variant(c: Checker, m: lina.syntax.Module, base: lina.syntax.ExprId) -> Option<NarrowVariantInfo> {
+    if c.narrow_variants.len() == 0 { return .None }
+    let .Name(name) = m.expr(base).kind else { return .None }
+    let .Some(slot) = find_local(c, name) else { return .None }
+    let i = c.narrow_variants.len()
+    while i > 0 {
+        i -= 1
+        if c.narrow_variants[i].slot == slot {
+            let info = c.narrow_variants[i]
+            return .Some(NarrowVariantInfo {
+                slot: info.slot,
+                name: info.name.clone(),
+                enum_idx: info.enum_idx,
+                enum_args: info.enum_args.clone(),
+                var_idx: info.var_idx,
+                var_name: info.var_name.clone(),
+                cond_id: info.cond_id,
+            })
+        }
+    }
+    .None
+}
+
+/// Invalidates active field-path, dict-entry, and variant narrowings touched by mutating `slot`.
+priv fn invalidate_narrow_places(mut c: Checker, slot: u32) {
+    if c.narrow_places.len() > 0 {
+        let taken = std.mem.take(mut c.narrow_places)
+        let keep: Vec<NarrowPlace> = []
+        for p in move taken {
+            let touches = match p {
+                .FieldPath { root_slot, .. } => root_slot == slot
+                .DictEntry { dict_slot, key_slot, .. } => dict_slot == slot || key_slot == .Some(slot)
+            }
+            if !touches { keep.push(move p) }
+        }
+        c.narrow_places = keep
+    }
+    if c.narrow_variants.len() > 0 {
+        let taken_v = std.mem.take(mut c.narrow_variants)
+        let keep_v: Vec<NarrowVariantInfo> = []
+        for v in move taken_v {
+            if v.slot != slot { keep_v.push(move v) }
+        }
+        c.narrow_variants = keep_v
+    }
+}
+
+/// Type of a field path `cfg.port` without pushing diagnostics or touching `narrow_reads`.
+priv fn peek_field_path_ty(c: Checker, m: lina.syntax.Module, id: lina.syntax.ExprId) -> Option<Ty> {
+    match m.expr(id).kind {
+        .Name(n) => {
+            let .Some(slot) = find_local(c, n) else { return .None }
+            .Some(c.out.locals[slot].ty.clone())
+        }
+        .Field { base, name } => {
+            let .Some(b) = peek_field_path_ty(c, m, base) else { return .None }
+            if b is .Struct(s) {
+                for f in c.out.structs[s].fields {
+                    if f.name == name { return .Some(f.ty.clone()) }
+                }
+            }
+            if b is .GenericStruct { idx: s, args } {
+                for f in c.out.structs[s].fields {
+                    if f.name == name { return .Some(subst_ty(f.ty, args)) }
+                }
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+/// Parsed positive or negative place narrowing discovered inside a condition.
+priv struct PlaceNarrowMatch {
+    place: NarrowPlace
+    site: NarrowSite
+    positive: bool
+    atom_id: u32
+}
+
+priv fn match_place_test(mut c: Checker, m: lina.syntax.Module, id: lina.syntax.ExprId) -> Option<PlaceNarrowMatch> {
+    let e = m.expr(id)
+    match e.kind {
+        .Unary { op: .Not, operand } => {
+            if match_place_test(mut c, m, operand) is .Some(inner) {
+                return .Some(PlaceNarrowMatch {
+                    place: inner.place,
+                    site: inner.site,
+                    positive: !inner.positive,
+                    atom_id: id.raw,
+                })
+            }
+            .None
+        }
+        .Binary { op, lhs, rhs } if op == .Eq || op == .Ne => {
+            let le = m.expr(lhs)
+            let re = m.expr(rhs)
+            let probe: Option<lina.syntax.ExprId> = if re.kind is .Null {
+                .Some(lhs)
+            } else if le.kind is .Null {
+                .Some(rhs)
+            } else {
+                .None
+            }
+            let .Some(target) = probe else { return .None }
+            let .Some((root_slot, path_key)) = field_path_info(c, m, target) else { return .None }
+            let .Some(ty) = peek_field_path_ty(c, m, target) else { return .None }
+            let .Nullable(inner) = ty else { return .None }
+            c.narrow_seq += 1
+            let shadow = "lina_n${c.narrow_seq}"
+            let positive = op == .Ne
+            let reason = if positive { "$path_key != null" } else { "$path_key == null" }
+            .Some(PlaceNarrowMatch {
+                place: .FieldPath { root_slot, path_key, inner, shadow: shadow.clone(), reason },
+                site: NarrowSite { target, key: .None, shadow },
+                positive,
+                atom_id: id.raw,
+            })
+        }
+        .Binary { op, lhs, rhs } if op == .In || op == .NotIn => {
+            let .Name(dname) = m.expr(rhs).kind else { return .None }
+            let .Some(dict_slot) = find_local(c, dname) else { return .None }
+            let .Dict(_, val_ty) = c.out.locals[dict_slot].ty.clone() else { return .None }
+            let .Some((key_slot, key_key)) = dict_key_info(c, m, lhs) else { return .None }
+            c.narrow_seq += 1
+            let shadow = "lina_n${c.narrow_seq}"
+            let positive = op == .In
+            let reason = if positive { "key in $dname" } else { "key !in $dname" }
+            .Some(PlaceNarrowMatch {
+                place: .DictEntry { dict_slot, key_slot, key_key, val_ty, shadow: shadow.clone(), reason },
+                site: NarrowSite { target: rhs, key: .Some(lhs), shadow },
+                positive,
+                atom_id: id.raw,
+            })
+        }
+        _ => .None
+    }
+}
+
+/// Checks if `id` is `x is Variant` on a local enum binding and returns its narrowing info.
+priv fn match_variant_is_test(c: Checker, m: lina.syntax.Module, id: lina.syntax.ExprId) -> Option<NarrowVariantInfo> {
+    let e = m.expr(id)
+    let .Is { value, .. } = e.kind else { return .None }
+    let .Name(name) = m.expr(value).kind else { return .None }
+    let .Some(slot) = find_local(c, name) else { return .None }
+    let .Variant(en, var) = c.out.target[id.raw] else { return .None }
+    let .Some((eidx, eargs)) = enum_of(c.out.locals[slot].ty) else { return .None }
+    if eidx != en { return .None }
+    let vname = c.out.enums[en].variants[var].name.clone()
+    .Some(NarrowVariantInfo {
+        slot,
+        name: name.clone(),
+        enum_idx: en,
+        enum_args: eargs,
+        var_idx: var,
+        var_name: vname,
+        cond_id: id.raw,
+    })
+}
+
+/// Resolves a field read on a local narrowed by `if x is Variant { .. }`.
+/// Returns `Some(ty)` for named-field variants (and marks `cond_id` for bare `is` emission);
+/// reports a helpful refusal for tuple variants.
+priv fn try_narrow_variant_field(mut c: Checker, m: lina.syntax.Module, at: lina.syntax.Span, base: lina.syntax.ExprId, name: str) -> Option<Ty> {
+    let .Some(info) = find_narrow_variant(c, m, base) else { return .None }
+    let v = c.out.enums[info.enum_idx].variants[info.var_idx]
+    if v.fields.len() > 0 {
+        for f in v.fields {
+            if f.name == name {
+                check_opaque_enum_access(mut c, at, info.enum_idx, info.var_name, "read")
+                if !c.out.narrow_bare_is.contains(info.cond_id) {
+                    c.out.narrow_bare_is.push(info.cond_id)
+                }
+                return .Some(subst_ty(f.ty, info.enum_args))
+            }
+        }
+        report(mut c, at, "`${info.var_name}` has no field `$name`")
+        return .Some(.Error)
+    }
+    if v.payload.len() > 0 {
+        let vn = info.var_name.clone()
+        let bn = info.name.clone()
+        report(mut c, at, "to access the payload of `$vn`, write `if let $vn(v) = $bn { .. }` or `match $bn { $vn(v) => .., .. }`")
+        return .Some(.Error)
+    }
+    .None
+}
