@@ -80,35 +80,6 @@ Pieces you can put inside `sql"..."`:
 
 Building a query never fails. A mistake such as an empty list is returned when you run it.
 
-## Pipe queries
-
-A `sql.pipe"""..."""` string is a pipeline: a source on the first line, then one verb per line, each reading the result of the line above. It builds the same kind of query as `sql"..."`, so the methods above run it.
-
-```blood
-let top = sql.pipe"""
-    orders
-    derive total = price * qty
-    group customer { aggregate { n = count(), revenue = sum(total) } }
-    filter revenue > $floor
-    sort -revenue
-    take 5
-    """.query_as<TopCustomer>()?
-```
-
-| Verb | Does |
-|---|---|
-| `filter e` | Keeps rows where `e` holds. After `group` it filters the groups |
-| `derive a = e, b = e2` | Adds columns. Each can use the ones before it |
-| `select a, b = e` | Keeps or computes exactly these columns |
-| `sort -a, b` | Orders by `a` descending, then `b`. The order holds until `group` or `aggregate` |
-| `take n` | The first `n` rows in the current order |
-| `distinct` | Drops repeated rows |
-| `group k { aggregate { n = count() } }` | One row per value of `k` |
-| `aggregate { ... }` | One row for the whole input |
-| `join t key`, `join t (a == x)` | Joins on a column both have, or on `a` from the left equal to `x` from the right. Add `"left"`, `"right"` or `"full"` for an outer join |
-
-Inside a verb, a bare name is a column and `$x` is a bound value. A string literal is bound too. Write Blood's operators (`==`, `!=`, `&&`, `||`, `!`); they become SQL's. `count()` counts rows, `mean(x)` is `avg(x)`, `n_unique(x)` counts distinct values, and other calls such as `sum` and `lower` pass through. The source can be a table name or another query, `$base`. A malformed pipeline returns `Error.Syntax { at }` when you run it, where `at` is a byte offset into the pipeline's text.
-
 ## Decode rows
 
 `@derive(sql.Row)` matches columns to fields by name. Fields can be `bool`, `i8` to `i64`, `u8` to `u64`, `f32`, `f64`, `str`, `Vec<u8>`, your own struct or enum that implements `sql.FromVal`, or an `Option` of one of these for a nullable column. Rename a column with `@sql.Row(column: "ord")`. Extra columns are ignored. A missing column fails with `Decode`.
