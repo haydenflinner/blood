@@ -84,6 +84,14 @@ pub struct Loader {
     unit_std_keys: Vec<Vec<(str, Vec<str>, bool)>> = []
     /// Optional directory containing `lina/std/<mod>.lina` kits.
     std_dir: Option<str> = .None
+    /// Names of kit files (without `.lina`) under `std_dir` for dynamic `use std::Type` lookup.
+    std_kits: Vec<str> = []
+    /// Maps top-level type and pact names in `std_kits` to the kit module that declares them.
+    std_symbol_index: Map<str, str> = Map.new()
+    /// True once every kit in `std_kits` has been scanned into `std_symbol_index`.
+    std_index_built: bool = false
+    /// Next index into `std_kits` to scan while building `std_symbol_index`.
+    std_index_next: u64 = 0
     /// Cached raw file contents (`path -> Option<text>`) so each path is read at most once.
     raw_cache: Map<str, Option<str>> = Map.new()
     /// Cached parsed modules (`path -> (effective_text, module)`) so each file is parsed once.
@@ -105,8 +113,15 @@ pub fn Loader.new(root_path: str, root_src: str) -> Loader {
 /// Creates a new `Loader` starting at `root_path` with contents `root_src` and an optional
 /// `lina/std` directory for resolving `use std::<mod>;` kits.
 pub fn Loader.new_with_std(root_path: str, root_src: str, std_dir: Option<str>) -> Loader {
+    Loader.new_with_std_kits(root_path, root_src, std_dir, [])
+}
+
+/// Creates a new `Loader` starting at `root_path` with contents `root_src`, an optional
+/// `lina/std` directory, and the list of kit basenames (without `.lina`) under `std_dir`
+/// used to resolve `use std::Type` and `use std::{TypeA, TypeB}` by scanning the kits.
+pub fn Loader.new_with_std_kits(root_path: str, root_src: str, std_dir: Option<str>, std_kits: Vec<str>) -> Loader {
     let norm_root = normalize_path(root_path)
-    let loader = Loader { std_dir: std_dir.clone() }
+    let loader = Loader { std_dir: std_dir.clone(), std_kits: std_kits.clone() }
     let effective = if norm_root.ends_with(".memex") { memex_code(root_src) } else { root_src.clone() }
     loader.raw_cache.insert(norm_root.clone(), .Some(root_src.clone()))
     let parsed = try lina.syntax.parse(effective)
@@ -140,6 +155,46 @@ pub fn Loader.new_with_std(root_path: str, root_src: str, std_dir: Option<str>) 
         }
     }
     loader
+}
+
+priv fn mark_std_fns(mut m: lina.syntax.Module) {
+    for k in 0..m.items.len() {
+        if m.items[k] is .Fn(def) {
+            let marked = def.clone()
+            marked.from_std = true
+            m.items[k] = .Fn(marked)
+        }
+    }
+}
+
+priv fn index_std_kit(mut loader: Loader, kit: str, kit_path: str, raw_text: str) {
+    let module_opt: Option<lina.syntax.Module> = match loader.parse_cache.get_cloned(kit_path) {
+        .Some((_, m)) => .Some(m)
+        .None => {
+            match (try lina.syntax.parse_lib(raw_text)) {
+                .Ok(m) => {
+                    mark_std_fns(mut m)
+                    loader.parse_cache.insert(kit_path.clone(), (raw_text.clone(), m.clone()))
+                    .Some(m)
+                }
+                .Err(_) => .None
+            }
+        }
+    }
+    let .Some(m) = module_opt else { return }
+    for item in m.items {
+        let sym: Option<str> = match item {
+            .Struct(def) => .Some(def.name.clone())
+            .Enum(def) => .Some(def.name.clone())
+            .TypeAlias(def) => .Some(def.name.clone())
+            .ExternService(def) => .Some(def.name.clone())
+            .Pact(def) => .Some(def.name.clone())
+            _ => .None
+        }
+        if sym is .Some(name) && !loader.std_symbol_index.contains(name) {
+            loader.std_symbol_index.insert(name, kit.clone())
+        }
+    }
 }
 
 priv fn push_loaded_file(mut loader: Loader, path: str, raw_text: str, alias: Option<str>, use_span: lina.syntax.Span, is_std: bool) {
@@ -197,13 +252,7 @@ priv fn push_loaded_file(mut loader: Loader, path: str, raw_text: str, alias: Op
                 }
                 .Ok(m) => {
                     if is_std {
-                        for k in 0..m.items.len() {
-                            if m.items[k] is .Fn(def) {
-                                let marked = def.clone()
-                                marked.from_std = true
-                                m.items[k] = .Fn(marked)
-                            }
-                        }
+                        mark_std_fns(mut m)
                     }
                     let reqs = module_use_requests(m)
                     loader.parse_cache.insert(path.clone(), (effective.clone(), m.clone()))
@@ -307,8 +356,50 @@ priv fn advance(mut loader: Loader) {
         }
 
         // Exhausted every candidate without finding the file.
-        // Missing `std::<mod>` kits fall back silently to hand-wired builtins / libmod.
+        // For `use std::Type` or `use std::{TypeA, TypeB}`, scan the std kits dynamically
+        // to find which kit declares that type or pact before falling back to hand-wired builtins.
         let req = loader.stack[top_idx].reqs[loader.stack[top_idx].next_req].clone()
+        if req.kind is .Std { mod_name, imports, glob } {
+            if imports.len() == 0 && !glob && loader.std_kits.len() > 0 {
+                if loader.std_dir is .Some(dir) {
+                    while !loader.std_index_built {
+                        if loader.std_index_next >= loader.std_kits.len() {
+                            loader.std_index_built = true
+                            break
+                        }
+                        let kit = loader.std_kits[loader.std_index_next].clone()
+                        let kit_path = join_norm(dir, "$kit.lina")
+                        match loader.raw_cache.get_cloned(kit_path) {
+                            .None => {
+                                loader.pending_path = .Some(kit_path)
+                                return
+                            }
+                            .Some(.None) => {
+                                loader.std_index_next += 1
+                            }
+                            .Some(.Some(ktext)) => {
+                                index_std_kit(mut loader, kit, kit_path, ktext)
+                                loader.std_index_next += 1
+                            }
+                        }
+                    }
+                    if loader.std_symbol_index.get_cloned(mod_name) is .Some(owner_kit) {
+                        let owner_path = join_norm(dir, "$owner_kit.lina")
+                        if loader.raw_cache.get_cloned(owner_path) is .Some(.Some(owner_text)) {
+                            let key = unit_key(owner_path, .Some(owner_kit.clone()))
+                            loader.stack[top_idx].alias_keys.insert(owner_kit.clone(), key.clone())
+                            loader.stack[top_idx].std_keys.push((key, [mod_name.clone()], false))
+                            loader.stack[top_idx].next_req += 1
+                            loader.stack[top_idx].probing = false
+                            loader.stack[top_idx].candidates = []
+                            loader.stack[top_idx].next_cand = 0
+                            push_loaded_file(mut loader, owner_path, owner_text, .Some(owner_kit), req.span, true)
+                            continue
+                        }
+                    }
+                }
+            }
+        }
         if req.kind is .File {
             let from = loader.stack[top_idx].path.clone()
             let from_text = loader.stack[top_idx].text.clone()
@@ -388,7 +479,12 @@ pub fn load_with(root_path: str, root_src: str, read: str -> Option<str>) -> Loa
 
 /// Convenience helper for pure in-memory callers with an optional `std_dir` for `use std::...` kits.
 pub fn load_with_std(root_path: str, root_src: str, std_dir: Option<str>, read: str -> Option<str>) -> LoadedProgram {
-    let loader = Loader.new_with_std(root_path, root_src, std_dir)
+    load_with_std_kits(root_path, root_src, std_dir, [], read)
+}
+
+/// Convenience helper for pure in-memory callers with an optional `std_dir` and kit basename list.
+pub fn load_with_std_kits(root_path: str, root_src: str, std_dir: Option<str>, std_kits: Vec<str>, read: str -> Option<str>) -> LoadedProgram {
+    let loader = Loader.new_with_std_kits(root_path, root_src, std_dir, std_kits)
     while loader.next_request() is .Some(path) {
         let contents = read(path)
         loader.supply(path, contents)
