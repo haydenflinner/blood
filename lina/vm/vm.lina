@@ -186,17 +186,21 @@ check frame_rows(0u32, 9) == -1
 check frame_rows(257u32, 0) == -1
 check frame_rows(3u32, 8) == -1
 check frame_rows(3u32, 9) == 3
-// Internal register bytecode. Only the checked lowering pass constructs this tape.
-// The separate whole and real banks preserve all 64 bits of an int.
+// Registers below globals are absolute. All other registers are relative
+// to the current call frame. Only checked lowering constructs this tape.
 enum Code {
     Literal
+    Text
     Copy
     Widen
+    Narrow
     Add
     Sub
     Mul
     Div
     Rem
+    Pow
+    Approx
     Min
     Max
     Equal
@@ -205,13 +209,30 @@ enum Code {
     Not
     Jump
     Unless
+    Pack
     Index
     Store
+    Append
+    Slice
+    Length
     Abs
-    ListEqual
+    Sqrt
     Column
     Print
     Assert
+    Show
+    Present
+    Raise
+    Recover
+    Require
+    Call
+    Return
+    Tag
+    Build
+    Last
+    Lookup
+    Keys
+    Remove
 }
 
 struct Step {
@@ -224,115 +245,293 @@ struct Step {
     real: bool
 }
 
-fn flag(value: bool) -> int {
-    if value { 1 } else { 0 }
+struct Entry {
+    pc: int
+    cells: int
 }
 
-fn write_column(inout bank: [float], dst: int, values: [float]) {
-    for i in 0..values.len() { bank[dst+i] = values[i] }
+struct Frame {
+    pc: int
+    base: int
+    dst: int
+    args: int
+    count: int
 }
 
-// Column calls lend a read-only window and return a fresh column, as required
-// by Lina′ value semantics. A failed host request produces no new value.
-fn interpret<T>(host: T, tape: [Step], cells: int,
+enum Kind {
+    Whole
+    Real
+    Text
+    Flag
+    Missing
+    Error
+    Row
+    Dictionary
+    Function
+    Variant
+}
+
+struct Value {
+    kind: Kind
+    n: int
+    x: float
+    text: str
+    tag: int
+}
+
+fn value(k: Kind, n: int) -> Value {
+    Value { kind: k, n: n, x: 0.0, text: "", tag: 0 }
+}
+
+fn decimal(x: float) -> Value {
+    Value { kind: Kind::Real, n: 0, x: x, text: "", tag: 0 }
+}
+
+fn string_value(t: str) -> Value {
+    Value { kind: Kind::Text, n: 0, x: 0.0, text: t, tag: 0 }
+}
+
+fn flag(ok: bool) -> Value {
+    value(Kind::Flag, if ok { 1 } else { 0 })
+}
+
+fn missing(v: Value) -> bool {
+    v.kind is Missing || v.kind is Error
+}
+
+fn aggregate(v: Value) -> bool {
+    v.kind is Row || v.kind is Dictionary || v.kind is Function || v.kind is Variant
+}
+
+// Registers and rows share immutable children. A write allocates only
+// the changed row, and lowering writes its handle back up the place.
+fn pack(inout heap: [[Value]], fields: [Value], k: Kind, tag: int) -> Value {
+    let v = value(k, heap.len())
+    v.tag = tag
+    heap.add(fields)
+    v
+}
+
+fn same(heap: [[Value]], a: Value, b: Value) -> bool {
+    if a.kind != b.kind || a.tag != b.tag { return false }
+    if !aggregate(a) { return a.n == b.n && a.x == b.x && a.text == b.text }
+    if heap[a.n].len() != heap[b.n].len() { return false }
+    for i in 0..heap[a.n].len() {
+        if !same(heap, heap[a.n][i], heap[b.n][i]) { return false }
+    }
+    true
+}
+
+fn display(heap: [[Value]], v: Value) -> str {
+    if v.kind is Real { return v.x.to_str() }
+    if v.kind is Flag { return if v.n == 0 { "false" } else { "true" } }
+    if v.kind is Missing { return "null" }
+    if v.kind is Text || v.kind is Error { return v.text }
+    if aggregate(v) {
+        let text = "["
+        for i in 0..heap[v.n].len() {
+            if i != 0 { text += ", " }
+            text += display(heap, heap[v.n][i])
+        }
+        return text + "]"
+    }
+    v.n.to_str()
+}
+
+fn find_key(heap: [[Value]], row: Value, key: Value) -> int {
+    let i = 0
+    while i < heap[row.n].len() {
+        if same(heap, heap[row.n][i], key) { return i }
+        i += 2
+    }
+    -1
+}
+
+fn address(slot: int, base: int, globals: int) -> int {
+    if slot < globals { slot } else { slot + base }
+}
+
+fn interpret<T>(host: T, tape: [Step], cells: int, globals: int, entries: [Entry], strings: [str],
                 checked: (T, Code, int, int) -> int?,
                 column: (T, Step, [float]) -> [float]?,
-                output: (T, int, float, bool) -> int) -> int {
-    let whole = array::new_filled(0, cells)
-    let real = array::new_filled(0.0, cells)
+                output: (T, str) -> int) -> int {
+    let none = value(Kind::Missing, 0)
+    let regs = array::new_filled(none, cells)
+    let stack: [Frame] = []
+    let heap: [[Value]] = []
     let pc = 0
+    let base = 0
+    let depth = 0
     let passed = 0
     let fuel = 1000000
     while pc < tape.len() {
-        if fuel == 0 { return -4 }
+        if fuel == 0 || heap.len() > 65536 { return -4 }
         fuel -= 1
         let s = tape[pc]
         pc += 1
-        let d = s.dst
-        let a = s.a
-        let b = s.b
-        if !s.real && (s.kind is Add || s.kind is Sub || s.kind is Mul || s.kind is Div || s.kind is Rem) {
-            let n = checked(host, s.kind, whole[a], whole[b]) ?? return -6
-            whole[d] = n
-            continue
-        }
+        let d = address(s.dst, base, globals)
+        let a = address(s.a, base, globals)
+        let b = address(s.b, base, globals)
         match s.kind {
             Literal => {
-                whole[d] = a
-                real[d] = s.number
+                regs[d] = if s.real { decimal(s.number) } else if s.count == 0 { none }
+                    else if s.count == 2 { flag(s.a != 0) } else { value(Kind::Whole, s.a) }
             }
-            Copy => {
-                for i in 0..s.count {
-                    whole[d+i] = whole[a+i]
-                    real[d+i] = real[a+i]
+            Text => { regs[d] = string_value(strings[s.a]) }
+            Copy => { regs[d] = regs[a] }
+            Widen => { regs[d] = decimal(regs[a].n.to_float()) }
+            Narrow => {
+                if regs[a].kind is Text {
+                    let number = regs[a].text.to_int()
+                    regs[d] = if number == null { none } else { value(Kind::Whole, number) }
+                } else { regs[d] = value(Kind::Whole, regs[a].x.to_int()) }
+            }
+            Add | Sub | Mul | Div | Rem | Pow | Min | Max | Less | LessEqual | Approx => {
+                let x = regs[a]
+                let y = regs[b]
+                if s.kind is Less || s.kind is LessEqual {
+                    let lt = if x.kind is Text { x.text < y.text } else if x.kind is Real { x.x < y.x } else { x.n < y.n }
+                    regs[d] = flag(lt || (s.kind is LessEqual && same(heap, x, y)))
+                } else if x.kind is Text { regs[d] = string_value(x.text + y.text) }
+                else if x.kind is Row {
+                    let items = heap[x.n]
+                    for item in heap[y.n] { items.add(item) }
+                    regs[d] = pack(&heap, items, Kind::Row, 0)
+                } else if s.kind is Approx { regs[d] = flag(x.x ≈ y.x) }
+                else if x.kind is Real {
+                    let l = x.x
+                    let r = y.x
+                    regs[d] = decimal(if s.kind is Add { l+r } else if s.kind is Sub { l-r }
+                        else if s.kind is Mul { l*r } else if s.kind is Div { l/r }
+                        else if s.kind is Pow { l.pow(r) } else if s.kind is Min { l.min(r) } else { l.max(r) })
+                } else if s.kind is Min { regs[d] = value(Kind::Whole, x.n.min(y.n)) }
+                else if s.kind is Max { regs[d] = value(Kind::Whole, x.n.max(y.n)) }
+                else {
+                    if (s.kind is Div || s.kind is Rem) && y.n == 0 { return -1 }
+                    let n = checked(host, s.kind, x.n, y.n) ?? return -6
+                    regs[d] = value(Kind::Whole, n)
                 }
             }
-            Widen => { real[d] = whole[a].to_float() }
-            Add => {
-                real[d] = real[a] + real[b]
+            Equal => { regs[d] = flag(same(heap, regs[a], regs[b])) }
+            Not => { regs[d] = flag(regs[a].n == 0) }
+            Jump => { pc = s.dst }
+            Unless => { if regs[a].n == 0 { pc = s.dst } }
+            Pack => {
+                let k = if s.b == 1 { Kind::Dictionary } else if s.b == 2 { Kind::Function }
+                    else if s.b == 3 { Kind::Variant } else { Kind::Row }
+                regs[d] = pack(&heap, regs[a..a+s.count], k, s.number.to_int())
             }
-            Sub => {
-                real[d] = real[a] - real[b]
-            }
-            Mul => {
-                real[d] = real[a] * real[b]
-            }
-            Div => {
-                real[d] = real[a] / real[b]
-            }
-            Rem => { return -6 }
-            Min => {
-                if s.real { real[d] = real[a].min(real[b]) } else { whole[d] = whole[a].min(whole[b]) }
-            }
-            Max => {
-                if s.real { real[d] = real[a].max(real[b]) } else { whole[d] = whole[a].max(whole[b]) }
-            }
-            Equal => {
-                whole[d] = if s.real { flag(real[a] == real[b]) } else { flag(whole[a] == whole[b]) }
-            }
-            Less => {
-                whole[d] = if s.real { flag(real[a] < real[b]) } else { flag(whole[a] < whole[b]) }
-            }
-            LessEqual => {
-                whole[d] = if s.real { flag(real[a] <= real[b]) } else { flag(whole[a] <= whole[b]) }
-            }
-            Not => { whole[d] = flag(whole[a] == 0) }
-            Jump => { pc = d }
-            Unless => { if whole[a] == 0 { pc = d } }
+            Tag => { regs[d] = value(Kind::Whole, regs[a].tag) }
             Index => {
-                let index = whole[b]
-                if index < 0 || index >= s.count { return -2 }
-                whole[d] = whole[a + index]
-                real[d] = real[a + index]
-            }
-            Store => {
-                let index = whole[b]
-                if index < 0 || index >= s.count { return -2 }
-                whole[d + index] = whole[a]
-                real[d + index] = real[a]
-            }
-            Abs => { real[d] = real[a].abs() }
-            ListEqual => {
-                whole[d] = 1
-                for i in 0..s.count {
-                    let same = if s.real { real[a+i] == real[b+i] } else { whole[a+i] == whole[b+i] }
-                    if !same {
-                        whole[d] = 0
-                        break
-                    }
+                let i = regs[b].n
+                let row = regs[a]
+                if row.kind is Text {
+                    if i < 0 || i >= row.text.len() { return -2 }
+                    regs[d] = string_value(row.text[i])
+                } else {
+                    if i < 0 || i >= heap[row.n].len() { return -2 }
+                    regs[d] = heap[row.n][i]
                 }
             }
+            Lookup | Remove => {
+                let row = regs[a]
+                let i = find_key(heap, row, regs[b])
+                regs[d] = if i < 0 { none } else { heap[row.n][i+1] }
+                if s.kind is Remove && i >= 0 {
+                    let fields = heap[row.n][0..i]
+                    let from = i+2
+                    for j in from..heap[row.n].len() { fields.add(heap[row.n][j]) }
+                    regs[a] = pack(&heap, fields, row.kind, row.tag)
+                }
+            }
+            Keys => {
+                let items: [Value] = []
+                let i = s.b
+                while i < heap[regs[a].n].len() {
+                    items.add(heap[regs[a].n][i])
+                    i += 2
+                }
+                regs[d] = pack(&heap, items, Kind::Row, 0)
+            }
+            Store | Append => {
+                let row = regs[d]
+                let fields = heap[row.n]
+                if s.kind is Append { fields.add(regs[a]) }
+                else if row.kind is Dictionary {
+                    let i = find_key(heap, row, regs[b])
+                    if i < 0 {
+                        fields.add(regs[b])
+                        fields.add(regs[a])
+                    } else { fields[i+1] = regs[a] }
+                } else {
+                    let i = regs[b].n
+                    if i < 0 || i >= fields.len() { return -2 }
+                    fields[i] = regs[a]
+                }
+                regs[d] = pack(&heap, fields, row.kind, row.tag)
+            }
+            Slice => {
+                let end = regs[address(s.count, base, globals)].n
+                let items = heap[regs[a].n][regs[b].n..end]
+                regs[d] = pack(&heap, items, Kind::Row, 0)
+            }
+            Length | Last => {
+                let v = regs[a]
+                let n = if v.kind is Text { v.text.len() } else if v.kind is Dictionary { heap[v.n].len() div 2 } else { heap[v.n].len() }
+                regs[d] = if s.kind is Length { value(Kind::Whole, n) } else if n == 0 { none } else { value(Kind::Whole, n-1) }
+            }
+            Build => {
+                regs[d] = regs[a]
+                for item in heap[regs[a].n] {
+                    if missing(item) { regs[d] = none }
+                }
+            }
+            Abs => { regs[d] = decimal(regs[a].x.abs()) }
+            Sqrt => { regs[d] = decimal(if regs[a].kind is Real { regs[a].x.sqrt() } else { regs[a].n.sqrt() }) }
             Column => {
-                let values = column(host, s, real) ?? return -3
-                write_column(&real, d, values)
+                let numbers: [float] = []
+                for item in heap[regs[a].n] { numbers.add(item.x) }
+                let values = column(host, s, numbers) ?? return -3
+                let items: [Value] = []
+                for x in values { items.add(decimal(x)) }
+                regs[d] = pack(&heap, items, Kind::Row, 0)
             }
-            Print => {
-                if output(host, whole[a], real[a], s.real) != 0 { return -5 }
+            Print => { if output(host, display(heap, regs[a])) != 0 { return -5 } }
+            Show => { regs[d] = string_value(display(heap, regs[a])) }
+            Present => { regs[d] = flag(!missing(regs[a])) }
+            Raise => {
+                let error = regs[a]
+                error.kind = Kind::Error
+                regs[d] = error
             }
+            Recover => { regs[d] = string_value(regs[a].text) }
+            Require => { if missing(regs[a]) { return -2 } }
             Assert => {
-                // Assert carries its source byte offset in the unused destination.
-                if whole[a] == 0 { return -7 - d }
+                if regs[a].n == 0 { return -7 - s.dst }
                 passed += 1
+            }
+            Call => {
+                if depth >= 256 { return -4 }
+                let callee = regs[b]
+                let entry = entries[callee.tag]
+                let frame = Frame { pc: pc, base: base, dst: d, args: a, count: s.count }
+                if depth == stack.len() { stack.add(frame) } else { stack[depth] = frame }
+                depth += 1
+                base += s.number.to_int()
+                if globals+base+entry.cells > 65536 { return -4 }
+                while regs.len() < globals+base+entry.cells { regs.add(none) }
+                for i in 0..s.count { regs[globals+base+i] = regs[a+i] }
+                for i in 0..heap[callee.n].len() { regs[globals+base+s.count+i] = heap[callee.n][i] }
+                pc = entry.pc
+            }
+            Return => {
+                if depth == 0 { return -4 }
+                depth -= 1
+                let frame = stack[depth]
+                regs[frame.dst] = regs[a]
+                for i in 0..frame.count { regs[frame.args+i] = regs[globals+base+i] }
+                pc = frame.pc
+                base = frame.base
             }
         }
     }

@@ -1,6 +1,6 @@
 namespace vm
 
-// Scalar registers, contiguous record fields or a fixed-length list.
+// Every value fits one register. Contiguous spans are argument and row builders.
 @derive(Copy)
 priv struct Place {
     priv start: i64
@@ -18,9 +18,13 @@ priv struct Builder {
     priv globals: Vec<Place> = []
     priv locals: Vec<Option<Place>>
     priv functions: Vec<u64> = []
-    priv active: Vec<u32> = []
-    priv exits: Vec<u64> = []
-    priv result: Option<Place> = .None
+    priv entries: Vec<Entry>
+    priv pending: Vec<u32> = []
+    priv strings: Vec<str> = []
+    priv parents: Map<i64, (Place, Place)> = Map.new()
+    priv breaks: Vec<u64> = []
+    priv continues: Vec<u64> = []
+    priv loops: u64 = 0
 }
 
 priv fn unsupported(at: lina.syntax.Span, reason: str) -> Refusal {
@@ -40,9 +44,9 @@ priv fn put(mut b: Builder, kind: Code, dst: i64, a: i64 = 0, rhs: i64 = 0, real
     b.tape.push(Step { kind, dst, a, b: rhs, count, number, real })
 }
 
-priv fn literal(mut b: Builder, n: i64, value: f64 = 0.0) -> Place fails { Refusal } {
+priv fn literal(mut b: Builder, n: i64, value: f64 = 0.0, real: bool = false, count: i64 = 1) -> Place fails { Refusal } {
     let p = reserve(mut b)?
-    put(mut b, .Literal, p.start, n, 0, false, 1, value)
+    put(mut b, .Literal, p.start, n, 0, real, count, value)
     p
 }
 
@@ -68,16 +72,14 @@ priv fn patch(mut b: Builder, pc: u64) {
     b.tape[pc].dst = end
 }
 
-priv fn scalar(t: lina.check.Ty) -> bool {
-    t is .Bool || t is .Int || t.dim().is_some()
-}
-
 priv fn floating(c: lina.check.Checked, id: lina.syntax.ExprId) -> bool {
     c.expr_ty[id.raw].dim().is_some() || c.coerce[id.raw] is .IntToFloat
 }
 
 priv fn binary(mut b: Builder, op: lina.syntax.BinOp, x: Place, y: Place, real: bool, at: lina.syntax.Span) -> Place fails { Refusal } {
     let k: Code = match op {
+        .Approx => .Approx
+        .Pow => .Pow
         .Add => .Add
         .Sub => .Sub
         .Mul => .Mul
@@ -98,13 +100,62 @@ priv fn binary(mut b: Builder, op: lina.syntax.BinOp, x: Place, y: Place, real: 
     d
 }
 
-priv fn field(c: lina.check.Checked, owner: u32, base: Place, name: str, at: lina.syntax.Span) -> Place fails { Refusal } {
-    for i in 0..c.structs[owner].fields.len() {
-        if c.structs[owner].fields[i].name == name {
-            return Place { start: base.start + i.to_i64() }
-        }
+priv fn text_value(mut b: Builder, move text: str) -> Place fails { Refusal } {
+    let d = reserve(mut b)?
+    let index = b.strings.len().to_i64()
+    b.strings.push(move text)
+    put(mut b, .Text, d.start, index)
+    d
+}
+
+priv fn unary(mut b: Builder, op: Code, x: Place) -> Place fails { Refusal } {
+    let d = reserve(mut b)?
+    put(mut b, op, d.start, x.start)
+    d
+}
+
+priv fn pack_values(mut b: Builder, fields: [Place], kind: i64 = 0, tag: i64 = 0) -> Place fails { Refusal } {
+    let p = reserve(mut b, fields.len().to_i64())?
+    for i in 0..fields.len() { put(mut b, .Copy, p.start + i.to_i64(), fields[i].start) }
+    let d = reserve(mut b)?
+    put(mut b, .Pack, d.start, p.start, kind, false, p.size, tag.to_f64())
+    d
+}
+
+priv fn project(mut b: Builder, p: Place, key: Place, dict: bool = false) -> Place fails { Refusal } {
+    let d = reserve(mut b)?
+    put(mut b, if dict { Code.Lookup } else { Code.Index }, d.start, p.start, key.start)
+    b.parents.insert(d.start, (p, key))
+    d
+}
+
+priv fn write_back(mut b: Builder, p: Place) {
+    let current = p
+    while b.parents.lookup(current.start) is .Some(pair) {
+        put(mut b, .Store, pair.0.start, current.start, pair.1.start)
+        current = pair.0
     }
-    fail unsupported(at, "record field")
+}
+
+priv fn field(mut b: Builder, c: lina.check.Checked, ty: lina.check.Ty, base: Place, name: str, at: lina.syntax.Span) -> Place fails { Refusal } {
+    let index: i64 = -1
+    match ty {
+        .Struct(owner) | .Draft(owner) | .GenericStruct { idx: owner, .. } => {
+            for i in 0..c.structs[owner].fields.len() {
+                if c.structs[owner].fields[i].name == name { index = i.to_i64() }
+            }
+        }
+        .Selectable(_) => {
+            index = if name == "selected" { 1 } else { 0 }
+        }
+        .Tuple(_) => index = std.num.parse_i64(name) ?? -1
+        _ => {}
+    }
+    if index < 0 { fail unsupported(at, "field $name") }
+    let key = literal(mut b, index)?
+    let p = project(mut b, base, key)?
+    if ty is .Selectable(_) && name == "last" { return unary(mut b, .Last, p)? }
+    p
 }
 
 priv fn column(mut b: Builder, op: Op, a: i64, method: i64, input: Place, at: lina.syntax.Span) -> Place fails { Refusal } {
@@ -116,11 +167,13 @@ priv fn column(mut b: Builder, op: Op, a: i64, method: i64, input: Place, at: li
     d
 }
 
-// The checker records the whole loop span as the definition of each binder.
-priv fn bind_loop(mut b: Builder, c: lina.check.Checked, at: lina.syntax.Span, p: Place) {
+// Catch and pattern binders have no recorded definition span yet. Resolve
+// only uses in the binder's lexical body, never unrelated local names.
+priv fn bind_body(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, scope: lina.syntax.Span, name: str, p: Place) {
     for i in 0..c.target.len() {
-        if c.target[i] is .Local(slot) && c.def_span.lookup(i.to_u32()) == .Some(at) {
-            b.locals[slot] = .Some(p)
+        if c.target[i] is .Local(slot) && c.locals[slot].name == name && b.locals[slot].is_none() {
+            let at = m.exprs[i].span
+            if at.start >= scope.start && at.end <= scope.end { b.locals[slot] = .Some(p) }
         }
     }
 }
@@ -128,71 +181,65 @@ priv fn bind_loop(mut b: Builder, c: lina.check.Checked, at: lina.syntax.Span, p
 priv fn collect_column(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, iter: lina.syntax.ExprId, body: lina.syntax.ExprId, at: lina.syntax.Span) -> Place fails { Refusal } {
     // Only vectorize a pure pair of reads of this exact loop binder.
     if c.expr_ty[iter.raw] is .List(.Float) && m.expr(body).kind is .Binary { op, lhs, rhs } {
-        if (op is .Add || op is .Mul) && c.def_span.lookup(lhs.raw) == .Some(at) && c.def_span.lookup(rhs.raw) == .Some(at) {
+        if (op is .Add || op is .Mul || op is .Sub || op is .Div) && c.def_span.lookup(lhs.raw) == .Some(at) && c.def_span.lookup(rhs.raw) == .Some(at) {
             let input = expression(mut b, m, c, iter)?
-            return column(mut b, if op is .Add { Op.Add } else { Op.Multiply }, 0, 0, input, at)?
+            return column(mut b, match op { .Add => Op.Add, .Sub => Op.Sub, .Div => Op.Div, _ => Op.Multiply }, 0, 0, input, at)?
         }
     }
-    if !(c.expr_ty[iter.raw] is .List(_)) || m.expr(iter).kind is .Range { .. } || !scalar(c.expr_ty[body.raw]) {
-        fail unsupported(at, "collect expects a fixed-width list and scalar body")
-    }
-    for_loop(mut b, m, c, iter, .Collect(body), at)?
+    for_loop(mut b, m, c, iter, .Collect(body), .None, at)?
 }
 
-priv fn leave(mut b: Builder, value: Place) fails { Refusal } {
-    if b.result is .None { b.result = .Some(reserve(mut b, value.size)?) }
-    let dst = b.result ?? value
-    copy_into(mut b, dst, value)?
+priv fn function(mut b: Builder, f: u32, captures: [Place]) -> Place fails { Refusal } {
+    if !b.pending.contains(f) { b.pending.push(f) }
+    pack_values(mut b, captures, 2, f.to_i64())?
 }
 
-// Direct calls specialize to the argument widths. Explicit returns jump to
-// the same continuation as the tail expression.
-priv fn call(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, f: u32, args: [lina.syntax.Arg], at: lina.syntax.Span) -> Place fails { Refusal } {
-    let .Fn(def) = m.items[b.functions[f]] else { fail unsupported(at, "call target") }
-    if b.active.contains(f) || b.active.len() >= 64 { fail unsupported(at, "recursive or deep call") }
-    if args.len() != c.fns[f].params.len() || !def.type_params.is_empty() || !c.fn_wheres[f].is_empty() || !def.ensures_clauses.is_empty() || !def.needs.is_empty() {
-        fail unsupported(at, "expected direct call without defaults, generics, effects or contracts")
-    }
+priv fn call(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, target: lina.check.Target, recv: Option<lina.syntax.ExprId>, args: [lina.syntax.Arg], at: lina.syntax.Span) -> Place fails { Refusal } {
     let inputs: Vec<Place> = []
+    let callee: Place = Place { start: 0 }
+    if recv is .Some(id) {
+        let p = expression(mut b, m, c, id)?
+        if target is .CallValue { callee = snapshot(mut b, p)? } else { inputs.push(p) }
+    }
     for arg in args {
         if arg.name.is_some() { fail unsupported(at, "named argument") }
-        if c.fns[f].params[inputs.len()].inout {
-            let .Unary { op: .Borrow, operand } = m.expr(arg.value).kind else { fail unsupported(at, "inout argument") }
-            if !(m.expr(operand).kind is .Name(_)) && !(m.expr(operand).kind is .Field { .. }) {
-                fail unsupported(at, "inout expects a binding or field")
-            }
-            // The checker already validated that all argument places are disjoint.
+        if m.expr(arg.value).kind is .Unary { op: .Borrow, operand } {
             inputs.push(expression(mut b, m, c, operand)?)
         } else {
             let p = expression(mut b, m, c, arg.value)?
             inputs.push(snapshot(mut b, p)?)
         }
     }
-    for attr in def.attrs {
-        if attr.name == "plugin" {
-            if attr.args.len() != 2 || inputs.len() != 1 || !(c.fns[f].params[0].ty is .List(.Float)) || !(c.fns[f].ret is .List(.Float)) {
-                fail unsupported(attr.span, "expected @plugin(id, method) on ([float]) -> [float]")
+    if target is .Fn(f) {
+        let .Fn(def) = m.items[b.functions[f]] else { fail unsupported(at, "call target") }
+        if inputs.len() != c.fns[f].params.len() || !c.fn_wheres[f].is_empty() || !def.ensures_clauses.is_empty() || !def.needs.is_empty() {
+            fail unsupported(at, "defaults, effects or contracts")
+        }
+        for attr in def.attrs {
+            if attr.name == "plugin" {
+                if attr.args.len() != 2 || inputs.len() != 1 || !(c.fns[f].params[0].ty is .List(.Float)) || !(c.fns[f].ret is .List(.Float)) {
+                    fail unsupported(attr.span, "expected @plugin(id, method) on ([float]) -> [float]")
+                }
+                let id = std.num.parse_i64(attr.args[0]) ?? -1
+                let method = std.num.parse_i64(attr.args[1]) ?? -1
+                return column(mut b, .Plugin, id, method, inputs[0], attr.span)?
             }
-            let id = std.num.parse_i64(attr.args[0]) ?? -1
-            let method = std.num.parse_i64(attr.args[1]) ?? -1
-            return column(mut b, .Plugin, id, method, inputs[0], attr.span)?
+        }
+        callee = function(mut b, f, [])?
+    } else if !(target is .CallValue) { fail unsupported(at, "call target") }
+    let params = reserve(mut b, inputs.len().to_i64())?
+    for i in 0..inputs.len() { put(mut b, .Copy, params.start + i.to_i64(), inputs[i].start) }
+    let result = reserve(mut b)?
+    let width = b.cells - c.globals.len().to_i64()
+    put(mut b, .Call, result.start, params.start, callee.start, false, params.size, width.to_f64())
+    if target is .Fn(f) {
+        for i in 0..inputs.len() {
+            if c.fns[f].params[i].inout {
+                put(mut b, .Copy, inputs[i].start, params.start + i.to_i64())
+                write_back(mut b, inputs[i])
+            }
         }
     }
-    for i in 0..inputs.len() { b.locals[c.fns[f].params[i].slot] = .Some(inputs[i]) }
-    let previous = b.result
-    b.result = .None
-    let mark = b.exits.len()
-    b.active.push(f)
-    let tail = block(mut b, m, c, def.body)?
-    if tail is .Some(value) { leave(mut b, value)? }
-    for i in mark..b.exits.len() {
-        let pc = b.exits[i]
-        patch(mut b, pc)
-    }
-    b.exits.truncate(mark)
-    let _ = b.active.pop() ?? f
-    let result = b.result ?? Place { start: 0, size: 0 }
-    b.result = previous
     result
 }
 
@@ -200,24 +247,61 @@ priv fn expression(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked,
     if b.tape.len() >= 65536 { fail unsupported(m.expr(id).span, "instruction limit") }
     let p = raw_expr(mut b, m, c, id)?
     match c.coerce[id.raw] {
-        .None => p
-        .IntToFloat => {
+        .None | .Wrap | .OkWrap => p
+        .IntToFloat | .IntToFloatWrap | .IntToFloatOkWrap => {
             let d = reserve(mut b)?
             put(mut b, .Widen, d.start, p.start)
             d
         }
-        _ => fail unsupported(m.expr(id).span, "coercion")
+        .Select => {
+            let none = literal(mut b, 0, 0.0, false, 0)?
+            pack_values(mut b, [p, none])?
+        }
     }
 }
 
 priv fn raw_expr(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, id: lina.syntax.ExprId) -> Place fails { Refusal } {
     let e = m.expr(id)
     let at = e.span
-    let unit = Place { start: 0, size: 0 }
+    let unit = Place { start: 0 }
+    let target = c.target[id.raw]
+    if target is .Builtin(.FloatInf) { return literal(mut b, 0, std.f64.INFINITY, true)? }
+    if target is .Builtin(.FloatNegInf) { return literal(mut b, 0, -std.f64.INFINITY, true)? }
+    if target is .Builtin(.FloatNan) { return literal(mut b, 0, std.f64.NAN, true)? }
+    if target is .Closure(k) {
+        let info = c.closures[k]
+        let captures: Vec<Place> = []
+        for slot in info.captures { captures.push(b.locals[slot] ?? fail unsupported(at, "capture")) }
+        return function(mut b, info.named ?? (c.fns.len().to_u32() + k), captures)?
+    }
+    if target is .Variant(_, v) {
+        let values: Vec<Place> = []
+        if e.kind is .Call { args, .. } {
+            for arg in args { values.push(expression(mut b, m, c, arg.value)?) }
+        } else if !(e.kind is .Name(_)) && !(e.kind is .Path { .. }) { fail unsupported(at, "named variant fields") }
+        return pack_values(mut b, values, 3, v.to_i64())?
+    }
     match e.kind {
         .Int(n) => literal(mut b, n)?
-        .Float(n) => literal(mut b, 0, n)?
-        .Bool(v) => literal(mut b, if v { 1 } else { 0 })?
+        .Float(n) => literal(mut b, 0, n, true)?
+        .Bool(v) => literal(mut b, if v { 1 } else { 0 }, 0.0, false, 2)?
+        .Null => literal(mut b, 0, 0.0, false, 0)?
+        .Str(t) => text_value(mut b, t.clone())?
+        .FStr(parts) => {
+            let d = text_value(mut b, "")?
+            for part in parts {
+                let p = match part {
+                    .Text(t) => text_value(mut b, t.clone())?
+                    .Hole(h) => {
+                        let x = expression(mut b, m, c, h)?
+                        unary(mut b, .Show, x)?
+                    }
+                    _ => fail unsupported(at, "format specifier")
+                }
+                put(mut b, .Add, d.start, d.start, p.start)
+            }
+            d
+        }
         .Quantity { number, .. } => {
             let .Unit(scale) = c.target[id.raw] else { fail unsupported(at, "unit") }
             if !floating(c, id) { fail unsupported(at, "integer quantity") }
@@ -226,17 +310,17 @@ priv fn raw_expr(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, i
                 .Float(x) => x
                 _ => fail unsupported(at, "quantity literal")
             }
-            literal(mut b, 0, n * scale)?
+            literal(mut b, 0, n * scale, true)?
         }
         .Name(_) => match c.target[id.raw] {
             .Global(g) if g.to_u64() < b.globals.len() => b.globals[g]
             .Local(slot) => b.locals[slot] ?? fail unsupported(at, "unbound local")
-            .Unit(scale) => literal(mut b, 0, scale)?
+            .Unit(scale) => literal(mut b, 0, scale, true)?
             _ => fail unsupported(at, "name or forward global")
         }
         .Unary { op, operand } => {
             let x = expression(mut b, m, c, operand)?
-            let d = literal(mut b, 0)?
+            let d = literal(mut b, 0, 0.0, floating(c, operand))?
             match op {
                 .Not => put(mut b, .Not, d.start, x.start)
                 .Neg => put(mut b, .Sub, d.start, d.start, x.start, floating(c, operand))
@@ -245,19 +329,18 @@ priv fn raw_expr(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, i
             d
         }
         .Binary { op, lhs, rhs } => {
-            if (op is .Eq || op is .Ne) && c.expr_ty[lhs.raw] is .List(elem) && scalar(elem) {
-                let x = expression(mut b, m, c, lhs)?
-                let y = expression(mut b, m, c, rhs)?
-                let d = literal(mut b, 0)?
-                if x.size == y.size { put(mut b, .ListEqual, d.start, x.start, y.start, elem.dim().is_some(), x.size) }
-                if op is .Ne { put(mut b, .Not, d.start, d.start) }
-                return d
-            }
-            if !scalar(c.expr_ty[lhs.raw]) || !scalar(c.expr_ty[rhs.raw]) {
-                fail unsupported(at, "non-scalar binary operator")
-            }
             let first = expression(mut b, m, c, lhs)?
             let x = if c.world.has_world { snapshot(mut b, first)? } else { first }
+            if op is .Coalesce {
+                let d = snapshot(mut b, x)?
+                let present = unary(mut b, .Present, x)?
+                let absent = unary(mut b, .Not, present)?
+                let done = branch(mut b, .Unless, absent.start)
+                let y = expression(mut b, m, c, rhs)?
+                copy_into(mut b, d, y)?
+                patch(mut b, done)
+                return d
+            }
             if op is .And || op is .Or {
                 let d = snapshot(mut b, x)?
                 if op is .Or { put(mut b, .Not, d.start, x.start) }
@@ -269,13 +352,21 @@ priv fn raw_expr(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, i
                 return d
             }
             let y = expression(mut b, m, c, rhs)?
+            if op is .In || op is .NotIn {
+                if !(c.expr_ty[rhs.raw] is .Dict(_, _)) { fail unsupported(at, "membership") }
+                let hit = project(mut b, y, x, true)?
+                let d = unary(mut b, .Present, hit)?
+                if op is .NotIn { put(mut b, .Not, d.start, d.start) }
+                return d
+            }
             binary(mut b, op, x, y, floating(c, lhs), at)?
         }
         .If { cond, then, otherwise } => {
             let test_value = expression(mut b, m, c, cond)?
             let no = branch(mut b, .Unless, test_value.start)
             let yes = block(mut b, m, c, then)?
-            let d = if yes is .Some(p) { snapshot(mut b, p)? } else { unit }
+            let d = reserve(mut b)?
+            if yes is .Some(p) { copy_into(mut b, d, p)? }
             let done = branch(mut b, .Jump)
             patch(mut b, no)
             if otherwise is .Some(other) {
@@ -286,27 +377,74 @@ priv fn raw_expr(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, i
             d
         }
         .Block(inner) => block(mut b, m, c, inner)? ?? unit
-        .Call { args, .. } => match c.target[id.raw] {
-            .Fn(f) => call(mut b, m, c, f, args, at)?
+        .Call { callee, args } => match target {
+            .Fn(_) => call(mut b, m, c, target, .None, args, at)?
+            .CallValue => call(mut b, m, c, target, .Some(callee), args, at)?
             .Builtin(.Print) if args.len() == 1 => {
-                let arg = args[0].value
-                if !c.expr_ty[arg.raw].is_int_like() && !floating(c, arg) { fail unsupported(at, "print expects a number") }
-                let x = expression(mut b, m, c, arg)?
-                put(mut b, .Print, 0, x.start, 0, floating(c, arg))
+                let x = expression(mut b, m, c, args[0].value)?
+                put(mut b, .Print, 0, x.start)
                 unit
             }
+            .Builtin(.DeepClone) => {
+                let x = expression(mut b, m, c, args[0].value)?
+                snapshot(mut b, x)?
+            }
+            .Builtin(.QuotRem) => {
+                let x = expression(mut b, m, c, args[0].value)?
+                let y = expression(mut b, m, c, args[1].value)?
+                let q = binary(mut b, .IntDiv, x, y, false, at)?
+                let r = binary(mut b, .Rem, x, y, false, at)?
+                pack_values(mut b, [q, r])?
+            }
+            .Builtin(.DraftNew) => {
+                let .Draft(owner) = c.expr_ty[id.raw] else { fail unsupported(at, "draft") }
+                let none = literal(mut b, 0, 0.0, false, 0)?
+                pack_values(mut b, Vec.filled(c.structs[owner].fields.len(), none))?
+            }
+            .Builtin(.DictNew) => pack_values(mut b, [], 1)?
+            .Builtin(.ArrayNew) => pack_values(mut b, [])?
             _ => fail unsupported(at, "call")
         }
         .MethodCall { recv, name, args } => {
+            if target is .Fn(_) { return call(mut b, m, c, target, .Some(recv), args, at)? }
             let p = expression(mut b, m, c, recv)?
-            if name == "len" && c.expr_ty[recv.raw] is .List(_) { return literal(mut b, p.size)? }
+            if c.expr_ty[recv.raw] is .Selectable(_) {
+                let zero = literal(mut b, 0)?
+                p = project(mut b, p, zero)?
+            }
             let d = reserve(mut b)?
-            if c.target[id.raw] is .Builtin(.To) {
+            if name == "len" || name == "is_empty" {
+                put(mut b, .Length, d.start, p.start)
+                if name == "is_empty" { put(mut b, .Not, d.start, d.start) }
+            } else if name == "add" || name == "push" {
+                let x = expression(mut b, m, c, args[0].value)?
+                put(mut b, .Append, p.start, x.start)
+                write_back(mut b, p)
+            } else if name == "keys" || name == "values" {
+                put(mut b, .Keys, d.start, p.start, if name == "values" { 1 } else { 0 })
+            } else if c.expr_ty[recv.raw] is .Dict(_, _) && (name == "contains_key" || name == "get" || name == "insert" || name == "remove") {
+                let key = expression(mut b, m, c, args[0].value)?
+                put(mut b, if name == "remove" { Code.Remove } else { Code.Lookup }, d.start, p.start, key.start)
+                if name == "contains_key" { put(mut b, .Present, d.start, d.start) }
+                if name == "insert" {
+                    let x = expression(mut b, m, c, args[1].value)?
+                    put(mut b, .Store, p.start, x.start, key.start)
+                }
+                if name == "remove" || name == "insert" { write_back(mut b, p) }
+            } else if target is .Builtin(.DraftBuild) { put(mut b, .Build, d.start, p.start) }
+            else if name == "to_str" { put(mut b, .Show, d.start, p.start) }
+            else if name == "to_float" { put(mut b, .Widen, d.start, p.start) }
+            else if name == "to_int" { put(mut b, .Narrow, d.start, p.start) }
+            else if name == "sqrt" { put(mut b, .Sqrt, d.start, p.start) }
+            else if name == "pow" {
+                let q = expression(mut b, m, c, args[0].value)?
+                put(mut b, .Pow, d.start, p.start, q.start)
+            } else if target is .Builtin(.To) {
                 let scale = expression(mut b, m, c, args[0].value)?
                 put(mut b, .Div, d.start, p.start, scale.start, true)
-            } else if c.target[id.raw] is .Member && name == "abs" && floating(c, recv) {
+            } else if name == "abs" && floating(c, recv) {
                 put(mut b, .Abs, d.start, p.start)
-            } else if c.target[id.raw] is .Member && (name == "min" || name == "max") && args.len() == 1 {
+            } else if (name == "min" || name == "max") && args.len() == 1 {
                 let q = expression(mut b, m, c, args[0].value)?
                 put(mut b, if name == "min" { Code.Min } else { Code.Max }, d.start, p.start, q.start, floating(c, recv))
             } else {
@@ -314,41 +452,127 @@ priv fn raw_expr(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, i
             }
             d
         }
-        .StructLit { fields, base: .None, .. } => {
+        .StructLit { fields, base, .. } => {
             let .Struct(owner) = c.expr_ty[id.raw] else { fail unsupported(at, "record type") }
-            if fields.len() != c.structs[owner].fields.len() { fail unsupported(at, "default field") }
-            let p = reserve(mut b, fields.len().to_i64())?
+            let p = if base is .Some(src) {
+                let x = expression(mut b, m, c, src)?
+                snapshot(mut b, x)?
+            } else {
+                if fields.len() != c.structs[owner].fields.len() { fail unsupported(at, "default field") }
+                let none = literal(mut b, 0, 0.0, false, 0)?
+                pack_values(mut b, Vec.filled(fields.len(), none))?
+            }
             for f in fields {
-                if !scalar(c.expr_ty[f.value.raw]) { fail unsupported(f.span, "non-scalar field") }
-                let dst = field(c, owner, p, f.name, at)?
+                let dst = field(mut b, c, c.expr_ty[id.raw], p, f.name, at)?
                 let x = expression(mut b, m, c, f.value)?
                 copy_into(mut b, dst, x)?
+                write_back(mut b, dst)
             }
             p
         }
         .Field { base, name } => {
-            let .Struct(owner) = c.expr_ty[base.raw] else { fail unsupported(at, "field") }
-            field(c, owner, expression(mut b, m, c, base)?, name, at)?
+            let x = expression(mut b, m, c, base)?
+            field(mut b, c, c.expr_ty[base.raw], x, name, at)?
         }
-        .ListLit(items) => {
-            let p = reserve(mut b, items.len().to_i64())?
-            for i in 0..items.len() {
-                if !scalar(c.expr_ty[items[i].raw]) { fail unsupported(at, "non-scalar list") }
-                let x = expression(mut b, m, c, items[i])?
-                copy_into(mut b, Place { start: p.start + i.to_i64() }, x)?
+        .ListLit(items) | .Tuple(items) => {
+            let fields: Vec<Place> = []
+            for item in items {
+                let x = expression(mut b, m, c, item)?
+                fields.push(snapshot(mut b, x)?)
             }
-            p
+            pack_values(mut b, fields)?
         }
-        .Index { base, index } => {
-            if !(c.expr_ty[base.raw] is .List(_)) { fail unsupported(at, "index type") }
-            let p = expression(mut b, m, c, base)?
-            let i = expression(mut b, m, c, index)?
-            let d = reserve(mut b)?
-            put(mut b, .Index, d.start, p.start, i.start, false, p.size)
+        .MapLit(items) => {
+            let d = pack_values(mut b, [], 1)?
+            for item in items {
+                let key = expression(mut b, m, c, item.key)?
+                let val = expression(mut b, m, c, item.value)?
+                put(mut b, .Store, d.start, val.start, key.start)
+            }
             d
         }
-        .For { binders, iter, body, skip_null: false, guard: .None, is_collect: true } if binders.len() == 1 =>
+        .Index { base, index } => {
+            let p = expression(mut b, m, c, base)?
+            if m.expr(index).kind is .Range { start, end, inclusive } {
+                let lo = if start is .Some(x) { expression(mut b, m, c, x)? } else { literal(mut b, 0)? }
+                let hi = if end is .Some(x) { expression(mut b, m, c, x)? } else { unary(mut b, .Length, p)? }
+                if inclusive {
+                    let one = literal(mut b, 1)?
+                    hi = binary(mut b, .Add, hi, one, false, at)?
+                }
+                let d = reserve(mut b)?
+                put(mut b, .Slice, d.start, p.start, lo.start, false, hi.start)
+                return d
+            }
+            let i = expression(mut b, m, c, index)?
+            project(mut b, p, i, c.expr_ty[base.raw] is .Dict(_, _))?
+        }
+        .OptionalField { base, .. } | .OptionalIndex { base, .. } => {
+            let p = expression(mut b, m, c, base)?
+            let d = snapshot(mut b, p)?
+            let present = unary(mut b, .Present, p)?
+            let done = branch(mut b, .Unless, present.start)
+            let ty = match c.expr_ty[base.raw] {
+                .Nullable(t) | .Fallible(t) => t
+                _ => fail unsupported(at, "optional base")
+            }
+            let item = match e.kind {
+                .OptionalField { name, .. } => field(mut b, c, ty, p, name, at)?
+                .OptionalIndex { index, .. } => {
+                    let key = expression(mut b, m, c, index)?
+                    project(mut b, p, key, ty is .Dict(_, _))?
+                }
+                _ => fail unsupported(at, "optional access")
+            }
+            copy_into(mut b, d, item)?
+            patch(mut b, done)
+            d
+        }
+        .Try(inner) => {
+            let p = expression(mut b, m, c, inner)?
+            let present = unary(mut b, .Present, p)?
+            let absent = unary(mut b, .Not, present)?
+            let ok = branch(mut b, .Unless, absent.start)
+            let fallback = match target {
+                .BailWith(slot) => b.locals[slot] ?? fail unsupported(at, "bail target")
+                .BailNull => literal(mut b, 0, 0.0, false, 0)?
+                .BailErr => p
+                _ => fail unsupported(at, "try")
+            }
+            put(mut b, .Return, 0, fallback.start)
+            patch(mut b, ok)
+            p
+        }
+        .Unwrap(inner) => {
+            let p = expression(mut b, m, c, inner)?
+            put(mut b, .Require, 0, p.start)
+            p
+        }
+        .Catch { body, binder, handler, is_try: false } => {
+            let p = expression(mut b, m, c, body)?
+            let d = snapshot(mut b, p)?
+            let present = unary(mut b, .Present, p)?
+            let absent = unary(mut b, .Not, present)?
+            let done = branch(mut b, .Unless, absent.start)
+            if binder is .Some(name) {
+                let msg = unary(mut b, .Recover, p)?
+                bind_body(mut b, m, c, m.expr(handler).span, name, msg)
+            }
+            let x = expression(mut b, m, c, handler)?
+            copy_into(mut b, d, x)?
+            patch(mut b, done)
+            d
+        }
+        .Return(.Some(inner)) | .Raise(inner) => {
+            let p = expression(mut b, m, c, inner)?
+            if e.kind is .Raise(_) { p = unary(mut b, .Raise, p)? }
+            put(mut b, .Return, 0, p.start)
+            p
+        }
+        .For { binders, iter, body, skip_null: false, guard, is_collect: true } if binders.len() == 1 => {
+            if guard.is_some() { return for_loop(mut b, m, c, iter, .Collect(body), guard, at)? }
             collect_column(mut b, m, c, iter, body, at)?
+        }
         _ => fail unsupported(at, "expression")
     }
 }
@@ -366,7 +590,7 @@ priv enum Body {
     Statements(lina.syntax.BlockId)
 }
 
-priv fn for_loop(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, iter: lina.syntax.ExprId, body: Body, at: lina.syntax.Span) -> Place fails { Refusal } {
+priv fn for_loop(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, iter: lina.syntax.ExprId, body: Body, guard: Option<lina.syntax.ExprId>, at: lina.syntax.Span) -> Place fails { Refusal } {
     let i = literal(mut b, 0)?
     let limit = reserve(mut b)?
     let items: Option<Place> = .None
@@ -380,10 +604,14 @@ priv fn for_loop(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, i
     } else if c.expr_ty[iter.raw] is .List(_) {
         let src = expression(mut b, m, c, iter)?
         items = .Some(snapshot(mut b, src)?)
-        put(mut b, .Literal, limit.start, src.size)
+        put(mut b, .Length, limit.start, src.start)
     } else {
         fail unsupported(at, "for expects a bounded range or list")
     }
+    let result = pack_values(mut b, [])?
+    let mark = b.breaks.len()
+    let next = b.continues.len()
+    b.loops += 1
     let one = literal(mut b, 1)?
     let cond = reserve(mut b)?
     let top = b.tape.len().to_i64()
@@ -393,19 +621,24 @@ priv fn for_loop(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, i
     if items is .Some(p) {
         put(mut b, .Index, value.start, p.start, i.start, false, p.size)
     } else { copy_into(mut b, value, i)? }
-    bind_loop(mut b, c, at, value)
-    let result = match body {
-        .Statements(id) => {
-            let _ = block(mut b, m, c, id)?
-            Place { start: 0, size: 0 }
-        }
+    let slots = c.loop_binders.get(at.start) ?? fail unsupported(at, "loop slots")
+    if slots.len() != 1 { fail unsupported(at, "loop arity") }
+    b.locals[slots[0]] = .Some(value)
+    if guard is .Some(g) {
+        let ok = expression(mut b, m, c, g)?
+        let skip = branch(mut b, .Unless, ok.start)
+        b.continues.push(skip)
+    }
+    match body {
+        .Statements(id) => { let _ = block(mut b, m, c, id)? }
         .Collect(id) => {
-            let .Some(list) = items else { fail unsupported(at, "range collect") }
-            let dst = reserve(mut b, list.size)?
             let x = expression(mut b, m, c, id)?
-            put(mut b, .Store, dst.start, x.start, i.start, false, dst.size)
-            dst
+            put(mut b, .Append, result.start, x.start)
         }
+    }
+    while b.continues.len() > next {
+        let pc = b.continues.pop() ?? done
+        patch(mut b, pc)
     }
     let last: Option<u64> = .None
     if inclusive {
@@ -416,71 +649,90 @@ priv fn for_loop(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, i
     put(mut b, .Jump, top)
     if last is .Some(pc) { patch(mut b, pc) }
     patch(mut b, done)
+    while b.breaks.len() > mark {
+        let pc = b.breaks.pop() ?? done
+        patch(mut b, pc)
+    }
+    b.loops -= 1
     result
 }
 
 priv fn statement(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, id: lina.syntax.StmtId) fails { Refusal } {
     let s = m.stmt(id)
     match s.kind {
-        .Let { value, unwrap: false, .. } => {
+        .Let { value, otherwise, .. } => {
             let .Some(slot) = c.let_slot[id.raw] else { fail unsupported(s.span, "local binding") }
             let p = expression(mut b, m, c, value)?
+            if otherwise is .Some(fallback) {
+                let present = unary(mut b, .Present, p)?
+                let absent = unary(mut b, .Not, present)?
+                let ok = branch(mut b, .Unless, absent.start)
+                let _ = block(mut b, m, c, fallback)?
+                patch(mut b, ok)
+            }
             let local = snapshot(mut b, p)?
             b.locals[slot] = .Some(local)
         }
         .Assign { target, op, value } => {
-            if m.expr(target).kind is .Index { base, index } && m.expr(base).kind is .Name(_) && c.expr_ty[base.raw] is .List(_) {
-                let list = expression(mut b, m, c, base)?
-                let i = expression(mut b, m, c, index)?
-                let x = expression(mut b, m, c, value)?
-                let result = x
-                if op is .Some(bin) {
-                    let before = reserve(mut b)?
-                    put(mut b, .Index, before.start, list.start, i.start, false, list.size)
-                    result = binary(mut b, bin, before, x, floating(c, target), s.span)?
-                }
-                put(mut b, .Store, list.start, result.start, i.start, false, list.size)
-                return
-            }
-            if !(m.expr(target).kind is .Name(_)) && !(m.expr(target).kind is .Field { .. }) {
-                fail unsupported(s.span, "assignment target")
-            }
             let p = expression(mut b, m, c, target)?
             let x = expression(mut b, m, c, value)?
             if op is .Some(bin) {
-                if !scalar(c.expr_ty[target.raw]) { fail unsupported(s.span, "compound assignment") }
                 let y = binary(mut b, bin, p, x, floating(c, target), s.span)?
                 copy_into(mut b, p, y)?
             } else { copy_into(mut b, p, x)? }
+            write_back(mut b, p)
         }
         .Expr(e) => { let _ = expression(mut b, m, c, e)? }
         .Check(e) => {
             let p = expression(mut b, m, c, e)?
             put(mut b, .Assert, s.span.start.to_i64(), p.start)
         }
-        .Return(.Some(e)) if !b.active.is_empty() => {
+        .Return(x) => {
+            let p = if x is .Some(e) { expression(mut b, m, c, e)? } else { literal(mut b, 0)? }
+            put(mut b, .Return, 0, p.start)
+        }
+        .Raise(e) => {
             let x = expression(mut b, m, c, e)?
-            leave(mut b, x)?
-            let exit = branch(mut b, .Jump)
-            b.exits.push(exit)
+            let error = unary(mut b, .Raise, x)?
+            put(mut b, .Return, 0, error.start)
+        }
+        .Break(.None) if b.loops > 0 => {
+            let pc = branch(mut b, .Jump)
+            b.breaks.push(pc)
+        }
+        .Continue if b.loops > 0 => {
+            let pc = branch(mut b, .Jump)
+            b.continues.push(pc)
         }
         .While { cond, body } => {
             let top = b.tape.len().to_i64()
             let condition = expression(mut b, m, c, cond)?
             let done = branch(mut b, .Unless, condition.start)
+            let mark = b.breaks.len()
+            let next = b.continues.len()
+            b.loops += 1
             let _ = block(mut b, m, c, body)?
+            while b.continues.len() > next {
+                let pc = b.continues.pop() ?? done
+                patch(mut b, pc)
+            }
             put(mut b, .Jump, top)
             patch(mut b, done)
+            while b.breaks.len() > mark {
+                let pc = b.breaks.pop() ?? done
+                patch(mut b, pc)
+            }
+            b.loops -= 1
         }
-        .For { binders, iter, body, skip_null: false, guard: .None } if binders.len() == 1 && !c.for_stmt_collect.contains(id.raw) => {
-            let _ = for_loop(mut b, m, c, iter, .Statements(body), s.span)?
+        .For { binders, iter, body, skip_null: false, guard } if binders.len() == 1 && !c.for_stmt_collect.contains(id.raw) => {
+            let _ = for_loop(mut b, m, c, iter, .Statements(body), guard, s.span)?
         }
         _ => fail unsupported(s.span, "statement")
     }
 }
 
 priv fn lower(m: lina.syntax.Module, c: lina.check.Checked) -> Builder fails { Refusal } {
-    let b = Builder { locals: Vec.filled(c.locals.len(), .None) }
+    let b = Builder { cells: c.globals.len().to_i64(), entries: Vec.filled(c.fns.len() + c.closures.len(), Entry { pc: 0, cells: 0 }), locals: Vec.filled(c.locals.len(), .None) }
     for i in 0..m.items.len() {
         if m.items[i] is .Fn(_) { b.functions.push(i) }
     }
@@ -493,12 +745,13 @@ priv fn lower(m: lina.syntax.Module, c: lina.check.Checked) -> Builder fails { R
                 .Check(_) => {}
                 _ => statement(mut b, m, c, s)?
             }
-            .Struct(_) | .Fn(_) | .TypeAlias(_) => {}
+            .Struct(_) | .Fn(_) | .TypeAlias(_) | .Enum(_) | .Pact(_) | .PactImpl(_) | .Use(_) => {}
             _ => fail Refusal { at: 0, reason: "module item" }
         }
         if init is .Some(id) {
             let p = expression(mut b, m, c, id)?
-            let value = snapshot(mut b, p)?
+            let value = Place { start: b.globals.len().to_i64() }
+            copy_into(mut b, value, p)?
             b.globals.push(value)
         }
     }
@@ -518,5 +771,40 @@ priv fn lower(m: lina.syntax.Module, c: lina.check.Checked) -> Builder fails { R
             for pair in saved { copy_into(mut b, pair.0, pair.1)? }
         }
     }
+    let end = branch(mut b, .Jump)
+    let main_cells = b.cells
+    let i: u64 = 0
+    while i < b.pending.len() {
+        let f = b.pending[i]
+        i += 1
+        let pc = b.tape.len().to_i64()
+        b.parents = Map.new()
+        b.locals = Vec.filled(c.locals.len(), .None)
+        b.cells = c.globals.len().to_i64()
+        let result = if f.to_u64() < c.fns.len() {
+            let .Fn(def) = m.items[b.functions[f]] else { fail Refusal { at: 0, reason: "function definition" } }
+            for param in c.fns[f].params {
+                let slot = reserve(mut b)?
+                b.locals[param.slot] = .Some(slot)
+            }
+            block(mut b, m, c, def.body)? ?? literal(mut b, 0)?
+        } else {
+            let info = c.closures[f.to_u64() - c.fns.len()]
+            for slot in info.params {
+                let p = reserve(mut b)?
+                b.locals[slot] = .Some(p)
+            }
+            for slot in info.captures {
+                let p = reserve(mut b)?
+                b.locals[slot] = .Some(p)
+            }
+            expression(mut b, m, c, lina.syntax.ExprId { raw: info.body })?
+        }
+        put(mut b, .Return, 0, result.start)
+        let size = b.cells - c.globals.len().to_i64()
+        b.entries[f] = Entry { pc, cells: size }
+    }
+    patch(mut b, end)
+    b.cells = main_cells
     b
 }
