@@ -35,11 +35,13 @@ clang -O2 -I"$out/native" lina/vm/native.c "$out/native/vm.a" -o "$out/columns"
 
 The build also produces a relocatable `$out/runner/` with `lina`,
 `lina-vm`, the `std/` kits, `vm.wasm`, `runner.mjs` and this guide.
-Keep the executables and the kits together. The bundled CLI defaults
-to the VM for `lina run`. Select `run --aot` to compile a program with
-Blood or `run --vm` to require the runner. A standalone CLI without a
-sibling runner still uses Blood for plain `run`. A VM refusal never
-retries the program under another engine.
+`lina run` builds a native program with Blood and reuses that build
+until its inputs change. `run --aot` selects the same engine explicitly.
+Use `run --vm` for instant execution without a build or `run --json`
+for VM output and check reports. A VM refusal never retries the program
+under another engine. The runner looks for `std/` beside `lina-vm` first,
+then in `$LINA_HOME/std/`. For native builds point `LINA_HOME` at the Lina
+source directory containing `rt/`, `sys/`, `sysx/` and `std/`.
 Keep the two web files together. In a browser the runner can load its own
 module, or the host can pass its existing Wasm loader's bytes to `load`.
 
@@ -147,9 +149,10 @@ The limits of 256 active calls, 1,048,576 registers,
 1,048,576 rows and the instruction budget do not bound total allocation or
 frontend work. Use trusted inputs.
 
-Top-level checks observe the final world. Failed predicates are recorded
-without stopping execution. Index and checked arithmetic faults in a
-top-level check resume at its world restore. The CLI reports failed
+Sequential programs run checks in source order and retain intervening
+writes. Isolated checks each start from the final world. Failed predicates
+are recorded without stopping execution. Index and checked arithmetic
+faults in a top-level check resume after that check. The CLI reports failed
 locations. Other runtime faults can still stop a run.
 
 The native runner accepts a directory of Lina spec files. Use the same
