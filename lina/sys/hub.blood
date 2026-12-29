@@ -26,6 +26,8 @@ pub struct Hub {
     priv signal_watcher: Option<std.sys.SignalWatcher>
     priv watched_signals: Vec<std.sys.Signal>
     priv locks: Vec<Option<std.os.Fd>>
+    priv tcp_conns: Vec<Option<std.os.Fd>>
+    priv tcp_listeners: Vec<Option<std.os.Fd>>
 }
 
 /// Creates an empty host handle table.
@@ -44,6 +46,8 @@ pub fn Hub.new() -> Hub {
         signal_watcher: .None
         watched_signals: []
         locks: Vec.new_linear<Option<std.os.Fd>>()
+        tcp_conns: Vec.new_linear<Option<std.os.Fd>>()
+        tcp_listeners: Vec.new_linear<Option<std.os.Fd>>()
     }
 }
 
@@ -66,13 +70,25 @@ priv fn dispose_hub_child(move entry: HubChild) needs { std.sys.Process } {
 /// Releases all remaining handles owned by `hub`. Non-detached live children are aborted
 /// (killed and reaped, matching Rust Lina's `ProcessHubInner::drop`); detached children are
 /// detached so they keep running.
-pub fn Hub.close(move hub: Hub) needs { std.sys.Process, std.sys.Signals, std.sys.Fs } {
-    let Hub { children, out_bufs: _, err_bufs: _, out_eof: _, err_eof: _, exited: _, pids: _, exit_codes: _, exit_signals: _, pending: _, signal_watcher, watched_signals: _, locks } = move hub
+pub fn Hub.close(move hub: Hub) needs { std.sys.Process, std.sys.Signals, std.sys.Fs, std.sys.Net } {
+    let Hub { children, out_bufs: _, err_bufs: _, out_eof: _, err_eof: _, exited: _, pids: _, exit_codes: _, exit_signals: _, pending: _, signal_watcher, watched_signals: _, locks, tcp_conns, tcp_listeners } = move hub
     match move signal_watcher {
         .Some(w) => {
             let _ = try std.sys.SignalWatcher.close(move w)
         }
         .None => {}
+    }
+    Vec.drain_with(move tcp_conns) { move slot =>
+        match move slot {
+            .Some(fd) => std.sys.Net.close_quiet(move fd)
+            .None => {}
+        }
+    }
+    Vec.drain_with(move tcp_listeners) { move slot =>
+        match move slot {
+            .Some(fd) => std.sys.Net.close_quiet(move fd)
+            .None => {}
+        }
     }
     Vec.drain_with(move locks) { move slot =>
         match move slot {
@@ -85,6 +101,215 @@ pub fn Hub.close(move hub: Hub) needs { std.sys.Process, std.sys.Signals, std.sy
             .Some(entry) => dispose_hub_child(move entry)
             .None => {}
         }
+    }
+}
+
+priv fn put_net_fd(mut slots: Vec<Option<std.os.Fd>>, idx: u64, move fd: std.os.Fd) needs { std.sys.Net } {
+    let prev = std.mem.replace(mut slots.items[idx], .Some(move fd))
+    match move prev {
+        .Some(old) => std.sys.Net.close_quiet(move old)
+        .None => {}
+    }
+}
+
+priv fn resolve_addrs(host: str, port: u16) -> Result<Vec<std.sys.SocketAddr>, str> needs { std.sys.Dns } {
+    match (try std.sys.SocketAddr.parse_ip(host, port)) {
+        .Ok(a) => .Ok([a])
+        .Err(_) => {
+            let ips = match (try std.sys.Dns.resolve(host)) {
+                .Ok(list) => list
+                .Err(e) => return .Err("resolve `$host:$port`: $e")
+            }
+            match (try std.sys.SocketAddr.from_dns(ips, port)) {
+                .Ok(list) => .Ok(list)
+                .Err(e) => .Err("resolve `$host:$port`: $e")
+            }
+        }
+    }
+}
+
+/// Opens a TCP connection to `host:port` within `timeout_ms` (default 5000 ms), returning its handle id.
+pub fn net_tcp_connect(mut hub: Hub, host: str, port: i64, timeout_ms: Option<i64>) -> Result<i64, str> needs { std.sys.Net, std.sys.Dns } {
+    if port <= 0i64 || port > 65535i64 {
+        return .Err("std::net::tcp_connect: invalid port $port")
+    }
+    let addrs = match resolve_addrs(host, port.to_u16()) {
+        .Ok(list) => list
+        .Err(e) => return .Err(e)
+    }
+    let ts = timeout_spec(timeout_ms)
+    let last_err = "std::net::tcp_connect: $host:$port resolved to no address"
+    for addr in addrs {
+        match (try std.sys.Net.connect(addr, .Some(ts))) {
+            .Ok(fd) => {
+                let _ = try std.sys.Net.set_nonblocking(fd, true)
+                let id = hub.tcp_conns.len_linear().to_i64()
+                Vec.push_linear(mut hub.tcp_conns, .Some(move fd))
+                return .Ok(id)
+            }
+            .Err(e) => last_err = "std::net::tcp_connect: $e"
+        }
+    }
+    .Err(last_err)
+}
+
+/// Binds a TCP listener on `host:port` (defaults `"127.0.0.1"` and ephemeral `0`).
+/// Returns `(id, port, addr)`.
+pub fn net_tcp_listen(mut hub: Hub, port: Option<i64>, host: Option<str>) -> Result<(i64, i64, str), str> needs { std.sys.Net, std.sys.Dns } {
+    let want = match port {
+        .Some(p) if p >= 0i64 && p <= 65535i64 => p.to_u16()
+        .Some(p) => return .Err("std::net::tcp_listen: bad port $p")
+        .None => 0u16
+    }
+    let bind_host = match host {
+        .Some(h) if h.trim().len() > 0 => h.trim()
+        _ => "127.0.0.1"
+    }
+    let addrs = match resolve_addrs(bind_host, want) {
+        .Ok(list) if list.len() > 0 => list
+        .Ok(_) => return .Err("std::net::tcp_listen: `$bind_host` resolved to no address")
+        .Err(e) => return .Err(e.clone())
+    }
+    let listener = match (try std.sys.Net.listen(addrs[0], std.sys.ListenOptions {})) {
+        .Ok(fd) => fd
+        .Err(e) => return .Err("std::net::tcp_listen $bind_host:$want: $e")
+    }
+    let _ = try std.sys.Net.set_nonblocking(listener, true)
+    let local_port = match (try std.sys.Net.local_port(listener)) {
+        .Ok(p) => p.to_i64()
+        .Err(e) => {
+            std.sys.Net.close_quiet(move listener)
+            return .Err("std::net::tcp_listen: local_port: $e")
+        }
+    }
+    let id = hub.tcp_listeners.len_linear().to_i64()
+    Vec.push_linear(mut hub.tcp_listeners, .Some(move listener))
+    .Ok((id, local_port, "$bind_host:$local_port"))
+}
+
+/// Accepts one incoming TCP connection on `listener_id`, waiting up to `timeout_ms` (default 1000 ms).
+/// Returns `.Ok(.None)` when no connection arrived before the deadline.
+pub fn net_tcp_accept(mut hub: Hub, listener_id: i64, timeout_ms: Option<i64>) -> Result<Option<i64>, str> needs { std.sys.Net, std.sys.Clock } {
+    if listener_id < 0i64 || listener_id.to_u64() >= hub.tcp_listeners.len_linear() {
+        return .Err("std::net::tcp_accept: unknown/closed listener $listener_id")
+    }
+    let wait_ms = match timeout_ms {
+        .Some(v) if v >= 0i64 => v
+        .Some(_) => 0i64
+        .None => 1000i64
+    }
+    let deadline_ms = (std.sys.Clock.wall().ns / 1_000_000i64) + wait_ms
+    let idx = listener_id.to_u64()
+    loop {
+        let slot = std.mem.replace(mut hub.tcp_listeners.items[idx], .None)
+        let .Some(listener) = move slot else {
+            return .Err("std::net::tcp_accept: unknown/closed listener $listener_id")
+        }
+        let accepted = try std.sys.Net.accept_nonblocking(listener)
+        put_net_fd(mut hub.tcp_listeners, idx, move listener)
+        match move accepted {
+            .Ok(conn) => {
+                let _ = try std.sys.Net.set_nonblocking(conn, true)
+                let cid = hub.tcp_conns.len_linear().to_i64()
+                Vec.push_linear(mut hub.tcp_conns, .Some(move conn))
+                return .Ok(.Some(cid))
+            }
+            .Err(std.sys.IoError { kind: .WouldBlock, .. }) => {
+                let now_ms = std.sys.Clock.wall().ns / 1_000_000i64
+                if now_ms >= deadline_ms { return .Ok(.None) }
+                let rem = deadline_ms - now_ms
+                let step = if rem < 5i64 { rem } else { 5i64 }
+                std.sys.Clock.sleep(std.time.millis(step))
+            }
+            .Err(e) => return .Err("std::net::tcp_accept: $e")
+        }
+    }
+}
+
+/// Writes raw bytes (`0..=255`) to TCP connection `conn_id`, returning bytes written.
+pub fn net_tcp_write(mut hub: Hub, conn_id: i64, data: Vec<i64>) -> Result<i64, str> needs { std.sys.Net } {
+    if conn_id < 0i64 || conn_id.to_u64() >= hub.tcp_conns.len_linear() {
+        return .Err("std::net::tcp_write: unknown/closed conn $conn_id")
+    }
+    let bytes: Vec<u8> = Vec.with_capacity(data.len())
+    for b in data {
+        if b < 0i64 || b > 255i64 {
+            return .Err("std::net::tcp_write: byte value $b is out of range 0..=255")
+        }
+        bytes.push(b.to_u8())
+    }
+    let idx = conn_id.to_u64()
+    let slot = std.mem.replace(mut hub.tcp_conns.items[idx], .None)
+    let .Some(fd) = move slot else {
+        return .Err("std::net::tcp_write: unknown/closed conn $conn_id")
+    }
+    let res = try std.sys.Net.send(fd, bytes.view_of())
+    put_net_fd(mut hub.tcp_conns, idx, move fd)
+    match res {
+        .Ok(()) => .Ok(bytes.len().to_i64())
+        .Err(e) => .Err("std::net::tcp_write: $e")
+    }
+}
+
+/// Reads up to `max_bytes` raw bytes from TCP connection `conn_id` within `timeout_ms` (default 5000 ms).
+/// Returns `[]` on EOF.
+pub fn net_tcp_read(mut hub: Hub, conn_id: i64, max_bytes: i64, timeout_ms: Option<i64>) -> Result<Vec<i64>, str> needs { std.sys.Net, std.sys.Clock } {
+    if conn_id < 0i64 || conn_id.to_u64() >= hub.tcp_conns.len_linear() {
+        return .Err("std::net::tcp_read: unknown/closed conn $conn_id")
+    }
+    if max_bytes <= 0i64 {
+        return .Err("std::net::tcp_read: max_bytes must be > 0, got $max_bytes")
+    }
+    let wait_ms = match timeout_ms {
+        .Some(v) if v >= 1i64 => v
+        .Some(_) => 1i64
+        .None => 5000i64
+    }
+    let deadline_ms = (std.sys.Clock.wall().ns / 1_000_000i64) + wait_ms
+    let idx = conn_id.to_u64()
+    let buf = std.bytes.Bytes.new()
+    loop {
+        let slot = std.mem.replace(mut hub.tcp_conns.items[idx], .None)
+        let .Some(fd) = move slot else {
+            return .Err("std::net::tcp_read: unknown/closed conn $conn_id")
+        }
+        let res = try std.sys.Net.recv_upto(fd, mut buf, max_bytes.to_u64())
+        put_net_fd(mut hub.tcp_conns, idx, move fd)
+        match res {
+            .Ok(_) => {
+                let out: Vec<i64> = Vec.with_capacity(buf.len())
+                for b in buf.view_of() { out.push(b.to_i64()) }
+                return .Ok(out)
+            }
+            .Err(std.sys.IoError { kind: .WouldBlock, .. }) => {
+                let now_ms = std.sys.Clock.wall().ns / 1_000_000i64
+                if now_ms >= deadline_ms { return .Err("std::net::tcp_read: timed out") }
+                let rem = deadline_ms - now_ms
+                let step = if rem < 5i64 { rem } else { 5i64 }
+                std.sys.Clock.sleep(std.time.millis(step))
+            }
+            .Err(e) => return .Err("std::net::tcp_read: $e")
+        }
+    }
+}
+
+/// Closes TCP connection `conn_id`. Closing an already-closed or unknown handle is a no-op.
+pub fn net_tcp_close(mut hub: Hub, conn_id: i64) needs { std.sys.Net } {
+    if conn_id < 0i64 || conn_id.to_u64() >= hub.tcp_conns.len_linear() { return }
+    let slot = std.mem.replace(mut hub.tcp_conns.items[conn_id.to_u64()], .None)
+    match move slot {
+        .Some(fd) => std.sys.Net.close_quiet(move fd)
+        .None => {}
+    }
+}
+
+/// Closes TCP listener `listener_id`. Closing an already-closed or unknown handle is a no-op.
+pub fn net_tcp_unlisten(mut hub: Hub, listener_id: i64) needs { std.sys.Net } {
+    if listener_id < 0i64 || listener_id.to_u64() >= hub.tcp_listeners.len_linear() { return }
+    let slot = std.mem.replace(mut hub.tcp_listeners.items[listener_id.to_u64()], .None)
+    match move slot {
+        .Some(fd) => std.sys.Net.close_quiet(move fd)
+        .None => {}
     }
 }
 
