@@ -127,6 +127,7 @@ pub fn Dim.powi(d: Dim, n: i8) -> Dim {
         out.axes[i] = if n % 2 == 0 { 0 } else { d.axes[i] }
     }
     out.user_exp = d.user_exp * n
+    if n != 1 { out.step = 0 }
     if out.user_exp == 0 {
         out.user_id = 0
         out.user_is_int = false
@@ -146,6 +147,7 @@ pub fn Dim.sqrt(d: Dim) -> Option<Dim> {
     }
     if d.user_exp % 2 != 0 { return .None }
     out.user_exp = d.user_exp / 2
+    out.step = 0
     .Some(out)
 }
 
@@ -645,6 +647,27 @@ priv fn is_unit_name_byte(b: u8) -> bool {
     (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
 }
 
+/// Where a unit name that starts at `pos` ends: ASCII word bytes and any other character
+/// except an axis or direction glyph, which starts the name's axis suffix (`名前↑`).
+priv fn unit_name_end(text: str, start: u64) -> u64 {
+    let pos = start
+    let len = text.len()
+    while pos < len {
+        let b = text.byte(pos)
+        if b < 0x80 {
+            if !is_unit_name_byte(b) { break }
+            pos += 1
+            continue
+        }
+        let d = std.text.decode_char(text, pos)
+        let end = pos + d.len
+        let g = text[pos..end]
+        if axis_of_glyph(g) is .Some(_) || glyph_word(g) is .Some(_) || d.c == 0x00B7 || d.c == 0x00D7 { break }
+        pos = end
+    }
+    pos
+}
+
 priv fn consume_axis_suffix(text: str, start_pos: u64, user_axes: [AxisDeclInfo], renamed_axes: [(u64, str, str)]) -> Option<(Dim, u64)> {
     let len = text.len()
     let pos = start_pos
@@ -744,7 +767,7 @@ priv fn parse_unit_expr_core(text: str, user_units: [(str, Unit)], user_axes: [A
     let mul_op = true
     loop {
         let name_start = pos
-        while pos < len && is_unit_name_byte(text.byte(pos)) { pos += 1 }
+        pos = unit_name_end(text, pos)
         if pos == name_start { return .None }
         let uname = text[name_start..pos]
         let .Some(unit) = unit_named_slices(user_units, uname) else { return .None }
@@ -782,7 +805,7 @@ priv fn parse_unit_expr_core(text: str, user_units: [(str, Unit)], user_axes: [A
         dim = if mul_op { dim.times(step) } else { dim.per(step) }
         if mul_op { scale *= s } else { scale /= s }
         if pos == len {
-            let kind: UnitKind = if dim.is_integer() { .Integer } else { .Float }
+            let kind: UnitKind = if dim.is_integer() || dim.step != 0 { .Integer } else { .Float }
             return .Some(Unit { dim, scale, kind })
         }
         let sep = text.byte(pos)
@@ -820,6 +843,14 @@ pub fn Checked.parse_unit_expr_in(out: Checked, text: str) -> Option<Unit> {
 
 /// Diagnostic name for `d`, naming user-declared units and user-declared axes.
 pub fn Checked.describe_dim(out: Checked, d: Dim) -> str {
+    if d.step != 0 {
+        // `lina.unit.int-scaled`: a count is named by its step unit (`ms`), not its base (`s`).
+        let plain = out.describe_dim(d.unstep())
+        let .Some(name) = step_name_in(out.user_units, d) else { return plain }
+        let own = out.user_units[(d.step - 1).to_u64()].1.dim.unstep()
+        if own.bare() == d.unstep().bare() { return "$name${out.axis_suffix(d)}" }
+        return "$plain counted in `$name`"
+    }
     let b = d.bare()
     if b.user_id != 0 {
         let idx = (b.user_id - 1).to_u64()
@@ -883,10 +914,31 @@ pub fn eval_unit_decl_expr_in_table(user_units: [(str, Unit)], m: lina.syntax.Mo
     }
 }
 
+/// How many steps make one base unit when that is a whole number (`100.0` for a step of
+/// `0.01`), so a back end divides a count by it and gets the correctly rounded base value
+/// (`255 / 100.0` is `2.55`, where `255 * 0.01` is not). `None` when a step is not `1/N`.
+pub fn step_divisor(scale: f64) -> Option<f64> {
+    if !(scale > 0.0) || scale >= 1.0 { return .None }
+    let n = std.f64.round(1.0 / scale)
+    if n >= 2.0 && std.f64.abs(1.0 / scale - n) <= 1e-9 * n { .Some(n) } else { .None }
+}
+
+/// A count of `scale`-sized steps in base units, exact where `step_divisor` allows.
+pub fn step_to_base(count: f64, scale: f64) -> f64 {
+    if step_divisor(scale) is .Some(n) { count / n } else { count * scale }
+}
+
 /// Folds a literal quantity `number` with unit `unit` into coherent base units.
 /// Returns `Some((is_int, int_val, float_val))` for literal numbers, `None` for dynamic expressions.
 pub fn fold_quantity_literal(m: lina.syntax.Module, number: lina.syntax.ExprId, unit: Unit) -> Option<(bool, i64, f64)> {
     let n = m.expr(number)
+    if unit.dim.step != 0 {
+        // An untyped back end (tsgen) holds an integer-scaled unit in base units.
+        return match n.kind {
+            .Int(v) => .Some((false, 0, step_to_base(v.to_f64(), unit.scale)))
+            _ => .None
+        }
+    }
     if unit.kind == .Integer {
         if n.kind is .Int(v) {
             return .Some((true, v * unit.scale.to_i64(), 0.0))
@@ -908,15 +960,19 @@ pub fn register_unit_decl_into(
     base_ty: Option<lina.syntax.TypeId>,
     value: Option<lina.syntax.ExprId>,
 ) -> Option<str> {
-    if unit_named_in_table(user_units, name) is .Some(_) {
+    for entry in user_units {
+        if entry.0 == name { return .Some("unit `$name` is already defined") }
+    }
+    let builtin = unit_named(name)
+    if builtin is .Some(_) && !(base_ty is .Some(_) && value is .Some(_)) {
         return .Some("unit `$name` is already defined")
     }
     if base_ty is .Some(tid) {
         if !(m.type_expr(tid).kind is .Name("int")) {
             return .Some("`unit $name:` takes `int`")
         }
-        if value is .Some(_) {
-            return .Some("`unit $name: int` is a unit of its own; drop `= ...`: a scaled unit takes its kind from the unit it scales")
+        if value is .Some(vid) {
+            return register_int_scaled_unit(mut user_units, m, name, vid, builtin)
         }
         let uid = (user_units.len() + 1).to_u32()
         let dim = Dim { exps: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], user_id: uid, user_exp: 1, user_is_int: true }
@@ -934,6 +990,59 @@ pub fn register_unit_decl_into(
     let dim = Dim { exps: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], user_id: uid, user_exp: 1, user_is_int: false }
     user_units.push((name.clone(), Unit { dim, scale: 1.0, kind: .Float }))
     .None
+}
+
+/// `unit ms: int = 0.001 s;` (`lina.unit.int-scaled`): a unit of an existing float dimension whose
+/// values are whole counts of it, so `4ms` is the `int` 4 and meets `s` exactly at its scale.
+priv fn register_int_scaled_unit(mut user_units: Vec<(str, Unit)>, m: lina.syntax.Module, name: str, vid: lina.syntax.ExprId, builtin: Option<Unit>) -> Option<str> {
+    let .Some(u) = eval_unit_decl_expr_in_table(user_units, m, vid) else {
+        return .Some("invalid unit expression for `unit $name`")
+    }
+    if u.kind == .Integer || u.dim.is_integer() {
+        return .Some("`unit $name: int = ...` scales a measured unit such as `s` or `usd`; a unit of `${u.dim.name()}` already counts whole things: write `unit $name = ...;`")
+    }
+    if u.dim.is_none() || u.dim.has_axes() || u.dim.step != 0 || !(u.scale > 0.0) {
+        return .Some("`unit $name: int = ...` takes a positive amount of one measured unit, as in `unit ms: int = 0.001 s;`")
+    }
+    if builtin is .Some(b) {
+        let close = b.scale == u.scale || std.f64.abs(b.scale - u.scale) <= 1e-12 * std.f64.abs(b.scale)
+        if b.dim != u.dim || !close {
+            return .Some("unit `$name` is already defined; a page may restate it only as whole counts of the same amount, as in `unit $name: int = ${b.scale} ${b.dim.name()};`")
+        }
+    }
+    let dim = u.dim
+    dim.step = (user_units.len() + 1).to_u32()
+    user_units.push((name.clone(), Unit { dim, scale: u.scale, kind: .Integer }))
+    .None
+}
+
+/// How many base units one step of `d`'s integer-scaled unit is (`0.001` for `ms` declared
+/// `unit ms: int = 0.001 s;`), or `1.0` when `d` has no step.
+pub fn step_scale_in(user_units: [(str, Unit)], d: Dim) -> f64 {
+    if d.step == 0 { return 1.0 }
+    let i = (d.step - 1).to_u64()
+    if i < user_units.len() { user_units[i].1.scale } else { 1.0 }
+}
+
+/// The name of `d`'s integer-scaled unit, or `None` when `d` has no step.
+pub fn step_name_in(user_units: [(str, Unit)], d: Dim) -> Option<str> {
+    if d.step == 0 { return .None }
+    let i = (d.step - 1).to_u64()
+    if i < user_units.len() { .Some(user_units[i].0.clone()) } else { .None }
+}
+
+/// `step_scale_in` against this program's units.
+pub fn Checked.step_scale(out: Checked, d: Dim) -> f64 {
+    step_scale_in(out.user_units, d)
+}
+
+/// The exact whole factor from one step of `from` to steps of `to` (`cents` to tenths of a
+/// cent is 10), or `None` when one step of `from` is no whole number of `to`.
+pub fn Checked.step_factor(out: Checked, from: Dim, to: Dim) -> Option<i64> {
+    let ratio = out.step_scale(from) / out.step_scale(to)
+    let k = std.f64.round(ratio)
+    if k < 1.0 || std.f64.abs(ratio - k) > 1e-9 * k { return .None }
+    .Some(k.to_i64())
 }
 
 /// Collects all top-level `unit` declarations from `m` into `user_units`.
@@ -968,7 +1077,9 @@ priv fn is_single_word_unit(text: str) -> bool {
 }
 
 priv fn record_unit(mut c: Checker, move text: str, dim: Dim, scale: f64) {
-    if dim.is_none() || dim.is_integer() { return }
+    // A count of an integer-scaled unit shows by its own name (`Checked.display_unit`), and
+    // its step size is no display scale for a float built from it (`m/s` stays `m/s`).
+    if dim.is_none() || dim.is_integer() || dim.step != 0 { return }
     for entry in c.out.written_units {
         if entry.0 == dim && entry.1 == text { return }
     }
@@ -1007,5 +1118,7 @@ pub fn display_unit_in(written_units: [(Dim, str, f64)], d: Dim) -> (str, f64) {
 /// Chooses the `(unit_text, scale)` used to display a value of dimension `d`
 /// (`r[lina.echo.unit]`, `r[lina.display.one]`).
 pub fn Checked.display_unit(out: Checked, d: Dim) -> (str, f64) {
+    // A count of an integer-scaled unit shows as the count and the unit's name (`4 ms`).
+    if step_name_in(out.user_units, d) is .Some(name) { return (name, 1.0) }
     display_unit_in(out.written_units, d)
 }
