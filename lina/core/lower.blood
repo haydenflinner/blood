@@ -1,0 +1,2245 @@
+namespace lina.core
+
+/// True when `t` or any nested component of `t` is the `.Surface` escape type.
+pub fn ty_has_surface(t: Ty) -> bool {
+    match t {
+        .Surface => true
+        .Nullable(inner) | .Fallible(inner) | .List(inner) | .Set(inner) | .Span(inner) | .Id(inner) => ty_has_surface(inner)
+        .Dict { key, value } => ty_has_surface(key) || ty_has_surface(value)
+        .Tuple(elems) => {
+            for el in elems {
+                if ty_has_surface(el) { return true }
+            }
+            false
+        }
+        .Struct { args, .. } | .Enum { args, .. } => {
+            for a in args {
+                if ty_has_surface(a) { return true }
+            }
+            false
+        }
+        .Fn { params, ret } => {
+            for p in params {
+                if ty_has_surface(p) { return true }
+            }
+            ty_has_surface(ret)
+        }
+        _ => false
+    }
+}
+
+/// Converts a checker `lina.check.Ty` into its `lina.core.Ty`, erasing refinements to
+/// their root type, carrying unit dimensions on `Int` and `Float`, and mapping
+/// checker-only UI surface types (`Selectable`, `Draft`, `View`, `UiTheme`) to `.Surface`.
+pub fn lower_ty(c: lina.check.Checked, t: lina.check.Ty) -> Ty {
+    match t {
+        .Unit => .Unit
+        .Bool => .Bool
+        .Int => .Int(.None)
+        .IntQuantity(d) => .Int(.Some(d))
+        .Float => .Float(.None)
+        .Quantity(d) => .Float(.Some(d))
+        .Num(n) => .Num(n)
+        .Percent => .Percent
+        .Str => .Str
+        .Regex => .Regex
+        .Null => .Nullable(.Unit)
+        .Nullable(inner) => .Nullable(lower_ty(c, inner))
+        .Fallible(inner) => .Fallible(lower_ty(c, inner))
+        .List(inner) => .List(if inner is .Error { .Unit } else { lower_ty(c, inner) })
+        .Dict(k, v) => .Dict {
+            key: if k is .Error { .Unit } else { lower_ty(c, k) }
+            value: if v is .Error { .Unit } else { lower_ty(c, v) }
+        }
+        .Set(inner) => .Set(if inner is .Error { .Unit } else { lower_ty(c, inner) })
+        .Tuple(elems) => {
+            let out: Vec<Ty> = []
+            for el in elems { out.push(lower_ty(c, el)) }
+            .Tuple(out)
+        }
+        .Struct(s) => .Struct { id: StructId { raw: s }, args: [] }
+        .GenericStruct { idx, args } => {
+            let out: Vec<Ty> = []
+            for a in args { out.push(lower_ty(c, a)) }
+            .Struct { id: StructId { raw: idx }, args: out }
+        }
+        .Enum(e) | .EnumVariant(e, _) => .Enum { id: EnumId { raw: e }, args: [] }
+        .GenericEnum { idx, args } => {
+            let out: Vec<Ty> = []
+            for a in args { out.push(lower_ty(c, a)) }
+            .Enum { id: EnumId { raw: idx }, args: out }
+        }
+        .Fn { params, ret } => {
+            let ps: Vec<Ty> = []
+            for p in params { ps.push(lower_ty(c, p)) }
+            .Fn { params: ps, ret: lower_ty(c, ret) }
+        }
+        .Param { id, name } => .Param { id, name: name.clone() }
+        .Id(inner) => .Id(lower_ty(c, inner))
+        .Span(inner) => .Span(lower_ty(c, inner))
+        .Simd(shape) => .Simd(shape)
+        .Never => .Never
+        .Refined(_) => lower_ty(c, c.unwrap_refined(t))
+        .Selectable(_) | .Draft(_) | .View(_) | .UiTheme | .Error => .Surface
+    }
+}
+
+priv struct LoopScope {
+    takes_value: bool
+    break_ty: Option<Ty>
+    break_check: Option<lina.check.Ty>
+    saw_break: bool = false
+}
+
+priv struct LowerState {
+    prog: Program
+    fn_ret: Ty = .Unit
+    fn_ret_check: lina.check.Ty = .Unit
+    loops: Vec<LoopScope> = []
+    temp_seq: u32 = 0
+}
+
+priv fn alloc_temp_local(mut st: LowerState, move prefix: str, move ty: Ty) -> LocalId {
+    st.temp_seq += 1
+    let id = LocalId { raw: st.prog.locals.len().to_u32() }
+    st.prog.locals.push(Local {
+        name: "${prefix}_${st.temp_seq}"
+        ty
+        convention: .ByValue
+    })
+    id
+}
+
+priv fn lower_host_cap(name: str) -> Option<HostCap> {
+    match name {
+        "stdio" => .Some(.Stdio)
+        "env" => .Some(.Env)
+        "process" => .Some(.Process)
+        "fs" => .Some(.Fs)
+        "random" => .Some(.Random)
+        "clock" => .Some(.Clock)
+        "net" => .Some(.Net)
+        "dns" => .Some(.Dns)
+        "signals" => .Some(.Signals)
+        "threads" => .Some(.Threads)
+        "poll" => .Some(.Poll)
+        "tls_roots" => .Some(.TlsRoots)
+        _ => .None
+    }
+}
+
+priv fn lower_host_binding(b: lina.check.BloodBinding) -> HostBinding {
+    let caps: Vec<HostCap> = []
+    for n in b.needs {
+        if lower_host_cap(n) is .Some(hc) { caps.push(hc) }
+    }
+    HostBinding {
+        path: b.path.clone()
+        caps
+        uses_hub: b.uses_hub
+        is_never: b.is_never
+    }
+}
+
+priv fn subst_check_ty(t: lina.check.Ty, args: [lina.check.Ty]) -> lina.check.Ty {
+    if args.len() == 0 { return t.clone() }
+    lina.check.subst_ty(t, args)
+}
+
+priv fn subst_nodes_range(mut p: Program, from: u64, args: [Ty]) {
+    if args.len() == 0 { return }
+    for i in from..p.nodes.len() {
+        p.nodes[i].ty = subst_ty(p.nodes[i].ty, args)
+        let next_kind: Option<NodeKind> = match p.nodes[i].kind {
+            .Call { callee, type_args, args: cargs } => {
+                let next_ta: Vec<Ty> = []
+                for ta in type_args { next_ta.push(subst_ty(ta, args)) }
+                .Some(.Call { callee, type_args: next_ta, args: cargs.clone() })
+            }
+            .MakeStruct { struct_id, type_args, fields } => {
+                let next_ta: Vec<Ty> = []
+                for ta in type_args { next_ta.push(subst_ty(ta, args)) }
+                .Some(.MakeStruct { struct_id, type_args: next_ta, fields: fields.clone() })
+            }
+            .MakeEnum { variant, type_args, fields } => {
+                let next_ta: Vec<Ty> = []
+                for ta in type_args { next_ta.push(subst_ty(ta, args)) }
+                .Some(.MakeEnum { variant, type_args: next_ta, fields: fields.clone() })
+            }
+            _ => .None
+        }
+        if next_kind is .Some(nk) {
+            p.nodes[i].kind = nk
+        }
+    }
+}
+
+priv fn subst_locals_range(mut p: Program, from: u64, args: [Ty]) {
+    if args.len() == 0 { return }
+    for i in from..p.locals.len() {
+        p.locals[i].ty = subst_ty(p.locals[i].ty, args)
+    }
+}
+
+/// True when `id` constructs a refined value from an unrefined or less-refined value,
+/// or triggers a runtime refinement check.
+priv fn is_refined_construction(c: lina.check.Checked, id: lina.syntax.ExprId, want_check: Option<lina.check.Ty>) -> bool {
+    if c.inline_refined_checks.lookup(id.raw) is .Some(_) { return true }
+    if c.target[id.raw] is .Builtin(.RefinedFrom(_)) { return true }
+    let .Some(wc) = want_check else { return false }
+    let got = c.expr_ty[id.raw].clone()
+    if got is .Never || got is .Null || got is .Error { return false }
+    match wc {
+        .Refined(want_r) => {
+            if got is .Refined(got_r) && c.refined_is_subtype(got_r, want_r) { return false }
+            true
+        }
+        .Nullable(.Refined(want_r)) => {
+            match got {
+                .Nullable(.Refined(got_r)) => !c.refined_is_subtype(got_r, want_r)
+                .Refined(got_r) => !c.refined_is_subtype(got_r, want_r)
+                _ => true
+            }
+        }
+        .Fallible(.Refined(want_r)) => {
+            match got {
+                .Fallible(.Refined(got_r)) => !c.refined_is_subtype(got_r, want_r)
+                .Refined(got_r) => !c.refined_is_subtype(got_r, want_r)
+                _ => true
+            }
+        }
+        _ => false
+    }
+}
+
+/// Refines unfixed placeholder types (`Null`, empty `List(.Error)`, empty `Dict(.Error, .Error)`)
+/// using the expected slot type `want`.
+priv fn fix_placeholder_ty(c: lina.check.Checked, raw_check: lina.check.Ty, move base_core: Ty, want: Option<Ty>) -> Ty {
+    let _ = c
+    let .Some(w) = want else { return base_core }
+    if raw_check is .Null {
+        if w is .Nullable(_) { return w.clone() }
+    }
+    if raw_check is .List(inner) && inner is .Error {
+        if w is .List(_) { return w.clone() }
+        if w is .Span(se) { return .List(se.clone()) }
+    }
+    if raw_check is .Dict(k, v) && (k is .Error || v is .Error) {
+        if w is .Dict { .. } { return w.clone() }
+    }
+    if raw_check is .Set(inner) && inner is .Error {
+        if w is .Set(_) { return w.clone() }
+    }
+    base_core
+}
+
+/// Computes the final `Ty` of expression `id` after applying `c.coerce[id.raw]` into `want_core`.
+priv fn post_coercion_ty(c: lina.check.Checked, id: lina.syntax.ExprId, want_core: Option<Ty>) -> Ty {
+    let raw_check = c.expr_ty[id.raw].clone()
+    let co = c.coerce[id.raw]
+    if co == .Select { return .Surface }
+    let base = fix_placeholder_ty(c, raw_check, lower_ty(c, raw_check), want_core)
+    if base is .Never && co == .None { return .Never }
+    match co {
+        .None => {
+            if want_core is .Some(.Span(se)) && base is .List(_) {
+                return .Span(se.clone())
+            }
+            base
+        }
+        .IntToFloat => {
+            if want_core is .Some(.Float(d)) { .Float(d) } else { .Float(.None) }
+        }
+        .Wrap => {
+            if want_core is .Some(.Nullable(inner)) { .Nullable(inner.clone()) } else { .Nullable(base) }
+        }
+        .IntToFloatWrap => {
+            if want_core is .Some(.Nullable(.Float(d))) { .Nullable(.Float(d)) } else { .Nullable(.Float(.None)) }
+        }
+        .OkWrap => {
+            if want_core is .Some(.Fallible(inner)) { .Fallible(inner.clone()) } else { .Fallible(base) }
+        }
+        .IntToFloatOkWrap => {
+            if want_core is .Some(.Fallible(.Float(d))) { .Fallible(.Float(d)) } else { .Fallible(.Float(.None)) }
+        }
+        .WrapOkWrap => {
+            if want_core is .Some(.Fallible(.Nullable(inner))) {
+                .Fallible(.Nullable(inner.clone()))
+            } else {
+                .Fallible(.Nullable(base))
+            }
+        }
+        .IntToFloatWrapOkWrap => {
+            if want_core is .Some(.Fallible(.Nullable(.Float(d)))) {
+                .Fallible(.Nullable(.Float(d)))
+            } else {
+                .Fallible(.Nullable(.Float(.None)))
+            }
+        }
+        .OkMapWrap => {
+            if want_core is .Some(.Fallible(.Nullable(inner))) {
+                .Fallible(.Nullable(inner.clone()))
+            } else if base is .Fallible(fi) {
+                .Fallible(.Nullable(fi.clone()))
+            } else {
+                .Fallible(.Nullable(base))
+            }
+        }
+        .PathToStr => .Str
+        .PathToStrWrap => .Nullable(.Str)
+        .IntListToBytes(s) => .Struct { id: StructId { raw: s }, args: [] }
+        .IntListToBytesWrap(s) => .Nullable(.Struct { id: StructId { raw: s }, args: [] })
+        .Select => .Surface
+    }
+}
+
+/// Computes the expected `Ty` for the uncoerced expression `id` before `c.coerce[id.raw]` wraps it.
+priv fn pre_coercion_want(co: lina.check.Coercion, want_core: Option<Ty>) -> Option<Ty> {
+    match co {
+        .None => match want_core {
+            .Some(.Span(se)) => .Some(.List(se.clone()))
+            _ => want_core
+        }
+        .Wrap => match want_core {
+            .Some(.Nullable(inner)) => .Some(inner.clone())
+            _ => .None
+        }
+        .OkWrap => match want_core {
+            .Some(.Fallible(inner)) => .Some(inner.clone())
+            _ => .None
+        }
+        .WrapOkWrap => match want_core {
+            .Some(.Fallible(.Nullable(inner))) => .Some(inner.clone())
+            _ => .None
+        }
+        .OkMapWrap => match want_core {
+            .Some(.Fallible(.Nullable(inner))) => .Some(.Fallible(inner.clone()))
+            _ => .None
+        }
+        .IntToFloat | .IntToFloatWrap | .IntToFloatOkWrap | .IntToFloatWrapOkWrap => .Some(.Int(.None))
+        .IntListToBytes(_) | .IntListToBytesWrap(_) => .Some(.List(.Int(.None)))
+        .PathToStr | .PathToStrWrap | .Select => .None
+    }
+}
+
+/// Composes single-step coercion nodes around `raw_node` according to `co` and `want_core`.
+priv fn apply_coercion(
+    mut p: Program,
+    co: lina.check.Coercion,
+    raw_node: NodeId,
+    want_core: Option<Ty>,
+    span: lina.syntax.Span,
+) -> NodeId {
+    let t0 = p.node(raw_node).ty.clone()
+    if t0 is .Never && co == .None { return raw_node }
+    match co {
+        .None => {
+            if want_core is .Some(.Span(se)) && t0 is .List(_) {
+                return p.add_node(.ListToSpan(raw_node), .Span(se.clone()), span)
+            }
+            raw_node
+        }
+        .IntToFloat => {
+            let d: Option<lina.check.Dim> = if want_core is .Some(.Float(wd)) { wd } else { .None }
+            p.add_node(.IntToFloat(raw_node), .Float(d), span)
+        }
+        .Wrap => {
+            let inner = if want_core is .Some(.Nullable(w)) { w.clone() } else { t0 }
+            p.add_node(.Some(raw_node), .Nullable(inner), span)
+        }
+        .IntToFloatWrap => {
+            let d: Option<lina.check.Dim> = if want_core is .Some(.Nullable(.Float(wd))) { wd } else { .None }
+            let n1 = p.add_node(.IntToFloat(raw_node), .Float(d), span)
+            p.add_node(.Some(n1), .Nullable(.Float(d)), span)
+        }
+        .OkWrap => {
+            let inner = if want_core is .Some(.Fallible(w)) { w.clone() } else { t0 }
+            p.add_node(.Ok(raw_node), .Fallible(inner), span)
+        }
+        .IntToFloatOkWrap => {
+            let d: Option<lina.check.Dim> = if want_core is .Some(.Fallible(.Float(wd))) { wd } else { .None }
+            let n1 = p.add_node(.IntToFloat(raw_node), .Float(d), span)
+            p.add_node(.Ok(n1), .Fallible(.Float(d)), span)
+        }
+        .WrapOkWrap => {
+            let inner = if want_core is .Some(.Fallible(.Nullable(w))) { w.clone() } else { t0 }
+            let n1 = p.add_node(.Some(raw_node), .Nullable(inner.clone()), span)
+            p.add_node(.Ok(n1), .Fallible(.Nullable(inner)), span)
+        }
+        .IntToFloatWrapOkWrap => {
+            let d: Option<lina.check.Dim> = if want_core is .Some(.Fallible(.Nullable(.Float(wd)))) { wd } else { .None }
+            let n1 = p.add_node(.IntToFloat(raw_node), .Float(d), span)
+            let n2 = p.add_node(.Some(n1), .Nullable(.Float(d)), span)
+            p.add_node(.Ok(n2), .Fallible(.Nullable(.Float(d))), span)
+        }
+        .OkMapWrap => {
+            let inner = if want_core is .Some(.Fallible(.Nullable(w))) {
+                w.clone()
+            } else if t0 is .Fallible(fi) {
+                fi.clone()
+            } else {
+                t0
+            }
+            p.add_node(.OkSome(raw_node), .Fallible(.Nullable(inner)), span)
+        }
+        .PathToStr => p.add_node(.PathToStr(raw_node), .Str, span)
+        .PathToStrWrap => {
+            let n1 = p.add_node(.PathToStr(raw_node), .Str, span)
+            p.add_node(.Some(n1), .Nullable(.Str), span)
+        }
+        .IntListToBytes(s) => {
+            let bty: Ty = .Struct { id: StructId { raw: s }, args: [] }
+            p.add_node(.ListToBytes { expr: raw_node, bytes_struct: StructId { raw: s } }, bty, span)
+        }
+        .IntListToBytesWrap(s) => {
+            let bty: Ty = .Struct { id: StructId { raw: s }, args: [] }
+            let n1 = p.add_node(.ListToBytes { expr: raw_node, bytes_struct: StructId { raw: s } }, bty.clone(), span)
+            p.add_node(.Some(n1), .Nullable(bty), span)
+        }
+        .Select => raw_node
+    }
+}
+
+priv fn make_num_lit(mag: u64, neg: bool, n: lina.check.NumTy) -> NumLit {
+    let signed_val: i64 = if neg {
+        if mag == 9223372036854775808u64 { std.i64.MIN } else { 0i64 - mag.to_i64() }
+    } else {
+        mag.to_i64()
+    }
+    match n {
+        .U8 => .U8(mag.to_u8())
+        .U16 => .U16(mag.to_u16())
+        .U32 => .U32(mag.to_u32())
+        .U64 => .U64(mag)
+        .I8 => .I8(signed_val.to_i8())
+        .I16 => .I16(signed_val.to_i16())
+        .I32 => .I32(signed_val.to_i32())
+        .F32 => {
+            let f = if neg { 0.0 - mag.to_f64() } else { mag.to_f64() }
+            .F32(f.to_f32())
+        }
+    }
+}
+
+priv fn make_num_lit_from_i64(v: i64, n: lina.check.NumTy) -> NumLit {
+    let neg = v < 0
+    let mag: u64 = if neg {
+        if v == std.i64.MIN { 9223372036854775808u64 } else { (0i64 - v).to_u64() }
+    } else {
+        v.to_u64()
+    }
+    make_num_lit(mag, neg, n)
+}
+
+priv fn is_narrowed_expr(c: lina.check.Checked, id: lina.syntax.ExprId) -> bool {
+    c.narrow_reads.lookup(id.raw) is .Some(_) || c.narrow_unwraps.lookup(id.raw) is .Some(_)
+}
+
+priv fn find_struct_field_index(p: Program, s: StructId, name: str) -> Option<u32> {
+    let decl = p.struct_decl(s)
+    for i in 0..decl.fields.len() {
+        if decl.fields[i].name == name { return .Some(i.to_u32()) }
+    }
+    .None
+}
+
+priv fn find_variant_field_index(p: Program, vref: VariantRef, name: str) -> Option<u32> {
+    let edecl = p.enum_decl(vref.enum_id)
+    let vdecl = edecl.variants[vref.variant]
+    for i in 0..vdecl.fields.len() {
+        if vdecl.fields[i].name == name { return .Some(i.to_u32()) }
+    }
+    .None
+}
+
+/// Attempts to lower `id` into a `Place` together with `(read_or_slot_ty, is_dict_write)`.
+/// Returns `.None` when `id` is not a kernel place (e.g. custom subscript, range slice, or UI type).
+priv fn try_lower_place(
+    mut st: LowerState,
+    m: lina.syntax.Module,
+    c: lina.check.Checked,
+    id: lina.syntax.ExprId,
+) -> Option<(Place, Ty)> {
+    if is_narrowed_expr(c, id) || c.opt_chain_fields.lookup(id.raw) is .Some(_) {
+        return .None
+    }
+    let e = m.expr(id)
+    match e.kind {
+        .Name(_) => {
+            match c.target[id.raw] {
+                .Local(slot) => {
+                    let lid = LocalId { raw: slot }
+                    let decl_ty = st.prog.local(lid).ty.clone()
+                    let expr_core = lower_ty(c, c.expr_ty[id.raw])
+                    if ty_has_surface(decl_ty) || !expr_core.same_repr(decl_ty) {
+                        return .None
+                    }
+                    .Some((Place { root: .Local(lid), steps: [], span: e.span }, decl_ty))
+                }
+                .Global(g) => {
+                    let gid = GlobalId { raw: g }
+                    let decl_ty = st.prog.global(gid).ty.clone()
+                    if ty_has_surface(decl_ty) { return .None }
+                    .Some((Place { root: .Global(gid), steps: [], span: e.span }, decl_ty))
+                }
+                _ => .None
+            }
+        }
+        .Field { base, name } => {
+            if c.target[id.raw] is .Member { return .None }
+            let .Some((pl, base_ty)) = try_lower_place(mut st, m, c, base) else { return .None }
+            match base_ty {
+                .Struct { id: sid, args } => {
+                    let .Some(fi) = find_struct_field_index(st.prog, sid, name) else { return .None }
+                    let fty = subst_ty(st.prog.struct_decl(sid).fields[fi].ty, args)
+                    let expr_core = lower_ty(c, c.expr_ty[id.raw])
+                    if ty_has_surface(fty) || !expr_core.same_repr(fty) { return .None }
+                    let steps = pl.steps.clone()
+                    steps.push(.Field(fi))
+                    .Some((Place { root: pl.root, steps, span: e.span }, fty))
+                }
+                .Tuple(elems) => {
+                    let .Some(ti) = lina.check.tuple_index(name, elems.len()) else { return .None }
+                    let fty = elems[ti].clone()
+                    let expr_core = lower_ty(c, c.expr_ty[id.raw])
+                    if ty_has_surface(fty) || !expr_core.same_repr(fty) { return .None }
+                    let steps = pl.steps.clone()
+                    steps.push(.Field(ti.to_u32()))
+                    .Some((Place { root: pl.root, steps, span: e.span }, fty))
+                }
+                _ => .None
+            }
+        }
+        .Index { base, index } => {
+            if m.expr(index).kind is .Range { .. } || c.expr_subscripts.lookup(id.raw) is .Some(_) {
+                return .None
+            }
+            let .Some((pl, base_ty)) = try_lower_place(mut st, m, c, base) else { return .None }
+            match base_ty {
+                .List(elem) | .Span(elem) => {
+                    if ty_has_surface(elem) { return .None }
+                    let idx_node = lower_expr(mut st, m, c, index, .Some(.Int(.None)), .Some(.Int))
+                    let steps = pl.steps.clone()
+                    steps.push(.Index(idx_node))
+                    .Some((Place { root: pl.root, steps, span: e.span }, elem.clone()))
+                }
+                .Dict { key, value } => {
+                    if ty_has_surface(key) || ty_has_surface(value) { return .None }
+                    let raw_base = c.unwrap_refined(c.expr_ty[base.raw])
+                    let key_check: Option<lina.check.Ty> = if raw_base is .Dict(kc, _) { .Some(kc.clone()) } else { .None }
+                    let key_node = lower_expr(mut st, m, c, index, .Some(key.clone()), key_check)
+                    let steps = pl.steps.clone()
+                    steps.push(.DictKey(key_node))
+                    .Some((Place { root: pl.root, steps, span: e.span }, value.clone()))
+                }
+                _ => .None
+            }
+        }
+        _ => .None
+    }
+}
+
+priv fn is_duplicable_index(p: Program, id: NodeId) -> bool {
+    match p.node(id).kind {
+        .Int(_) => true
+        .Use { place, .. } => place.steps.len() == 0
+        _ => false
+    }
+}
+
+priv fn clone_duplicable_index(mut p: Program, id: NodeId) -> NodeId {
+    let sp = p.node(id).span
+    let ty = p.node(id).ty.clone()
+    let kind: NodeKind = match p.node(id).kind {
+        .Int(v) => .Int(v)
+        .Use { place, mode } => .Use { place: place.clone(), mode }
+        _ => .Int(0)
+    }
+    p.add_node(move kind, move ty, sp)
+}
+
+priv fn binop_to_prim(op: lina.syntax.BinOp) -> Option<PrimOp> {
+    match op {
+        .Add => .Some(.Add)
+        .Sub => .Some(.Sub)
+        .Mul => .Some(.Mul)
+        .Div => .Some(.Div)
+        .IntDiv => .Some(.IntDiv)
+        .FloorDiv => .Some(.FloorDiv)
+        .Rem => .Some(.Rem)
+        .Pow => .Some(.Pow)
+        .BitAnd => .Some(.BitAnd)
+        .BitOr => .Some(.BitOr)
+        .BitXor => .Some(.BitXor)
+        .Shl => .Some(.Shl)
+        .Shr => .Some(.Shr)
+        .Eq => .Some(.Eq)
+        .Ne => .Some(.Ne)
+        .Lt => .Some(.Lt)
+        .Le => .Some(.Le)
+        .Gt => .Some(.Gt)
+        .Ge => .Some(.Ge)
+        .Approx => .Some(.Approx)
+        .And => .Some(.And)
+        .Or => .Some(.Or)
+        _ => .None
+    }
+}
+
+priv fn unop_to_prim(op: lina.syntax.UnOp) -> Option<PrimOp> {
+    match op {
+        .Neg => .Some(.Neg)
+        .Not => .Some(.Not)
+        .BitNot => .Some(.BitNot)
+        .Borrow => .None
+    }
+}
+
+/// Lowers `target = value` or `target op= value`, returning the emitted statements or `.None`
+/// when the assignment uses a non-kernel surface feature.
+priv fn try_lower_assign(
+    mut st: LowerState,
+    m: lina.syntax.Module,
+    c: lina.check.Checked,
+    sid: lina.syntax.StmtId,
+    target: lina.syntax.ExprId,
+    op: Option<lina.syntax.BinOp>,
+    value: lina.syntax.ExprId,
+    span: lina.syntax.Span,
+) -> Option<Vec<Stmt>> {
+    if c.narrow_compound_assigns.lookup(sid.raw) is .Some(_) {
+        return .None
+    }
+    let nodes_mark = st.prog.nodes.len()
+    let locals_mark = st.prog.locals.len()
+    let .Some((place, slot_ty)) = try_lower_place(mut st, m, c, target) else {
+        st.prog.nodes.truncate(nodes_mark)
+        st.prog.locals.truncate(locals_mark)
+        return .None
+    }
+    if op is .None {
+        let raw_base_ty: lina.check.Ty = if m.expr(target).kind is .Index { base, .. } {
+            c.unwrap_refined(c.expr_ty[base.raw])
+        } else {
+            .Error
+        }
+        let want_check: lina.check.Ty = if raw_base_ty is .Dict(_, v_ty) {
+            v_ty.clone()
+        } else {
+            c.expr_ty[target.raw].clone()
+        }
+        let val_node = lower_expr(mut st, m, c, value, .Some(slot_ty.clone()), .Some(want_check))
+        return .Some([Stmt.Assign { target: place.clone(), value: val_node, span }])
+    }
+    let .Some(bin_op) = op else { return .None }
+    // Compound assignment cannot target a dictionary key directly (`d[k]` is nullable unless narrowed).
+    for step in place.steps {
+        match step {
+            .DictKey(_) | .Subscript { .. } => {
+                st.prog.nodes.truncate(nodes_mark)
+                st.prog.locals.truncate(locals_mark)
+                return .None
+            }
+            _ => {}
+        }
+    }
+    let pre_stmts: Vec<Stmt> = []
+    let write_steps: Vec<PlaceStep> = []
+    let read_steps: Vec<PlaceStep> = []
+    for step in place.steps {
+        match step {
+            .Field(fi) => {
+                write_steps.push(.Field(fi))
+                read_steps.push(.Field(fi))
+            }
+            .Index(idx_n) => {
+                if is_duplicable_index(st.prog, idx_n) {
+                    let dup = clone_duplicable_index(mut st.prog, idx_n)
+                    write_steps.push(.Index(idx_n))
+                    read_steps.push(.Index(dup))
+                } else {
+                    let idx_sp = st.prog.node(idx_n).span
+                    let idx_ty = st.prog.node(idx_n).ty.clone()
+                    let tmp = alloc_temp_local(mut st, "__idx", idx_ty.clone())
+                    pre_stmts.push(.Let { local: tmp, value: idx_n, span: idx_sp })
+                    let u1 = st.prog.add_node(.Use { place: Place { root: .Local(tmp), steps: [], span: idx_sp }, mode: .Copy }, idx_ty.clone(), idx_sp)
+                    let u2 = st.prog.add_node(.Use { place: Place { root: .Local(tmp), steps: [], span: idx_sp }, mode: .Copy }, idx_ty, idx_sp)
+                    write_steps.push(.Index(u1))
+                    read_steps.push(.Index(u2))
+                }
+            }
+            _ => {}
+        }
+    }
+    let write_place = Place { root: place.root, steps: write_steps, span: place.span }
+    let read_place = Place { root: place.root, steps: read_steps, span: place.span }
+    let read_node = st.prog.add_node(.Use { place: read_place, mode: .Copy }, slot_ty.clone(), place.span)
+
+    // For `xs += item` or `xs += more` or numeric `+=`, let `value`'s own checker coercion drive it.
+    let val_want_core: Option<Ty> = match (bin_op, slot_ty.clone()) {
+        (.Add, .Str) => .Some(.Str)
+        (.Add, .List(elem)) => {
+            let v_raw = c.unwrap_refined(c.expr_ty[value.raw])
+            if v_raw is .List(_) && (c.coerce[value.raw] == .None) {
+                if v_raw is .List(ie) && ie is .Error { .Some(.List(elem.clone())) } else { .None }
+            } else {
+                .Some(elem.clone())
+            }
+        }
+        _ => .None
+    }
+    let val_node = lower_expr(mut st, m, c, value, val_want_core, .None)
+    let val_ty = st.prog.node(val_node).ty.clone()
+
+    let rhs_node: NodeId = if bin_op == .Add && slot_ty is .Str {
+        st.prog.add_node(.Concat([read_node, val_node]), .Str, span)
+    } else if bin_op == .Add && slot_ty.clone() is .List(elem) {
+        if val_ty is .List(ve) && elem.same_repr(ve) {
+            st.prog.add_node(.Concat([read_node, val_node]), slot_ty.clone(), span)
+        } else {
+            let one = st.prog.add_node(.MakeList([val_node]), slot_ty.clone(), m.expr(value).span)
+            st.prog.add_node(.Concat([read_node, one]), slot_ty.clone(), span)
+        }
+    } else {
+        let .Some(prim_op) = binop_to_prim(bin_op) else {
+            st.prog.nodes.truncate(nodes_mark)
+            st.prog.locals.truncate(locals_mark)
+            return .None
+        }
+        st.prog.add_node(.Prim { op: prim_op, args: [read_node, val_node] }, slot_ty.clone(), span)
+    }
+    pre_stmts.push(.Assign { target: write_place, value: rhs_node, span })
+    .Some(pre_stmts)
+}
+
+priv fn stmt_diverges(p: Program, s: Stmt) -> bool {
+    match s {
+        .Let { value, .. } | .Assign { value, .. } => p.node(value).ty is .Never
+        .Expr(n) => p.node(n).ty is .Never
+        .Surface { .. } => false
+    }
+}
+
+priv fn block_diverges(p: Program, b: Block) -> bool {
+    for s in b.stmts {
+        if stmt_diverges(p, s) { return true }
+    }
+    if b.tail is .Some(t) {
+        return p.node(t).ty is .Never
+    }
+    false
+}
+
+/// Lowers a lexical `BlockId`. When `discard` is true, any trailing expression is placed in
+/// `Block.stmts` as `Stmt.Expr` with `tail: .None`.
+priv fn lower_block(
+    mut st: LowerState,
+    m: lina.syntax.Module,
+    c: lina.check.Checked,
+    bid: lina.syntax.BlockId,
+    want_core: Option<Ty>,
+    want_check: Option<lina.check.Ty>,
+    discard: bool,
+) -> Block {
+    let b = m.block(bid)
+    let out_stmts: Vec<Stmt> = []
+    for sid in b.stmts {
+        lower_stmt_into(mut st, m, c, sid, mut out_stmts)
+    }
+    if b.tail is .Some(tid) {
+        if discard {
+            let n = lower_discarded_expr(mut st, m, c, tid)
+            out_stmts.push(.Expr(n))
+            return Block { stmts: out_stmts, tail: .None, span: b.span }
+        }
+        let n = lower_expr(mut st, m, c, tid, want_core, want_check)
+        return Block { stmts: out_stmts, tail: .Some(n), span: b.span }
+    }
+    Block { stmts: out_stmts, tail: .None, span: b.span }
+}
+
+priv fn lower_stmt_into(
+    mut st: LowerState,
+    m: lina.syntax.Module,
+    c: lina.check.Checked,
+    sid: lina.syntax.StmtId,
+    mut out: Vec<Stmt>,
+) {
+    let s = m.stmt(sid)
+    match s.kind {
+        .Let { value, unwrap, otherwise, .. } => {
+            if !unwrap && otherwise is .None {
+                if c.let_slot[sid.raw] is .Some(slot) {
+                    let lid = LocalId { raw: slot }
+                    let want_core = st.prog.local(lid).ty.clone()
+                    let want_check = c.locals[slot].ty.clone()
+                    let val_node = lower_expr(mut st, m, c, value, .Some(want_core), .Some(want_check))
+                    out.push(.Let { local: lid, value: val_node, span: s.span })
+                    return
+                }
+            }
+            let binds: Vec<LocalId> = match c.let_slot[sid.raw] {
+                .Some(slot) => [LocalId { raw: slot }]
+                .None => []
+            }
+            out.push(.Surface { id: sid, binds, span: s.span })
+        }
+        .LetPat { .. } => {
+            let binds: Vec<LocalId> = []
+            if c.let_pat_slots.lookup(sid.raw) is .Some(slots) {
+                for slot in slots {
+                    binds.push(LocalId { raw: slot })
+                }
+            }
+            out.push(.Surface { id: sid, binds, span: s.span })
+        }
+        .Assign { target, op, value } => {
+            if try_lower_assign(mut st, m, c, sid, target, op, value, s.span) is .Some(stmts) {
+                for emitted in stmts { out.push(emitted.clone()) }
+            } else {
+                out.push(.Surface { id: sid, binds: [], span: s.span })
+            }
+        }
+        .Expr(e) => {
+            let n = lower_discarded_expr(mut st, m, c, e)
+            out.push(.Expr(n))
+        }
+        .Return(v) => {
+            let ret_node = lower_return_node(mut st, m, c, v, s.span)
+            out.push(.Expr(ret_node))
+        }
+        .Check(e) => {
+            let cond = lower_expr(mut st, m, c, e, .Some(.Bool), .Some(.Bool))
+            let chk = st.prog.add_node(.Check(cond), .Unit, s.span)
+            out.push(.Expr(chk))
+        }
+        .While { cond, body } => {
+            let wn = lower_while_node(mut st, m, c, cond, body, s.span)
+            out.push(.Expr(wn))
+        }
+        .Loop(body) => {
+            let ln = lower_stmt_loop_node(mut st, m, c, body, s.span)
+            out.push(.Expr(ln))
+        }
+        .Break(v) => {
+            let bn = lower_break_node(mut st, m, c, v, s.span)
+            out.push(.Expr(bn))
+        }
+        .Continue => {
+            let cn = st.prog.add_node(.Continue, .Never, s.span)
+            out.push(.Expr(cn))
+        }
+        _ => out.push(.Surface { id: sid, binds: [], span: s.span })
+    }
+}
+
+priv fn lower_return_node(
+    mut st: LowerState,
+    m: lina.syntax.Module,
+    c: lina.check.Checked,
+    value: Option<lina.syntax.ExprId>,
+    span: lina.syntax.Span,
+) -> NodeId {
+    if value is .Some(e) {
+        let want_core = st.fn_ret.clone()
+        let want_check = st.fn_ret_check.clone()
+        let vn = lower_expr(mut st, m, c, e, .Some(want_core), .Some(want_check))
+        return st.prog.add_node(.Return(.Some(vn)), .Never, span)
+    }
+    if st.fn_ret == .Fallible(.Unit) {
+        let u = st.prog.add_node(.UnitLit, .Unit, span)
+        let ok = st.prog.add_node(.Ok(u), .Fallible(.Unit), span)
+        return st.prog.add_node(.Return(.Some(ok)), .Never, span)
+    }
+    st.prog.add_node(.Return(.None), .Never, span)
+}
+
+priv fn lower_break_node(
+    mut st: LowerState,
+    m: lina.syntax.Module,
+    c: lina.check.Checked,
+    value: Option<lina.syntax.ExprId>,
+    span: lina.syntax.Span,
+) -> NodeId {
+    let want_core: Option<Ty> = if st.loops.len() > 0 {
+        let top = st.loops.len() - 1
+        st.loops[top].saw_break = true
+        st.loops[top].break_ty.clone()
+    } else {
+        .None
+    }
+    let want_check: Option<lina.check.Ty> = if st.loops.len() > 0 {
+        st.loops[st.loops.len() - 1].break_check.clone()
+    } else {
+        .None
+    }
+    if value is .Some(e) {
+        let vn = lower_expr(mut st, m, c, e, want_core, want_check)
+        return st.prog.add_node(.Break(.Some(vn)), .Never, span)
+    }
+    if st.loops.len() > 0 && st.loops[st.loops.len() - 1].takes_value {
+        if want_core is .Some(w) && w == .Unit {
+            let u = st.prog.add_node(.UnitLit, .Unit, span)
+            return st.prog.add_node(.Break(.Some(u)), .Never, span)
+        }
+    }
+    st.prog.add_node(.Break(.None), .Never, span)
+}
+
+priv fn lower_while_node(
+    mut st: LowerState,
+    m: lina.syntax.Module,
+    c: lina.check.Checked,
+    cond: lina.syntax.ExprId,
+    body: lina.syntax.BlockId,
+    span: lina.syntax.Span,
+) -> NodeId {
+    let cond_node = lower_expr(mut st, m, c, cond, .Some(.Bool), .Some(.Bool))
+    st.loops.push(LoopScope { takes_value: false, break_ty: .None, break_check: .None })
+    let body_blk = lower_block(mut st, m, c, body, .None, .None, true)
+    let _ = st.loops.truncate(st.loops.len() - 1)
+    st.prog.add_node(.Loop { kind: .While(cond_node), body: body_blk }, .Unit, span)
+}
+
+/// Checks whether a surface subtree inside a `StmtKind.Loop` contains a `break` targeting that loop.
+priv fn ast_expr_has_direct_break(m: lina.syntax.Module, id: lina.syntax.ExprId) -> bool {
+    match m.expr(id).kind {
+        .Break(_) => true
+        .While { .. } | .WhileLet { .. } | .Loop(_) | .For { .. } | .Lambda { .. } | .TypedLambda { .. } => false
+        .Block(b) => ast_block_has_direct_break(m, b)
+        .If { cond, then, otherwise } => {
+            ast_expr_has_direct_break(m, cond)
+                || ast_block_has_direct_break(m, then)
+                || (otherwise is .Some(o) && ast_expr_has_direct_break(m, o))
+        }
+        .IfLet { value, then, otherwise, .. } => {
+            ast_expr_has_direct_break(m, value)
+                || ast_block_has_direct_break(m, then)
+                || (otherwise is .Some(o) && ast_expr_has_direct_break(m, o))
+        }
+        .Match { scrutinee, arms, .. } => {
+            if ast_expr_has_direct_break(m, scrutinee) { return true }
+            for arm in arms {
+                if arm.guard is .Some(g) && ast_expr_has_direct_break(m, g) { return true }
+                if ast_expr_has_direct_break(m, arm.body) { return true }
+            }
+            false
+        }
+        .Catch { body, handler, .. } | .Absolve { body, handler } => {
+            ast_expr_has_direct_break(m, body) || ast_expr_has_direct_break(m, handler)
+        }
+        .With { bindings, body } => {
+            for wb in bindings {
+                if ast_expr_has_direct_break(m, wb.value) { return true }
+            }
+            ast_block_has_direct_break(m, body)
+        }
+        .Unary { operand, .. } | .Try(operand) | .Unwrap(operand) | .Raise(operand) | .Collect(operand) | .Is { value: operand, .. } => {
+            ast_expr_has_direct_break(m, operand)
+        }
+        .Binary { lhs, rhs, .. } => ast_expr_has_direct_break(m, lhs) || ast_expr_has_direct_break(m, rhs)
+        .Call { callee, args } | .GenericCall { callee, args, .. } => {
+            if ast_expr_has_direct_break(m, callee) { return true }
+            for a in args {
+                if ast_expr_has_direct_break(m, a.value) { return true }
+            }
+            false
+        }
+        .MethodCall { recv, args, .. } => {
+            if ast_expr_has_direct_break(m, recv) { return true }
+            for a in args {
+                if ast_expr_has_direct_break(m, a.value) { return true }
+            }
+            false
+        }
+        _ => false
+    }
+}
+
+priv fn ast_stmt_has_direct_break(m: lina.syntax.Module, sid: lina.syntax.StmtId) -> bool {
+    match m.stmt(sid).kind {
+        .Break(_) => true
+        .While { .. } | .WhileLet { .. } | .Loop(_) | .For { .. } | .ForCollect { .. } => false
+        .Let { value, otherwise, .. } | .LetPat { value, otherwise, .. } => {
+            ast_expr_has_direct_break(m, value)
+                || (otherwise is .Some(b) && ast_block_has_direct_break(m, b))
+        }
+        .Assign { target, value, .. } => ast_expr_has_direct_break(m, target) || ast_expr_has_direct_break(m, value)
+        .Expr(e) | .Check(e) | .Collect(e) | .Raise(e) => ast_expr_has_direct_break(m, e)
+        .Return(v) => v is .Some(e) && ast_expr_has_direct_break(m, e)
+        _ => false
+    }
+}
+
+priv fn ast_block_has_direct_break(m: lina.syntax.Module, bid: lina.syntax.BlockId) -> bool {
+    let b = m.block(bid)
+    for sid in b.stmts {
+        if ast_stmt_has_direct_break(m, sid) { return true }
+    }
+    b.tail is .Some(t) && ast_expr_has_direct_break(m, t)
+}
+
+priv fn lower_stmt_loop_node(
+    mut st: LowerState,
+    m: lina.syntax.Module,
+    c: lina.check.Checked,
+    body: lina.syntax.BlockId,
+    span: lina.syntax.Span,
+) -> NodeId {
+    st.loops.push(LoopScope { takes_value: false, break_ty: .None, break_check: .None })
+    let body_blk = lower_block(mut st, m, c, body, .None, .None, true)
+    let saw_break = st.loops[st.loops.len() - 1].saw_break || ast_block_has_direct_break(m, body)
+    let _ = st.loops.truncate(st.loops.len() - 1)
+    let loop_ty: Ty = if saw_break { .Unit } else { .Never }
+    st.prog.add_node(.Loop { kind: .Infinite, body: body_blk }, loop_ty, span)
+}
+
+/// Lowers an expression evaluated purely for side effects (discarded statement or discarded branch).
+priv fn lower_discarded_expr(
+    mut st: LowerState,
+    m: lina.syntax.Module,
+    c: lina.check.Checked,
+    id: lina.syntax.ExprId,
+) -> NodeId {
+    let e = m.expr(id)
+    match e.kind {
+        .If { cond, then, otherwise } => {
+            if c.narrow_exits.lookup(id.raw) is .None && c.narrow_place_exits.lookup(id.raw) is .None {
+                // Ordinary or narrowed `if` in statement position: its branch values are discarded.
+            }
+            let cond_node = lower_expr(mut st, m, c, cond, .Some(.Bool), .Some(.Bool))
+            let then_blk = lower_block(mut st, m, c, then, .None, .None, true)
+            let else_node: Option<NodeId> = match otherwise {
+                .Some(o) => .Some(lower_discarded_else(mut st, m, c, o))
+                .None => .None
+            }
+            let both_diverge = if else_node is .Some(en) {
+                block_diverges(st.prog, then_blk) && (st.prog.node(en).ty is .Never)
+            } else {
+                false
+            }
+            let if_ty: Ty = if both_diverge { .Never } else { .Unit }
+            st.prog.add_node(.If { cond: cond_node, then_branch: then_blk, else_branch: else_node }, if_ty, e.span)
+        }
+        .Block(b) => {
+            let blk = lower_block(mut st, m, c, b, .None, .None, true)
+            let bty: Ty = if block_diverges(st.prog, blk) { .Never } else { .Unit }
+            st.prog.add_node(.Block(blk), bty, e.span)
+        }
+        _ => lower_expr(mut st, m, c, id, .None, .None)
+    }
+}
+
+priv fn lower_discarded_else(
+    mut st: LowerState,
+    m: lina.syntax.Module,
+    c: lina.check.Checked,
+    id: lina.syntax.ExprId,
+) -> NodeId {
+    let e = m.expr(id)
+    match e.kind {
+        .If { .. } | .Block(_) => lower_discarded_expr(mut st, m, c, id)
+        _ => {
+            let n = lower_discarded_expr(mut st, m, c, id)
+            let nty: Ty = if st.prog.node(n).ty is .Never { .Never } else { .Unit }
+            let blk = Block { stmts: [.Expr(n)], tail: .None, span: e.span }
+            st.prog.add_node(.Block(blk), nty, e.span)
+        }
+    }
+}
+
+/// Lowers expression `id`, wrapping it in any composed coercion nodes required by `c.coerce[id.raw]`
+/// and falling back to `NodeKind.Surface(id)` when the subtree uses a non-kernel feature or UI type.
+priv fn lower_expr(
+    mut st: LowerState,
+    m: lina.syntax.Module,
+    c: lina.check.Checked,
+    id: lina.syntax.ExprId,
+    want_core: Option<Ty>,
+    want_check: Option<lina.check.Ty>,
+) -> NodeId {
+    let sp = m.expr(id).span
+    let co = c.coerce[id.raw]
+    let final_ty = post_coercion_ty(c, id, want_core)
+    if ty_has_surface(final_ty) || is_refined_construction(c, id, want_check) {
+        return st.prog.add_node(.Surface(id), final_ty, sp)
+    }
+    let inner_want = pre_coercion_want(co, want_core)
+    let raw_node = lower_raw_expr(mut st, m, c, id, inner_want)
+    apply_coercion(mut st.prog, co, raw_node, want_core, sp)
+}
+
+/// Lowers a direct function or inherent-method call (`Target.Fn(f)`), ordering named arguments
+/// and expanding default parameters. Returns `.None` when the call relies on a non-kernel feature.
+priv fn try_lower_fn_call(
+    mut st: LowerState,
+    m: lina.syntax.Module,
+    c: lina.check.Checked,
+    id: lina.syntax.ExprId,
+    f: u32,
+    recv: Option<lina.syntax.ExprId>,
+    args: [lina.syntax.Arg],
+    move ret_ty: Ty,
+    span: lina.syntax.Span,
+) -> Option<NodeId> {
+    if c.opt_chain_calls.lookup(id.raw) is .Some(_) || c.call_source_files.lookup(id.raw) is .Some(_) || c.mono_json_calls.lookup(id.raw) is .Some(_) {
+        return .None
+    }
+    let fn_info = c.fns[f]
+    let n_params = fn_info.params.len()
+    let check_targs: Vec<lina.check.Ty> = if fn_info.type_params.len() > 0 {
+        let .Some(ta) = c.resolved_type_args.lookup(id.raw) else { return .None }
+        ta.clone()
+    } else {
+        []
+    }
+    let core_targs: Vec<Ty> = []
+    for cta in check_targs {
+        let lta = lower_ty(c, cta)
+        if ty_has_surface(lta) { return .None }
+        core_targs.push(lta)
+    }
+    for param in fn_info.params {
+        let p_core = subst_ty(lower_ty(c, param.ty), core_targs)
+        if ty_has_surface(p_core) { return .None }
+    }
+    if recv is .Some(rv) && c.inout_overlap_temps.lookup(rv.raw) is .Some(_) {
+        return .None
+    }
+    for a in args {
+        if a.spread || c.inout_overlap_temps.lookup(a.value.raw) is .Some(_) {
+            return .None
+        }
+    }
+
+    let skip: u64 = if recv is .Some(_) { 1 } else { 0 }
+    let arg_slots: Vec<u64> = []
+    let slot_given: Vec<Option<lina.syntax.ExprId>> = Vec.filled(n_params, .None)
+    if recv is .Some(rv) {
+        if n_params == 0 { return .None }
+        slot_given[0] = .Some(rv)
+    }
+    let in_order = true
+    let prev_slot: Option<u64> = if skip == 1 { .Some(0) } else { .None }
+    for i in 0..args.len() {
+        let slot_idx: u64 = if args[i].name is .Some(pname) {
+            let .Some(found) = lina.check.find_param_slot(fn_info.params, skip, pname) else { return .None }
+            found
+        } else {
+            i + skip
+        }
+        if slot_idx >= n_params { return .None }
+        let param_check = subst_check_ty(fn_info.params[slot_idx].ty, check_targs)
+        if lina.check.is_sqlite_coerced_arg(c, f, c.expr_ty[args[i].value.raw], param_check) is .Some(_) {
+            return .None
+        }
+        if prev_slot is .Some(ps) && slot_idx != ps + 1 {
+            in_order = false
+        }
+        prev_slot = .Some(slot_idx)
+        arg_slots.push(slot_idx)
+        slot_given[slot_idx] = .Some(args[i].value)
+    }
+
+    // Check that every missing parameter has a default expression.
+    for k in 0..n_params {
+        if slot_given[k] is .None && fn_info.params[k].default is .None {
+            return .None
+        }
+    }
+
+    if in_order {
+        let call_args: Vec<CallArg> = []
+        for k in 0..n_params {
+            let p_info = fn_info.params[k]
+            let p_check = subst_check_ty(p_info.ty, check_targs)
+            let p_core = subst_ty(st.prog.fns[f].params[k].ty, core_targs)
+            if slot_given[k] is .Some(arg_expr) {
+                if p_info.inout {
+                    let target_expr = if k == 0 && recv is .Some(_) {
+                        arg_expr
+                    } else if m.expr(arg_expr).kind is .Unary { op: .Borrow, operand } {
+                        operand
+                    } else {
+                        return .None
+                    }
+                    let .Some((pl, _)) = try_lower_place(mut st, m, c, target_expr) else { return .None }
+                    call_args.push(.Inout(pl.clone()))
+                } else {
+                    let val_n = lower_expr(mut st, m, c, arg_expr, .Some(p_core), .Some(p_check))
+                    call_args.push(.ByValue(val_n))
+                }
+            } else {
+                let .Some(def_raw) = p_info.default else { return .None }
+                let n_mark = st.prog.nodes.len()
+                let l_mark = st.prog.locals.len()
+                let def_n = lower_expr(mut st, m, c, lina.syntax.ExprId { raw: def_raw }, .Some(p_core), .Some(p_info.ty.clone()))
+                subst_nodes_range(mut st.prog, n_mark, core_targs)
+                subst_locals_range(mut st.prog, l_mark, core_targs)
+                call_args.push(.ByValue(def_n))
+            }
+        }
+        return .Some(st.prog.add_node(.Call {
+            callee: FnId { raw: f }
+            type_args: core_targs
+            args: call_args
+        }, ret_ty, span))
+    }
+
+    // Named arguments out of formal order or skipping middle defaults: evaluate explicit by-value
+    // arguments in source order into temporary locals before assembling formal arguments.
+    let pre_stmts: Vec<Stmt> = []
+    let slot_arg: Vec<Option<CallArg>> = Vec.filled(n_params, .None)
+    if recv is .Some(rv) {
+        let p_info = fn_info.params[0]
+        let p_check = subst_check_ty(p_info.ty, check_targs)
+        let p_core = subst_ty(st.prog.fns[f].params[0].ty, core_targs)
+        if p_info.inout {
+            let .Some((pl, _)) = try_lower_place(mut st, m, c, rv) else { return .None }
+            slot_arg[0] = .Some(.Inout(pl.clone()))
+        } else {
+            let rv_sp = m.expr(rv).span
+            let rv_n = lower_expr(mut st, m, c, rv, .Some(p_core.clone()), .Some(p_check))
+            let tmp = alloc_temp_local(mut st, "__arg", p_core.clone())
+            pre_stmts.push(.Let { local: tmp, value: rv_n, span: rv_sp })
+            let u = st.prog.add_node(.Use { place: Place { root: .Local(tmp), steps: [], span: rv_sp }, mode: .Copy }, p_core, rv_sp)
+            slot_arg[0] = .Some(.ByValue(u))
+        }
+    }
+    for i in 0..args.len() {
+        let slot_idx = arg_slots[i]
+        let arg_expr = args[i].value
+        let p_info = fn_info.params[slot_idx]
+        let p_check = subst_check_ty(p_info.ty, check_targs)
+        let p_core = subst_ty(st.prog.fns[f].params[slot_idx].ty, core_targs)
+        if p_info.inout {
+            let .Unary { op: .Borrow, operand } = m.expr(arg_expr).kind else { return .None }
+            let .Some((pl, _)) = try_lower_place(mut st, m, c, operand) else { return .None }
+            slot_arg[slot_idx] = .Some(.Inout(pl.clone()))
+        } else {
+            let a_sp = m.expr(arg_expr).span
+            let val_n = lower_expr(mut st, m, c, arg_expr, .Some(p_core.clone()), .Some(p_check))
+            let tmp = alloc_temp_local(mut st, "__arg", p_core.clone())
+            pre_stmts.push(.Let { local: tmp, value: val_n, span: a_sp })
+            let u = st.prog.add_node(.Use { place: Place { root: .Local(tmp), steps: [], span: a_sp }, mode: .Copy }, p_core, a_sp)
+            slot_arg[slot_idx] = .Some(.ByValue(u))
+        }
+    }
+    let call_args: Vec<CallArg> = []
+    for k in 0..n_params {
+        if slot_arg[k] is .Some(ca) {
+            call_args.push(ca.clone())
+        } else {
+            let p_info = fn_info.params[k]
+            let p_core = subst_ty(st.prog.fns[f].params[k].ty, core_targs)
+            let .Some(def_raw) = p_info.default else { return .None }
+            let n_mark = st.prog.nodes.len()
+            let l_mark = st.prog.locals.len()
+            let def_n = lower_expr(mut st, m, c, lina.syntax.ExprId { raw: def_raw }, .Some(p_core), .Some(p_info.ty.clone()))
+            subst_nodes_range(mut st.prog, n_mark, core_targs)
+            subst_locals_range(mut st.prog, l_mark, core_targs)
+            call_args.push(.ByValue(def_n))
+        }
+    }
+    let call_node = st.prog.add_node(.Call {
+        callee: FnId { raw: f }
+        type_args: core_targs
+        args: call_args
+    }, ret_ty.clone(), span)
+    let blk = Block { stmts: pre_stmts, tail: .Some(call_node), span }
+    .Some(st.prog.add_node(.Block(blk), ret_ty, span))
+}
+
+/// Lowers a struct literal (`Name { fields.., [..base] }`) into `MakeStruct` (wrapped in `Block`
+/// when temporaries are needed for out-of-order fields or `..base`), or `.None` on non-kernel fields.
+priv fn try_lower_struct_lit(
+    mut st: LowerState,
+    m: lina.syntax.Module,
+    c: lina.check.Checked,
+    id: lina.syntax.ExprId,
+    fields: [lina.syntax.FieldInit],
+    base: Option<lina.syntax.ExprId>,
+    move struct_ty: Ty,
+    span: lina.syntax.Span,
+) -> Option<NodeId> {
+    let .Struct { id: sid, args: core_targs_view } = struct_ty.clone() else { return .None }
+    let core_targs = core_targs_view.clone()
+    let s_info = c.structs[sid.raw]
+    let check_targs: Vec<lina.check.Ty> = match c.unwrap_refined(c.expr_ty[id.raw]) {
+        .GenericStruct { args, .. } => args.clone()
+        _ => []
+    }
+    let n_fields = s_info.fields.len()
+    for fd in st.prog.struct_decl(sid).fields {
+        let f_core = subst_ty(fd.ty, core_targs)
+        if ty_has_surface(f_core) { return .None }
+    }
+    let given_idx: Vec<u32> = []
+    let slot_init: Vec<Option<lina.syntax.ExprId>> = Vec.filled(n_fields, .None)
+    let in_order = base is .None
+    let prev_fi: Option<u32> = .None
+    for f in fields {
+        let .Some(fi) = find_struct_field_index(st.prog, sid, f.name) else { return .None }
+        if prev_fi is .Some(pfi) && fi <= pfi {
+            in_order = false
+        }
+        prev_fi = .Some(fi)
+        given_idx.push(fi)
+        slot_init[fi.to_u64()] = .Some(f.value)
+    }
+
+    if in_order {
+        let out_fields: Vec<NodeId> = []
+        for k in 0..n_fields {
+            let f_info = s_info.fields[k]
+            let f_core = subst_ty(st.prog.struct_decl(sid).fields[k].ty, core_targs)
+            let f_check = subst_check_ty(f_info.ty, check_targs)
+            if slot_init[k] is .Some(val_id) {
+                out_fields.push(lower_expr(mut st, m, c, val_id, .Some(f_core), .Some(f_check)))
+            } else {
+                let .Some(def_raw) = f_info.default else { return .None }
+                let n_mark = st.prog.nodes.len()
+                let l_mark = st.prog.locals.len()
+                let def_n = lower_expr(mut st, m, c, lina.syntax.ExprId { raw: def_raw }, .Some(f_core), .Some(f_info.ty.clone()))
+                subst_nodes_range(mut st.prog, n_mark, core_targs)
+                subst_locals_range(mut st.prog, l_mark, core_targs)
+                out_fields.push(def_n)
+            }
+        }
+        return .Some(st.prog.add_node(.MakeStruct {
+            struct_id: sid
+            type_args: core_targs
+            fields: out_fields
+        }, struct_ty, span))
+    }
+
+    let pre_stmts: Vec<Stmt> = []
+    let slot_node: Vec<Option<NodeId>> = Vec.filled(n_fields, .None)
+    for i in 0..fields.len() {
+        let fi = given_idx[i].to_u64()
+        let f_info = s_info.fields[fi]
+        let f_core = subst_ty(st.prog.struct_decl(sid).fields[fi].ty, core_targs)
+        let f_check = subst_check_ty(f_info.ty, check_targs)
+        let val_n = lower_expr(mut st, m, c, fields[i].value, .Some(f_core.clone()), .Some(f_check))
+        let tmp = alloc_temp_local(mut st, "__fld", f_core.clone())
+        pre_stmts.push(.Let { local: tmp, value: val_n, span: fields[i].span })
+        let u = st.prog.add_node(.Use { place: Place { root: .Local(tmp), steps: [], span: fields[i].span }, mode: .Copy }, f_core, fields[i].span)
+        slot_node[fi] = .Some(u)
+    }
+    let base_local: Option<LocalId> = if base is .Some(b_id) {
+        let b_sp = m.expr(b_id).span
+        let b_check = c.unwrap_refined(c.expr_ty[id.raw])
+        let b_n = lower_expr(mut st, m, c, b_id, .Some(struct_ty.clone()), .Some(b_check))
+        let tmp = alloc_temp_local(mut st, "__base", struct_ty.clone())
+        pre_stmts.push(.Let { local: tmp, value: b_n, span: b_sp })
+        .Some(tmp)
+    } else {
+        .None
+    }
+    let out_fields: Vec<NodeId> = []
+    for k in 0..n_fields {
+        let f_info = s_info.fields[k]
+        let f_core = subst_ty(st.prog.struct_decl(sid).fields[k].ty, core_targs)
+        if slot_node[k] is .Some(n) {
+            out_fields.push(n)
+        } else if base_local is .Some(bl) {
+            let u_base = st.prog.add_node(.Use { place: Place { root: .Local(bl), steps: [], span }, mode: .Copy }, struct_ty.clone(), span)
+            let proj = st.prog.add_node(.Field { base: u_base, index: k.to_u32() }, f_core, span)
+            out_fields.push(proj)
+        } else {
+            let .Some(def_raw) = f_info.default else { return .None }
+            let n_mark = st.prog.nodes.len()
+            let l_mark = st.prog.locals.len()
+            let def_n = lower_expr(mut st, m, c, lina.syntax.ExprId { raw: def_raw }, .Some(f_core), .Some(f_info.ty.clone()))
+            subst_nodes_range(mut st.prog, n_mark, core_targs)
+            subst_locals_range(mut st.prog, l_mark, core_targs)
+            out_fields.push(def_n)
+        }
+    }
+    let make_n = st.prog.add_node(.MakeStruct {
+        struct_id: sid
+        type_args: core_targs
+        fields: out_fields
+    }, struct_ty.clone(), span)
+    let blk = Block { stmts: pre_stmts, tail: .Some(make_n), span }
+    .Some(st.prog.add_node(.Block(blk), struct_ty, span))
+}
+
+/// Lowers a named-field enum variant constructor (`Owner::Variant { fields.. }`).
+priv fn try_lower_named_variant(
+    mut st: LowerState,
+    m: lina.syntax.Module,
+    c: lina.check.Checked,
+    id: lina.syntax.ExprId,
+    vref: VariantRef,
+    fields: [lina.syntax.FieldInit],
+    base: Option<lina.syntax.ExprId>,
+    move enum_ty: Ty,
+    span: lina.syntax.Span,
+) -> Option<NodeId> {
+    if base is .Some(_) { return .None }
+    let .Enum { args: core_targs_view, .. } = enum_ty.clone() else { return .None }
+    let core_targs = core_targs_view.clone()
+    let v_info = c.enums[vref.enum_id.raw].variants[vref.variant]
+    let check_targs: Vec<lina.check.Ty> = match c.unwrap_refined(c.expr_ty[id.raw]) {
+        .GenericEnum { args, .. } => args.clone()
+        _ => []
+    }
+    let n_fields = v_info.fields.len()
+    let vdecl_fields = st.prog.enum_decl(vref.enum_id).variants[vref.variant].fields
+    if vdecl_fields.len() != n_fields { return .None }
+    for fd in vdecl_fields {
+        let f_core = subst_ty(fd.ty, core_targs)
+        if ty_has_surface(f_core) { return .None }
+    }
+    let given_idx: Vec<u32> = []
+    let slot_init: Vec<Option<lina.syntax.ExprId>> = Vec.filled(n_fields, .None)
+    let in_order = true
+    let prev_fi: Option<u32> = .None
+    for f in fields {
+        let .Some(fi) = find_variant_field_index(st.prog, vref, f.name) else { return .None }
+        if prev_fi is .Some(pfi) && fi <= pfi { in_order = false }
+        prev_fi = .Some(fi)
+        given_idx.push(fi)
+        slot_init[fi.to_u64()] = .Some(f.value)
+    }
+    if in_order {
+        let out_fields: Vec<NodeId> = []
+        for k in 0..n_fields {
+            let f_info = v_info.fields[k]
+            let f_core = subst_ty(st.prog.enum_decl(vref.enum_id).variants[vref.variant].fields[k].ty, core_targs)
+            let f_check = subst_check_ty(f_info.ty, check_targs)
+            if slot_init[k] is .Some(val_id) {
+                out_fields.push(lower_expr(mut st, m, c, val_id, .Some(f_core), .Some(f_check)))
+            } else {
+                let .Some(def_raw) = f_info.default else { return .None }
+                let n_mark = st.prog.nodes.len()
+                let l_mark = st.prog.locals.len()
+                let def_n = lower_expr(mut st, m, c, lina.syntax.ExprId { raw: def_raw }, .Some(f_core), .Some(f_info.ty.clone()))
+                subst_nodes_range(mut st.prog, n_mark, core_targs)
+                subst_locals_range(mut st.prog, l_mark, core_targs)
+                out_fields.push(def_n)
+            }
+        }
+        return .Some(st.prog.add_node(.MakeEnum {
+            variant: vref
+            type_args: core_targs
+            fields: out_fields
+        }, enum_ty, span))
+    }
+    let pre_stmts: Vec<Stmt> = []
+    let slot_node: Vec<Option<NodeId>> = Vec.filled(n_fields, .None)
+    for i in 0..fields.len() {
+        let fi = given_idx[i].to_u64()
+        let f_info = v_info.fields[fi]
+        let f_core = subst_ty(st.prog.enum_decl(vref.enum_id).variants[vref.variant].fields[fi].ty, core_targs)
+        let f_check = subst_check_ty(f_info.ty, check_targs)
+        let val_n = lower_expr(mut st, m, c, fields[i].value, .Some(f_core.clone()), .Some(f_check))
+        let tmp = alloc_temp_local(mut st, "__vfld", f_core.clone())
+        pre_stmts.push(.Let { local: tmp, value: val_n, span: fields[i].span })
+        let u = st.prog.add_node(.Use { place: Place { root: .Local(tmp), steps: [], span: fields[i].span }, mode: .Copy }, f_core, fields[i].span)
+        slot_node[fi] = .Some(u)
+    }
+    let out_fields: Vec<NodeId> = []
+    for k in 0..n_fields {
+        let f_info = v_info.fields[k]
+        let f_core = subst_ty(st.prog.enum_decl(vref.enum_id).variants[vref.variant].fields[k].ty, core_targs)
+        if slot_node[k] is .Some(n) {
+            out_fields.push(n)
+        } else {
+            let .Some(def_raw) = f_info.default else { return .None }
+            let n_mark = st.prog.nodes.len()
+            let l_mark = st.prog.locals.len()
+            let def_n = lower_expr(mut st, m, c, lina.syntax.ExprId { raw: def_raw }, .Some(f_core), .Some(f_info.ty.clone()))
+            subst_nodes_range(mut st.prog, n_mark, core_targs)
+            subst_locals_range(mut st.prog, l_mark, core_targs)
+            out_fields.push(def_n)
+        }
+    }
+    let make_n = st.prog.add_node(.MakeEnum {
+        variant: vref
+        type_args: core_targs
+        fields: out_fields
+    }, enum_ty.clone(), span)
+    let blk = Block { stmts: pre_stmts, tail: .Some(make_n), span }
+    .Some(st.prog.add_node(.Block(blk), enum_ty, span))
+}
+
+/// Lowers `id` prior to its outer coercion `c.coerce[id.raw]`.
+priv fn lower_raw_expr(
+    mut st: LowerState,
+    m: lina.syntax.Module,
+    c: lina.check.Checked,
+    id: lina.syntax.ExprId,
+    want_core: Option<Ty>,
+) -> NodeId {
+    let e = m.expr(id)
+    let sp = e.span
+    let raw_check = c.expr_ty[id.raw].clone()
+    let ty = fix_placeholder_ty(c, raw_check, lower_ty(c, raw_check), want_core)
+    if ty_has_surface(ty) {
+        return st.prog.add_node(.Surface(id), ty, sp)
+    }
+    match e.kind {
+        .Int(v) => {
+            if ty is .Num(n) {
+                return st.prog.add_node(.Num(make_num_lit_from_i64(v, n)), ty, sp)
+            }
+            st.prog.add_node(.Int(v), ty, sp)
+        }
+        .Float(v) => {
+            if ty is .Num(.F32) {
+                return st.prog.add_node(.Num(.F32(v.to_f32())), ty, sp)
+            }
+            st.prog.add_node(.Float(v), ty, sp)
+        }
+        .IntSuffix { value, width } => {
+            let n = lina.check.NumTy.from_syntax(width)
+            st.prog.add_node(.Num(make_num_lit(value, false, n)), ty, sp)
+        }
+        .FloatSuffix { value, .. } => {
+            st.prog.add_node(.Num(.F32(value.to_f32())), ty, sp)
+        }
+        .Str(s) => st.prog.add_node(.Str(s.clone()), ty, sp)
+        .Bool(b) => st.prog.add_node(.Bool(b), ty, sp)
+        .Null => st.prog.add_node(.Null, ty, sp)
+        .Tuple(elems) => {
+            if elems.len() == 0 {
+                return st.prog.add_node(.UnitLit, .Unit, sp)
+            }
+            st.prog.add_node(.Surface(id), ty, sp)
+        }
+        .Quantity { number, unit } => {
+            let .Some(u) = c.parse_unit_expr_in(unit) else {
+                return st.prog.add_node(.Surface(id), ty, sp)
+            }
+            if u.kind == .Integer || (raw_check is .IntQuantity(_)) {
+                if m.expr(number).kind is .Int(v) {
+                    return st.prog.add_node(.Int(v * u.scale.to_i64()), ty, sp)
+                }
+                return st.prog.add_node(.Surface(id), ty, sp)
+            }
+            let factor: f64 = match m.expr(number).kind {
+                .Int(v) => v.to_f64()
+                .Float(v) => v
+                _ => return st.prog.add_node(.Surface(id), ty, sp)
+            }
+            st.prog.add_node(.Float(factor * u.scale), ty, sp)
+        }
+        .Name(name) => {
+            if is_narrowed_expr(c, id) {
+                return st.prog.add_node(.Surface(id), ty, sp)
+            }
+            match c.target[id.raw] {
+                .Local(slot) => {
+                    let lid = LocalId { raw: slot }
+                    let decl_ty = st.prog.local(lid).ty.clone()
+                    if ty_has_surface(decl_ty) || !ty.same_repr(decl_ty) {
+                        return st.prog.add_node(.Surface(id), ty, sp)
+                    }
+                    let pl = Place { root: .Local(lid), steps: [], span: sp }
+                    st.prog.add_node(.Use { place: pl, mode: .Copy }, decl_ty, sp)
+                }
+                .Global(g) => {
+                    let gid = GlobalId { raw: g }
+                    let decl_ty = st.prog.global(gid).ty.clone()
+                    if ty_has_surface(decl_ty) || !ty.same_repr(decl_ty) {
+                        return st.prog.add_node(.Surface(id), ty, sp)
+                    }
+                    let pl = Place { root: .Global(gid), steps: [], span: sp }
+                    st.prog.add_node(.Use { place: pl, mode: .Copy }, decl_ty, sp)
+                }
+                .Unit(target_scale) => {
+                    let scale: f64 = match c.unit_named_in(name) {
+                        .Some(u) => u.scale
+                        .None => target_scale
+                    }
+                    if raw_check is .IntQuantity(_) {
+                        st.prog.add_node(.Int(scale.to_i64()), ty, sp)
+                    } else {
+                        st.prog.add_node(.Float(scale), ty, sp)
+                    }
+                }
+                .Variant(e_idx, v_idx) => {
+                    let .Enum { args: core_targs, .. } = ty.clone() else {
+                        return st.prog.add_node(.Surface(id), ty, sp)
+                    }
+                    if st.prog.enum_decl(EnumId { raw: e_idx }).variants[v_idx].fields.len() != 0 {
+                        return st.prog.add_node(.Surface(id), ty, sp)
+                    }
+                    st.prog.add_node(.MakeEnum {
+                        variant: VariantRef { enum_id: EnumId { raw: e_idx }, variant: v_idx }
+                        type_args: core_targs.clone()
+                        fields: []
+                    }, ty, sp)
+                }
+                _ => st.prog.add_node(.Surface(id), ty, sp)
+            }
+        }
+        .Path { .. } => {
+            match c.target[id.raw] {
+                .Variant(e_idx, v_idx) => {
+                    let .Enum { args: core_targs, .. } = ty.clone() else {
+                        return st.prog.add_node(.Surface(id), ty, sp)
+                    }
+                    if st.prog.enum_decl(EnumId { raw: e_idx }).variants[v_idx].fields.len() != 0 {
+                        return st.prog.add_node(.Surface(id), ty, sp)
+                    }
+                    st.prog.add_node(.MakeEnum {
+                        variant: VariantRef { enum_id: EnumId { raw: e_idx }, variant: v_idx }
+                        type_args: core_targs.clone()
+                        fields: []
+                    }, ty, sp)
+                }
+                .Builtin(.FloatInf) => st.prog.add_node(.Float(std.f64.INFINITY), ty, sp)
+                .Builtin(.FloatNegInf) => st.prog.add_node(.Float(std.f64.NEG_INFINITY), ty, sp)
+                .Builtin(.FloatNan) => st.prog.add_node(.Float(std.f64.NAN), ty, sp)
+                .Builtin(.FloatEpsilon) => st.prog.add_node(.Float(std.f64.EPSILON), ty, sp)
+                .Builtin(.FloatMax) => st.prog.add_node(.Float(std.f64.MAX), ty, sp)
+                .Builtin(.FloatMin) => st.prog.add_node(.Float(std.f64.MIN), ty, sp)
+                .Builtin(.FloatMinPositive) => st.prog.add_node(.Float(std.f64.MIN_POSITIVE), ty, sp)
+                .Builtin(.IntMax) => st.prog.add_node(.Int(std.i64.MAX), ty, sp)
+                .Builtin(.IntMin) => st.prog.add_node(.Int(std.i64.MIN), ty, sp)
+                _ => st.prog.add_node(.Surface(id), ty, sp)
+            }
+        }
+        .Call { args, .. } | .GenericCall { args, .. } => {
+            match c.target[id.raw] {
+                .Fn(f) => {
+                    let n_mark = st.prog.nodes.len()
+                    let l_mark = st.prog.locals.len()
+                    if try_lower_fn_call(mut st, m, c, id, f, .None, args, ty.clone(), sp) is .Some(cn) {
+                        return cn
+                    }
+                    st.prog.nodes.truncate(n_mark)
+                    st.prog.locals.truncate(l_mark)
+                    st.prog.add_node(.Surface(id), ty, sp)
+                }
+                .Variant(e_idx, v_idx) => {
+                    let .Enum { args: core_targs_view, .. } = ty.clone() else {
+                        return st.prog.add_node(.Surface(id), ty, sp)
+                    }
+                    let core_targs = core_targs_view.clone()
+                    let vdecl_fields = st.prog.enum_decl(EnumId { raw: e_idx }).variants[v_idx].fields
+                    let v_info = c.enums[e_idx].variants[v_idx]
+                    if args.len() != vdecl_fields.len() || v_info.payload.len() != args.len() {
+                        return st.prog.add_node(.Surface(id), ty, sp)
+                    }
+                    for fd in vdecl_fields {
+                        if ty_has_surface(subst_ty(fd.ty, core_targs)) {
+                            return st.prog.add_node(.Surface(id), ty, sp)
+                        }
+                    }
+                    let check_targs: Vec<lina.check.Ty> = match c.unwrap_refined(raw_check) {
+                        .GenericEnum { args: ga, .. } => ga.clone()
+                        _ => []
+                    }
+                    let n_mark = st.prog.nodes.len()
+                    let l_mark = st.prog.locals.len()
+                    let out_fields: Vec<NodeId> = []
+                    for i in 0..args.len() {
+                        if args[i].spread || args[i].name is .Some(_) {
+                            st.prog.nodes.truncate(n_mark)
+                            st.prog.locals.truncate(l_mark)
+                            return st.prog.add_node(.Surface(id), ty, sp)
+                        }
+                        let f_core = subst_ty(st.prog.enum_decl(EnumId { raw: e_idx }).variants[v_idx].fields[i].ty, core_targs)
+                        let f_check = subst_check_ty(v_info.payload[i], check_targs)
+                        out_fields.push(lower_expr(mut st, m, c, args[i].value, .Some(f_core), .Some(f_check)))
+                    }
+                    st.prog.add_node(.MakeEnum {
+                        variant: VariantRef { enum_id: EnumId { raw: e_idx }, variant: v_idx }
+                        type_args: core_targs
+                        fields: out_fields
+                    }, ty, sp)
+                }
+                _ => st.prog.add_node(.Surface(id), ty, sp)
+            }
+        }
+        .MethodCall { recv, args, .. } => {
+            if c.subscript_removes.lookup(id.raw) is .Some(_) {
+                return st.prog.add_node(.Surface(id), ty, sp)
+            }
+            if c.target[id.raw] is .Fn(f) {
+                let n_mark = st.prog.nodes.len()
+                let l_mark = st.prog.locals.len()
+                if try_lower_fn_call(mut st, m, c, id, f, .Some(recv), args, ty.clone(), sp) is .Some(cn) {
+                    return cn
+                }
+                st.prog.nodes.truncate(n_mark)
+                st.prog.locals.truncate(l_mark)
+            }
+            st.prog.add_node(.Surface(id), ty, sp)
+        }
+        .Unary { op, operand } => {
+            if c.target[id.raw] is .PactMethod(_, _) || (ty is .Simd(_)) {
+                return st.prog.add_node(.Surface(id), ty, sp)
+            }
+            if op == .Neg && ty is .Num(n) && c.coerce[operand.raw] == .None {
+                match m.expr(operand).kind {
+                    .IntSuffix { value, .. } => return st.prog.add_node(.Num(make_num_lit(value, true, n)), ty, sp)
+                    .FloatSuffix { value, .. } => return st.prog.add_node(.Num(.F32((0.0 - value).to_f32())), ty, sp)
+                    .Int(v) => {
+                        let neg = v >= 0
+                        let mag: u64 = if v < 0 {
+                            if v == std.i64.MIN { 9223372036854775808u64 } else { (0i64 - v).to_u64() }
+                        } else {
+                            v.to_u64()
+                        }
+                        return st.prog.add_node(.Num(make_num_lit(mag, neg, n)), ty, sp)
+                    }
+                    .Float(v) => return st.prog.add_node(.Num(.F32((0.0 - v).to_f32())), ty, sp)
+                    _ => {}
+                }
+            }
+            let .Some(prim_op) = unop_to_prim(op) else {
+                return st.prog.add_node(.Surface(id), ty, sp)
+            }
+            let op_node = lower_expr(mut st, m, c, operand, .Some(ty.clone()), .None)
+            if ty_has_surface(st.prog.node(op_node).ty) {
+                return st.prog.add_node(.Surface(id), ty, sp)
+            }
+            st.prog.add_node(.Prim { op: prim_op, args: [op_node] }, ty, sp)
+        }
+        .Binary { op, lhs, rhs } => {
+            if c.pact_calls.lookup(id.raw) is .Some(_) || c.target[id.raw] is .PactMethod(_, _) {
+                return st.prog.add_node(.Surface(id), ty, sp)
+            }
+            let l_check = c.unwrap_refined(c.expr_ty[lhs.raw])
+            let r_check = c.unwrap_refined(c.expr_ty[rhs.raw])
+            if l_check is .Simd(_) || r_check is .Simd(_) || ty is .Simd(_) {
+                return st.prog.add_node(.Surface(id), ty, sp)
+            }
+            // `Path / str`, `str / Path`, `Path / Path` resolved to `Path.join`.
+            if op == .Div && c.target[id.raw] is .Fn(f_idx) {
+                let .Struct { id: path_sid, .. } = ty.clone() else {
+                    return st.prog.add_node(.Surface(id), ty, sp)
+                }
+                let l_n = lower_expr(mut st, m, c, lhs, .None, .None)
+                let r_n = lower_expr(mut st, m, c, rhs, .None, .None)
+                let l_arg = if st.prog.node(l_n).ty is .Str {
+                    st.prog.add_node(.MakeStruct { struct_id: path_sid, type_args: [], fields: [l_n] }, ty.clone(), m.expr(lhs).span)
+                } else {
+                    l_n
+                }
+                let r_arg = if st.prog.node(r_n).ty is .Str {
+                    r_n
+                } else {
+                    st.prog.add_node(.PathToStr(r_n), .Str, m.expr(rhs).span)
+                }
+                return st.prog.add_node(.Call {
+                    callee: FnId { raw: f_idx }
+                    type_args: []
+                    args: [.ByValue(l_arg), .ByValue(r_arg)]
+                }, ty, sp)
+            }
+            if op == .And || op == .Or {
+                let l_n = lower_expr(mut st, m, c, lhs, .Some(.Bool), .Some(.Bool))
+                let r_n = lower_expr(mut st, m, c, rhs, .Some(.Bool), .Some(.Bool))
+                let pop: PrimOp = if op == .And { .And } else { .Or }
+                return st.prog.add_node(.Prim { op: pop, args: [l_n, r_n] }, .Bool, sp)
+            }
+            if op == .Eq || op == .Ne || op == .Lt || op == .Le || op == .Gt || op == .Ge {
+                let lhs_is_null = m.expr(lhs).kind is .Null
+                let rhs_is_null = m.expr(rhs).kind is .Null
+                let l_want: Option<Ty> = if lhs_is_null && !rhs_is_null {
+                    .Some(post_coercion_ty(c, rhs, .None))
+                } else if c.expr_ty[lhs.raw] is .List(ie) && ie is .Error {
+                    .Some(post_coercion_ty(c, rhs, .None))
+                } else {
+                    .None
+                }
+                let n_mark = st.prog.nodes.len()
+                let l_mark = st.prog.locals.len()
+                let l_n = lower_expr(mut st, m, c, lhs, l_want, .None)
+                let l_ty = st.prog.node(l_n).ty.clone()
+                if ty_has_surface(l_ty) {
+                    st.prog.nodes.truncate(n_mark)
+                    st.prog.locals.truncate(l_mark)
+                    return st.prog.add_node(.Surface(id), ty, sp)
+                }
+                let r_want: Option<Ty> = if rhs_is_null && !lhs_is_null {
+                    .Some(l_ty.clone())
+                } else if c.expr_ty[rhs.raw] is .List(ie) && ie is .Error {
+                    .Some(l_ty.clone())
+                } else {
+                    .None
+                }
+                let r_n = lower_expr(mut st, m, c, rhs, r_want, .None)
+                if ty_has_surface(st.prog.node(r_n).ty) {
+                    st.prog.nodes.truncate(n_mark)
+                    st.prog.locals.truncate(l_mark)
+                    return st.prog.add_node(.Surface(id), ty, sp)
+                }
+                let .Some(pop) = binop_to_prim(op) else {
+                    st.prog.nodes.truncate(n_mark)
+                    st.prog.locals.truncate(l_mark)
+                    return st.prog.add_node(.Surface(id), ty, sp)
+                }
+                return st.prog.add_node(.Prim { op: pop, args: [l_n, r_n] }, .Bool, sp)
+            }
+            if op == .Add && ty is .Str {
+                let l_n = lower_expr(mut st, m, c, lhs, .Some(.Str), .Some(.Str))
+                let r_n = lower_expr(mut st, m, c, rhs, .Some(.Str), .Some(.Str))
+                return st.prog.add_node(.Concat([l_n, r_n]), .Str, sp)
+            }
+            if op == .Add && ty.clone() is .List(elem_view) {
+                let elem = elem_view.clone()
+                let l_n = lower_expr(mut st, m, c, lhs, .Some(ty.clone()), .None)
+                let r_raw = c.unwrap_refined(c.expr_ty[rhs.raw])
+                let r_is_same_list = match r_raw {
+                    .List(re) => c.coerce[rhs.raw] == .None && ((re is .Error) || elem.same_repr(lower_ty(c, re)))
+                    _ => false
+                }
+                if r_is_same_list {
+                    let r_n = lower_expr(mut st, m, c, rhs, .Some(ty.clone()), .None)
+                    return st.prog.add_node(.Concat([l_n, r_n]), ty, sp)
+                }
+                let r_n = lower_expr(mut st, m, c, rhs, .Some(elem), .None)
+                let wrapped = st.prog.add_node(.MakeList([r_n]), ty.clone(), m.expr(rhs).span)
+                return st.prog.add_node(.Concat([l_n, wrapped]), ty, sp)
+            }
+            let .Some(pop) = binop_to_prim(op) else {
+                return st.prog.add_node(.Surface(id), ty, sp)
+            }
+            let n_mark = st.prog.nodes.len()
+            let l_mark = st.prog.locals.len()
+            let l_n = lower_expr(mut st, m, c, lhs, .None, .None)
+            let r_n = lower_expr(mut st, m, c, rhs, .None, .None)
+            if ty_has_surface(st.prog.node(l_n).ty) || ty_has_surface(st.prog.node(r_n).ty) {
+                st.prog.nodes.truncate(n_mark)
+                st.prog.locals.truncate(l_mark)
+                return st.prog.add_node(.Surface(id), ty, sp)
+            }
+            st.prog.add_node(.Prim { op: pop, args: [l_n, r_n] }, ty, sp)
+        }
+        .If { cond, then, otherwise } => {
+            let cond_node = lower_expr(mut st, m, c, cond, .Some(.Bool), .Some(.Bool))
+            if otherwise is .Some(other) {
+                let is_unit = ty is .Unit
+                let b_want_core: Option<Ty> = if is_unit { .None } else { .Some(ty.clone()) }
+                let b_want_check: Option<lina.check.Ty> = if is_unit { .None } else { .Some(raw_check.clone()) }
+                let then_blk = lower_block(mut st, m, c, then, b_want_core, b_want_check, is_unit)
+                let else_n: NodeId = if is_unit {
+                    lower_discarded_else(mut st, m, c, other)
+                } else {
+                    match m.expr(other).kind {
+                        .If { .. } | .Block(_) => lower_expr(mut st, m, c, other, b_want_core, b_want_check)
+                        _ => {
+                            let inner = lower_expr(mut st, m, c, other, b_want_core, b_want_check)
+                            let inner_ty = st.prog.node(inner).ty.clone()
+                            let osp = m.expr(other).span
+                            let blk = Block { stmts: [], tail: .Some(inner), span: osp }
+                            st.prog.add_node(.Block(blk), inner_ty, osp)
+                        }
+                    }
+                }
+                return st.prog.add_node(.If {
+                    cond: cond_node
+                    then_branch: then_blk
+                    else_branch: .Some(else_n)
+                }, ty, sp)
+            }
+            let then_blk = lower_block(mut st, m, c, then, .None, .None, true)
+            st.prog.add_node(.If {
+                cond: cond_node
+                then_branch: then_blk
+                else_branch: .None
+            }, .Unit, sp)
+        }
+        .Block(b) => {
+            let is_unit = ty is .Unit && m.block(b).tail is .None
+            let blk = lower_block(mut st, m, c, b, if is_unit { .None } else { .Some(ty.clone()) }, if is_unit { .None } else { .Some(raw_check) }, is_unit)
+            st.prog.add_node(.Block(blk), ty, sp)
+        }
+        .While { cond, body } => lower_while_node(mut st, m, c, cond, body, sp)
+        .Loop(body) => {
+            let b_want_core: Option<Ty> = if ty is .Never { .None } else { .Some(ty.clone()) }
+            let b_want_check: Option<lina.check.Ty> = if raw_check is .Never { .None } else { .Some(raw_check) }
+            st.loops.push(LoopScope { takes_value: true, break_ty: b_want_core, break_check: b_want_check })
+            let body_blk = lower_block(mut st, m, c, body, .None, .None, true)
+            let _ = st.loops.truncate(st.loops.len() - 1)
+            st.prog.add_node(.Loop { kind: .Infinite, body: body_blk }, ty, sp)
+        }
+        .Break(v) => lower_break_node(mut st, m, c, v, sp)
+        .Continue => st.prog.add_node(.Continue, .Never, sp)
+        .Return(v) => lower_return_node(mut st, m, c, v, sp)
+        .StructLit { fields, base, .. } => {
+            let n_mark = st.prog.nodes.len()
+            let l_mark = st.prog.locals.len()
+            if c.target[id.raw] is .Variant(e_idx, v_idx) {
+                let vref = VariantRef { enum_id: EnumId { raw: e_idx }, variant: v_idx }
+                if try_lower_named_variant(mut st, m, c, id, vref, fields, base, ty.clone(), sp) is .Some(vn) {
+                    return vn
+                }
+                st.prog.nodes.truncate(n_mark)
+                st.prog.locals.truncate(l_mark)
+                return st.prog.add_node(.Surface(id), ty, sp)
+            }
+            if try_lower_struct_lit(mut st, m, c, id, fields, base, ty.clone(), sp) is .Some(sn) {
+                return sn
+            }
+            st.prog.nodes.truncate(n_mark)
+            st.prog.locals.truncate(l_mark)
+            st.prog.add_node(.Surface(id), ty, sp)
+        }
+        .PathStructLit { fields, base, .. } => {
+            if c.target[id.raw] is .Variant(e_idx, v_idx) {
+                let n_mark = st.prog.nodes.len()
+                let l_mark = st.prog.locals.len()
+                let vref = VariantRef { enum_id: EnumId { raw: e_idx }, variant: v_idx }
+                if try_lower_named_variant(mut st, m, c, id, vref, fields, base, ty.clone(), sp) is .Some(vn) {
+                    return vn
+                }
+                st.prog.nodes.truncate(n_mark)
+                st.prog.locals.truncate(l_mark)
+            }
+            st.prog.add_node(.Surface(id), ty, sp)
+        }
+        .ListLit(items) => {
+            let .List(elem_ty_view) = ty.clone() else {
+                return st.prog.add_node(.Surface(id), ty, sp)
+            }
+            let elem_ty = elem_ty_view.clone()
+            if ty_has_surface(elem_ty) {
+                return st.prog.add_node(.Surface(id), ty, sp)
+            }
+            let elem_check: Option<lina.check.Ty> = match raw_check {
+                .List(ec) => if ec is .Error { .None } else { .Some(ec.clone()) }
+                _ => .None
+            }
+            let elem_want: Option<Ty> = .Some(elem_ty)
+            let out_items: Vec<NodeId> = []
+            for item in items {
+                out_items.push(lower_expr(mut st, m, c, item, elem_want, elem_check))
+            }
+            st.prog.add_node(.MakeList(out_items), ty, sp)
+        }
+        .Field { base, name } => {
+            if is_narrowed_expr(c, id) || c.opt_chain_fields.lookup(id.raw) is .Some(_) || c.target[id.raw] is .Member {
+                return st.prog.add_node(.Surface(id), ty, sp)
+            }
+            let base_raw = c.unwrap_refined(c.expr_ty[base.raw])
+            if base_raw is .EnumVariant(_, _) {
+                return st.prog.add_node(.Surface(id), ty, sp)
+            }
+            let n_mark = st.prog.nodes.len()
+            let l_mark = st.prog.locals.len()
+            let base_n = lower_expr(mut st, m, c, base, .None, .None)
+            let base_ty = st.prog.node(base_n).ty.clone()
+            match base_ty {
+                .Struct { id: sid, args } => {
+                    if find_struct_field_index(st.prog, sid, name) is .Some(fi) {
+                        let fty = subst_ty(st.prog.struct_decl(sid).fields[fi].ty, args)
+                        if !ty_has_surface(fty) && ty.same_repr(fty) {
+                            return st.prog.add_node(.Field { base: base_n, index: fi }, ty, sp)
+                        }
+                    }
+                }
+                .Tuple(elems) => {
+                    if lina.check.tuple_index(name, elems.len()) is .Some(ti) {
+                        let fty = elems[ti].clone()
+                        if !ty_has_surface(fty) && ty.same_repr(fty) {
+                            return st.prog.add_node(.Field { base: base_n, index: ti.to_u32() }, ty, sp)
+                        }
+                    }
+                }
+                _ => {}
+            }
+            st.prog.nodes.truncate(n_mark)
+            st.prog.locals.truncate(l_mark)
+            st.prog.add_node(.Surface(id), ty, sp)
+        }
+        .Index { base, index } => {
+            if is_narrowed_expr(c, id)
+                || c.opt_chain_fields.lookup(id.raw) is .Some(_)
+                || m.expr(index).kind is .Range { .. }
+                || c.expr_subscripts.lookup(id.raw) is .Some(_) {
+                return st.prog.add_node(.Surface(id), ty, sp)
+            }
+            let n_mark = st.prog.nodes.len()
+            let l_mark = st.prog.locals.len()
+            let base_n = lower_expr(mut st, m, c, base, .None, .None)
+            let base_ty = st.prog.node(base_n).ty.clone()
+            match base_ty {
+                .List(elem) | .Span(elem) => {
+                    if !ty_has_surface(elem) && ty.same_repr(elem) {
+                        let idx_n = lower_expr(mut st, m, c, index, .Some(.Int(.None)), .Some(.Int))
+                        return st.prog.add_node(.Index { base: base_n, index: idx_n }, ty, sp)
+                    }
+                }
+                .Str => {
+                    if ty is .Str {
+                        let idx_n = lower_expr(mut st, m, c, index, .Some(.Int(.None)), .Some(.Int))
+                        return st.prog.add_node(.Index { base: base_n, index: idx_n }, .Str, sp)
+                    }
+                }
+                .Simd(_) => {
+                    let idx_n = lower_expr(mut st, m, c, index, .Some(.Int(.None)), .Some(.Int))
+                    return st.prog.add_node(.Index { base: base_n, index: idx_n }, ty, sp)
+                }
+                .Dict { key, value } => {
+                    let expected_read: Ty = if value is .Nullable(_) { value.clone() } else { .Nullable(value.clone()) }
+                    if !ty_has_surface(key) && !ty_has_surface(value) && ty.same_repr(expected_read) {
+                        let raw_base = c.unwrap_refined(c.expr_ty[base.raw])
+                        let k_check: Option<lina.check.Ty> = if raw_base is .Dict(kc, _) { .Some(kc.clone()) } else { .None }
+                        let idx_n = lower_expr(mut st, m, c, index, .Some(key.clone()), k_check)
+                        return st.prog.add_node(.Index { base: base_n, index: idx_n }, ty, sp)
+                    }
+                }
+                _ => {}
+            }
+            st.prog.nodes.truncate(n_mark)
+            st.prog.locals.truncate(l_mark)
+            st.prog.add_node(.Surface(id), ty, sp)
+        }
+        _ => st.prog.add_node(.Surface(id), ty, sp)
+    }
+}
+
+priv fn lower_type_params(tps: [lina.check.TypeParamInfo]) -> Vec<TypeParamDecl> {
+    let out: Vec<TypeParamDecl> = []
+    for tp in tps {
+        out.push(TypeParamDecl { name: tp.name.clone() })
+    }
+    out
+}
+
+/// Lowers a checked Lina′ `Module` and `Checked` side tables into a `Program`.
+/// Non-scalar place reads carry `Mode.Copy` in phase 0; forms outside the phase 0 kernel
+/// become `NodeKind.Surface` or `Stmt.Surface` as a whole.
+pub fn lower(m: lina.syntax.Module, c: lina.check.Checked) -> Program {
+    let zero_span = lina.syntax.Span { start: 0, end: 0 }
+    let st = LowerState {
+        prog: Program { top: FnId { raw: c.fns.len().to_u32() } }
+    }
+
+    // 1. Struct declarations (`0..c.structs.len()`).
+    for s in c.structs {
+        let fields: Vec<FieldDecl> = []
+        for fd in s.fields {
+            fields.push(FieldDecl { name: fd.name.clone(), ty: lower_ty(c, fd.ty) })
+        }
+        st.prog.structs.push(StructDecl {
+            name: s.name.clone()
+            type_params: lower_type_params(s.type_params)
+            fields
+            linear: s.linear
+            prelude: s.prelude
+        })
+    }
+
+    // 2. Enum declarations (`0..c.enums.len()`).
+    for en in c.enums {
+        let variants: Vec<VariantDecl> = []
+        for v in en.variants {
+            if v.payload.len() > 0 {
+                let fields: Vec<FieldDecl> = []
+                for pi in 0..v.payload.len() {
+                    fields.push(FieldDecl { name: "$pi", ty: lower_ty(c, v.payload[pi]) })
+                }
+                variants.push(VariantDecl { name: v.name.clone(), shape: .Positional, fields })
+            } else if v.fields.len() > 0 {
+                let fields: Vec<FieldDecl> = []
+                for fd in v.fields {
+                    fields.push(FieldDecl { name: fd.name.clone(), ty: lower_ty(c, fd.ty) })
+                }
+                variants.push(VariantDecl { name: v.name.clone(), shape: .Named, fields })
+            } else {
+                variants.push(VariantDecl { name: v.name.clone(), shape: .Unit, fields: [] })
+            }
+        }
+        st.prog.enums.push(EnumDecl {
+            name: en.name.clone()
+            type_params: lower_type_params(en.type_params)
+            variants
+            linear: en.linear
+            prelude: en.prelude
+        })
+    }
+
+    // 3. Locals (`0..c.locals.len()`).
+    for loc in c.locals {
+        let conv: Convention = if loc.inout { .Inout } else { .ByValue }
+        st.prog.locals.push(Local {
+            name: loc.name.clone()
+            ty: lower_ty(c, loc.ty)
+            convention: conv
+        })
+    }
+
+    // 4. Global declarations (`0..c.globals.len()`) before lowering bodies so references see types.
+    let global_spans: Vec<lina.syntax.Span> = Vec.filled(c.globals.len(), zero_span)
+    let g_cursor: u64 = 0
+    for item in m.items {
+        match item {
+            .Const(def) => {
+                if g_cursor < global_spans.len() { global_spans[g_cursor] = def.span }
+                g_cursor += 1
+            }
+            .Stmt(sid) => {
+                let s = m.stmt(sid)
+                if s.kind is .Let { .. } {
+                    if g_cursor < global_spans.len() { global_spans[g_cursor] = s.span }
+                    g_cursor += 1
+                } else if s.kind is .LetPat { .. } {
+                    if c.letpat_globals.lookup(sid.raw) is .Some((first, count)) {
+                        for k in 0..count.to_u64() {
+                            let idx = first.to_u64() + k
+                            if idx < global_spans.len() { global_spans[idx] = s.span }
+                        }
+                        g_cursor = first.to_u64() + count.to_u64()
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    for gi in 0..c.globals.len() {
+        let g = c.globals[gi]
+        let kind: GlobalKind = if g.is_const { .Const } else { .Let }
+        st.prog.globals.push(Global {
+            name: g.name.clone()
+            ty: lower_ty(c, g.ty)
+            kind
+            init: .None
+            span: global_spans[gi]
+        })
+    }
+
+    // 5. Function headers (`0..c.fns.len()`) so recursive and forward calls see parameter types.
+    let fn_defs: Vec<lina.syntax.FnDef> = []
+    for item in m.items {
+        if item is .Fn(def) { fn_defs.push(def.clone()) }
+    }
+    for fi in 0..c.fns.len() {
+        let f_info = c.fns[fi]
+        let owner: FnOwner = if f_info.pact_impl is .Some(pi) {
+            .PactImpl(pi)
+        } else if f_info.owner is .Some(s) {
+            .Struct(StructId { raw: s })
+        } else if f_info.enum_owner is .Some(e) {
+            .Enum(EnumId { raw: e })
+        } else {
+            .Free
+        }
+        let params: Vec<Param> = []
+        for p in f_info.params {
+            let conv: Convention = if p.inout { .Inout } else { .ByValue }
+            params.push(Param {
+                name: p.name.clone()
+                local: LocalId { raw: p.slot }
+                ty: lower_ty(c, p.ty)
+                convention: conv
+            })
+        }
+        let f_span = if fi < fn_defs.len() { fn_defs[fi].span } else { zero_span }
+        let placeholder_body: FnBody = if f_info.blood_bind is .Some(b) {
+            .Bound(lower_host_binding(b))
+        } else {
+            .Block(Block { stmts: [], tail: .None, span: f_span })
+        }
+        st.prog.fns.push(FnDecl {
+            name: f_info.name.clone()
+            owner
+            type_params: lower_type_params(f_info.type_params)
+            params
+            ret: lower_ty(c, f_info.ret)
+            error_set: []
+            body: placeholder_body
+            from_std: f_info.from_std
+            span: f_span
+        })
+    }
+
+    // 6. Lower function bodies.
+    for fi in 0..c.fns.len() {
+        if c.fns[fi].blood_bind is .Some(_) { continue }
+        if fi >= fn_defs.len() || !fn_defs[fi].has_body { continue }
+        let def = fn_defs[fi]
+        let fn_ret = st.prog.fns[fi].ret.clone()
+        let fn_ret_check = c.fns[fi].ret.clone()
+        st.fn_ret = fn_ret.clone()
+        st.fn_ret_check = fn_ret_check.clone()
+        let discard = fn_ret is .Unit
+        let b_want_core: Option<Ty> = if discard { .None } else { .Some(fn_ret.clone()) }
+        let b_want_check: Option<lina.check.Ty> = if discard { .None } else { .Some(fn_ret_check) }
+        let blk = lower_block(mut st, m, c, def.body, b_want_core, b_want_check, discard)
+        if fn_ret == .Fallible(.Unit) && blk.tail is .None && !block_diverges(st.prog, blk) {
+            let u = st.prog.add_node(.UnitLit, .Unit, blk.span)
+            let ok = st.prog.add_node(.Ok(u), .Fallible(.Unit), blk.span)
+            blk.tail = .Some(ok)
+        }
+        st.prog.fns[fi].body = .Block(blk)
+    }
+
+    // 7. Lower top-level constants, top-level executable statements (in source order), and checks.
+    st.fn_ret = .Unit
+    st.fn_ret_check = .Unit
+    let top_stmts: Vec<Stmt> = []
+    let top_span = zero_span
+    let has_top_span = false
+    let next_global: u64 = 0
+    for item in m.items {
+        match item {
+            .Const(def) => {
+                if next_global < st.prog.globals.len() {
+                    let g_ty = st.prog.globals[next_global].ty.clone()
+                    let g_check = c.globals[next_global].ty.clone()
+                    let init_n = lower_expr(mut st, m, c, def.value, .Some(g_ty), .Some(g_check))
+                    st.prog.globals[next_global].init = .Some(init_n)
+                }
+                next_global += 1
+            }
+            .Stmt(sid) => {
+                let s = m.stmt(sid)
+                if !has_top_span {
+                    top_span = s.span
+                    has_top_span = true
+                } else {
+                    top_span = lina.syntax.Span { start: top_span.start, end: s.span.end }
+                }
+                match s.kind {
+                    .Check(e) => {
+                        let cond_n = lower_expr(mut st, m, c, e, .Some(.Bool), .Some(.Bool))
+                        st.prog.checks.push(CheckDecl { cond: cond_n, span: s.span })
+                    }
+                    .Let { value, unwrap, otherwise, .. } => {
+                        let g_idx = next_global.to_u32()
+                        next_global += 1
+                        if !unwrap && otherwise is .None && g_idx.to_u64() < st.prog.globals.len() {
+                            let g_ty = st.prog.globals[g_idx.to_u64()].ty.clone()
+                            let g_check = c.globals[g_idx.to_u64()].ty.clone()
+                            let val_n = lower_expr(mut st, m, c, value, .Some(g_ty), .Some(g_check))
+                            let pl = Place { root: .Global(GlobalId { raw: g_idx }), steps: [], span: s.span }
+                            top_stmts.push(.Assign { target: pl, value: val_n, span: s.span })
+                        } else {
+                            top_stmts.push(.Surface { id: sid, binds: [], span: s.span })
+                        }
+                    }
+                    .LetPat { .. } => {
+                        if c.letpat_globals.lookup(sid.raw) is .Some((first, count)) {
+                            next_global = first.to_u64() + count.to_u64()
+                        }
+                        top_stmts.push(.Surface { id: sid, binds: [], span: s.span })
+                    }
+                    _ => lower_stmt_into(mut st, m, c, sid, mut top_stmts)
+                }
+            }
+            _ => {}
+        }
+    }
+    st.prog.top = FnId { raw: st.prog.fns.len().to_u32() }
+    st.prog.fns.push(FnDecl {
+        name: "__top"
+        owner: .Free
+        type_params: []
+        params: []
+        ret: .Unit
+        error_set: []
+        body: .Block(Block { stmts: top_stmts, tail: .None, span: top_span })
+        from_std: false
+        span: top_span
+    })
+    st.prog
+}

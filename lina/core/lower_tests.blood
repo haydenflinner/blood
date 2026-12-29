@@ -1,0 +1,355 @@
+namespace lina.core
+
+priv fn lower_src(src: str) -> Program fails { lina.syntax.Error } {
+    let m = lina.syntax.parse(src)?
+    let c = lina.check.check(m)
+    assert c.diags.len() == 0
+    lower(m, c)
+}
+
+priv fn fn_body_block(p: Program, idx: u32) -> Block {
+    match p.fns[idx].body {
+        .Block(b) => b.clone()
+        .Bound(_) => Block { stmts: [], tail: .None, span: lina.syntax.Span { start: 0, end: 0 } }
+    }
+}
+
+test "lower folds quantity literals and bare unit names through lina.check.units" {
+    let p = lower_src("""
+        const ONE_KM: m = km
+        fn wait(dt: s) -> s { dt + 500ms + 2min }
+        check wait(10s) == 130.5s
+        """)?
+    let g_init = p.globals[0].init ?? NodeId { raw: 0 }
+    if p.node(g_init).kind is .Float(v) {
+        assert v == 1000.0
+    } else {
+        assert false
+    }
+    assert p.node(g_init).ty == .Float(.Some(lina.check.DIM_LENGTH))
+
+    let saw_half = false
+    let saw_two_min = false
+    let saw_ten = false
+    for n in p.nodes {
+        if n.kind is .Float(v) {
+            if v == 0.5 && n.ty == .Float(.Some(lina.check.DIM_TIME)) { saw_half = true }
+            if v == 120.0 && n.ty == .Float(.Some(lina.check.DIM_TIME)) { saw_two_min = true }
+            if v == 10.0 && n.ty == .Float(.Some(lina.check.DIM_TIME)) { saw_ten = true }
+        }
+    }
+    assert saw_half
+    assert saw_two_min
+    assert saw_ten
+}
+
+test "lower composes multi-step coercions into single-step nodes" {
+    let p = lower_src("""
+        fn to_opt_fallible(n: int) -> float?! {
+            n
+        }
+        fn map_ok_opt(x: int!) -> int?! {
+            x
+        }
+        """)?
+    let b0 = fn_body_block(p, 0)
+    let .Some(t0) = b0.tail else { assert false; return }
+    // `Ok(Some(IntToFloat(Use(n))))`
+    assert p.node(t0).ty == .Fallible(.Nullable(.Float(.None)))
+    let .Ok(some_id) = p.node(t0).kind else { assert false; return }
+    assert p.node(some_id).ty == .Nullable(.Float(.None))
+    let .Some(i2f_id) = p.node(some_id).kind else { assert false; return }
+    assert p.node(i2f_id).ty == .Float(.None)
+    let .IntToFloat(use_id) = p.node(i2f_id).kind else { assert false; return }
+    assert p.node(use_id).ty == .Int(.None)
+    assert p.node(use_id).kind is .Use { mode: .Copy, .. }
+
+    let b1 = fn_body_block(p, 1)
+    let .Some(t1) = b1.tail else { assert false; return }
+    assert p.node(t1).kind is .OkSome(_)
+    assert p.node(t1).ty == .Fallible(.Nullable(.Int(.None)))
+}
+
+test "lower handles literals, fixed-width negative literals, operators, and Concat" {
+    let p = lower_src("""
+        fn widths() -> (i8, u32, f32) {
+            let a: i8 = -128i8
+            let b: u32 = 42u32
+            let c: f32 = -1.5f32
+            (a, b, c)
+        }
+        fn greet(name: str, items: [int]) -> [int] {
+            let msg = "hi " + name
+            if msg == "hi Ada" && !(items == []) {
+                (items + [10]) + 20
+            } else {
+                []
+            }
+        }
+        """)?
+    let saw_min_i8 = false
+    let saw_u32 = false
+    let saw_f32 = false
+    let concat_count: u64 = 0
+    for n in p.nodes {
+        match n.kind {
+            .Num(.I8(v)) => if v == -128i8 { saw_min_i8 = true }
+            .Num(.U32(v)) => if v == 42u32 { saw_u32 = true }
+            .Num(.F32(_)) => saw_f32 = true
+            .Concat(_) => concat_count += 1
+            _ => {}
+        }
+    }
+    assert saw_min_i8
+    assert saw_u32
+    assert saw_f32
+    assert concat_count == 3
+}
+
+test "lower handles calls, generic type args, named args, defaults, and inout places" {
+    let p = lower_src("""
+        struct Counter { count: int = 0 }
+        impl Counter {
+            fn bump(inout self, by: int = 1) {
+                self.count += by
+            }
+        }
+        fn pick<T>(first: T, second: T, take_first: bool = true) -> T {
+            if take_first { first } else { second }
+        }
+        fn run() -> int {
+            let c = Counter {}
+            c.bump()
+            c.bump(by = 4)
+            pick(second = 9, first = c.count, take_first = true)
+        }
+        """)?
+    let saw_generic_call = false
+    let saw_inout_call = false
+    for n in p.nodes {
+        if n.kind is .Call { type_args, args, .. } {
+            if type_args == [Ty.Int(.None)] && args.len() == 3 {
+                saw_generic_call = true
+            }
+            if args.len() == 2 && args[0] is .Inout(_) {
+                saw_inout_call = true
+            }
+        }
+    }
+    assert saw_generic_call
+    assert saw_inout_call
+}
+
+test "lower handles while, loop, break, continue, return, struct update, field, and index" {
+    let p = lower_src("""
+        struct Vec2 { x: int, y: int = 5 }
+        fn next_index(i: int) -> int { i }
+        fn search(xs: [int]) -> int {
+            let acc = xs
+            acc[next_index(0)] += 3
+            let i = 0
+            while i < 4 {
+                i += 1
+                if i == 2 { continue }
+            }
+            let base = Vec2 { x: 1 }
+            let moved = Vec2 { y: 9, ..base }
+            let found = loop {
+                if i > 2 { break moved.x + moved.y }
+                return 0
+            }
+            acc[0] + found
+        }
+        """)?
+    let saw_while = false
+    let saw_inf_loop = false
+    let saw_break_val = false
+    let saw_continue = false
+    let saw_return = false
+    let saw_make_struct = false
+    let saw_field = false
+    let saw_index = false
+    for n in p.nodes {
+        match n.kind {
+            .Loop { kind: .While(_), .. } => saw_while = true
+            .Loop { kind: .Infinite, .. } => saw_inf_loop = true
+            .Break(.Some(_)) => saw_break_val = true
+            .Continue => saw_continue = true
+            .Return(.Some(_)) => saw_return = true
+            .MakeStruct { .. } => saw_make_struct = true
+            .Field { .. } => saw_field = true
+            .Index { .. } => saw_index = true
+            _ => {}
+        }
+    }
+    assert saw_while
+    assert saw_inf_loop
+    assert saw_break_val
+    assert saw_continue
+    assert saw_return
+    assert saw_make_struct
+    assert saw_field
+    assert saw_index
+}
+
+test "lower isolates non-kernel expressions, statements, UI types, and refined constructions as Surface" {
+    let p = lower_src("""
+        type Port = int where 1 <= it <= 65535
+        struct Roster { people: Selectable<str> }
+        fn sample(pair: (int, int), opt: int?) -> int {
+            let (a, b) = pair
+            let checked = Port::from(a + b)
+            let fallback = checked ?? 80
+            let r = Roster { people: ["Ada"] }
+            let _ = r.people
+            opt ?? fallback
+        }
+        """)?
+    let blk = fn_body_block(p, 0)
+    assert blk.stmts[0] is .Surface { .. }
+    if blk.stmts[0] is .Surface { binds, .. } {
+        assert binds.len() == 2
+    }
+    let expr_surfaces: u64 = 0
+    for n in p.nodes {
+        if n.kind is .Surface(_) { expr_surfaces += 1 }
+    }
+    assert expr_surfaces >= 3
+}
+
+priv fn qualify_kit_name(name: str) -> str {
+    if name == "Bytes" { return "bytes::Bytes" }
+    if name == "Path" { return "Path::Path" }
+    name.clone()
+}
+
+priv fn mark_std_kit_shims(mut m: lina.syntax.Module) {
+    for i in 0..m.items.len() {
+        let next_item: Option<lina.syntax.Item> = match m.items[i] {
+            .Struct(def) => {
+                if def.name == "Bytes" || def.name == "Path" {
+                    let next = def.clone()
+                    next.name = qualify_kit_name(def.name)
+                    .Some(.Struct(next))
+                } else {
+                    .None
+                }
+            }
+            .Fn(def) => {
+                let next = def.clone()
+                let changed = false
+                if def.owner is .Some(o) && (o == "Bytes" || o == "Path") {
+                    next.owner = .Some(qualify_kit_name(o))
+                    changed = true
+                }
+                if def.name == "take_bytes" || def.name == "take_path_str" {
+                    next.from_std = true
+                    changed = true
+                }
+                if changed { .Some(.Fn(next)) } else { .None }
+            }
+            _ => .None
+        }
+        if next_item is .Some(ni) { m.items[i] = ni }
+    }
+    for i in 0..m.types.len() {
+        let next_ty: Option<lina.syntax.TypeKind> = match m.types[i].kind {
+            .Name(n) => if n == "Bytes" || n == "Path" { .Some(.Name(qualify_kit_name(n))) } else { .None }
+            _ => .None
+        }
+        if next_ty is .Some(nk) { m.types[i].kind = nk }
+    }
+    for i in 0..m.exprs.len() {
+        let next_ek: Option<lina.syntax.ExprKind> = match m.exprs[i].kind {
+            .StructLit { name, fields, base } => {
+                if name == "Bytes" || name == "Path" {
+                    .Some(.StructLit { name: qualify_kit_name(name), fields: fields.clone(), base })
+                } else {
+                    .None
+                }
+            }
+            _ => .None
+        }
+        if next_ek is .Some(ek) { m.exprs[i].kind = ek }
+    }
+}
+
+test "lower covers unit, bool, str, null, enum variants, ListToSpan, PathToStr, ListToBytes, and top-level let/check" {
+    let m = lina.syntax.parse("""
+        struct Bytes { data: [int] }
+        struct Path { raw: str }
+        impl Path {
+            fn join(self, other: str) -> Path { Path { raw: other } }
+        }
+        enum Shape<T> {
+            Empty
+            Single(T)
+            Pair { left: T, right: T }
+        }
+        fn take_span(xs: span<int>) -> int { xs[0] }
+        fn take_bytes(b: Bytes) -> Bytes { b }
+        fn take_path_str(s: str) -> str { s }
+        fn helpers(p: Path) -> int {
+            let u: () = ()
+            let _ = u
+            let _ = take_span([10, 20])
+            let _ = take_bytes([65, 66])
+            let joined = p / "sub"
+            let _ = take_path_str(joined)
+            let nothing: int? = null
+            let _ = nothing
+            let s0: Shape<int> = Shape::Empty
+            let s1 = Shape::Single(7)
+            let s2 = Shape::Pair { right: 2, left: 1 }
+            let _ = s0
+            let _ = s1
+            let _ = s2
+            check !false && (~0 == -1)
+            1
+        }
+        let counter = 1
+        counter += 2
+        check counter == 3
+        """)?
+    mark_std_kit_shims(mut m)
+    let c = lina.check.check(m)
+    assert c.diags.len() == 0
+    let p = lower(m, c)
+    let saw_unit = false
+    let saw_bool = false
+    let saw_str = false
+    let saw_null = false
+    let saw_make_enum = false
+    let saw_list_to_span = false
+    let saw_list_to_bytes = false
+    let saw_path_to_str = false
+    let saw_check_node = false
+    for n in p.nodes {
+        match n.kind {
+            .UnitLit => saw_unit = true
+            .Bool(_) => saw_bool = true
+            .Str(s) => if s == "sub" { saw_str = true }
+            .Null => saw_null = true
+            .MakeEnum { .. } => saw_make_enum = true
+            .ListToSpan(_) => saw_list_to_span = true
+            .ListToBytes { .. } => saw_list_to_bytes = true
+            .PathToStr(_) => saw_path_to_str = true
+            .Check(_) => saw_check_node = true
+            _ => {}
+        }
+    }
+    assert saw_unit
+    assert saw_bool
+    assert saw_str
+    assert saw_null
+    assert saw_make_enum
+    assert saw_list_to_span
+    assert saw_list_to_bytes
+    assert saw_path_to_str
+    assert saw_check_node
+    assert p.globals.len() == 1
+    assert p.globals[0].kind == .Let
+    assert p.checks.len() == 1
+    let top_blk = fn_body_block(p, p.top.raw)
+    assert top_blk.stmts.len() == 2
+}
