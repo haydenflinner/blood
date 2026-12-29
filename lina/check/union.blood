@@ -1,0 +1,463 @@
+namespace lina.check
+
+/// A canonical disjoint union type (`A | B | ...`) stored in `Checked.unions`.
+pub struct UnionInfo {
+    /// Members sorted canonically by runtime tag key so `A | B` and `B | A` share one index.
+    pub members: Vec<Ty>
+}
+
+/// Narrowing metadata for one arm of a `match` on a union scrutinee.
+pub struct UnionArmInfo {
+    /// Member indices in the scrutinee union matched by this arm (empty for `_` / catch-all).
+    pub members: Vec<u32>
+    /// True when the arm binds a local variable holding the matched/remaining type.
+    pub is_bind: bool
+    /// True when the arm is a struct pattern (`Car { doors, .. }`) on `members[0]`.
+    pub is_struct_pat: bool
+}
+
+/// Runtime tag key for `lina.union.disjoint`. Returns `.None` when `t` cannot be a union member.
+priv fn union_tag_key(c: Checked, t: Ty) -> Result<str, str> {
+    let base = c.unwrap_refined(t)
+    match base {
+        .Int => .Ok("int")
+        .IntQuantity(d) => .Ok("int_q:${d.name()}")
+        .Float | .Quantity(_) | .Num(.F32) | .Percent => .Ok("float")
+        .Bool => .Ok("bool")
+        .Str => .Ok("str")
+        .Regex => .Ok("regex")
+        .UiTheme => .Ok("ui_theme")
+        .Num(n) => .Ok("num:${n.name()}")
+        .Id(_) => .Ok("id")
+        .List(_) => .Ok("list")
+        .Dict(_, _) => .Ok("dict")
+        .Set(_) => .Ok("set")
+        .Tuple(_) => .Ok("tuple")
+        .Fn { .. } => .Ok("fn")
+        .Selectable(_) => .Ok("selectable")
+        .Draft(s) => .Ok("draft:$s")
+        .Struct(s) => .Ok("struct:$s")
+        .GenericStruct { idx, .. } => .Ok("struct:$idx")
+        .Enum(e) => .Ok("enum:$e")
+        .EnumVariant(e, _) => .Ok("enum:$e")
+        .GenericEnum { idx, .. } => .Ok("enum:$idx")
+        .Span(_) => .Ok("span")
+        .Simd(_) => .Ok("simd")
+        .View(_) => .Ok("view")
+        .Unit => .Err("`()` cannot be a member of a union type; use an enum instead")
+        .Param { name, .. } => .Err("type parameter `$name` cannot be a member of a union type; use an enum instead")
+        _ => .Err("`${c.show_ty(base)}` cannot be a member of a union type; use an enum instead")
+    }
+}
+
+priv fn sort_union_members(c: Checked, move members: Vec<Ty>) -> Vec<Ty> {
+    let keys: Vec<str> = []
+    for m in members {
+        keys.push(c.show_ty(m))
+    }
+    let out = members
+    let n = out.len()
+    for i in 0..n {
+        let min_i = i
+        for j in (i + 1)..n {
+            if keys[j] < keys[min_i] { min_i = j }
+        }
+        if min_i != i {
+            let kt = keys[i].clone()
+            keys[i] = keys[min_i].clone()
+            keys[min_i] = kt
+            let mt = out[i].clone()
+            out[i] = out[min_i].clone()
+            out[min_i] = mt
+        }
+    }
+    out
+}
+
+priv fn intern_union(mut c: Checker, move members: Vec<Ty>) -> u32 {
+    let sorted = sort_union_members(c.out, move members)
+    for i in 0..c.out.unions.len() {
+        let existing = c.out.unions[i].members
+        if existing.len() == sorted.len() {
+            let same = for k in 0..sorted.len() {
+                if existing[k] != sorted[k] { break false }
+            } else {
+                true
+            }
+            if same { return i.to_u32() }
+        }
+    }
+    let idx = c.out.unions.len().to_u32()
+    c.out.unions.push(UnionInfo { members: sorted })
+    idx
+}
+
+priv fn push_union_member(mut c: Checker, span: lina.syntax.Span, move members: Vec<Ty>, move tags: Vec<(str, str)>, nullable: bool, t: Ty) -> (Vec<Ty>, Vec<(str, str)>, bool, bool) {
+    match t {
+        .Error => (members, tags, nullable, false)
+        .Null => (members, tags, true, false)
+        .Nullable(inner) => push_union_member(mut c, span, move members, move tags, true, inner)
+        .Union(u) => {
+            let bad = false
+            let cur_m = members
+            let cur_t = tags
+            let cur_n = nullable
+            for m in c.out.unions[u].members {
+                let (nm, nt, nn, nb) = push_union_member(mut c, span, move cur_m, move cur_t, cur_n, m)
+                cur_m = nm
+                cur_t = nt
+                cur_n = nn
+                if nb { bad = true }
+            }
+            (cur_m, cur_t, cur_n, bad)
+        }
+        _ => {
+            let mname = c.out.show_ty(t)
+            for prev in members {
+                if prev == t { return (members, tags, nullable, false) }
+            }
+            match union_tag_key(c.out, t) {
+                .Err(msg) => {
+                    report(mut c, span, msg)
+                    (members, tags, nullable, true)
+                }
+                .Ok(tag) => {
+                    for prev_tag in tags {
+                        if prev_tag.0 == tag {
+                            report(mut c, span, "union members `${prev_tag.1}` and `$mname` share the same runtime tag; use an `enum` instead")
+                            return (members, tags, nullable, true)
+                        }
+                    }
+                    let nt = tags
+                    let nm = members
+                    nt.push((tag, mname))
+                    nm.push(t.clone())
+                    (nm, nt, nullable, false)
+                }
+            }
+        }
+    }
+}
+
+/// Resolves a `A | B | ...` type expression per `lina.union.syntax`, `lina.union.option`,
+/// and `lina.union.disjoint`.
+priv fn resolve_union_type(mut c: Checker, m: lina.syntax.Module, parts: [lina.syntax.TypeId], span: lina.syntax.Span) -> Ty {
+    let members: Vec<Ty> = []
+    let tags: Vec<(str, str)> = []
+    let nullable = false
+    let bad = false
+    for p in parts {
+        let pt: Ty = if m.type_expr(p).kind is .Name(n) && n == "null" {
+            .Null
+        } else {
+            resolve_type(mut c, m, p)
+        }
+        let (nm, nt, nn, nb) = push_union_member(mut c, span, move members, move tags, nullable, pt)
+        members = nm
+        tags = nt
+        nullable = nn
+        if nb { bad = true }
+    }
+    if bad { return .Error }
+    if members.is_empty() {
+        return if nullable { .Null } else { .Error }
+    }
+    let core: Ty = if members.len() == 1 {
+        members[0].clone()
+    } else {
+        .Union(intern_union(mut c, move members))
+    }
+    if nullable { .Nullable(core) } else { core }
+}
+
+/// Index of exact member `m` inside union `u`, if present.
+pub fn union_member_idx(c: Checked, u: u32, m: Ty) -> Option<u32> {
+    let ms = c.unions[u].members
+    for i in 0..ms.len() {
+        if ms[i] == m { return .Some(i.to_u32()) }
+    }
+    .None
+}
+
+/// True when every member of union `sub` is also a member of union `sup`.
+pub fn union_contains_all(c: Checked, sub: u32, sup: u32) -> bool {
+    for m in c.unions[sub].members {
+        if union_member_idx(c, sup, m) is .None { return false }
+    }
+    true
+}
+
+/// Computes the coercion turning `from` into union `to_u`, if legal (`lina.union.inject`, `lina.union.literal`).
+pub fn union_fits(c: Checked, from: Ty, to_u: u32) -> Option<Coercion> {
+    if from is .Union(fu) {
+        if fu == to_u { return .Some(.None) }
+        if union_contains_all(c, fu, to_u) { return .Some(.UnionWiden { from: fu, to: to_u }) }
+        return .None
+    }
+    if union_member_idx(c, to_u, from) is .Some(mi) {
+        return .Some(.UnionInject { union_idx: to_u, member_idx: mi })
+    }
+    // `lina.union.literal`: int widens to float member when the union holds no int member.
+    if from is .Int && union_member_idx(c, to_u, .Int) is .None {
+        if union_member_idx(c, to_u, .Float) is .Some(mi) {
+            return .Some(.IntToFloatUnionInject { union_idx: to_u, member_idx: mi })
+        }
+    }
+    .None
+}
+
+priv fn u32_list_contains(xs: [u32], val: u32) -> bool {
+    for x in xs {
+        if x == val { return true }
+    }
+    false
+}
+
+/// Returns the remaining type of union `u` after removing `removed_idxs`, or `.None` if empty.
+priv fn union_without(mut c: Checker, u: u32, removed_idxs: [u32]) -> Option<Ty> {
+    let left: Vec<Ty> = []
+    let ms = c.out.unions[u].members
+    for i in 0..ms.len() {
+        if !u32_list_contains(removed_idxs, i.to_u32()) {
+            left.push(ms[i].clone())
+        }
+    }
+    if left.is_empty() { return .None }
+    if left.len() == 1 { return .Some(left[0].clone()) }
+    .Some(.Union(intern_union(mut c, move left)))
+}
+
+/// Extra diagnostic hint for union assignment mismatches (`lina.union.inject`, `lina.union.invariant`).
+priv fn union_mismatch_hint(c: Checked, got: Ty, want: Ty) -> str {
+    if got is .Union(gu) && union_member_idx(c, gu, want) is .Some(_) {
+        return " (narrow the union with `is` or `match` first)"
+    }
+    if got is .List(ge) && want is .List(we) && we is .Union(wu) && union_member_idx(c, wu, ge) is .Some(_) {
+        return " (lists are invariant; annotate the list as `[${c.show_ty(want)}]` where it is made)"
+    }
+    if got is .Dict(gk, gv) && want is .Dict(wk, wv) && gk == wk && wv is .Union(wu) && union_member_idx(c, wu, gv) is .Some(_) {
+        return " (dicts are invariant; annotate the dict where it is made)"
+    }
+    ""
+}
+
+/// Extracts a union type-test narrowing `(slot, union_idx, member_idxs, positive)` from `v is T` or `!(v is T)`.
+priv fn match_union_is_test(c: Checker, m: lina.syntax.Module, id: lina.syntax.ExprId) -> Option<(u32, u32, Vec<u32>, bool)> {
+    let e = m.expr(id)
+    if e.kind is .Unary { op: .Not, operand } {
+        if match_union_is_test(c, m, operand) is .Some((slot, u, mis, pos)) {
+            return .Some((slot, u, mis, !pos))
+        }
+        return .None
+    }
+    let .Is { value, .. } = e.kind else { return .None }
+    let .Name(name) = m.expr(value).kind else { return .None }
+    let .Some(slot) = find_local(c, name) else { return .None }
+    let .Some((u, mis)) = c.out.union_is.lookup(id.raw) else { return .None }
+    .Some((slot, u, mis.clone(), true))
+}
+
+priv fn union_complement(c: Checked, u: u32, mis: [u32]) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for i in 0..c.unions[u].members.len() {
+        if !u32_list_contains(mis, i.to_u32()) { out.push(i.to_u32()) }
+    }
+    out
+}
+
+priv fn union_ty_of_idxs(mut c: Checker, u: u32, mis: [u32]) -> Option<Ty> {
+    if mis.is_empty() { return .None }
+    if mis.len() == 1 { return .Some(c.out.unions[u].members[mis[0]].clone()) }
+    let sub: Vec<Ty> = []
+    for mi in mis { sub.push(c.out.unions[u].members[mi].clone()) }
+    .Some(.Union(intern_union(mut c, move sub)))
+}
+
+priv fn push_union_narrow(mut c: Checker, slot: u32, u: u32, mis: [u32]) -> Option<Ty> {
+    let .Some(nty) = union_ty_of_idxs(mut c, u, mis) else { return .None }
+    let orig = c.out.locals[slot].ty.clone()
+    let mis_vec: Vec<u32> = []
+    for mi in mis { mis_vec.push(mi) }
+    c.out.locals[slot].ty = nty
+    c.union_active_narrows.push((slot, u, move mis_vec, orig.clone()))
+    .Some(orig)
+}
+
+priv fn pop_union_narrow(mut c: Checker, slot: u32, orig: Option<Ty>) {
+    if orig is .Some(o) {
+        c.out.locals[slot].ty = o.clone()
+        c.union_active_narrows.truncate(c.union_active_narrows.len() - 1)
+    }
+}
+
+/// Checks `v is T` when `v` has union type `u` (`lina.union.is`).
+priv fn check_union_is(mut c: Checker, m: lina.syntax.Module, id: lina.syntax.ExprId, u: u32, ty: lina.syntax.TypeId, at: lina.syntax.Span) -> Ty {
+    let target = resolve_type(mut c, m, ty)
+    if target is .Error { return .Bool }
+    let idxs: Vec<u32> = []
+    match target {
+        .Union(tu) => {
+            for tm in c.out.unions[tu].members {
+                let .Some(mi) = union_member_idx(c.out, u, tm) else {
+                    report(mut c, at, "`${c.out.show_ty(tm)}` is not a member of `${c.out.show_ty(.Union(u))}`")
+                    return .Bool
+                }
+                idxs.push(mi)
+            }
+        }
+        _ => {
+            let .Some(mi) = union_member_idx(c.out, u, target) else {
+                report(mut c, at, "`${c.out.show_ty(.Union(u))}` can never be `${c.out.show_ty(target)}`")
+                return .Bool
+            }
+            idxs.push(mi)
+        }
+    }
+    c.out.union_is.insert(id.raw, (u, idxs))
+    .Bool
+}
+
+priv fn union_member_from_pat_name(c: Checker, u: u32, name: str) -> Option<u32> {
+    let ms = c.out.unions[u].members
+    for i in 0..ms.len() {
+        let m = ms[i]
+        let matches = match m {
+            .Int => name == "int"
+            .Float => name == "float"
+            .Bool => name == "bool"
+            .Str => name == "str"
+            .Regex => name == "Regex"
+            .Percent => name == "Percent"
+            .Struct(s) => c.out.structs[s].name == name
+            .Enum(e) => c.out.enums[e].name == name
+            .GenericStruct { idx, .. } => c.out.structs[idx].name == name
+            .GenericEnum { idx, .. } => c.out.enums[idx].name == name
+            _ => c.out.show_ty(m) == name
+        }
+        if matches { return .Some(i.to_u32()) }
+    }
+    .None
+}
+
+priv fn collect_union_pat(mut c: Checker, m: lina.syntax.Module, pat: lina.syntax.Pat, span_fb: lina.syntax.Span, u: u32, move idxs: Vec<u32>, move binds: Vec<PatBind>) -> (Vec<u32>, Vec<PatBind>, bool, bool) {
+    match pat {
+        .Wild(_) => (idxs, binds, false, false)
+        .Bind { name, .. } => {
+            if union_member_from_pat_name(c, u, name) is .Some(mi) {
+                let out_i = idxs
+                if !u32_list_contains(out_i, mi) { out_i.push(mi) }
+                (out_i, binds, false, false)
+            } else {
+                (idxs, binds, true, false)
+            }
+        }
+        .Or { alts, .. } => {
+            let is_bind = false
+            let is_struct = false
+            let cur_i = idxs
+            let cur_b = binds
+            for sub in alts {
+                let (ni, nb, ib, ist) = collect_union_pat(mut c, m, sub, span_fb, u, move cur_i, move cur_b)
+                cur_i = ni
+                cur_b = nb
+                if ib { is_bind = true }
+                if ist { is_struct = true }
+            }
+            (cur_i, cur_b, is_bind, is_struct)
+        }
+        .Struct { name, fields, span, .. } => {
+            let .Some(mi) = union_member_from_pat_name(c, u, name) else {
+                report(mut c, span, "`$name` is not a member of `${c.out.show_ty(.Union(u))}`")
+                return (idxs, binds, false, false)
+            }
+            let mty = c.out.unions[u].members[mi].clone()
+            let cur_b = binds
+            let _ = check_pat(mut c, m, pat, mty, mut cur_b)
+            let out_i = idxs
+            out_i.push(mi)
+            (out_i, cur_b, false, true)
+        }
+        _ => {
+            report(mut c, span_fb, "unsupported pattern for union type `${c.out.show_ty(.Union(u))}`")
+            (idxs, binds, false, false)
+        }
+    }
+}
+
+/// Type-checks a `match` expression whose scrutinee has union type `u` (`lina.union.match`).
+priv fn check_union_match(mut c: Checker, m: lina.syntax.Module, id: lina.syntax.ExprId, u: u32, hint: Option<Ty>, is_stmt: bool) -> Ty {
+    let .Match { scrutinee, arms, has_panic, .. } = m.expr(id).kind else { return .Error }
+    let scrut_slot: Option<u32> = if m.expr(scrutinee).kind is .Name(sn) { find_local(c, sn) } else { .None }
+    let covered: Vec<u32> = []
+    let arm_infos: Vec<UnionArmInfo> = []
+    let arm_tys: Vec<Ty> = []
+    let arm_hint: Option<Ty> = if is_stmt { .None } else { hint.clone() }
+    let has_catchall = false
+    for arm in arms {
+        let guarded = arm.guard is .Some(_)
+        let (matched, binds, is_bind, is_struct_pat) = collect_union_pat(mut c, m, arm.pat, arm.span, u, move [], move [])
+        let mark = c.locals.len()
+        for b in binds {
+            let _ = bind(mut c, b.name.clone(), b.ty.clone(), false)
+        }
+        let saved_scrut_ty: Option<Ty> = .None
+        if is_bind && arm.pat is .Bind { name, .. } {
+            let rem_ty = union_without(mut c, u, covered) ?? .Union(u)
+            let _ = bind(mut c, name.clone(), rem_ty, false)
+        } else if !is_struct_pat && !matched.is_empty() && scrut_slot is .Some(ss) {
+            let orig_s = c.out.locals[ss].ty.clone()
+            saved_scrut_ty = .Some(orig_s.clone())
+            let narrowed_ty: Ty = if matched.len() == 1 {
+                c.out.unions[u].members[matched[0]].clone()
+            } else {
+                let sub_ms: Vec<Ty> = []
+                for mi in matched { sub_ms.push(c.out.unions[u].members[mi].clone()) }
+                .Union(intern_union(mut c, move sub_ms))
+            }
+            c.out.locals[ss].ty = narrowed_ty
+            c.union_active_narrows.push((ss, u, matched.clone(), orig_s))
+        }
+        if arm.guard is .Some(g) {
+            expect(mut c, m, g, .Bool)
+        }
+        let aty = infer(mut c, m, arm.body, arm_hint)
+        arm_tys.push(aty)
+        if saved_scrut_ty is .Some(orig) && scrut_slot is .Some(ss) {
+            c.out.locals[ss].ty = orig
+            c.union_active_narrows.truncate(c.union_active_narrows.len() - 1)
+        }
+        c.locals.truncate(mark)
+        if !guarded {
+            if matched.is_empty() {
+                has_catchall = true
+            } else {
+                for mi in matched {
+                    if !covered.contains(mi) { covered.push(mi) }
+                }
+            }
+        }
+        arm_infos.push(UnionArmInfo { members: matched, is_bind, is_struct_pat })
+    }
+    if !has_catchall && !has_panic {
+        let missing: Vec<str> = []
+        let ms = c.out.unions[u].members
+        for i in 0..ms.len() {
+            if !covered.contains(i.to_u32()) { missing.push(c.out.show_ty(ms[i])) }
+        }
+        if !missing.is_empty() {
+            report(mut c, m.expr(id).span, "`match` on `${c.out.show_ty(.Union(u))}` does not cover ${std.text.join(missing, ", ")}")
+        }
+    }
+    c.out.union_matches.insert(id.raw, arm_infos)
+    if is_stmt { return .Unit }
+    let res: Ty = .Never
+    for t in arm_tys {
+        if t is .Never { continue }
+        if res is .Never { res = t.clone() }
+        else if t != res && !(t is .Error) && !(res is .Error) {
+            if hint is .Some(h) && fits_out(c.out, t, h) is .Some(_) { res = h.clone() }
+            else { res = .Error }
+        }
+    }
+    if res is .Never { .Unit } else { res }
+}
