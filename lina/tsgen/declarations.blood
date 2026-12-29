@@ -9,14 +9,43 @@ priv fn signature(m: Source, f: lina.syntax.FnDef, method: bool) -> str fails { 
     let async_fn = f.is_async || marked(f.attrs, "async")
     if async_fn { modifier.push("async ") }
     let result = if constructor || marked(f.attrs, "set") { "" } else { annotation(m, f.ret)? }
+    if m.ts {
+        for a in f.attrs {
+            if a.name == "ts" && a.args.len() == 2 && a.args[0] == "ret_raw" { result = ": ${a.args[1]}" }
+        }
+    }
     if async_fn && !result.is_empty() && !result.starts_with(": Promise<") {
         result = ": Promise<${result[2..result.len()]}>"
     }
     let name = if constructor { "constructor" } else { ident(f.name) }
+    if method && !constructor {
+        for a in f.attrs {
+            if a.name == "ts" && a.args.len() == 2 && a.args[0] == "rename" {
+                name = "[${std.json.encode(a.args[1])}]"
+            }
+        }
+    }
     let params = parameters(m, f.params)?
     let unit = f.ret is .Some(t) && m.tree.type_expr(t).kind is .Tuple(elems) && elems.is_empty()
     let code = body(m, f.body, !constructor && !unit)?
     "$modifier$prefix$name${generic(m, f.type_params)?}($params)$result $code\n"
+}
+
+priv fn optional_field(s: lina.syntax.StructDef, name: str) -> bool {
+    for field in s.fields {
+        if field.name == name && marked(field.attrs, "optional") { return true }
+    }
+    for a in s.attrs {
+        if a.name == "ts" && a.args.len() >= 2 && a.args[0] == "optional" && a.args.slice(1, a.args.len()).contains(name) { return true }
+    }
+    false
+}
+
+priv fn field_name(s: lina.syntax.StructDef, name: str) -> str {
+    for a in s.attrs {
+        if a.name == "ts" && a.args.len() == 3 && a.args[0] == "rename" && a.args[1] == name { return a.args[2].clone() }
+    }
+    name.clone()
 }
 
 priv fn record_decl(m: Source, s: lina.syntax.StructDef, prefix: str) -> str fails { Unsupported } {
@@ -32,36 +61,34 @@ priv fn record_decl(m: Source, s: lina.syntax.StructDef, prefix: str) -> str fai
     }
     out.push(" {\n")
     for field in s.fields {
-        let name = field.name.clone()
-        for a in s.attrs {
-            if a.args.len() == 3 && a.args[0] == "rename" && a.args[1] == field.name { name = a.args[2].clone() }
-        }
+        let name = field_name(s, field.name)
         let init: Option<str> = .None
+        let static_field = false
         if class {
             for item in m.tree.items {
                 if item is .Fn(f) && f.owner is .Some(o) && o == s.name {
                     for a in f.attrs {
                         if a.name == "ts" && a.args.len() == 2 && a.args[0] == "field_init" && a.args[1] == name {
+                            static_field = marked(f.attrs, "static")
                             init = .Some(block_expr(m, f.body)?)
                         }
                     }
                 }
             }
         }
-        let optional = marked(field.attrs, "optional")
-        for attr in s.attrs {
-            if attr.name == "ts" && attr.args.len() >= 2 && attr.args[0] == "optional" && attr.args.slice(1, attr.args.len()).contains(field.name) { optional = true }
-        }
+        let optional = optional_field(s, field.name)
         if m.ts {
             if optional { name.push("?") }
             else if class && field.default.is_none() && init.is_none() { name.push("!") }
-            name.push(": ${ts_type(m, field.ty)?}")
+            let ty = if optional && m.tree.type_expr(field.ty).kind is .Nullable(inner) { inner } else { field.ty }
+            name.push(": ${ts_type(m, ty)?}")
         }
         if init is .Some(value) { name.push(" = $value") }
         else if field.default is .Some(x) {
             if !class { fail Unsupported { at: field.span.start, reason: "record field default" } }
             name.push(" = ${expr(m, x)?}")
         }
+        if static_field { out.push("static ") }
         out.push("$name;\n")
     }
     if class {
@@ -74,23 +101,46 @@ priv fn record_decl(m: Source, s: lina.syntax.StructDef, prefix: str) -> str fai
     out
 }
 
+priv fn discriminant(e: lina.syntax.EnumDef, name: str) -> (str, str) {
+    for a in e.attrs {
+        if a.name == "ts" && a.args.len() >= 2 && a.args[0] == "tag" {
+            let style = if a.args.len() > 2 { a.args[2].clone() } else { "" }
+            return (a.args[1].clone(), std.json.encode(lina.syntax.enum_variant_text(name, style)))
+        }
+    }
+    ("tag", std.json.encode(lina.syntax.enum_variant_text(name, lina.syntax.enum_text_case_attr(e.attrs))))
+}
+
+priv fn tag_test(m: Source, owner: Option<str>, name: str, val: str) -> str {
+    if owner is .Some(o) {
+        for item in m.tree.items {
+            if item is .Enum(def) && def.name == o && marked(def.attrs, "tag") {
+                let (key, tag) = discriminant(def, name)
+                return "$val != null && $val.$key === $tag"
+            }
+        }
+    }
+    "typeof $val === 'object' && $val != null && $val.tag === ${std.json.encode(name)}"
+}
+
 priv fn enum_decl(m: Source, e: lina.syntax.EnumDef, prefix: str) -> str fails { Unsupported } {
     let variants: Vec<str> = []
     let out = "${prefix}const ${e.name} = {\n"
     let generic_args = generic(m, e.type_params)?
     let as_const = if m.ts { " as const" } else { "" }
     for v in e.variants {
-        let tag = std.json.encode(lina.syntax.enum_variant_text(v.name, lina.syntax.enum_text_case_attr(e.attrs)))
+        let (key, tag) = discriminant(e, v.name)
         if !v.named_fields.is_empty() {
-            let named = "{ tag: $tag"
+            let named = "{ $key: $tag"
             for f in v.named_fields { named.push(", ${f.name}${annotation(m, .Some(f.ty))?}") }
             named.push(" }")
             variants.push(move named)
         } else if v.payload.is_empty() {
+            if marked(e.attrs, "tag") { tag = "{ $key: $tag }" }
             variants.push(tag.clone())
             out.push("${v.name}: $tag,\n")
         } else {
-            let fields = "tag: $tag"
+            let fields = "$key: $tag"
             let args: Vec<str> = []
             for i in 0..v.payload.len() {
                 let arg = "v$i${annotation(m, .Some(v.payload[i]))?}"
@@ -98,7 +148,7 @@ priv fn enum_decl(m: Source, e: lina.syntax.EnumDef, prefix: str) -> str fails {
                 args.push(move arg)
             }
             variants.push("{ $fields }")
-            let props: Vec<str> = ["tag: $tag"]
+            let props: Vec<str> = ["$key: $tag"]
             for i in 0..v.payload.len() { props.push("v$i") }
             out.push("${v.name}: $generic_args(${std.text.join(args, ", ")}) => ({ ${std.text.join(props, ", ")} }$as_const),\n")
         }
@@ -108,7 +158,7 @@ priv fn enum_decl(m: Source, e: lina.syntax.EnumDef, prefix: str) -> str fails {
     out
 }
 
-priv fn match_expr(m: Source, x: lina.syntax.ExprId, arms: [lina.syntax.MatchArm], as_stmt: bool = false) -> str fails { Unsupported } {
+priv fn match_expr(m: Source, x: lina.syntax.ExprId, arms: [lina.syntax.MatchArm], as_stmt: bool = false, returns: bool = false) -> str fails { Unsupported } {
     let val = "__v${m.tree.expr(x).span.start}"
     let label = "__match${m.tree.expr(x).span.start}"
     let out = if as_stmt { "$label: " } else { "(() => " }
@@ -117,34 +167,45 @@ priv fn match_expr(m: Source, x: lina.syntax.ExprId, arms: [lina.syntax.MatchArm
         let bindings = ""
         let cond = match arm.pat {
             .Lit(lit) => "$val === ${expr(m, lit)?}"
-            .Path { owner, name, .. } => "$val === ${owner.clone().replace("::", ".")}.$name"
+            .Path { owner, name, .. } => {
+                let tagged = for it in m.tree.items {
+                    if it is .Enum(def) && def.name == owner && marked(def.attrs, "tag") { break true }
+                } else { false }
+                if tagged { tag_test(m, .Some(owner.clone()), name, val) }
+                else { "$val === ${owner.clone().replace("::", ".")}.$name" }
+            }
             .Null(_) => "$val == null"
             .Optional { name, .. } | .Bind { name, .. } => {
                 bindings.push("const ${ident(name)} = $val; ")
                 if arm.pat is .Optional { .. } { "$val != null" } else { "true" }
             }
             .Wild(_) => "true"
-            .Struct { name, fields, .. } => {
+            .Struct { owner, name, fields, .. } => {
                 for field in fields {
-                    if field.pat.is_some() { fail Unsupported { at: arm.span.start, reason: "nested field pattern" } }
-                    bindings.push("const ${ident(field.name)} = $val.${field.name}; ")
+                    if field.pat is .Some(.Wild(_)) { continue }
+                    let local = match field.pat {
+                        .None => ident(field.name)
+                        .Some(.Bind { name: binding, .. }) => ident(binding)
+                        _ => fail Unsupported { at: arm.span.start, reason: "nested field pattern" }
+                    }
+                    bindings.push("const $local = $val.${field.name}; ")
                 }
-                "typeof $val === 'object' && $val != null && $val.tag === ${std.json.encode(name)}"
+                tag_test(m, owner, name, val)
             }
-            .Variant { name, args, .. } => {
+            .Variant { owner, name, args, .. } => {
                 for i in 0..args.len() {
                     if args[i] is .Wild(_) { continue }
                     let .Bind { name: n, .. } = args[i] else { fail Unsupported { at: arm.span.start, reason: "nested pattern" } }
                     bindings.push("const ${ident(n)} = $val.v$i; ")
                 }
-                "typeof $val === 'object' && $val != null && $val.tag === ${std.json.encode(name)}"
+                tag_test(m, owner, name, val)
             }
             _ => fail Unsupported { at: arm.span.start, reason: "match pattern" }
         }
         out.push("if ($cond) { $bindings")
         if arm.guard is .Some(g) { out.push("if (${expr(m, g)?}) ") }
         if as_stmt {
-            out.push("{ ${protected_body(m, arm.body, false)?} break $label; } }\n")
+            out.push("{ ${protected_body(m, arm.body, returns)?} break $label; } }\n")
         } else { out.push("return ${expr(m, arm.body)?}; }\n") }
     }
     out.push("throw new Error('unmatched value'); }")

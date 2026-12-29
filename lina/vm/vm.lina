@@ -768,15 +768,65 @@ struct Transfer {
     used: int
 }
 
-// Only newly appended rows start exclusive. Publishing their handle to
+// Only freshly updated lists and dictionaries start exclusive. Publishing their handle to
 // another register or row freezes them for the rest of this evaluation.
 fn share(inout exclusive: [bool], v: Value) {
-    if v.kind is Row && v.n < exclusive.len() { exclusive[v.n] = false }
+    if (v.kind is Row || v.kind is Dictionary) && v.n < exclusive.len() { exclusive[v.n] = false }
 }
 
 fn rewind(inout heap: [[Value]], inout exclusive: [bool], mark: int) {
     while heap.len() > mark { let _ = heap.pop() }
     while exclusive.len() > mark { let _ = exclusive.pop() }
+}
+
+// A long-lived caller can publish a new dictionary on each iteration. Trace
+// register handles between instructions, then slide reachable rows down in
+// allocation order. Prefix counts remap both handles and rewind boundaries.
+fn compact_rows(inout heap: [[Value]], inout exclusive: [bool], inout regs: [Value], inout stack: [Frame], depth: int, world: int) -> int {
+    let size = heap.len()
+    let live = array::new_filled(false, size)
+    let pending: [int] = []
+    for r in regs {
+        if aggregate(r) && r.n < size && !live[r.n] {
+            live[r.n] = true
+            pending.add(r.n)
+        }
+    }
+    while pending.len() > 0 {
+        let row = pending.pop()!
+        for child in heap[row] {
+            if aggregate(child) && !live[child.n] {
+                live[child.n] = true
+                pending.add(child.n)
+            }
+        }
+    }
+    let offsets = array::new_filled(0, size + 1)
+    for i in 0..size { offsets[i+1] = offsets[i] + (if live[i] { 1 } else { 0 }) }
+    for i in 0..size {
+        if !live[i] { continue }
+        let to = offsets[i]
+        let fields = heap[i]
+        for j in 0..fields.len() {
+            if aggregate(fields[j]) { fields[j].n = offsets[fields[j].n] }
+        }
+        heap[to] = fields
+        if to < exclusive.len() { exclusive[to] = i < exclusive.len() && exclusive[i] }
+    }
+    for i in 0..regs.len() {
+        // Unused callee registers can still contain a previously rewound handle.
+        if aggregate(regs[i]) {
+            let old = regs[i].n
+            if old < size { regs[i].n = offsets[old] }
+            else { regs[i] = value(Kind::Missing, 0) }
+        }
+    }
+    for i in 0..depth {
+        let mark = stack[i].mark
+        if mark >= 0 { stack[i].mark = offsets[mark] }
+    }
+    rewind(&heap, &exclusive, offsets[size])
+    if world < 0 { world } else { offsets[world] }
 }
 
 fn interpret<T>(host: T, limit: int, settings: Settings, tape: [Step], cells: int, globals: int, entries: [Entry], strings: [str],
@@ -800,6 +850,7 @@ fn interpret<T>(host: T, limit: int, settings: Settings, tape: [Step], cells: in
     let resume = 0
     let check_at = 0
     let world_rows = -1
+    let sweep_at = 8192
     let fault = 0
     let fuel = limit
     while pc < tape.len() {
@@ -816,6 +867,10 @@ fn interpret<T>(host: T, limit: int, settings: Settings, tape: [Step], cells: in
             continue
         }
         if fuel == 0 { return Execution { status: -4, used: limit - fuel } }
+        if heap.len() >= sweep_at {
+            world_rows = compact_rows(&heap, &exclusive, &regs, &stack, depth, world_rows)
+            sweep_at = heap.len() + 8192 + heap.len() div 2
+        }
         if heap.len() > 1048576 { return Execution { status: -8, used: limit - fuel } }
         fuel -= 1
         let s = tape[pc]
@@ -1042,9 +1097,19 @@ fn interpret<T>(host: T, limit: int, settings: Settings, tape: [Step], cells: in
                 let row = regs[d]
                 share(&exclusive, regs[a])
                 if s.kind is Store { share(&exclusive, regs[b]) }
-                if s.kind is Append && row.n < exclusive.len() && exclusive[row.n] {
-                    heap[row.n].add(regs[a])
-                    continue
+                if row.n < exclusive.len() && exclusive[row.n] {
+                    if s.kind is Append {
+                        heap[row.n].add(regs[a])
+                        continue
+                    }
+                    if row.kind is Dictionary {
+                        let i = find_key(heap, row, regs[b])
+                        if i < 0 {
+                            heap[row.n].add(regs[b])
+                            heap[row.n].add(regs[a])
+                        } else { heap[row.n][i+1] = regs[a] }
+                        continue
+                    }
                 }
                 let fields = heap[row.n]
                 if s.kind is Append { fields.add(regs[a]) }
@@ -1062,7 +1127,7 @@ fn interpret<T>(host: T, limit: int, settings: Settings, tape: [Step], cells: in
                     }
                     fields[i] = regs[a]
                 }
-                if s.kind is Append {
+                if s.kind is Append || row.kind is Dictionary {
                     while exclusive.len() < heap.len() { exclusive.add(false) }
                     exclusive.add(true)
                 }

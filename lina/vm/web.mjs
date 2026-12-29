@@ -99,9 +99,25 @@ assert.equal(source(borrowed).ok, false)
 assert.equal(hosted(`use std::vm; let result = vm::run_source(${JSON.stringify(borrowed)})\ncheck !result.ok`).ok, true)
 assert.equal(visits, 1)
 
+// Native closures now exercise both a process import and a regex call.
+// Check both boundaries independently, then run pure escaping closures.
+const nativeClosures = source(example("closures"))
+assert.equal(nativeClosures.ok, false)
+assert.match(nativeClosures.message, /process::output/)
+assert.deepEqual(source('check re"[0-9]".is_match("7")'), {
+    ok: false, message: "refused at byte 0: native host binding denied\n"
+})
+assert.deepEqual(source(`
+fn adder(n: int) -> (int) -> int { |x| x + n }
+let four = adder(4)
+check four(2) == 6
+check adder(3)(5) == 8
+check four(9) == 13
+`), {ok: true, message: "ok: 3 checks\n"})
+
 // Vary the actual editor text. Include parsing, checking, lowering, model
 // updates, view construction and the host's UTF-8 decode in every sample.
-for (const [name, checks] of [["escapes",7], ["bitwise_and_floor_div",7], ["str_members",36], ["roster",10], ["collect",22], ["iteration",17], ["enum_methods",15], ["tuples",21], ["dict_members",26], ["expr_eval",8], ["closures",8], ["dicts",25], ["fallible",22], ["ui-counter",7], ["ui-timer",6], ["ui-crud",17], ["ui-todo",16], ["ui-temperature",15], ["ui-flight",24], ["ui-circles",23], ["ui-cells",23]]) {
+for (const [name, checks] of [["escapes",7], ["bitwise_and_floor_div",7], ["str_members",36], ["roster",10], ["collect",22], ["iteration",17], ["enum_methods",15], ["tuples",21], ["dict_members",26], ["expr_eval",8],  ["dicts",25], ["fallible",26], ["ui-counter",7], ["ui-timer",6], ["ui-crud",17], ["ui-todo",16], ["ui-temperature",15], ["ui-flight",24], ["ui-circles",23], ["ui-cells",23]]) {
     const text = example(name)
     let frame = ""
     let delivered = 0
@@ -164,15 +180,17 @@ vm.__wasm_call_ctors?.()
 const pc = vm.blood_alloc(12, 16) >>> 0
 const frame = vm.blood_alloc(24 * rows, 16) >>> 0
 assert(pc && frame)
-const code = new Uint32Array(vm.memory.buffer, pc, 3)
-const data = new Float64Array(vm.memory.buffer, frame, rows * 3)
+// A Wasm instruction can grow linear memory and detach all previous
+// views. Reacquire views by offset before inspecting results.
+const code = () => new Uint32Array(vm.memory.buffer, pc, 3)
+const data = () => new Float64Array(vm.memory.buffer, frame, rows * 3)
 function run() {
     return vm.lina_execute(pc, 3, 3, frame, rows * 3)
 }
-code.set(program)
+code().set(program)
 for (let i = 0; i < rows; i++) {
-    data[i] = i - 3.5
-    data[rows + i] = 2.25 - i * 0.5
+    data()[i] = i - 3.5
+    data()[rows + i] = 2.25 - i * 0.5
 }
 const ready = performance.now()
 const firstStatus = run()
@@ -183,9 +201,9 @@ assert.equal(lastLength, rows)
 for (let i = 0; i < rows; i++) {
     const x = i - 3.5
     const y = 2.25 - i * 0.5
-    assert.equal(data[i], x)
-    assert.equal(data[rows + i], y)
-    assert.equal(data[2 * rows + i], (x + y) * x + Number(i === 0))
+    assert.equal(data()[i], x)
+    assert.equal(data()[rows + i], y)
+    assert.equal(data()[2 * rows + i], (x + y) * x + Number(i === 0))
 }
 for (let i = 0; i < 1000; i++) assert.equal(run(), 0)
 const warm = performance.now()
@@ -194,74 +212,74 @@ const mean = (performance.now() - warm) * 1000 / 10000
 assert.equal(calls, 11001)
 
 // Invalid suffix must prevent both the numeric write and the plugin.
-data[rows * 2] = 99
-code.set([program[0], program[2], 0])
+data()[rows * 2] = 99
+code().set([program[0], program[2], 0])
 assert.equal(run(), -2)
-assert.equal(data[rows * 2], 99)
+assert.equal(data()[rows * 2], 99)
 assert.equal(calls, 11001)
-code.set([3, program[0], program[1]])
+code().set([3, program[0], program[1]])
 assert.equal(run(), -3)
-assert.equal(data[rows * 2], 99)
+assert.equal(data()[rows * 2], 99)
 assert.equal(vm.lina_execute(pc, 3, 3, frame, 4), -1)
 
 // Exercise odd and even tails, exact aliases, and both operand orders.
 for (let n = 0; n <= 17; n++) {
     for (const tag of [1, 2, 4, 5, 6, 7, 8]) {
         for (const dst of [0, 1, 2]) {
-            code[0] = tag | (dst << 8) | (1 << 16)
-            for (let i = 0; i < 3 * n; i++) data[i] = i / 4 + 1
-            data[3 * n] = 999
-            const expected = data.slice(0, 3 * n + 1)
+            code()[0] = tag | (dst << 8) | (1 << 16)
+            for (let i = 0; i < 3 * n; i++) data()[i] = i / 4 + 1
+            data()[3 * n] = 999
+            const expected = data().slice(0, 3 * n + 1)
             for (let i = 0; i < n; i++) {
-                const a = data[n + i], b = data[i]
+                const a = data()[n + i], b = data()[i]
                 expected[n * dst + i] = [0, a+b, a*b, 0, a-b, a/b, Math.min(a,b), Math.max(a,b), Number(a<b)][tag]
             }
             assert.equal(vm.lina_execute(pc, 1, 3, frame, 3 * n), 0)
-            assert.deepEqual(data.subarray(0, 3 * n + 1), expected)
+            assert.deepEqual(data().subarray(0, 3 * n + 1), expected)
         }
     }
 }
 for (const [tag, result] of [[9,[9,9,9]], [10,[2,2,2]], [11,[4,4,4]], [12,[10,10,10]], [13,[4,2,0]], [14,[2,4,3]]]) {
-    code[0] = tag | (1 << 24)
-    data.set([4,3,2,2,0,1])
+    code()[0] = tag | (1 << 24)
+    data().set([4,3,2,2,0,1])
     assert.equal(vm.lina_execute(pc, 1, 2, frame, 6), 0)
-    assert.deepEqual(Array.from(data.slice(0,3)), result)
+    assert.deepEqual(Array.from(data().slice(0,3)), result)
 }
-data.set([4,3,2,2,0,1.5])
+data().set([4,3,2,2,0,1.5])
 assert.equal(vm.lina_execute(pc, 1, 2, frame, 6), -4)
-assert.equal(data[0], 4)
+assert.equal(data()[0], 4)
 for (const [execute, ArrayType] of [[vm.lina_execute_f32, Float32Array], [vm.lina_execute_u8, Uint8Array]]) {
     for (const n of [0,1,3,4,5,15,16,17,33]) {
-        const lanes = new ArrayType(vm.memory.buffer, frame, 3*n+1)
+        const lanes = () => new ArrayType(vm.memory.buffer, frame, 3*n+1)
         for (const tag of [1,2,4,5,6,7,8,9,10,11,12,13,14]) {
-            code[0] = tag | (2 << 8) | (1 << 24)
-            lanes.fill(99)
+            code()[0] = tag | (2 << 8) | (1 << 24)
+            lanes().fill(99)
             for (let i=0; i<n; i++) {
-                lanes[i] = tag === 4 ? i+2 : i+1
-                lanes[n+i] = tag === 14 ? n-1-i : 2
+                lanes()[i] = tag === 4 ? i+2 : i+1
+                lanes()[n+i] = tag === 14 ? n-1-i : 2
             }
-            const expected = lanes.slice()
+            const expected = lanes().slice()
             for (let i=0; i<n; i++) {
-                const x = lanes[i], sum = n*(n+1)/2
+                const x = lanes()[i], sum = n*(n+1)/2
                 expected[2*n+i] = [0,x+2,x*2,0,x-2,x/2,Math.min(x,2),Math.max(x,2),Number(x<2),sum,1,n,2*sum,x,n-i][tag]
             }
             assert.equal(execute(pc,1,3,frame,3*n), 0)
-            assert.deepEqual(lanes,expected, `${ArrayType.name} tag ${tag} length ${n}`)
+            assert.deepEqual(lanes(),expected, `${ArrayType.name} tag ${tag} length ${n}`)
         }
     }
 }
-// Exercise signed lanes beyond 2^53, both aliases and exact checked errors.
+// Exercise signed lanes() beyond 2^53, both aliases and exact checked errors.
 for (const n of [0,1,2,3,16,17]) {
-    const lanes = new BigInt64Array(vm.memory.buffer, frame, 3*n+1)
+    const lanes = () => new BigInt64Array(vm.memory.buffer, frame, 3*n+1)
     for (const tag of [1,2,4,5,6,7,8,9,10,11,12,13,14]) {
         for (const dst of [0,1,2]) {
-            code[0] = tag | (dst << 8) | (1 << 24)
-            lanes.fill(99n)
+            code()[0] = tag | (dst << 8) | (1 << 24)
+            lanes().fill(99n)
             const x = Array.from({length:n}, (_,i) => -9007199254740993n + BigInt(i))
             const y = x.map((_,i) => tag === 14 ? BigInt(n-1-i) : tag === 13 ? BigInt(i%2) : -2n)
-            lanes.set(x)
-            lanes.set(y,n)
-            const expected = lanes.slice()
+            lanes().set(x)
+            lanes().set(y,n)
+            const expected = lanes().slice()
             const sum = x.reduce((a,b) => a+b,0n)
             const kept = x.filter((_,i) => y[i] !== 0n)
             for (let i=0; i<n; i++) {
@@ -269,27 +287,27 @@ for (const n of [0,1,2,3,16,17]) {
                 expected[dst*n+i] = [0n,a+b,a*b,0n,a-b,a/(b||1n),a,b,1n,sum,x[0],x[n-1],-2n*sum,kept[i]??0n,x[n-1-i]][tag]
             }
             assert.equal(vm.lina_execute_i64(pc,1,3,frame,3*n), 0)
-            assert.deepEqual(lanes,expected,`signed tag ${tag}, destination ${dst}, length ${n}`)
+            assert.deepEqual(lanes(),expected,`signed tag ${tag}, destination ${dst}, length ${n}`)
         }
     }
 }
 const hi = (1n<<63n)-1n, lo = -hi-1n
 for (const [tag,a,b] of [[1,hi,1n],[1,lo,-1n],[2,lo,-1n],[2,hi,2n],[4,lo,1n],[5,lo,-1n],[5,2n,0n],[9,hi,0n],[12,hi,2n],[14,1n,-1n]]) {
-    const lanes = new BigInt64Array(vm.memory.buffer,frame,6)
-    lanes.set([1n,1n,a,1n,1n,b])
-    const before = lanes.slice()
-    code[0] = tag | (1<<24)
+    const lanes = () => new BigInt64Array(vm.memory.buffer,frame,6)
+    lanes().set([1n,1n,a,1n,1n,b])
+    const before = lanes().slice()
+    code()[0] = tag | (1<<24)
     assert.equal(vm.lina_execute_i64(pc,1,2,frame,6),-4)
-    assert.deepEqual(lanes,before)
+    assert.deepEqual(lanes(),before)
 }
-const bytesView = new Uint8Array(vm.memory.buffer, frame, 51)
+const bytesView = () => new Uint8Array(vm.memory.buffer, frame, 51)
 for (const tag of [1,2,4,5]) {
-    code[0] = tag | (2 << 8) | (1 << 24)
-    bytesView.fill(2)
-    bytesView[16] = tag === 4 ? 1 : 255
-    if (tag === 5) bytesView[33] = 0
+    code()[0] = tag | (2 << 8) | (1 << 24)
+    bytesView().fill(2)
+    bytesView()[16] = tag === 4 ? 1 : 255
+    if (tag === 5) bytesView()[33] = 0
     assert.equal(vm.lina_execute_u8(pc,1,3,frame,51), -4)
-    assert(bytesView.slice(34).every(x => x === 2))
+    assert(bytesView().slice(34).every(x => x === 2))
 }
 vm.blood_free(frame, 24 * rows)
 vm.blood_free(pc, 12)
