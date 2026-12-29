@@ -35,14 +35,19 @@ clang -O2 -I"$out/native" lina/vm/native.c "$out/native/vm.a" -o "$out/columns"
 
 The build also produces a relocatable `$out/runner/` with `lina`,
 `lina-vm`, `tsgen`, the `std/` kits, `vm.wasm`, `runner.mjs` and this guide.
+The folder is a whole Lina home: it also holds `rt/`, `sys/`, `sysx/`,
+`explore/`, `ui/` and the `pkg/` folders that native builds need, so a
+copy of it runs `lina` with no `LINA_HOME` and no Blood checkout. Copy the
+folder as it is to ship it; do not pick files out of it.
 The web generator is also available at `$out/tsgen`.
 `lina run` builds a native program with Blood and reuses that build
 until its inputs change. `run --aot` selects the same engine explicitly.
 Use `run --vm` for instant execution without a build or `run --json`
 for VM output and check reports. A VM refusal never retries the program
 under another engine. The runner looks for `std/` beside `lina-vm` first,
-then in `$LINA_HOME/std/`. For native builds point `LINA_HOME` at the Lina
-source directory containing `rt/`, `sys/`, `sysx/` and `std/`.
+then in `$LINA_HOME/std/`. For native builds `lina` uses the home beside
+itself; `LINA_HOME` points it at another Lina source directory containing
+`rt/`, `sys/`, `sysx/` and `std/`.
 Keep the two web files together. In a browser the runner can load its own
 module, or the host can pass its existing Wasm loader's bytes to `load`.
 
