@@ -6,9 +6,10 @@ priv fn signature(m: Source, f: lina.syntax.FnDef, method: bool) -> str fails { 
     if method && marked(f.attrs, "get") { prefix = "get " }
     if method && marked(f.attrs, "set") { prefix = "set " }
     let modifier = if method && marked(f.attrs, "static") { "static " } else { "" }
-    if f.is_async { modifier.push("async ") }
+    let async_fn = f.is_async || marked(f.attrs, "async")
+    if async_fn { modifier.push("async ") }
     let result = if constructor || marked(f.attrs, "set") { "" } else { annotation(m, f.ret)? }
-    if f.is_async && !result.is_empty() && !result.starts_with(": Promise<") {
+    if async_fn && !result.is_empty() && !result.starts_with(": Promise<") {
         result = ": Promise<${result[2..result.len()]}>"
     }
     let name = if constructor { "constructor" } else { ident(f.name) }
@@ -34,13 +35,26 @@ priv fn record_decl(m: Source, s: lina.syntax.StructDef, prefix: str) -> str fai
         for a in s.attrs {
             if a.args.len() == 3 && a.args[0] == "rename" && a.args[1] == field.name { name = a.args[2].clone() }
         }
+        let init: Option<str> = .None
+        if class {
+            for item in m.tree.items {
+                if item is .Fn(f) && f.owner is .Some(o) && o == s.name {
+                    for a in f.attrs {
+                        if a.name == "ts" && a.args.len() == 2 && a.args[0] == "field_init" && a.args[1] == name {
+                            init = .Some(block_expr(m, f.body)?)
+                        }
+                    }
+                }
+            }
+        }
         let optional = marked(field.attrs, "optional")
         if m.ts {
             if optional { name.push("?") }
-            else if class && field.default.is_none() { name.push("!") }
+            else if class && field.default.is_none() && init.is_none() { name.push("!") }
             name.push(": ${ts_type(m, field.ty)?}")
         }
-        if field.default is .Some(x) {
+        if init is .Some(value) { name.push(" = $value") }
+        else if field.default is .Some(x) {
             if !class { fail Unsupported { at: field.span.start, reason: "record field default" } }
             name.push(" = ${expr(m, x)?}")
         }
@@ -49,7 +63,7 @@ priv fn record_decl(m: Source, s: lina.syntax.StructDef, prefix: str) -> str fai
     if class {
         for f in s.methods { out.push(signature(m, f, true)?) }
         for item in m.tree.items {
-            if item is .Fn(f) && f.owner is .Some(o) && o == s.name { out.push(signature(m, f, true)?) }
+            if item is .Fn(f) && f.owner is .Some(o) && o == s.name && !marked(f.attrs, "field_init") { out.push(signature(m, f, true)?) }
         }
     }
     out.push("}\n")
@@ -62,19 +76,19 @@ priv fn enum_decl(m: Source, e: lina.syntax.EnumDef, prefix: str) -> str fails {
     let generic_args = generic(m, e.type_params)?
     let as_const = if m.ts { " as const" } else { "" }
     for v in e.variants {
-        if !v.named_fields.is_empty() { fail Unsupported { at: v.span.start, reason: "named enum payload" } }
         let value = v.name.clone()
         for a in e.attrs {
-            if a.args.len() == 2 && a.args[0] == "string_union" && a.args[1] == "snake_case" {
-                value = ""
-                for i in 0..v.name.len() {
-                    if i > 0 && std.text.is_ascii_upper(v.name.byte(i)) { value.push("_") }
-                    value.push(std.text.ascii_lower_str(v.name[i..i + 1].clone()))
-                }
+            if a.args.len() == 2 && a.args[0] == "string_union" {
+                value = lina.syntax.enum_variant_text(v.name, a.args[1])
             }
         }
         let tag = std.json.encode(value)
-        if v.payload.is_empty() {
+        if !v.named_fields.is_empty() {
+            let named = "{ tag: $tag"
+            for f in v.named_fields { named.push(", ${f.name}${annotation(m, .Some(f.ty))?}") }
+            named.push(" }")
+            variants.push(move named)
+        } else if v.payload.is_empty() {
             variants.push(tag.clone())
             out.push("${v.name}: $tag,\n")
         } else {
@@ -96,9 +110,11 @@ priv fn enum_decl(m: Source, e: lina.syntax.EnumDef, prefix: str) -> str fails {
     out
 }
 
-priv fn match_expr(m: Source, x: lina.syntax.ExprId, arms: [lina.syntax.MatchArm]) -> str fails { Unsupported } {
+priv fn match_expr(m: Source, x: lina.syntax.ExprId, arms: [lina.syntax.MatchArm], as_stmt: bool = false) -> str fails { Unsupported } {
     let val = "__v${m.tree.expr(x).span.start}"
-    let out = "(() => { const $val = ${expr(m, x)?};\n"
+    let label = "__match${m.tree.expr(x).span.start}"
+    let out = if as_stmt { "$label: " } else { "(() => " }
+    out.push("{ const $val = ${expr(m, x)?};\n")
     for arm in arms {
         let bindings = ""
         let cond = match arm.pat {
@@ -110,6 +126,13 @@ priv fn match_expr(m: Source, x: lina.syntax.ExprId, arms: [lina.syntax.MatchArm
                 if arm.pat is .Optional { .. } { "$val != null" } else { "true" }
             }
             .Wild(_) => "true"
+            .Struct { name, fields, .. } => {
+                for field in fields {
+                    if field.pat.is_some() { fail Unsupported { at: arm.span.start, reason: "nested field pattern" } }
+                    bindings.push("const ${ident(field.name)} = $val.${field.name}; ")
+                }
+                "typeof $val === 'object' && $val != null && $val.tag === ${std.json.encode(name)}"
+            }
             .Variant { name, args, .. } => {
                 for i in 0..args.len() {
                     if args[i] is .Wild(_) { continue }
@@ -122,8 +145,11 @@ priv fn match_expr(m: Source, x: lina.syntax.ExprId, arms: [lina.syntax.MatchArm
         }
         out.push("if ($cond) { $bindings")
         if arm.guard is .Some(g) { out.push("if (${expr(m, g)?}) ") }
-        out.push("return ${expr(m, arm.body)?}; }\n")
+        if as_stmt {
+            out.push("{ ${protected_body(m, arm.body, false)?} break $label; } }\n")
+        } else { out.push("return ${expr(m, arm.body)?}; }\n") }
     }
-    out.push("throw new Error('unmatched value'); })()")
+    out.push("throw new Error('unmatched value'); }")
+    if !as_stmt { out.push(")()") }
     out
 }

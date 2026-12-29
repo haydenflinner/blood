@@ -4,7 +4,17 @@ priv fn parameters(m: Source, params: [lina.syntax.Param]) -> str fails { Unsupp
     let parts: Vec<str> = []
     for p in params {
         if p.name == "self" && p.ty.is_none() { continue }
-        if p.inout { fail Unsupported { at: p.span.start, reason: "inout parameter" } }
+        if p.inout {
+            let .Some(t) = p.ty else { fail Unsupported { at: p.span.start, reason: "untyped inout" } }
+            if type_shape(m, t) != "list" && type_shape(m, t) != "dict" {
+                fail Unsupported { at: p.span.start, reason: "non-collection inout" }
+            }
+            for st in m.tree.stmts {
+                if st.kind is .Assign { target, .. } && m.tree.expr(target).kind is .Name(n) && n == p.name {
+                    fail Unsupported { at: st.span.start, reason: "inout rebinding" }
+                }
+            }
+        }
         let name = if p.rest { "...${ident(p.name)}" } else { ident(p.name) }
         if m.ts && p.optional && p.default.is_none() { name.push("?") }
         name.push(annotation(m, p.ty)?)
@@ -46,10 +56,16 @@ priv fn body(m: Source, id: lina.syntax.BlockId, returns: bool) -> str fails { U
         out.push("${statement(m, s)?}\n")
     }
     if block.tail is .Some(x) {
-        if m.tree.expr(x).kind is .For { binders, iter, body: inner, guard: .None, skip_null: false, is_collect: false }
+        if !returns && m.tree.expr(x).kind is .Match { scrutinee, arms, .. } {
+            out.push(match_expr(m, scrutinee, arms, true)?)
+        } else if !returns && m.tree.expr(x).kind is .Block(nested) {
+            out.push(body(m, nested, false)?)
+        } else if m.tree.expr(x).kind is .Absolve { body: inner, handler } {
+            out.push(absolve(m, inner, handler, returns)?)
+        } else if m.tree.expr(x).kind is .For { binders, iter, body: inner, guard: .None, skip_null: false, is_collect: false }
             && binders.len() == 1 && m.tree.expr(inner).kind is .Block(b) {
             out.push(for_loop(m, binders[0], iter, b)?)
-        } else if m.tree.expr(x).kind is .If { otherwise, .. } && (!returns || otherwise.is_none()) {
+        } else if m.tree.expr(x).kind is .If { otherwise, .. } && (!returns || otherwise.is_none() || no_else(m, x)) {
             out.push("${conditional(m, x)?}\n")
         } else {
             if returns { out.push("return ") }
@@ -101,6 +117,10 @@ priv fn statement(m: Source, id: lina.syntax.StmtId) -> str fails { Unsupported 
             "let [${std.text.join(names, ", ")}] = ${expr(m, value)?};"
         }
         .Assign { target, op, value } => {
+            if m.tree.expr(target).kind is .Index { base, index } && shape(m, base) == "dict" {
+                if op.is_some() { fail Unsupported { at, reason: "compound dictionary assignment" } }
+                return "${expr(m, base)?}.set(${expr(m, index)?}, ${expr(m, value)?});"
+            }
             if op is .Some(.Add) && shape(m, target) == "list" { fail Unsupported { at, reason: "`+=` on a list" } }
             if op is .Some(bit) && bit_op(bit) {
                 if !(m.tree.expr(target).kind is .Name(_)) { fail Unsupported { at, reason: "compound bitwise target" } }
@@ -111,10 +131,15 @@ priv fn statement(m: Source, id: lina.syntax.StmtId) -> str fails { Unsupported 
             "${expr(m, target)?} $prefix= ${expr(m, value)?};"
         }
         .Expr(x) => {
+            if m.tree.expr(x).kind is .Block(b) { return body(m, b, false)? }
+            if m.tree.expr(x).kind is .Match { scrutinee, arms, .. } { return match_expr(m, scrutinee, arms, true)? }
+            if m.tree.expr(x).kind is .Absolve { body: inner, handler } { return absolve(m, inner, handler, false)? }
             if m.tree.expr(x).kind is .If { .. } { return conditional(m, x)? }
             "${expr(m, x)?};"
         }
         .Return(.Some(x)) => "return ${expr(m, x)?};"
+        .Check(x) => "if (!(${expr(m, x)?})) throw new Error('check failed at byte $at');"
+        .Raise(x) => "throw new Error(${expr(m, x)?});"
         .Return(.None) => "return;"
         .Continue => "continue;"
         .Break(.None) => "break;"
@@ -129,26 +154,37 @@ priv fn statement(m: Source, id: lina.syntax.StmtId) -> str fails { Unsupported 
     }
 }
 
-priv fn declaration(attrs: [lina.syntax.Attr], name: str, type_only: bool, tests: bool, mut out: str) -> Option<str> fails { Unsupported } {
+priv fn declaration(m: Source, attrs: [lina.syntax.Attr], name: str, type_only: bool, tests: bool, mut out: str) -> Option<str> fails { Unsupported } {
     let prefix = if tests { "" } else { "export " }
     for attr in attrs {
+        if attr.name == "scans" { continue }
         if attr.name != "ts" || attr.args.is_empty() { fail Unsupported { at: attr.span.start, reason: attr.name.clone() } }
         let a = attr.args
         let local = ident(name)
         match a[0] {
             "private" => prefix = ""
-            "rename" if type_only && a.len() == 3 => ()
-            "mutable" | "optional" | "string_union" | "class" | "extends" => ()
+            "rename" if a.len() == 3 => ()
+            "mutable" | "optional" | "string_union" | "class" | "extends" | "raw_type" => ()
             "global" if a.len() == 1 => return .None
+            "global" if a.len() == 2 => {
+                if local != a[1] { out.push("const $local = globalThis[${std.json.encode(a[1])}];\n") }
+                return .None
+            }
+            "reexport" if a.len() == 3 => {
+                if !tests { out.push("export { ${a[2]} } from ${std.json.encode(a[1])};\n") }
+                return .None
+            }
             "import" | "default_import" | "ns_import" if a.len() >= 2 => {
-                if !type_only {
+                if !type_only || m.ts {
                     let symbol = if a.len() > 2 { a[2].clone() } else { local.clone() }
                     let clause = match a[0] {
                         "default_import" => local.clone()
                         "ns_import" => "* as $local"
                         _ => "{ $symbol as $local }"
                     }
-                    out.push("import $clause from ${std.json.encode(a[1])};\n")
+                    let kind = if type_only { "type " } else { "" }
+                    let line = "import $kind$clause from ${std.json.encode(a[1])};\n"
+                    if !out.contains(line) { out.push(line) }
                 }
                 return .None
             }
@@ -179,7 +215,11 @@ priv fn generate(m: Source, tests: bool) -> str fails { Unsupported } {
                     }
                     if found { continue }
                 }
-                let .Some(prefix) = declaration(f.attrs, f.name, false, tests, mut out)? else { continue }
+                if marked(f.attrs, "init") && f.params.is_empty() {
+                    out.push("${body(m, f.body, false)?}\n")
+                    continue
+                }
+                let .Some(prefix) = declaration(m, f.attrs, f.name, false, tests || m.svelte, mut out)? else { continue }
                 if f.owner.is_some() || !f.has_body || !f.ensures_clauses.is_empty() {
                     fail Unsupported { at: f.span.start, reason: "function contract or method" }
                 }
@@ -187,7 +227,7 @@ priv fn generate(m: Source, tests: bool) -> str fails { Unsupported } {
                 out.push(signature(m, f, false)?)
             }
             .Const(c) => {
-                let .Some(prefix) = declaration(c.attrs, c.name, false, tests, mut out)? else { continue }
+                let .Some(prefix) = declaration(m, c.attrs, c.name, false, tests || m.svelte, mut out)? else { continue }
                 let binding = "const"
                 for attr in c.attrs {
                     if attr.args[0] == "mutable" { binding = "let" }
@@ -195,20 +235,33 @@ priv fn generate(m: Source, tests: bool) -> str fails { Unsupported } {
                 out.push("${prefix}$binding ${ident(c.name)}${annotation(m, c.ty)?} = ${expr(m, c.value)?};\n")
             }
             .Struct(s) => {
-                let .Some(prefix) = declaration(s.attrs, s.name, !marked(s.attrs, "class"), tests, mut out)? else { continue }
+                let .Some(prefix) = declaration(m, s.attrs, s.name, !marked(s.attrs, "class"), tests || m.svelte, mut out)? else { continue }
                 out.push(record_decl(m, s, prefix)?)
             }
             .Enum(e) => {
-                let .Some(prefix) = declaration(e.attrs, e.name, false, tests, mut out)? else { continue }
+                let .Some(prefix) = declaration(m, e.attrs, e.name, false, tests || m.svelte, mut out)? else { continue }
                 out.push(enum_decl(m, e, prefix)?)
             }
             .TypeAlias(a) => {
                 if !m.ts { continue }
-                let .Some(prefix) = declaration(a.attrs, a.name, true, tests, mut out)? else { continue }
-                out.push("${prefix}type ${a.name}${generic(m, a.type_params)?} = ${ts_type(m, a.ty)?};\n")
+                let .Some(prefix) = declaration(m, a.attrs, a.name, true, tests || m.svelte, mut out)? else { continue }
+                let ty = ts_type(m, a.ty)?
+                for attr in a.attrs {
+                    if attr.args.len() == 2 && attr.args[0] == "raw_type" { ty = attr.args[1].clone() }
+                }
+                out.push("${prefix}type ${a.name}${generic(m, a.type_params)?} = $ty;\n")
             }
             .Use(_) | .Module(_) => ()
+            .Props(def) if m.svelte => out.push(props(m, def)?)
+            .Effect(b) if m.svelte => out.push("$$effect(() => ${body(m, b, false)?});\n")
             .Stmt(s) => {
+                if m.svelte && m.tree.stmt(s).kind is .Expr(x) {
+                    if m.tree.expr(x).kind is .Html(_) || m.tree.expr(x).kind is .Style { .. } { continue }
+                }
+                if m.svelte && m.tree.stmt(s).kind is .Let { name, ty, value, .. } {
+                    out.push("let ${ident(name)}${annotation(m, ty)?} = $$state(${expr(m, value)?});\n")
+                    continue
+                }
                 if m.tree.stmt(s).kind is .Check(x) {
                     if tests {
                         let at = m.tree.expr(x).span.start
@@ -230,6 +283,7 @@ priv fn generate(m: Source, tests: bool) -> str fails { Unsupported } {
             _ => fail Unsupported { at: 0, reason: "module item" }
         }
     }
+    if m.svelte { return component(m, out)? }
     if tests {
         if checks.is_empty() { fail Unsupported { at: 0, reason: "no checks" } }
         out.push("import __assert from 'node:assert/strict';\n")
@@ -237,4 +291,31 @@ priv fn generate(m: Source, tests: bool) -> str fails { Unsupported } {
         out.push(checks)
     }
     out
+}
+
+// Keep returns, breaks and awaits in the enclosing function. A JS exception
+// reaches the handler, whereas VM faults propagate through Lina catches.
+priv fn protected_body(m: Source, x: lina.syntax.ExprId, returns: bool) -> str fails { Unsupported } {
+    if m.tree.expr(x).kind is .Block(b) { return body(m, b, returns)? }
+    let prefix = if returns { "return " } else { "" }
+    "{ $prefix${expr(m, x)?}; }"
+}
+
+priv fn absolve(m: Source, inner: lina.syntax.ExprId, handler: lina.syntax.ExprId, returns: bool) -> str fails { Unsupported } {
+    let h = m.tree.expr(handler)
+    let (name, result) = match h.kind {
+        .Lambda { params, body: ret, is_async: false } if params.len() == 1 => (params[0].clone(), ret)
+        .TypedLambda { params, body: ret, is_async: false, .. } if params.len() == 1 => (params[0].name.clone(), ret)
+        _ => fail Unsupported { at: h.span.start, reason: "absolve handler" }
+    }
+    let bind = if name == "_" { "" } else { "const ${ident(name)} = __error instanceof Error ? __error.message : String(__error);" }
+    "try ${protected_body(m, inner, returns)?} catch (__error) { if (__error instanceof Error && Symbol.for('lina.fault') in __error) throw __error; $bind ${protected_body(m, result, returns)?} }"
+}
+
+priv fn no_else(m: Source, id: lina.syntax.ExprId) -> bool {
+    if m.tree.expr(id).kind is .If { otherwise, .. } {
+        let next = otherwise ?? return true
+        return no_else(m, next)
+    }
+    false
 }

@@ -398,6 +398,21 @@ priv fn propagate(mut b: Builder, p: Place) {
     }
 }
 
+// Raised templates cross the error boundary as rendered text. Build it
+// directly, preserving left-to-right hole evaluation and value formatting.
+priv fn raised_text(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, id: lina.syntax.ExprId) -> Place fails { Refusal } {
+    let .TStr { strings, holes } = m.expr(id).kind else { return expression(mut b, m, c, id)? }
+    let dst = text_value(mut b, strings[0].clone())?
+    for i in 0..holes.len() {
+        let x = expression(mut b, m, c, holes[i].expr)?
+        let shown = unary(mut b, .Show, x)?
+        put(mut b, .Add, dst.start, dst.start, shown.start)
+        let suffix = text_value(mut b, strings[i + 1].clone())?
+        put(mut b, .Add, dst.start, dst.start, suffix.start)
+    }
+    dst
+}
+
 priv fn expression(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, id: lina.syntax.ExprId) -> Place fails { Refusal } {
     if b.tape.len() >= 1048576 { fail unsupported(m.expr(id).span, "instruction limit") }
     let p = raw_expr(mut b, m, c, id)?
@@ -514,7 +529,7 @@ priv fn bounds(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, p: 
 priv fn enum_names(mut b: Builder, c: lina.check.Checked, e: u32) -> i64 {
     let first = b.strings.len().to_i64()
     for variant in c.enums[e].variants {
-        b.strings.push(lina.check.enum_variant_text(variant.name, c.enums[e].text_case))
+        b.strings.push(lina.syntax.enum_variant_text(variant.name, c.enums[e].text_case))
     }
     first
 }
@@ -557,6 +572,22 @@ priv fn method(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, tar
     if name == "len" || name == "is_empty" {
         put(mut b, .Length, d.start, p.start)
         if name == "is_empty" { put(mut b, .Not, d.start, d.start) }
+    } else if ty is .List(_) && (name == "sum" || ((name == "min" || name == "max") && args.is_empty())) {
+        let mode = match name {
+            "sum" => Transform.Sum
+            "min" => Transform.Min
+            _ => Transform.Max
+        }
+        return for_loop(mut b, m, c, recv, .Apply(p, d, mode), .None, false, at)?
+    } else if ty is .List(_) && name == "fold" && args.len() == 2 {
+        let init = expression(mut b, m, c, args[0].value)?
+        let seed = snapshot(mut b, init)?
+        let callback = expression(mut b, m, c, args[1].value)?
+        return for_loop(mut b, m, c, recv, .Apply(p, callback, .Fold(seed)), .None, false, at)?
+    } else if ty is .List(_) && (name == "reverse" || name == "reversed") {
+        let dst = if name == "reverse" { p } else { d }
+        put(mut b, .ReverseList, dst.start, p.start)
+        if name == "reverse" { write_back(mut b, p) }
     } else if name == "map" || name == "filter" || name == "count" || name == "any" || name == "all" || (name == "find" && ty is .List(_)) {
         let fn_value = expression(mut b, m, c, args[0].value)?
         let mode = match name {
@@ -586,7 +617,7 @@ priv fn method(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, tar
         let items = snapshot(mut b, p)?
         let keys = for_loop(mut b, m, c, recv, .Apply(items, fn_value, .Map), .None, false, at)?
         put(mut b, .SortRows, d.start, items.start, keys.start)
-    } else if name == "find_index" && ty is .List(_) {
+    } else if (name == "find_index" || name == "index_of") && ty is .List(_) {
         let needle = expression(mut b, m, c, args[0].value)?
         put(mut b, .FindIndex, d.start, p.start, needle.start)
     } else if name == "sorted" && (ty is .List(.Int) || ty is .List(.Str)) {
@@ -1288,7 +1319,7 @@ priv fn raw_expr(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, i
             d
         }
         .Return(.Some(inner)) | .Raise(inner) => {
-            let p = expression(mut b, m, c, inner)?
+            let p = if e.kind is .Raise(_) { raised_text(mut b, m, c, inner)? } else { expression(mut b, m, c, inner)? }
             if e.kind is .Raise(_) {
                 p = unary(mut b, .Raise, p)?
                 propagate(mut b, p)
@@ -1321,7 +1352,7 @@ priv fn block(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, id: 
 }
 
 @derive(Copy)
-priv enum Transform { Map, Filter, Count, Any, All, Find }
+priv enum Transform { Map, Filter, Count, Any, All, Find, Sum, Min, Max, Fold(Place) }
 
 @derive(Copy)
 priv enum Body {
@@ -1370,7 +1401,9 @@ priv fn for_loop(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, i
         .Apply(_, _, .All) => literal(mut b, 1, 0.0, false, 2)?
         .Apply(_, _, .Any) => literal(mut b, 0, 0.0, false, 2)?
         .Apply(_, _, .Count) => literal(mut b, 0)?
-        .Apply(_, _, .Find) => literal(mut b, 0, 0.0, false, 0)?
+        .Apply(_, _, .Sum) => literal(mut b, 0, 0.0, c.expr_ty[iter.raw] is .List(.Float))?
+        .Apply(_, _, .Fold(seed)) => seed
+        .Apply(_, _, .Min) | .Apply(_, _, .Max) | .Apply(_, _, .Find) => literal(mut b, 0, 0.0, false, 0)?
         _ => pack_values(mut b, [])?
     }
     let mark = b.breaks.len()
@@ -1420,6 +1453,20 @@ priv fn for_loop(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, i
     }
     b.collectors.push(result)
     match body {
+        .Apply(_, _, .Sum) => put(mut b, .Add, result.start, result.start, value.start, c.expr_ty[iter.raw] is .List(.Float))
+        .Apply(_, _, .Min) | .Apply(_, _, .Max) => {
+            let first = branch(mut b, .Unless, i.start)
+            let opcode = if body is .Apply(_, _, .Min) { Code.Min } else { Code.Max }
+            put(mut b, opcode, result.start, result.start, value.start, c.expr_ty[iter.raw] is .List(.Float))
+            let saved = branch(mut b, .Jump)
+            patch(mut b, first)
+            copy_into(mut b, result, value)?
+            patch(mut b, saved)
+        }
+        .Apply(_, fn_value, .Fold(_)) => {
+            let acc = invoke(mut b, c, .CallValue, fn_value, [result, value])?
+            copy_into(mut b, result, acc)?
+        }
         .Apply(_, fn_value, mode) => {
             let mapped = invoke(mut b, c, .CallValue, fn_value, [value])?
             if mode is .All || mode is .Any {
@@ -1539,7 +1586,7 @@ priv fn statement(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, 
             put(mut b, .Return, 0, p.start)
         }
         .Raise(e) => {
-            let x = expression(mut b, m, c, e)?
+            let x = raised_text(mut b, m, c, e)?
             let error = unary(mut b, .Raise, x)?
             propagate(mut b, error)
         }
