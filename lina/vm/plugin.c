@@ -1,11 +1,124 @@
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 
-// Example native registry for source programs. Unknown calls are denied.
+// Weak fallback native plugin registry for standalone `lina-vm` and unit tests.
+// Strong host definitions (e.g. Rust `literate-eval`) override both symbols.
+__attribute__((weak))
 int32_t lina_plugin(uint64_t id, uint32_t method, const uint8_t *request, size_t size, double *column, size_t n) {
     (void)request;
     if (id == 1 && method == 1 && !n) return 0;
     if (size || id != 7 || method != 255) return 1;
     if (n) column[0] += 1;
     return 0;
+}
+
+static uint16_t read_u16_le(const uint8_t *p) {
+    return (uint16_t)p[0] | ((uint16_t)p[1] << 8);
+}
+
+static uint32_t read_u32_le(const uint8_t *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static void write_u16_le(uint8_t *p, uint16_t v) {
+    p[0] = (uint8_t)(v & 0xFFu);
+    p[1] = (uint8_t)((v >> 8) & 0xFFu);
+}
+
+static void write_u32_le(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)(v & 0xFFu);
+    p[1] = (uint8_t)((v >> 8) & 0xFFu);
+    p[2] = (uint8_t)((v >> 16) & 0xFFu);
+    p[3] = (uint8_t)((v >> 24) & 0xFFu);
+}
+
+static int32_t write_tlv_handle(uint8_t *out, uint32_t cap, uint32_t *len_out, uint16_t tag, uint32_t slot) {
+    *len_out = 7u;
+    if (cap < 7u) return -3;
+    out[0] = 0x06u;
+    write_u16_le(out + 1, tag);
+    write_u32_le(out + 3, slot);
+    return 0;
+}
+
+static int32_t write_tlv_utf8(uint8_t *out, uint32_t cap, uint32_t *len_out, const char *s, int32_t status) {
+    uint32_t slen = (uint32_t)strlen(s);
+    uint32_t total = 5u + slen;
+    *len_out = total;
+    if (cap < total) return -3;
+    out[0] = 0x04u;
+    write_u32_le(out + 1, slen);
+    if (slen > 0u) memcpy(out + 5, s, slen);
+    return status;
+}
+
+__attribute__((weak))
+int32_t lina_host_call(
+    uint64_t session_ctx,
+    uint16_t mod_id,
+    uint16_t fn_id,
+    const uint8_t *req_tlv_ptr,
+    uint32_t req_tlv_len,
+    const uint8_t *bulk_ptr,
+    uint32_t bulk_len,
+    uint8_t *resp_tlv_out,
+    uint32_t resp_tlv_cap,
+    uint32_t *resp_tlv_len_out
+) {
+    (void)bulk_ptr;
+    (void)bulk_len;
+    if (resp_tlv_len_out) *resp_tlv_len_out = 0u;
+    if (session_ctx != 0x7E57ULL || !resp_tlv_len_out) {
+        return -3;
+    }
+
+    // Test fixture module 900 (`session_tests.blood`).
+    if (mod_id == 900u) {
+        if (fn_id == 1u || fn_id == 2u) {
+            *resp_tlv_len_out = 0u;
+            return 2; // Yield
+        }
+        if (fn_id == 3u) {
+            return write_tlv_utf8(resp_tlv_out, resp_tlv_cap, resp_tlv_len_out, "boom", 1);
+        }
+        return -3;
+    }
+
+    // Test fixture module 29 (`std::polars` handle & `rows<T>` round-trip in `session_tests.blood`).
+    if (mod_id == 29u) {
+        if (fn_id == 2u) {
+            // `polars::from_json(...) -> DataFrame!`
+            return write_tlv_handle(resp_tlv_out, resp_tlv_cap, resp_tlv_len_out, 1u, 101u);
+        }
+        if (fn_id == 10u || fn_id == 13u || fn_id == 32u) {
+            // `col`, `lit_float`, `PlExpr.lt` -> `PlExpr` handle (tag 2, slot 201)
+            return write_tlv_handle(resp_tlv_out, resp_tlv_cap, resp_tlv_len_out, 2u, 201u);
+        }
+        if (fn_id == 48u) {
+            // `DataFrame.filter(self, pred)` -> verify two Handle args (tag 1 slot 101, tag 2 slot 201)
+            if (!req_tlv_ptr || req_tlv_len < 4u + 7u + 7u) return -3;
+            if (read_u32_le(req_tlv_ptr) != 2u) return -3;
+            if (req_tlv_ptr[4] != 0x06u || read_u16_le(req_tlv_ptr + 5) != 1u || read_u32_le(req_tlv_ptr + 7) != 101u) return -3;
+            if (req_tlv_ptr[11] != 0x06u || read_u16_le(req_tlv_ptr + 12) != 2u || read_u32_le(req_tlv_ptr + 14) != 201u) return -3;
+            return write_tlv_handle(resp_tlv_out, resp_tlv_cap, resp_tlv_len_out, 1u, 102u);
+        }
+        if (fn_id == 41u) {
+            // `DataFrame.height(self) -> int`
+            if (!req_tlv_ptr || req_tlv_len < 11u || req_tlv_ptr[4] != 0x06u || read_u32_le(req_tlv_ptr + 7) != 102u) return -3;
+            if (resp_tlv_cap < 9u) return -3;
+            resp_tlv_out[0] = 0x02u;
+            memset(resp_tlv_out + 1, 0, 8u);
+            resp_tlv_out[1] = 1u;
+            *resp_tlv_len_out = 9u;
+            return 0;
+        }
+        if (fn_id == 40u) {
+            // `DataFrame.rows<T>(self) -> [T]!` (JSON wire decoded by `JsonDefs` in VM)
+            if (!req_tlv_ptr || req_tlv_len < 11u || req_tlv_ptr[4] != 0x06u || read_u32_le(req_tlv_ptr + 7) != 102u) return -3;
+            return write_tlv_utf8(resp_tlv_out, resp_tlv_cap, resp_tlv_len_out, "[{\"step\":2,\"loss\":0.25}]", 0);
+        }
+    }
+
+    return -3;
 }

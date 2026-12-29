@@ -517,6 +517,7 @@ enum Code {
     FindWidget
     Outline
     Face
+    HostCall
 }
 
 struct Step {
@@ -542,6 +543,7 @@ struct Frame {
     dst: int
     args: int
     count: int
+    caller_entry: int = -1
 }
 
 enum Kind {
@@ -555,6 +557,7 @@ enum Kind {
     Dictionary
     Function
     Variant
+    Handle
 }
 
 struct Value {
@@ -579,6 +582,10 @@ fn string_value(t: str) -> Value {
 
 fn flag(ok: bool) -> Value {
     value(Kind::Flag, if ok { 1 } else { 0 })
+}
+
+fn handle_value(tag: int, slot: int) -> Value {
+    Value { kind: Kind::Handle, n: slot, x: 0.0, text: "", tag: tag }
 }
 
 fn missing(v: Value) -> bool {
@@ -664,6 +671,7 @@ fn display(heap: [[Value]], v: Value) -> str {
     if v.kind is Real { return v.x.to_str() }
     if v.kind is Flag { return if v.n == 0 { "false" } else { "true" } }
     if v.kind is Missing { return "null" }
+    if v.kind is Handle { return "<handle:" + v.tag.to_str() + ":" + v.n.to_str() + ">" }
     if v.kind is Text || v.kind is Error { return v.text }
     if aggregate(v) {
         let text = "["
@@ -770,6 +778,107 @@ struct Transfer {
     used: int
 }
 
+struct HostOutcome {
+    code: int
+    rows: [[Value]]
+    root: Value
+}
+
+struct StepResult {
+    state: int
+    fault: int = 0
+    exit_code: int = 0
+    ops: int = 0
+    hit_line: int = 0
+}
+
+struct Machine {
+    regs: [Value]
+    stack: [Frame]
+    heap: [[Value]]
+    exclusive: [bool]
+    pc: int
+    base: int
+    depth: int
+    active_entry: int
+    passed: int
+    resume: int
+    check_at: int
+    world_rows: int
+    sweep_at: int
+    copied_cells: int
+    fault: int
+    fuel: int
+    total_ops: int
+    trace_enabled: bool
+    path_enabled: bool
+    hit_counts: [int]
+    call_edges: [int]
+    trace_path: [int]
+    path_seq: int
+    in_call: bool
+    call_floor: int
+    saved_pc: int
+    saved_base: int
+    saved_entry: int
+    call_result: Value
+    pending_yield_reg: int
+}
+
+fn new_machine(cells: int, limit: int) -> Machine {
+    let none = value(Kind::Missing, 0)
+    Machine {
+        regs: array::new_filled(none, cells)
+        stack: []
+        heap: []
+        exclusive: []
+        pc: 0
+        base: 0
+        depth: 0
+        active_entry: -1
+        passed: 0
+        resume: 0
+        check_at: 0
+        world_rows: -1
+        sweep_at: 8192
+        copied_cells: 0
+        fault: 0
+        fuel: limit
+        total_ops: 0
+        trace_enabled: false
+        path_enabled: false
+        hit_counts: []
+        call_edges: []
+        trace_path: []
+        path_seq: 0
+        in_call: false
+        call_floor: 0
+        saved_pc: 0
+        saved_base: 0
+        saved_entry: -1
+        call_result: none
+        pending_yield_reg: -1
+    }
+}
+
+fn record_call_edge(inout edges: [int], caller_pc: int, callee_tag: int) {
+    let i = 0
+    while i + 2 < edges.len() {
+        if edges[i] == caller_pc && edges[i + 1] == callee_tag {
+            edges[i + 2] += 1
+            return
+        }
+        i += 3
+    }
+    edges.add(caller_pc)
+    edges.add(callee_tag)
+    edges.add(1)
+}
+
+fn line_of_pc(pc_lines: [int], pc: int) -> int {
+    if pc >= 0 && pc < pc_lines.len() { pc_lines[pc] } else { 0 }
+}
+
 // Only freshly updated lists and dictionaries start exclusive. Publishing their handle to
 // another register or row freezes them for the rest of this evaluation.
 fn share(inout exclusive: [bool], v: Value) {
@@ -831,557 +940,642 @@ fn compact_rows(inout heap: [[Value]], inout exclusive: [bool], inout regs: [Val
     if world < 0 { world } else { offsets[world] }
 }
 
-fn interpret<T>(host: T, limit: int, settings: Settings, tape: [Step], cells: int, globals: int, entries: [Entry], strings: [str],
-                bound: (T, str, [Value], [[Value]]) -> Transfer,
-                json: (T, int, Value, [[Value]]) -> Transfer,
-                child: (T, str, int, int, bool, Settings) -> Transfer,
-                checked: (T, Code, int, int) -> int?,
-                face: (T, str) -> int,
-                format: (T, Code, Value, str) -> str,
-                verdict: (T, int, bool, str) -> int,
-                output: (T, str, bool, Kind, bool) -> int) -> Execution {
+fn step_machine<T>(
+    host: T,
+    inout m: Machine,
+    mode: int,
+    max_ops: int,
+    pc_lines: [int],
+    breakpoints: [int],
+    settings: Settings,
+    tape: [Step],
+    globals: int,
+    entries: [Entry],
+    strings: [str],
+    host_call: (int, [Value], [[Value]]) -> HostOutcome,
+    bound: (T, str, [Value], [[Value]]) -> Transfer,
+    json: (T, int, Value, [[Value]]) -> Transfer,
+    child: (T, str, int, int, bool, Settings) -> Transfer,
+    checked: (T, Code, int, int) -> int?,
+    face: (T, str) -> int,
+    format: (T, Code, Value, str) -> str,
+    verdict: (T, int, bool, str) -> int,
+    output: (T, str, bool, Kind, bool) -> int,
+) -> StepResult {
     let none = value(Kind::Missing, 0)
-    let regs = array::new_filled(none, cells)
-    let stack: [Frame] = []
-    let heap: [[Value]] = []
-    let exclusive: [bool] = []
-    let pc = 0
-    let base = 0
-    let depth = 0
-    let passed = 0
-    let resume = 0
-    let check_at = 0
-    let world_rows = -1
-    let sweep_at = 8192
-    let copied_cells = 0
-    let fault = 0
-    let fuel = limit
-    while pc < tape.len() {
+    let ran = 0
+    let start_line = line_of_pc(pc_lines, m.pc)
+    let start_depth = m.depth
+    let left_start_line = start_line == 0
+    if m.trace_enabled {
+        while m.hit_counts.len() < tape.len() { m.hit_counts.add(0) }
+    }
+    while m.pc < tape.len() {
         // A fault inside a top-level check skips to its world restore.
         // Plugin and budget failures remain fatal to the entire run.
-        if fault != 0 {
-            if resume == 0 { return Execution { status: fault, used: limit - fuel } }
-            let _ = verdict(host, check_at, false, "runtime fault")
-            pc = resume
-            depth = 0
-            base = 0
-            resume = 0
-            fault = 0
+        if m.fault != 0 {
+            if m.resume == 0 {
+                let code = m.fault
+                return StepResult { state: code, fault: code, ops: ran }
+            }
+            let _ = verdict(host, m.check_at, false, "runtime fault")
+            m.pc = m.resume
+            m.depth = 0
+            m.base = 0
+            m.active_entry = -1
+            m.resume = 0
+            m.fault = 0
             continue
         }
-        if fuel == 0 { return Execution { status: -4, used: limit - fuel } }
-        if heap.len() >= sweep_at {
-            world_rows = compact_rows(&heap, &exclusive, &regs, &stack, depth, world_rows)
-            sweep_at = heap.len() + 8192 + heap.len() div 2
-            copied_cells = 0
+        if ran > 0 {
+            if mode == 1 {
+                return StepResult { state: 2, ops: ran, hit_line: line_of_pc(pc_lines, m.pc) }
+            }
+            let now_line = line_of_pc(pc_lines, m.pc)
+            if now_line != start_line { left_start_line = true }
+            if mode == 2 && now_line > 0 && now_line != start_line {
+                return StepResult { state: 2, ops: ran, hit_line: now_line }
+            }
+            if mode == 3 && start_depth > 0 && m.depth < start_depth {
+                return StepResult { state: 2, ops: ran, hit_line: now_line }
+            }
+            if mode == 5 && now_line > 0 && left_start_line && breakpoints.contains(now_line) {
+                return StepResult { state: 2, ops: ran, hit_line: now_line }
+            }
+            if max_ops > 0 && ran >= max_ops {
+                return StepResult { state: 2, ops: ran }
+            }
         }
-        if heap.len() > 1048576 { return Execution { status: -8, used: limit - fuel } }
-        fuel -= 1
-        let s = tape[pc]
-        pc += 1
-        let d = address(s.dst, base, globals)
-        let a = address(s.a, base, globals)
-        let b = address(s.b, base, globals)
+        if m.fuel == 0 {
+            return StepResult { state: -4, fault: -4, ops: ran }
+        }
+        if m.heap.len() >= m.sweep_at {
+            m.regs.add(m.call_result)
+            m.world_rows = compact_rows(&m.heap, &m.exclusive, &m.regs, &m.stack, m.depth, m.world_rows)
+            m.call_result = m.regs.pop() ?? none
+            m.sweep_at = m.heap.len() + 8192 + m.heap.len() div 2
+            m.copied_cells = 0
+        }
+        if m.heap.len() > 1048576 {
+            return StepResult { state: -8, fault: -8, ops: ran }
+        }
+        m.fuel -= 1
+        m.total_ops += 1
+        ran += 1
+        let pc_before = m.pc
+        if m.trace_enabled {
+            if pc_before < m.hit_counts.len() { m.hit_counts[pc_before] += 1 }
+            if m.path_enabled && m.trace_path.len() < 262144 {
+                m.trace_path.add(pc_before)
+                m.path_seq += 1
+            }
+        }
+        let s = tape[m.pc]
+        m.pc += 1
+        let d = address(s.dst, m.base, globals)
+        let a = address(s.a, m.base, globals)
+        let b = address(s.b, m.base, globals)
         match s.kind {
             Literal => {
-                regs[d] = if s.real { decimal(s.number) } else if s.count == 0 { none }
+                m.regs[d] = if s.real { decimal(s.number) } else if s.count == 0 { none }
                     else if s.count == 2 { flag(s.a != 0) } else { value(Kind::Whole, s.a) }
             }
-            Text => { regs[d] = string_value(strings[s.a]) }
+            Text => { m.regs[d] = string_value(strings[s.a]) }
             EnumParse => {
-                regs[d] = none
+                m.regs[d] = none
                 for i in 0..s.count {
-                    if strings[s.b + i] == regs[a].text {
-                        regs[d] = pack(&heap, [], Kind::Variant, i)
+                    if strings[s.b + i] == m.regs[a].text {
+                        m.regs[d] = pack(&m.heap, [], Kind::Variant, i)
                         break
                     }
                 }
             }
-            EnumName => { regs[d] = string_value(strings[s.b + regs[a].tag]) }
+            EnumName => { m.regs[d] = string_value(strings[s.b + m.regs[a].tag]) }
             Copy => {
-                share(&exclusive, regs[a])
-                regs[d] = regs[a]
+                share(&m.exclusive, m.regs[a])
+                m.regs[d] = m.regs[a]
             }
             Chars => {
                 let items: [Value] = []
-                for ch in regs[a].text.chars() { items.add(string_value(ch)) }
-                regs[d] = pack(&heap, items, Kind::Row, 0)
+                for ch in m.regs[a].text.chars() { items.add(string_value(ch)) }
+                m.regs[d] = pack(&m.heap, items, Kind::Row, 0)
             }
-            Upper => { regs[d] = string_value(regs[a].text.to_upper()) }
-            Fixed => { regs[d] = string_value(regs[a].x.format(regs[b].n)) }
-            Floor => { regs[d] = decimal(regs[a].x.floor()) }
-            Ceil => { regs[d] = decimal(regs[a].x.ceil()) }
-            Lower => { regs[d] = string_value(regs[a].text.to_lower()) }
-            Finite => { regs[d] = flag(regs[a].x.is_finite()) }
-            Infinite => { regs[d] = flag(regs[a].x.is_infinite()) }
-            Nan => { regs[d] = flag(regs[a].x.is_nan()) }
+            Upper => { m.regs[d] = string_value(m.regs[a].text.to_upper()) }
+            Fixed => { m.regs[d] = string_value(m.regs[a].x.format(m.regs[b].n)) }
+            Floor => { m.regs[d] = decimal(m.regs[a].x.floor()) }
+            Ceil => { m.regs[d] = decimal(m.regs[a].x.ceil()) }
+            Lower => { m.regs[d] = string_value(m.regs[a].text.to_lower()) }
+            Finite => { m.regs[d] = flag(m.regs[a].x.is_finite()) }
+            Infinite => { m.regs[d] = flag(m.regs[a].x.is_infinite()) }
+            Nan => { m.regs[d] = flag(m.regs[a].x.is_nan()) }
             Repeat => {
-                if regs[b].n < 0 { fault = -2; continue }
-                regs[d] = string_value(regs[a].text.repeat(regs[b].n))
+                if m.regs[b].n < 0 { m.fault = -2; continue }
+                m.regs[d] = string_value(m.regs[a].text.repeat(m.regs[b].n))
             }
             Filled => {
-                if regs[b].n < 0 { fault = -2; continue }
-                share(&exclusive, regs[a])
-                regs[d] = pack(&heap, array::new_filled(regs[a], regs[b].n), Kind::Row, 0)
+                if m.regs[b].n < 0 { m.fault = -2; continue }
+                share(&m.exclusive, m.regs[a])
+                m.regs[d] = pack(&m.heap, array::new_filled(m.regs[a], m.regs[b].n), Kind::Row, 0)
             }
             Ln | Exp | Sin | Cos | Tan => {
-                let x = if regs[a].kind is Real { regs[a].x } else { regs[a].n.to_float() }
-                regs[d] = decimal(if s.kind is Ln { x.ln() } else if s.kind is Exp { x.exp() }
+                let x = if m.regs[a].kind is Real { m.regs[a].x } else { m.regs[a].n.to_float() }
+                m.regs[d] = decimal(if s.kind is Ln { x.ln() } else if s.kind is Exp { x.exp() }
                     else if s.kind is Sin { x.sin() } else if s.kind is Cos { x.cos() } else { x.tan() })
             }
-            BitNot => { regs[d] = value(Kind::Whole, ~regs[a].n) }
+            BitNot => { m.regs[d] = value(Kind::Whole, ~m.regs[a].n) }
             BitAnd | BitOr | BitXor | Shl | Shr => {
-                let x = regs[a].n
-                let y = regs[b].n
-                if (s.kind is Shl || s.kind is Shr) && (y < 0 || y >= 64) { fault = -7; continue }
+                let x = m.regs[a].n
+                let y = m.regs[b].n
+                if (s.kind is Shl || s.kind is Shr) && (y < 0 || y >= 64) { m.fault = -7; continue }
                 let n = if s.kind is BitAnd { x & y } else if s.kind is BitOr { x | y } else if s.kind is BitXor { x xor y }
                     else if s.kind is Shl { x << y } else { x >> y }
-                regs[d] = value(Kind::Whole, n)
+                m.regs[d] = value(Kind::Whole, n)
             }
-            Round => { regs[d] = decimal(regs[a].x.round()) }
+            Round => { m.regs[d] = decimal(m.regs[a].x.round()) }
             Widen => {
-                if regs[a].kind is Text {
-                    let parsed = regs[a].text.to_float()
-                    regs[d] = if parsed == null { none } else { decimal(parsed) }
-                } else { regs[d] = decimal(regs[a].n.to_float()) }
+                if m.regs[a].kind is Text {
+                    let parsed = m.regs[a].text.to_float()
+                    m.regs[d] = if parsed == null { none } else { decimal(parsed) }
+                } else { m.regs[d] = decimal(m.regs[a].n.to_float()) }
             }
             Narrow => {
-                if regs[a].kind is Text {
-                    let number = regs[a].text.to_int()
-                    regs[d] = if number == null { none } else { value(Kind::Whole, number) }
-                } else { regs[d] = value(Kind::Whole, regs[a].x.to_int()) }
+                if m.regs[a].kind is Text {
+                    let number = m.regs[a].text.to_int()
+                    m.regs[d] = if number == null { none } else { value(Kind::Whole, number) }
+                } else { m.regs[d] = value(Kind::Whole, m.regs[a].x.to_int()) }
             }
             Add | Sub | Mul | Div | Rem | Wrap | Pow | Min | Max | Less | LessEqual | Approx => {
-                let x = regs[a]
-                let y = regs[b]
+                let x = m.regs[a]
+                let y = m.regs[b]
                 if s.kind is Less || s.kind is LessEqual {
                     let lt = if x.kind is Text { x.text < y.text } else if x.kind is Real { x.x < y.x } else { x.n < y.n }
-                    regs[d] = flag(lt || (s.kind is LessEqual && same(heap, x, y)))
+                    m.regs[d] = flag(lt || (s.kind is LessEqual && same(m.heap, x, y)))
                 } else if x.kind is Text && (s.kind is Min || s.kind is Max) {
-                    regs[d] = if (x.text < y.text) == (s.kind is Min) { x } else { y }
-                } else if x.kind is Text { regs[d] = string_value(x.text + y.text) }
+                    m.regs[d] = if (x.text < y.text) == (s.kind is Min) { x } else { y }
+                } else if x.kind is Text { m.regs[d] = string_value(x.text + y.text) }
                 else if x.kind is Row {
-                    let items = heap[x.n]
-                    for item in heap[y.n] { items.add(item) }
-                    regs[d] = pack(&heap, items, Kind::Row, 0)
-                } else if s.kind is Approx { regs[d] = flag(x.x ≈ y.x) }
+                    let items = m.heap[x.n]
+                    for item in m.heap[y.n] { items.add(item) }
+                    m.regs[d] = pack(&m.heap, items, Kind::Row, 0)
+                } else if s.kind is Approx { m.regs[d] = flag(x.x ≈ y.x) }
                 else if x.kind is Real {
                     let l = x.x
                     let r = y.x
-                    regs[d] = decimal(if s.kind is Add { l+r } else if s.kind is Sub { l-r }
+                    m.regs[d] = decimal(if s.kind is Add { l+r } else if s.kind is Sub { l-r }
                         else if s.kind is Mul { l*r } else if s.kind is Div { l/r }
                         else if s.kind is Rem { l mod r }
                         else if s.kind is Pow { l.pow(r) } else if s.kind is Min { l.min(r) } else { l.max(r) })
-                } else if s.kind is Min { regs[d] = value(Kind::Whole, x.n.min(y.n)) }
-                else if s.kind is Max { regs[d] = value(Kind::Whole, x.n.max(y.n)) }
+                } else if s.kind is Min { m.regs[d] = value(Kind::Whole, x.n.min(y.n)) }
+                else if s.kind is Max { m.regs[d] = value(Kind::Whole, x.n.max(y.n)) }
                 else {
                     if s.kind is Pow && y.n < 0 {
                         let _ = output(host, "a negative power is a float", true, Kind::Missing, false)
-                        return Execution { status: -5, used: limit - fuel }
+                        return StepResult { state: -5, fault: -5, ops: ran }
                     }
                     if (s.kind is Div || s.kind is Rem || s.kind is Wrap) && y.n == 0 {
-                        fault = if s.kind is Rem { -10 } else { -1 }
+                        m.fault = if s.kind is Rem { -10 } else { -1 }
                         continue
                     }
                     let n? = checked(host, s.kind, x.n, y.n) else {
-                        fault = -6
+                        m.fault = -6
                         continue
                     }
-                    regs[d] = value(Kind::Whole, n)
+                    m.regs[d] = value(Kind::Whole, n)
                 }
             }
-            Equal => { regs[d] = flag(same(heap, regs[a], regs[b])) }
-            Not => { regs[d] = flag(regs[a].n == 0) }
-            Jump => { pc = s.dst }
-            Unless => { if regs[a].n == 0 { pc = s.dst } }
-            Pack => {
-                for i in 0..s.count { share(&exclusive, regs[a+i]) }
-                let k = if s.b == 1 { Kind::Dictionary } else if s.b == 2 { Kind::Function }
-                    else if s.b == 3 { Kind::Variant } else { Kind::Row }
-                regs[d] = pack(&heap, regs[a..a+s.count], k, s.number.to_int())
+            Equal => { m.regs[d] = flag(same(m.heap, m.regs[a], m.regs[b])) }
+            Not => { m.regs[d] = flag(m.regs[a].n == 0) }
+            Jump => {
+                m.pc = s.dst
+                if m.pc <= pc_before { left_start_line = true }
             }
-            Tag => { regs[d] = value(Kind::Whole, regs[a].tag) }
+            Unless => {
+                if m.regs[a].n == 0 {
+                    m.pc = s.dst
+                    if m.pc <= pc_before { left_start_line = true }
+                }
+            }
+            Pack => {
+                for i in 0..s.count { share(&m.exclusive, m.regs[a+i]) }
+                let k = if s.b == 1 { Kind::Dictionary } else if s.b == 2 { Kind::Function }
+                    else if s.b == 3 { Kind::Variant } else if s.b == 4 { Kind::Handle } else { Kind::Row }
+                if k is Handle {
+                    m.regs[d] = handle_value(s.number.to_int(), if s.count > 0 { m.regs[a].n } else { 0 })
+                } else {
+                    m.regs[d] = pack(&m.heap, m.regs[a..a+s.count], k, s.number.to_int())
+                }
+            }
+            Tag => { m.regs[d] = value(Kind::Whole, m.regs[a].tag) }
             ReverseList => {
                 let items: [Value] = []
-                let xs = heap[regs[a].n]
+                let xs = m.heap[m.regs[a].n]
                 for i in 0..xs.len() {
                     let x = xs[xs.len() - i - 1]
-                    share(&exclusive, x)
+                    share(&m.exclusive, x)
                     items.add(x)
                 }
-                regs[d] = pack(&heap, items, Kind::Row, 0)
+                m.regs[d] = pack(&m.heap, items, Kind::Row, 0)
             }
             SortRows => {
-                let items = sort_rows(heap, heap[regs[a].n], heap[regs[b].n])
-                for x in items { share(&exclusive, x) }
-                regs[d] = pack(&heap, items, Kind::Row, 0)
+                let items = sort_rows(m.heap, m.heap[m.regs[a].n], m.heap[m.regs[b].n])
+                for x in items { share(&m.exclusive, x) }
+                m.regs[d] = pack(&m.heap, items, Kind::Row, 0)
             }
             SortText => {
                 let words: [str] = []
-                for item in heap[regs[a].n] { words.add(item.text) }
+                for item in m.heap[m.regs[a].n] { words.add(item.text) }
                 let items: [Value] = []
                 for word in words.sorted() { items.add(string_value(word)) }
-                regs[d] = pack(&heap, items, Kind::Row, 0)
+                m.regs[d] = pack(&m.heap, items, Kind::Row, 0)
             }
             SortInts => {
                 let ints: [int] = []
-                for item in heap[regs[a].n] { ints.add(item.n) }
+                for item in m.heap[m.regs[a].n] { ints.add(item.n) }
                 let items: [Value] = []
                 for n in ints.sorted() { items.add(value(Kind::Whole, n)) }
-                regs[d] = pack(&heap, items, Kind::Row, 0)
+                m.regs[d] = pack(&m.heap, items, Kind::Row, 0)
             }
             Get => {
-                let i = regs[b].n
-                let fields = heap[regs[a].n]
-                regs[d] = if i < 0 || i >= fields.len() { none } else { fields[i] }
+                let i = m.regs[b].n
+                let fields = m.heap[m.regs[a].n]
+                m.regs[d] = if i < 0 || i >= fields.len() { none } else { fields[i] }
             }
             Flatten | Enumerate => {
                 let items: [Value] = []
-                let row = heap[regs[a].n]
+                let row = m.heap[m.regs[a].n]
                 for i in 0..row.len() {
                     if s.kind is Flatten {
-                        for item in heap[row[i].n] { items.add(item) }
+                        for item in m.heap[row[i].n] { items.add(item) }
                     } else {
-                        let pair = pack(&heap, [value(Kind::Whole, i), row[i]], Kind::Row, 0)
+                        let pair = pack(&m.heap, [value(Kind::Whole, i), row[i]], Kind::Row, 0)
                         items.add(pair)
                     }
                 }
-                regs[d] = pack(&heap, items, Kind::Row, 0)
+                m.regs[d] = pack(&m.heap, items, Kind::Row, 0)
             }
             Index => {
-                let i = regs[b].n
-                let row = regs[a]
+                let i = m.regs[b].n
+                let row = m.regs[a]
                 if row.kind is Text {
                     if i < 0 || i >= row.text.len() {
-                        fault = -2
+                        m.fault = -2
                         continue
                     }
-                    regs[d] = string_value(row.text[i])
+                    m.regs[d] = string_value(row.text[i])
                 } else {
-                    if i < 0 || i >= heap[row.n].len() {
-                        fault = -2
+                    if i < 0 || i >= m.heap[row.n].len() {
+                        m.fault = -2
                         continue
                     }
-                    regs[d] = heap[row.n][i]
+                    m.regs[d] = m.heap[row.n][i]
                 }
             }
             Lookup | Remove => {
-                let row = regs[a]
-                let i = find_key(heap, row, regs[b])
-                regs[d] = if i < 0 { none } else { heap[row.n][i+1] }
+                let row = m.regs[a]
+                let i = find_key(m.heap, row, m.regs[b])
+                m.regs[d] = if i < 0 { none } else { m.heap[row.n][i+1] }
                 if s.kind is Remove && i >= 0 {
-                    let fields = heap[row.n][0..i]
+                    let fields = m.heap[row.n][0..i]
                     let from = i+2
-                    for j in from..heap[row.n].len() { fields.add(heap[row.n][j]) }
-                    regs[a] = pack(&heap, fields, row.kind, row.tag)
+                    for j in from..m.heap[row.n].len() { fields.add(m.heap[row.n][j]) }
+                    m.regs[a] = pack(&m.heap, fields, row.kind, row.tag)
                 }
             }
-            HasKey => { regs[d] = flag(find_key(heap, regs[a], regs[b]) >= 0) }
+            HasKey => { m.regs[d] = flag(find_key(m.heap, m.regs[a], m.regs[b]) >= 0) }
             Pairs => {
                 let items: [Value] = []
-                let row = heap[regs[a].n]
+                let row = m.heap[m.regs[a].n]
                 let i = 0
                 while i < row.len() {
-                    let pair = pack(&heap, [row[i], row[i+1]], Kind::Row, 0)
+                    let pair = pack(&m.heap, [row[i], row[i+1]], Kind::Row, 0)
                     items.add(pair)
                     i += 2
                 }
-                regs[d] = pack(&heap, items, Kind::Row, 0)
+                m.regs[d] = pack(&m.heap, items, Kind::Row, 0)
             }
             Keys => {
                 let items: [Value] = []
                 let i = s.b
-                while i < heap[regs[a].n].len() {
-                    items.add(heap[regs[a].n][i])
+                while i < m.heap[m.regs[a].n].len() {
+                    items.add(m.heap[m.regs[a].n][i])
                     i += 2
                 }
-                regs[d] = pack(&heap, items, Kind::Row, 0)
+                m.regs[d] = pack(&m.heap, items, Kind::Row, 0)
             }
             Store | Append => {
-                let row = regs[d]
-                share(&exclusive, regs[a])
-                if s.kind is Store { share(&exclusive, regs[b]) }
-                if row.n < exclusive.len() && exclusive[row.n] {
+                let row = m.regs[d]
+                share(&m.exclusive, m.regs[a])
+                if s.kind is Store { share(&m.exclusive, m.regs[b]) }
+                if row.n < m.exclusive.len() && m.exclusive[row.n] {
                     if s.kind is Append {
-                        heap[row.n].add(regs[a])
+                        m.heap[row.n].add(m.regs[a])
                         continue
                     }
                     if row.kind is Dictionary {
-                        let i = find_key(heap, row, regs[b])
+                        let i = find_key(m.heap, row, m.regs[b])
                         if i < 0 {
-                            heap[row.n].add(regs[b])
-                            heap[row.n].add(regs[a])
-                        } else { heap[row.n][i+1] = regs[a] }
+                            m.heap[row.n].add(m.regs[b])
+                            m.heap[row.n].add(m.regs[a])
+                        } else { m.heap[row.n][i+1] = m.regs[a] }
                         continue
                     }
                 }
-                let fields = heap[row.n]
-                if s.kind is Append { fields.add(regs[a]) }
+                let fields = m.heap[row.n]
+                if s.kind is Append { fields.add(m.regs[a]) }
                 else if row.kind is Dictionary {
-                    let i = find_key(heap, row, regs[b])
+                    let i = find_key(m.heap, row, m.regs[b])
                     if i < 0 {
-                        fields.add(regs[b])
-                        fields.add(regs[a])
-                    } else { fields[i+1] = regs[a] }
+                        fields.add(m.regs[b])
+                        fields.add(m.regs[a])
+                    } else { fields[i+1] = m.regs[a] }
                 } else {
-                    let i = regs[b].n
+                    let i = m.regs[b].n
                     if i < 0 || i >= fields.len() {
-                        fault = -2
+                        m.fault = -2
                         continue
                     }
-                    fields[i] = regs[a]
+                    fields[i] = m.regs[a]
                 }
                 if s.kind is Append || row.kind is Dictionary {
-                    while exclusive.len() < heap.len() { exclusive.add(false) }
-                    exclusive.add(true)
+                    while m.exclusive.len() < m.heap.len() { m.exclusive.add(false) }
+                    m.exclusive.add(true)
                 }
-                // A few versions of a wide dictionary can consume more space
-                // than thousands of small rows. Charge the cells copied since
-                // the last sweep and transfer the updated row directly.
-                copied_cells += fields.len()
-                if copied_cells >= 1048576 { sweep_at = 0 }
-                row.n = heap.len()
-                heap.add(fields)
-                regs[d] = row
+                m.copied_cells += fields.len()
+                if m.copied_cells >= 1048576 { m.sweep_at = 0 }
+                row.n = m.heap.len()
+                m.heap.add(fields)
+                m.regs[d] = row
             }
             Slice => {
-                let end = regs[address(s.count, base, globals)].n
-                if regs[a].kind is Text {
-                    regs[d] = string_value(regs[a].text.slice(regs[b].n, end))
+                let end = m.regs[address(s.count, m.base, globals)].n
+                if m.regs[a].kind is Text {
+                    m.regs[d] = string_value(m.regs[a].text.slice(m.regs[b].n, end))
                     continue
                 }
-                let items = heap[regs[a].n][regs[b].n..end]
-                regs[d] = pack(&heap, items, Kind::Row, 0)
+                let items = m.heap[m.regs[a].n][m.regs[b].n..end]
+                m.regs[d] = pack(&m.heap, items, Kind::Row, 0)
             }
             Length | Last => {
-                let v = regs[a]
-                let n = if v.kind is Text { v.text.len() } else if v.kind is Dictionary { heap[v.n].len() div 2 } else { heap[v.n].len() }
-                regs[d] = if s.kind is Length { value(Kind::Whole, n) } else if n == 0 { none } else { value(Kind::Whole, n-1) }
+                let v = m.regs[a]
+                let n = if v.kind is Text { v.text.len() } else if v.kind is Dictionary { m.heap[v.n].len() div 2 } else { m.heap[v.n].len() }
+                m.regs[d] = if s.kind is Length { value(Kind::Whole, n) } else if n == 0 { none } else { value(Kind::Whole, n-1) }
             }
             Ord | IndexOf => {
-                let i = if s.kind is Ord { regs[a].text.ord() } else { regs[a].text.index_of(regs[b].text) }
-                regs[d] = if i == null { none } else { value(Kind::Whole, i) }
+                let i = if s.kind is Ord { m.regs[a].text.ord() } else { m.regs[a].text.index_of(m.regs[b].text) }
+                m.regs[d] = if i == null { none } else { value(Kind::Whole, i) }
             }
             SplitOnce | RSplitOnce => {
-                let text = regs[a].text
-                let sep = regs[b].text
+                let text = m.regs[a].text
+                let sep = m.regs[b].text
                 let parts = if s.kind is SplitOnce { text.split_once(sep) } else { text.rsplit_once(sep) }
-                if parts == null { regs[d] = none } else {
-                    regs[d] = pack(&heap, [string_value(parts.0), string_value(parts.1)], Kind::Row, 0)
+                if parts == null { m.regs[d] = none } else {
+                    m.regs[d] = pack(&m.heap, [string_value(parts.0), string_value(parts.1)], Kind::Row, 0)
                 }
             }
             Bytes => {
                 let items: [Value] = []
-                for byte in regs[a].text.bytes() { items.add(value(Kind::Whole, byte)) }
-                regs[d] = pack(&heap, items, Kind::Row, 0)
+                for byte in m.regs[a].text.bytes() { items.add(value(Kind::Whole, byte)) }
+                m.regs[d] = pack(&m.heap, items, Kind::Row, 0)
             }
             FromBytes => {
                 let bytes: [int] = []
-                for item in heap[regs[a].n] { bytes.add(item.n) }
+                for item in m.heap[m.regs[a].n] { bytes.add(item.n) }
                 let text = str::from_bytes(bytes)
-                regs[d] = if text == null { none } else { string_value(text) }
+                m.regs[d] = if text == null { none } else { string_value(text) }
             }
             PadStart | PadEnd => {
-                let fill = regs[address(s.count, base, globals)].text
-                let text = regs[a].text
-                let width = regs[b].n
-                regs[d] = string_value(if s.kind is PadStart { text.pad_start(width, fill) } else { text.pad_end(width, fill) })
+                let fill = m.regs[address(s.count, m.base, globals)].text
+                let text = m.regs[a].text
+                let width = m.regs[b].n
+                m.regs[d] = string_value(if s.kind is PadStart { text.pad_start(width, fill) } else { text.pad_end(width, fill) })
             }
-            Reverse => { regs[d] = string_value(regs[a].text.reversed()) }
-            Capitalize => { regs[d] = string_value(regs[a].text.capitalize()) }
-            TrimEnd => { regs[d] = string_value(regs[a].text.trim_end_matches(regs[b].text)) }
-            Trim => { regs[d] = string_value(regs[a].text.trim()) }
-            Ends => { regs[d] = flag(regs[a].text.ends_with(regs[b].text)) }
+            Reverse => { m.regs[d] = string_value(m.regs[a].text.reversed()) }
+            Capitalize => { m.regs[d] = string_value(m.regs[a].text.capitalize()) }
+            TrimEnd => { m.regs[d] = string_value(m.regs[a].text.trim_end_matches(m.regs[b].text)) }
+            Trim => { m.regs[d] = string_value(m.regs[a].text.trim()) }
+            Ends => { m.regs[d] = flag(m.regs[a].text.ends_with(m.regs[b].text)) }
             Replace => {
-                let replacement = regs[address(s.count, base, globals)].text
-                regs[d] = string_value(regs[a].text.replace(regs[b].text, replacement))
+                let replacement = m.regs[address(s.count, m.base, globals)].text
+                m.regs[d] = string_value(m.regs[a].text.replace(m.regs[b].text, replacement))
             }
             StripPrefix | StripSuffix => {
-                let part = if s.kind is StripPrefix { regs[a].text.strip_prefix(regs[b].text) } else { regs[a].text.strip_suffix(regs[b].text) }
-                regs[d] = if part == null { none } else { string_value(part) }
+                let part = if s.kind is StripPrefix { m.regs[a].text.strip_prefix(m.regs[b].text) } else { m.regs[a].text.strip_suffix(m.regs[b].text) }
+                m.regs[d] = if part == null { none } else { string_value(part) }
             }
             Split | Lines => {
                 let items: [Value] = []
-                let parts = if s.kind is Lines { regs[a].text.lines() } else { regs[a].text.split(regs[b].text) }
+                let parts = if s.kind is Lines { m.regs[a].text.lines() } else { m.regs[a].text.split(m.regs[b].text) }
                 for part in parts { items.add(string_value(part)) }
-                regs[d] = pack(&heap, items, Kind::Row, 0)
+                m.regs[d] = pack(&m.heap, items, Kind::Row, 0)
             }
             Join => {
                 let parts: [str] = []
-                for item in heap[regs[a].n] { parts.add(item.text) }
-                regs[d] = string_value(parts.join(regs[b].text))
+                for item in m.heap[m.regs[a].n] { parts.add(item.text) }
+                m.regs[d] = string_value(parts.join(m.regs[b].text))
             }
-            Starts => { regs[d] = flag(regs[a].text.starts_with(regs[b].text)) }
+            Starts => { m.regs[d] = flag(m.regs[a].text.starts_with(m.regs[b].text)) }
             FindIndex => {
-                let i = item_index(heap, heap[regs[a].n], regs[b])
-                regs[d] = if i < 0 { none } else { value(Kind::Whole, i) }
+                let i = item_index(m.heap, m.heap[m.regs[a].n], m.regs[b])
+                m.regs[d] = if i < 0 { none } else { value(Kind::Whole, i) }
             }
             Membership | IndexMany => {
                 let results: [Value] = []
-                let items = heap[regs[a].n]
-                for probe in heap[regs[b].n] {
-                    let i = item_index(heap, items, probe)
+                let items = m.heap[m.regs[a].n]
+                for probe in m.heap[m.regs[b].n] {
+                    let i = item_index(m.heap, items, probe)
                     results.add(if s.kind is Membership { flag(i >= 0) } else { value(Kind::Whole, if i < 0 { items.len() } else { i }) })
                 }
-                regs[d] = pack(&heap, results, Kind::Row, 0)
+                m.regs[d] = pack(&m.heap, results, Kind::Row, 0)
             }
             Unique | GroupKey => {
                 let seen: [Value] = []
                 let keys: [Value] = []
-                for item in heap[regs[a].n] {
-                    let i = item_index(heap, seen, item)
+                for item in m.heap[m.regs[a].n] {
+                    let i = item_index(m.heap, seen, item)
                     if i < 0 {
                         i = seen.len()
                         seen.add(item)
                     }
                     if s.kind is GroupKey { keys.add(value(Kind::Whole, i)) }
                 }
-                regs[d] = pack(&heap, if s.kind is GroupKey { keys } else { seen }, Kind::Row, 0)
+                m.regs[d] = pack(&m.heap, if s.kind is GroupKey { keys } else { seen }, Kind::Row, 0)
             }
             Contains => {
-                if regs[a].kind is Text {
-                    regs[d] = flag(regs[a].text.contains(regs[b].text))
+                if m.regs[a].kind is Text {
+                    m.regs[d] = flag(m.regs[a].text.contains(m.regs[b].text))
                 } else {
-                    regs[d] = flag(item_index(heap, heap[regs[a].n], regs[b]) >= 0)
+                    m.regs[d] = flag(item_index(m.heap, m.heap[m.regs[a].n], m.regs[b]) >= 0)
                 }
             }
             Pop => {
-                let fields = heap[regs[a].n]
-                regs[d] = fields.pop() ?? none
-                regs[a] = pack(&heap, fields, Kind::Row, 0)
+                let fields = m.heap[m.regs[a].n]
+                m.regs[d] = fields.pop() ?? none
+                m.regs[a] = pack(&m.heap, fields, Kind::Row, 0)
             }
             InsertAt => {
-                let fields = heap[regs[d].n]
-                if regs[a].n < 0 || regs[a].n > fields.len() { return Execution { status: -2, used: limit - fuel } }
-                share(&exclusive, regs[b])
-                fields.insert_at(regs[a].n, regs[b])
-                regs[d] = pack(&heap, fields, Kind::Row, 0)
+                let fields = m.heap[m.regs[d].n]
+                if m.regs[a].n < 0 || m.regs[a].n > fields.len() {
+                    return StepResult { state: -2, fault: -2, ops: ran }
+                }
+                share(&m.exclusive, m.regs[b])
+                fields.insert_at(m.regs[a].n, m.regs[b])
+                m.regs[d] = pack(&m.heap, fields, Kind::Row, 0)
             }
             RemoveAt => {
-                let fields = heap[regs[a].n]
-                if regs[b].n < 0 || regs[b].n >= fields.len() { return Execution { status: -2, used: limit - fuel } }
-                regs[d] = fields.remove(regs[b].n)
-                regs[a] = pack(&heap, fields, Kind::Row, 0)
+                let fields = m.heap[m.regs[a].n]
+                if m.regs[b].n < 0 || m.regs[b].n >= fields.len() {
+                    return StepResult { state: -2, fault: -2, ops: ran }
+                }
+                m.regs[d] = fields.remove(m.regs[b].n)
+                m.regs[a] = pack(&m.heap, fields, Kind::Row, 0)
             }
             FindWidget => {
                 let event = strings[s.count]
-                let found = widget(heap, regs[a], regs[b].text, event)
-                regs[d] = none
+                let found = widget(m.heap, m.regs[a], m.regs[b].text, event)
+                m.regs[d] = none
                 if !missing(found) {
-                    let parts = heap[found.n]
+                    let parts = m.heap[found.n]
                     let kind = parts[0].text
                     if event == "click" {
-                        if kind == "item" || parts[3].n == 0 { regs[d] = parts[2] }
+                        if kind == "item" || parts[3].n == 0 { m.regs[d] = parts[2] }
                     } else if event == "toggle" {
-                        regs[d] = parts[3]
-                        regs[d+1] = flag(parts[2].n == 0)
+                        m.regs[d] = parts[3]
+                        m.regs[d+1] = flag(parts[2].n == 0)
                     } else if event == "choose" {
-                        if parts[5].n == 0 && regs[d+1].n >= 0 && regs[d+1].n < heap[parts[2].n].len() { regs[d] = parts[4] }
-                    } else if event == "click_at" { regs[d] = parts[5] }
-                    else if event == "hover_at" { regs[d] = parts[6] }
+                        if parts[5].n == 0 && m.regs[d+1].n >= 0 && m.regs[d+1].n < m.heap[parts[2].n].len() { m.regs[d] = parts[4] }
+                    } else if event == "click_at" { m.regs[d] = parts[5] }
+                    else if event == "hover_at" { m.regs[d] = parts[6] }
                     else if event == "drag" {
-                        if parts[6].n == 0 { regs[d] = parts[5] }
-                        let t = regs[d+1].x.max(0.0).min(1.0)
-                        regs[d+1] = decimal(parts[3].x + t * (parts[4].x - parts[3].x))
-                    } else if parts[5].n == 0 { regs[d] = parts[3] }
+                        if parts[6].n == 0 { m.regs[d] = parts[5] }
+                        let t = m.regs[d+1].x.max(0.0).min(1.0)
+                        m.regs[d+1] = decimal(parts[3].x + t * (parts[4].x - parts[3].x))
+                    } else if parts[5].n == 0 { m.regs[d] = parts[3] }
                 }
             }
-            Outline => { regs[d] = string_value(outline(heap, regs[a])) }
+            Outline => { m.regs[d] = string_value(outline(m.heap, m.regs[a])) }
             Face => {
-                if face(host, outline(heap, regs[a])) != 0 { return Execution { status: -3, used: limit - fuel } }
+                if face(host, outline(m.heap, m.regs[a])) != 0 {
+                    return StepResult { state: -3, fault: -3, ops: ran }
+                }
             }
             Build => {
-                regs[d] = regs[a]
-                for item in heap[regs[a].n] {
-                    if missing(item) { regs[d] = none }
+                m.regs[d] = m.regs[a]
+                for item in m.heap[m.regs[a].n] {
+                    if missing(item) { m.regs[d] = none }
                 }
             }
             Abs => {
-                if regs[a].kind is Real { regs[d] = decimal(regs[a].x.abs()) } else {
-                    let n? = checked(host, s.kind, regs[a].n, 0) else {
-                        fault = -6
+                if m.regs[a].kind is Real { m.regs[d] = decimal(m.regs[a].x.abs()) } else {
+                    let n? = checked(host, s.kind, m.regs[a].n, 0) else {
+                        m.fault = -6
                         continue
                     }
-                    regs[d] = value(Kind::Whole, n)
+                    m.regs[d] = value(Kind::Whole, n)
                 }
             }
-            Sqrt => { regs[d] = decimal(if regs[a].kind is Real { regs[a].x.sqrt() } else { regs[a].n.sqrt() }) }
+            Sqrt => { m.regs[d] = decimal(if m.regs[a].kind is Real { m.regs[a].x.sqrt() } else { m.regs[a].n.sqrt() }) }
             Args => {
                 let items: [Value] = []
                 for i in 1..settings.args.len() { items.add(string_value(settings.args[i])) }
-                regs[d] = pack(&heap, items, Kind::Row, 0)
+                m.regs[d] = pack(&m.heap, items, Kind::Row, 0)
             }
             Arg => {
-                let i = regs[a].n
-                regs[d] = if i >= 0 && i < settings.args.len() { string_value(settings.args[i]) } else { none }
+                let i = m.regs[a].n
+                m.regs[d] = if i >= 0 && i < settings.args.len() { string_value(settings.args[i]) } else { none }
             }
-            Stdin => { regs[d] = string_value(settings.input) }
+            Stdin => { m.regs[d] = string_value(settings.input) }
             Json => {
-                let result = json(host, s.count, regs[a], heap)
-                for row in result.rows { heap.add(row) }
-                regs[d] = result.root
+                let result = json(host, s.count, m.regs[a], m.heap)
+                for row in result.rows { m.heap.add(row) }
+                m.regs[d] = result.root
             }
-            Exit => { return Execution { status: passed, exit_code: regs[a].n, used: limit - fuel } }
+            Exit => {
+                return StepResult { state: 0, exit_code: m.regs[a].n, ops: ran }
+            }
             Bound => {
                 let args: [Value] = []
-                for i in 0..s.count { args.add(regs[a+i]) }
-                let result = bound(host, strings[s.b], args, heap)
-                for row in result.rows { heap.add(row) }
-                regs[d] = result.root
+                for i in 0..s.count { args.add(m.regs[a+i]) }
+                let result = bound(host, strings[s.b], args, m.heap)
+                for row in result.rows { m.heap.add(row) }
+                m.regs[d] = result.root
+            }
+            HostCall => {
+                let args: [Value] = []
+                for i in 0..s.count { args.add(m.regs[a+i]) }
+                let out = host_call(s.b, args, m.heap)
+                for row in out.rows { m.heap.add(row) }
+                if out.code == 0 {
+                    m.regs[d] = out.root
+                } else if out.code == 1 {
+                    if s.real {
+                        m.regs[d] = out.root
+                    } else {
+                        let _ = output(host, out.root.text, true, Kind::Missing, false)
+                        return StepResult { state: -5, fault: -5, ops: ran }
+                    }
+                } else if out.code == 2 {
+                    m.regs[d] = out.root
+                    m.pending_yield_reg = d
+                    return StepResult { state: 1, ops: ran, hit_line: line_of_pc(pc_lines, m.pc) }
+                } else {
+                    let _ = output(host, out.root.text, true, Kind::Missing, false)
+                    let fcode = if out.code < 0 { out.code } else { -3 }
+                    return StepResult { state: fcode, fault: fcode, ops: ran }
+                }
             }
             Child => {
                 let opts = Settings { args: ["<source>"], input: "", depth: settings.depth, capture: 1048576, checks: true, denied: false }
-                let budget = fuel
-                if s.b >= 0 && !missing(regs[b]) {
-                    let fields = heap[regs[b].n]
+                let budget = m.fuel
+                if s.b >= 0 && !missing(m.regs[b]) {
+                    let fields = m.heap[m.regs[b].n]
                     if !missing(fields[0]) {
-                        for arg in heap[fields[0].n] { opts.args.add(arg.text) }
+                        for arg in m.heap[fields[0].n] { opts.args.add(arg.text) }
                     }
                     opts.input = fields[1].text
-                    opts.denied = !missing(fields[2]) || !missing(fields[3]) || (!missing(fields[4]) && heap[fields[4].n].len() > 0)
-                    if !missing(fields[5]) { budget = fuel.min(fields[5].n.max(0)) }
+                    opts.denied = !missing(fields[2]) || !missing(fields[3]) || (!missing(fields[4]) && m.heap[fields[4].n].len() > 0)
+                    if !missing(fields[5]) { budget = m.fuel.min(fields[5].n.max(0)) }
                     if !missing(fields[6]) { opts.depth = settings.depth.min(fields[6].n) }
                     if !missing(fields[7]) { opts.capture = fields[7].n.max(0) }
                     if !missing(fields[8]) { opts.checks = fields[8].n != 0 }
                 }
-                let result = child(host, regs[a].text, budget, heap.len(), s.real, opts)
-                fuel -= result.used
-                for row in result.rows { heap.add(row) }
-                regs[d] = result.root
+                let result = child(host, m.regs[a].text, budget, m.heap.len(), s.real, opts)
+                m.fuel -= result.used
+                for row in result.rows { m.heap.add(row) }
+                m.regs[d] = result.root
             }
             Service => {
                 let bytes: [u8] = []
-                for item in heap[regs[a+2].n] { bytes.add(item.n.to_u8()) }
+                for item in m.heap[m.regs[a+2].n] { bytes.add(item.n.to_u8()) }
                 let data: [float] = []
-                for item in heap[regs[b].n] { data.add(item.x) }
-                let lo = if s.real { regs[address(s.count, base, globals)].n } else { 0 }
-                let hi = if s.real { regs[address(s.number.to_int(), base, globals)].n } else { data.len() }
+                for item in m.heap[m.regs[b].n] { data.add(item.x) }
+                let lo = if s.real { m.regs[address(s.count, m.base, globals)].n } else { 0 }
+                let hi = if s.real { m.regs[address(s.number.to_int(), m.base, globals)].n } else { data.len() }
                 if lo < 0 || hi < lo || hi > data.len() {
-                    fault = -2
+                    m.fault = -2
                     continue
                 }
-                let status = invoke_plugin(regs[a].n.to_u64(), regs[a+1].n.to_u32(), bytes, &data, lo, hi)
+                let status = invoke_plugin(m.regs[a].n.to_u64(), m.regs[a+1].n.to_u32(), bytes, &data, lo, hi)
                 let items: [Value] = []
                 for x in data { items.add(decimal(x)) }
-                regs[b] = pack(&heap, items, Kind::Row, 0)
-                regs[d] = value(Kind::Whole, status.to_int())
+                m.regs[b] = pack(&m.heap, items, Kind::Row, 0)
+                m.regs[d] = value(Kind::Whole, status.to_int())
             }
             Column | Keep => {
                 if !s.real {
                     let integers: [int] = []
-                    for item in heap[regs[a].n] { integers.add(item.n) }
+                    for item in m.heap[m.regs[a].n] { integers.add(item.n) }
                     let size = integers.len()
                     let width = if s.count < 0 { 1u32 } else { 2u32 }
                     if s.count >= 0 {
-                        let broadcast = regs[address(s.count, base, globals)].n
+                        let broadcast = m.regs[address(s.count, m.base, globals)].n
                         for _ in 0..size { integers.add(broadcast) }
                     }
                     if apply_i64([s.b.to_u32()], width, &integers) != 0i32 {
-                        fault = -6
+                        m.fault = -6
                         if s.b mod 256 == 5 {
                             let divisor = (s.b div 16777216) * size
                             for i in 0..size {
-                                if integers[divisor+i] == 0 { fault = -1 }
+                                if integers[divisor+i] == 0 { m.fault = -1 }
                             }
                         }
                         continue
@@ -1390,98 +1584,144 @@ fn interpret<T>(host: T, limit: int, settings: Settings, tape: [Step], cells: in
                     for i in 0..size {
                         if s.kind is Column || integers[size+i] != 0 { result.add(value(Kind::Whole, integers[i])) }
                     }
-                    regs[d] = pack(&heap, result, Kind::Row, 0)
+                    m.regs[d] = pack(&m.heap, result, Kind::Row, 0)
                     continue
                 }
                 let numbers: [float] = []
-                for item in heap[regs[a].n] { numbers.add(item.x) }
+                for item in m.heap[m.regs[a].n] { numbers.add(item.x) }
                 let rows = numbers.len()
                 let columns = if s.count < 0 { 1u32 } else { 2u32 }
                 if s.count >= 0 {
-                    let k = regs[address(s.count, base, globals)].x
+                    let k = m.regs[address(s.count, m.base, globals)].x
                     for _ in 0..rows { numbers.add(k) }
                 }
                 let words = [s.b.to_u32()]
-                if run_columns(words, columns, &numbers) != 0i32 { return Execution { status: -3, used: limit - fuel } }
+                if run_columns(words, columns, &numbers) != 0i32 {
+                    return StepResult { state: -3, fault: -3, ops: ran }
+                }
                 let items: [Value] = []
                 for i in 0..rows {
                     if s.kind is Column || numbers[rows+i] != 0.0 { items.add(decimal(numbers[i])) }
                 }
-                regs[d] = pack(&heap, items, Kind::Row, 0)
+                m.regs[d] = pack(&m.heap, items, Kind::Row, 0)
             }
-            Print => { if output(host, display(heap, regs[a]), false, regs[a].kind, s.real) != 0 { return Execution { status: -5, used: limit - fuel } } }
-            Format | Spec => { regs[d] = string_value(format(host, s.kind, regs[a], strings[s.b])) }
-            Show => { regs[d] = string_value(display(heap, regs[a])) }
-            Present => { regs[d] = flag(!missing(regs[a])) }
-            Success => { regs[d] = flag(!(regs[a].kind is Error)) }
+            Print => {
+                if output(host, display(m.heap, m.regs[a]), false, m.regs[a].kind, s.real) != 0 {
+                    return StepResult { state: -5, fault: -5, ops: ran }
+                }
+            }
+            Format | Spec => { m.regs[d] = string_value(format(host, s.kind, m.regs[a], strings[s.b])) }
+            Show => { m.regs[d] = string_value(display(m.heap, m.regs[a])) }
+            Present => { m.regs[d] = flag(!missing(m.regs[a])) }
+            Success => { m.regs[d] = flag(!(m.regs[a].kind is Error)) }
             Raise => {
-                let error = regs[a]
+                let error = m.regs[a]
                 error.kind = Kind::Error
-                regs[d] = error
+                m.regs[d] = error
             }
-            Recover => { regs[d] = string_value(regs[a].text) }
+            Recover => { m.regs[d] = string_value(m.regs[a].text) }
             Require => {
-                if regs[a].kind is Error || (!s.real && regs[a].kind is Missing) {
-                    let _ = output(host, if regs[a].kind is Error { regs[a].text } else { "unwrapped null" }, true, Kind::Missing, false)
-                    return Execution { status: -5, used: limit - fuel }
+                if m.regs[a].kind is Error || (!s.real && m.regs[a].kind is Missing) {
+                    let _ = output(host, if m.regs[a].kind is Error { m.regs[a].text } else { "unwrapped null" }, true, Kind::Missing, false)
+                    return StepResult { state: -5, fault: -5, ops: ran }
                 }
             }
             BeginCheck | BeginSequentialCheck => {
-                if !settings.checks { pc = s.dst; continue }
+                if !settings.checks { m.pc = s.dst; continue }
                 // Sequential checks share updates made between checks.
                 if s.kind is BeginCheck {
-                    if world_rows < 0 { world_rows = heap.len() }
-                    rewind(&heap, &exclusive, world_rows)
+                    if m.world_rows < 0 { m.world_rows = m.heap.len() }
+                    rewind(&m.heap, &m.exclusive, m.world_rows)
                 }
-                resume = s.dst
-                check_at = s.a
+                m.resume = s.dst
+                m.check_at = s.a
             }
             Assert => {
                 if !settings.checks { continue }
-                if depth == 0 && s.dst == check_at { resume = 0 }
-                let ok = regs[a].n != 0
+                if m.depth == 0 && s.dst == m.check_at { m.resume = 0 }
+                let ok = m.regs[a].n != 0
                 let detail = ""
                 if !ok && s.real {
-                    detail = display(heap, regs[b]) + " == " + display(heap, regs[address(s.count, base, globals)])
+                    detail = display(m.heap, m.regs[b]) + " == " + display(m.heap, m.regs[address(s.count, m.base, globals)])
                 }
                 let _ = verdict(host, s.dst, ok, detail)
-                if ok { passed += 1 }
+                if ok { m.passed += 1 }
             }
             Call => {
-                if depth >= 256 { return Execution { status: -9, used: limit - fuel } }
-                let callee = regs[b]
-                let entry = entries[callee.tag]
-                let mark = if entry.local_rows { heap.len() } else { -1 }
-                let frame = Frame { pc: pc, base: base, dst: d, args: a, count: s.count, mark: mark }
-                if depth == stack.len() { stack.add(frame) } else { stack[depth] = frame }
-                depth += 1
-                base += s.number.to_int()
-                if globals+base+entry.cells > 1048576 { return Execution { status: -9, used: limit - fuel } }
-                while regs.len() < globals+base+entry.cells { regs.add(none) }
-                for i in 0..s.count {
-                    share(&exclusive, regs[a+i])
-                    regs[globals+base+i] = regs[a+i]
+                if m.depth >= 256 {
+                    return StepResult { state: -9, fault: -9, ops: ran }
                 }
-                for i in 0..heap[callee.n].len() { regs[globals+base+s.count+i] = heap[callee.n][i] }
-                pc = entry.pc
+                let callee = m.regs[b]
+                if m.trace_enabled {
+                    record_call_edge(&m.call_edges, pc_before, callee.tag)
+                }
+                let entry = entries[callee.tag]
+                let mark = if entry.local_rows { m.heap.len() } else { -1 }
+                let frame = Frame { pc: m.pc, base: m.base, dst: d, args: a, count: s.count, mark: mark, caller_entry: m.active_entry }
+                if m.depth == m.stack.len() { m.stack.add(frame) } else { m.stack[m.depth] = frame }
+                m.depth += 1
+                m.active_entry = callee.tag
+                m.base += s.number.to_int()
+                if globals + m.base + entry.cells > 1048576 {
+                    return StepResult { state: -9, fault: -9, ops: ran }
+                }
+                while m.regs.len() < globals + m.base + entry.cells { m.regs.add(none) }
+                for i in 0..s.count {
+                    share(&m.exclusive, m.regs[a+i])
+                    m.regs[globals + m.base + i] = m.regs[a+i]
+                }
+                for i in 0..m.heap[callee.n].len() { m.regs[globals + m.base + s.count + i] = m.heap[callee.n][i] }
+                m.pc = entry.pc
             }
             Return => {
-                if depth == 0 { return Execution { status: -9, used: limit - fuel } }
-                depth -= 1
-                let frame = stack[depth]
-                share(&exclusive, regs[a])
-                regs[frame.dst] = regs[a]
+                if m.in_call && m.depth == m.call_floor {
+                    share(&m.exclusive, m.regs[a])
+                    m.call_result = m.regs[a]
+                    m.pc = m.saved_pc
+                    m.base = m.saved_base
+                    m.active_entry = m.saved_entry
+                    m.in_call = false
+                    return StepResult { state: 3, ops: ran }
+                }
+                if m.depth == 0 {
+                    return StepResult { state: -9, fault: -9, ops: ran }
+                }
+                m.depth -= 1
+                let frame = m.stack[m.depth]
+                share(&m.exclusive, m.regs[a])
+                m.regs[frame.dst] = m.regs[a]
                 // With no world writes or inout arguments, only a returned
                 // handle can keep this call's arena suffix alive.
                 if frame.mark >= 0 {
-                    if !aggregate(regs[a]) { rewind(&heap, &exclusive, frame.mark) }
+                    if !aggregate(m.regs[a]) { rewind(&m.heap, &m.exclusive, frame.mark) }
                 } else {
-                    for i in 0..frame.count { regs[frame.args+i] = regs[globals+base+i] }
+                    for i in 0..frame.count { m.regs[frame.args + i] = m.regs[globals + m.base + i] }
                 }
-                pc = frame.pc
-                base = frame.base
+                m.pc = frame.pc
+                m.base = frame.base
+                m.active_entry = frame.caller_entry
             }
         }
     }
-    Execution { status: passed, used: limit - fuel }
+    StepResult { state: 0, ops: ran }
+}
+
+fn interpret<T>(host: T, limit: int, settings: Settings, tape: [Step], cells: int, globals: int, entries: [Entry], strings: [str],
+                host_call: (int, [Value], [[Value]]) -> HostOutcome,
+                bound: (T, str, [Value], [[Value]]) -> Transfer,
+                json: (T, int, Value, [[Value]]) -> Transfer,
+                child: (T, str, int, int, bool, Settings) -> Transfer,
+                checked: (T, Code, int, int) -> int?,
+                face: (T, str) -> int,
+                format: (T, Code, Value, str) -> str,
+                verdict: (T, int, bool, str) -> int,
+                output: (T, str, bool, Kind, bool) -> int) -> Execution {
+    let m = new_machine(cells, limit)
+    let res = step_machine<T>(
+        host, &m, 0, 0, [], [], settings, tape, globals, entries, strings,
+        host_call,
+        bound, json, child, checked, face, format, verdict, output,
+    )
+    let status = if res.state < 0 { res.fault } else { m.passed }
+    Execution { status: status, exit_code: res.exit_code, used: limit - m.fuel }
 }

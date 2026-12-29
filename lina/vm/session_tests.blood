@@ -1,0 +1,278 @@
+namespace vm
+
+// Test session_ctx magic handled by the weak fallback `lina_host_call` in `plugin.c`.
+priv const TEST_HOST_CTX: u64 = 0x7E57u64
+
+priv fn inspect_str(vm_id: u64, query_kind: u32, arg: str = "") -> str {
+    let buf = Vec.filled<u8>(32768u64, 0u8)
+    let n = vm_inspect_impl(vm_id, query_kind, std.bytes.of_str(arg), mut buf)
+    assert n > 0
+    std.text.from_utf8_slice(buf[0..n.to_u64()]) ?? ""
+}
+
+priv fn inspect_bytes(vm_id: u64, query_kind: u32, arg: [u8]) -> Vec<u8> {
+    let buf = Vec.filled<u8>(32768u64, 0u8)
+    let n = vm_inspect_impl(vm_id, query_kind, arg, mut buf)
+    assert n > 0
+    buf[0..n.to_u64()].to_vec()
+}
+
+test "VmSession supports yield/resume, async FULFILL_YIELD, raised errors, and budget faults" {
+    provide { Plugins, HostBridge } {
+        let src = """
+            fn yield_frame() -> () @host(900, 1) { () }
+            fn ask_host(msg: str) -> str! @host(900, 2) { raise "host" }
+            fn fail_host() -> int! @host(900, 3) { raise "host" }
+
+            let ticks = 0
+            while ticks < 3 {
+                ticks += 1
+                yield_frame()
+            }
+            let reply = ask_host("ping")!
+            let recovered = fail_host() absolve |e| e.len()
+            """
+        let diag = Vec.filled<u8>(2048u64, 0u8)
+        let vm_id = vm_compile(std.bytes.of_str(src), 1u32, mut diag)
+        assert vm_id != 0u64
+
+        let out = Vec.filled<u8>(4096u64, 0u8)
+        // 3 frame yields (`fn_id == 1` returns status 2 with empty payload).
+        for expected in 1..=3 {
+            let st = vm_resume(vm_id, TEST_HOST_CTX, STEP_UNTIL_YIELD, mut out)
+            assert st == 1
+            let g_tlv = inspect_bytes(vm_id, INSPECT_GLOBAL_TLV, "ticks")
+            let .I64(cur_ticks) = tlv_decode(g_tlv)? else { assert false; return }
+            assert cur_ticks == expected.to_i64()
+        }
+
+        // Next resume reaches `ask_host("ping")` (`fn_id == 2` returns status 2 async yield).
+        let st_async = vm_resume(vm_id, TEST_HOST_CTX, STEP_RUN, mut out)
+        assert st_async == 1
+        let fulfill_tlv = tlv_encode(.Utf8("pong-from-host"))?
+        let ok_ack = inspect_bytes(vm_id, INSPECT_FULFILL_YIELD, fulfill_tlv)
+        assert (std.text.from_utf8_slice(ok_ack) ?? "") == "ok"
+
+        // Final resume completes (`fail_host()` raises status 1 `"boom"` -> len 4).
+        let st_done = vm_resume(vm_id, TEST_HOST_CTX, STEP_RUN, mut out)
+        assert st_done == 0
+
+        let .Utf8(reply_val) = tlv_decode(inspect_bytes(vm_id, INSPECT_GLOBAL_TLV, "reply"))? else {
+            assert false
+            return
+        }
+        assert reply_val == "pong-from-host"
+
+        let .I64(rec_val) = tlv_decode(inspect_bytes(vm_id, INSPECT_GLOBAL_TLV, "recovered"))? else {
+            assert false
+            return
+        }
+        assert rec_val == 4
+        vm_free(vm_id)
+
+        // Verify `lina_vm_set_budget` triggers fault `-4` on an infinite loop.
+        let loop_vm = vm_compile(std.bytes.of_str("let n = 0\nwhile true { n += 1 }\n"), 0u32, mut diag)
+        assert loop_vm != 0u64
+        assert vm_set_budget(loop_vm, 50u64) == 0
+        let fault_rc = vm_resume(loop_vm, TEST_HOST_CTX, STEP_RUN, mut out)
+        assert fault_rc == -4
+        vm_free(loop_vm)
+    }
+}
+
+test "VmSession StepMode stepping, breakpoints, PC telemetry, and snapshot/restore rollback" {
+    provide { Plugins, HostBridge } {
+        let src = """
+            fn helper(x: int) -> int {
+                let y = x * 2
+                y + 1
+            }
+            let items = [10, 20]
+            let a = helper(3)
+            items.add(a)
+            let b = helper(a)
+            """
+        let diag = Vec.filled<u8>(2048u64, 0u8)
+        let vm_id = vm_compile(std.bytes.of_str(src), 0u32, mut diag)
+        if vm_id == 0u64 { dbg(std.text.from_utf8_slice(diag) ?? "") }
+        assert vm_id != 0u64
+
+        // Enable PC hit, call-edge, and trace-path telemetry.
+        let _ = inspect_bytes(vm_id, INSPECT_TRACE_ENABLE, [1u8, 1u8, 1u8])
+        let trace_map = inspect_str(vm_id, INSPECT_TRACE_MAP)
+        assert trace_map.contains("\"helper\"")
+
+        let out = Vec.filled<u8>(4096u64, 0u8)
+        // SingleOp advances one instruction and returns 2 (Step).
+        assert vm_resume(vm_id, TEST_HOST_CTX, STEP_SINGLE_OP, mut out) == 2
+
+        // Set breakpoint on `let b = helper(a)` (line 8) and run in Breakpoints mode.
+        let _ = inspect_str(vm_id, INSPECT_SET_BREAKPOINTS, "8")
+        assert vm_resume(vm_id, TEST_HOST_CTX, STEP_BREAKPOINTS, mut out) == 2
+        let sum_at_bp = std.json.decode<InspectSummaryJson>(inspect_str(vm_id, INSPECT_SUMMARY))?
+        assert sum_at_bp.line == 8
+
+        // Take a snapshot BEFORE line 8 runs (`items` currently has `[10, 20, 7]`).
+        let snap = vm_snapshot(vm_id)
+        assert snap != 0u64
+
+        // Step into `helper` with NextLine, then StepOut back to top level.
+        assert vm_resume(vm_id, TEST_HOST_CTX, STEP_NEXT_LINE, mut out) == 2
+        let frames_in_helper = inspect_str(vm_id, INSPECT_FRAMES)
+        assert frames_in_helper.contains("\"helper\"")
+        let locals_in_helper = inspect_str(vm_id, INSPECT_LOCALS)
+        assert locals_in_helper.contains("\"x\"")
+
+        assert vm_resume(vm_id, TEST_HOST_CTX, STEP_STEP_OUT, mut out) == 2
+        assert vm_resume(vm_id, TEST_HOST_CTX, STEP_RUN, mut out) == 0
+
+        // Call a top-level function via `lina_vm_call` and mutate state, then restore snapshot!
+        let call_args = tlv_encode_args([.I64(20)])?
+        let call_resp = Vec.filled<u8>(1024u64, 0u8)
+        let call_n = vm_call(vm_id, TEST_HOST_CTX, std.bytes.of_str("helper"), call_args, mut call_resp)
+        assert call_n > 0
+        let .I64(call_val) = tlv_decode(call_resp[0..call_n.to_u64()])? else {
+            assert false
+            return
+        }
+        assert call_val == 41
+
+        // Verify telemetry recorded non-zero PC hits, call edges, and path sequence.
+        let trace_buf = inspect_bytes(vm_id, INSPECT_TRACE_TAKE, [])
+        let cur: u64 = 0u64
+        let hit_pairs = tlv_read_u32_le(trace_buf, mut cur)?
+        assert hit_pairs > 0u32
+        cur += hit_pairs.to_u64() * 8u64
+        let edge_triples = tlv_read_u32_le(trace_buf, mut cur)?
+        assert edge_triples >= 2u32
+
+        // Restore `snap`: `b` was not yet computed, and re-running from `snap` computes `b == 15`!
+        assert vm_restore(vm_id, snap) == 0
+        let sum_restored = std.json.decode<InspectSummaryJson>(inspect_str(vm_id, INSPECT_SUMMARY))?
+        assert sum_restored.line == 8 && !sum_restored.done
+        assert vm_resume(vm_id, TEST_HOST_CTX, STEP_RUN, mut out) == 0
+        let .I64(b_val) = tlv_decode(inspect_bytes(vm_id, INSPECT_GLOBAL_TLV, "b"))? else {
+            assert false
+            return
+        }
+        assert b_val == 15
+        let .List(restored_items) = tlv_decode(inspect_bytes(vm_id, INSPECT_GLOBAL_TLV, "items"))? else {
+            assert false
+            return
+        }
+        assert restored_items.len() == 3u64
+
+        vm_snap_drop(snap)
+        vm_free(vm_id)
+    }
+}
+
+test "VmSession runs std::polars DataFrame opaque handles and DataFrame.rows<T>() via JsonDefs" {
+    provide { Plugins, HostBridge } {
+        let src = """
+            use std::polars::*;
+
+            struct Batch {
+                step: int
+                loss: float
+            }
+
+            let df = polars::from_json("[{\\\"step\\\":1,\\\"loss\\\":0.5},{\\\"step\\\":2,\\\"loss\\\":0.25}]")!
+            let filtered = df.filter(col("loss").lt(lit_float(0.4)))!
+            let n_rows = filtered.height()
+            let inferred_res: [Batch]! = rows(filtered)
+            let via_inferred = inferred_res!
+            let batches = rows<Batch>(filtered)!
+            let top_step = batches[0].step
+            let top_loss = via_inferred[0].loss
+            """
+        let diag = Vec.filled<u8>(4096u64, 0u8)
+        let vm_id = vm_compile(std.bytes.of_str(src), 0u32, mut diag)
+        assert vm_id != 0u64
+
+        let out = Vec.filled<u8>(4096u64, 0u8)
+        assert vm_resume(vm_id, TEST_HOST_CTX, STEP_RUN, mut out) == 0
+
+        let .Handle { tag, slot } = tlv_decode(inspect_bytes(vm_id, INSPECT_GLOBAL_TLV, "filtered"))? else {
+            assert false
+            return
+        }
+        assert tag == 1u16 && slot == 102u32
+
+        let .I64(h) = tlv_decode(inspect_bytes(vm_id, INSPECT_GLOBAL_TLV, "n_rows"))? else {
+            assert false
+            return
+        }
+        assert h == 1
+
+        let .I64(step_val) = tlv_decode(inspect_bytes(vm_id, INSPECT_GLOBAL_TLV, "top_step"))? else {
+            assert false
+            return
+        }
+        assert step_val == 2
+
+        let .F64(loss_val) = tlv_decode(inspect_bytes(vm_id, INSPECT_GLOBAL_TLV, "top_loss"))? else {
+            assert false
+            return
+        }
+        assert loss_val == 0.25
+        vm_free(vm_id)
+    }
+}
+
+test "lina_eject_live ejects TS and Svelte modules in-memory without filesystem imports" {
+    let src = """
+        fn read_count() -> int @ts(import, "./state") { 0 }
+        fn double_count() -> int { read_count() * 2 }
+        """
+    let out = Vec.filled<u8>(16384u64, 0u8)
+    let n = vm_eject_live(
+        std.bytes.of_str("host/web/memex/counter_live.lina"),
+        std.bytes.of_str(src),
+        [],
+        mut out,
+    )
+    assert n > 0
+    let ts = std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+    assert ts.contains("const { readCount } = (globalThis as any).__memexLive[\"host/web/memex/counter_live.lina\"].bindings();")
+    assert ts.contains("export function doubleCount(): number")
+    assert !ts.contains("\nimport ")
+
+    // Ambient `@ts(global)` declarations and Svelte 5 component ejection work purely in-memory.
+    let globals = "@ts(global)\nstruct Document { title: str }\n@ts(global, \"document\")\nconst DOC: Document = js_uninit()\n"
+    let with_glob = "fn page_title() -> str { DOC.title }\n"
+    let gn = vm_eject_live(
+        std.bytes.of_str("host/web/memex/doc_live.lina"),
+        std.bytes.of_str(with_glob),
+        std.bytes.of_str(globals),
+        mut out,
+    )
+    assert gn > 0
+    let gts = std.text.from_utf8_slice(out[0..gn.to_u64()]) ?? ""
+    assert gts.contains("const DOC = Reflect.get(globalThis, \"document\");")
+    assert gts.contains("export function pageTitle(): string")
+
+    let sv_src = "props { label: str = \"Hi\" }\nlet n: int = 0\nhtml { <span>{label}\": \"{n}</span> }\n"
+    let sn = vm_eject_live(
+        std.bytes.of_str("host/web/components/Chip.lina"),
+        std.bytes.of_str(sv_src),
+        [],
+        mut out,
+    )
+    assert sn > 0
+    let sv = std.text.from_utf8_slice(out[0..sn.to_u64()]) ?? ""
+    assert sv.contains("<script lang=\"ts\">")
+    assert sv.contains("$$props()")
+    assert sv.contains("$$state(0)")
+
+    // Disk `use "..."` is refused in live mode.
+    let err_n = vm_eject_live(
+        std.bytes.of_str("host/web/memex/bad.lina"),
+        std.bytes.of_str("use \"./disk\";\nfn f() -> int { 1 }\n"),
+        [],
+        mut out,
+    )
+    assert err_n < 0
+    let err_msg = std.text.from_utf8_slice(out[0..(-err_n).to_u64()]) ?? ""
+    assert err_msg.contains("live modules require explicit @ts imports")
+}
