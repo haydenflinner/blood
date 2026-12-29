@@ -560,6 +560,210 @@ priv fn let_stmt_remove_range(text: str, start_v: u32, end_v: u32) -> Option<(u3
     .Some((s.to_u32(), e2.to_u32()))
 }
 
+/// True when `target` is referenced (read or written) inside `expr` without being shadowed.
+priv fn expr_mentions_name(m: lina.syntax.Module, id: lina.syntax.ExprId, target: str, shadow: Set<str>) -> bool {
+    if shadow.contains(target) { return false }
+    match m.expr(id).kind {
+        .Name(n) => n == target
+        .Quantity { number, .. } => expr_mentions_name(m, number, target, shadow)
+        .Field { base, .. } | .OptionalField { base, .. } => expr_mentions_name(m, base, target, shadow)
+        .Index { base, index } | .OptionalIndex { base, index } => {
+            expr_mentions_name(m, base, target, shadow) || expr_mentions_name(m, index, target, shadow)
+        }
+        .Call { callee, args } | .GenericCall { callee, args, .. } | .OptionalCall { callee, args } => {
+            if expr_mentions_name(m, callee, target, shadow) { return true }
+            for a in args { if expr_mentions_name(m, a.value, target, shadow) { return true } }
+            false
+        }
+        .MethodCall { recv, args, .. } | .GenericMethodCall { recv, args, .. } => {
+            if expr_mentions_name(m, recv, target, shadow) { return true }
+            for a in args { if expr_mentions_name(m, a.value, target, shadow) { return true } }
+            false
+        }
+        .Unary { operand, .. } | .Try(operand) | .Unwrap(operand) | .Raise(operand) | .Collect(operand) | .Norm(operand) | .Is { value: operand, .. } => {
+            expr_mentions_name(m, operand, target, shadow)
+        }
+        .Binary { lhs, rhs, .. } | .NamedOp { lhs, rhs, .. } => {
+            expr_mentions_name(m, lhs, target, shadow) || expr_mentions_name(m, rhs, target, shadow)
+        }
+        .ChainCmp { first, steps } => {
+            if expr_mentions_name(m, first, target, shadow) { return true }
+            for st in steps { if expr_mentions_name(m, st.rhs, target, shadow) { return true } }
+            false
+        }
+        .If { cond, then, otherwise } => {
+            expr_mentions_name(m, cond, target, shadow)
+                || block_mentions_name(m, then, target, shadow)
+                || (otherwise is .Some(o) && expr_mentions_name(m, o, target, shadow))
+        }
+        .IfLet { pat, value, then, otherwise, .. } => {
+            if expr_mentions_name(m, value, target, shadow) { return true }
+            let inner = shadow.clone()
+            if pat_binds_name(pat, target) { let _ = inner.insert(target.clone()) }
+            block_mentions_name(m, then, target, inner)
+                || (otherwise is .Some(o) && expr_mentions_name(m, o, target, shadow))
+        }
+        .Block(b) | .Loop(b) => block_mentions_name(m, b, target, shadow)
+        .While { cond, body } => {
+            expr_mentions_name(m, cond, target, shadow) || block_mentions_name(m, body, target, shadow)
+        }
+        .WhileLet { pat, value, body } => {
+            if expr_mentions_name(m, value, target, shadow) { return true }
+            let inner = shadow.clone()
+            if pat_binds_name(pat, target) { let _ = inner.insert(target.clone()) }
+            block_mentions_name(m, body, target, inner)
+        }
+        .For { binders, iter, guard, body, .. } => {
+            if expr_mentions_name(m, iter, target, shadow) { return true }
+            let inner = shadow.clone()
+            for bn in binders { if bn == target { let _ = inner.insert(target.clone()) } }
+            (guard is .Some(g) && expr_mentions_name(m, g, target, inner))
+                || expr_mentions_name(m, body, target, inner)
+        }
+        .Match { scrutinee, arms } => {
+            if expr_mentions_name(m, scrutinee, target, shadow) { return true }
+            for arm in arms {
+                let inner = shadow.clone()
+                if pat_binds_name(arm.pat, target) { let _ = inner.insert(target.clone()) }
+                if arm.guard is .Some(g) && expr_mentions_name(m, g, target, inner) { return true }
+                if expr_mentions_name(m, arm.body, target, inner) { return true }
+            }
+            false
+        }
+        .Lambda { params, body, .. } => {
+            let inner = shadow.clone()
+            for p in params { if p == target { let _ = inner.insert(target.clone()) } }
+            expr_mentions_name(m, body, target, inner)
+        }
+        .TypedLambda { params, body, .. } => {
+            let inner = shadow.clone()
+            for p in params { if p.name == target { let _ = inner.insert(target.clone()) } }
+            expr_mentions_name(m, body, target, inner)
+        }
+        .Catch { body, binder, handler, .. } => {
+            if expr_mentions_name(m, body, target, shadow) { return true }
+            let inner = shadow.clone()
+            if binder is .Some(bn) && bn == target { let _ = inner.insert(target.clone()) }
+            expr_mentions_name(m, handler, target, inner)
+        }
+        .Absolve { body, handler } => {
+            expr_mentions_name(m, body, target, shadow) || expr_mentions_name(m, handler, target, shadow)
+        }
+        .With { bindings, body } => {
+            for b in bindings { if expr_mentions_name(m, b.value, target, shadow) { return true } }
+            block_mentions_name(m, body, target, shadow)
+        }
+        .ListLit(items) | .Tuple(items) | .SetLit(items) => {
+            for it in items { if expr_mentions_name(m, it, target, shadow) { return true } }
+            false
+        }
+        .MapLit(entries) => {
+            for en in entries {
+                if expr_mentions_name(m, en.key, target, shadow) || expr_mentions_name(m, en.value, target, shadow) {
+                    return true
+                }
+            }
+            false
+        }
+        .StructLit { fields, base, .. } | .PathStructLit { fields, base, .. } => {
+            for f in fields { if expr_mentions_name(m, f.value, target, shadow) { return true } }
+            base is .Some(b) && expr_mentions_name(m, b, target, shadow)
+        }
+        .FStr(parts) => {
+            for part in parts {
+                match part {
+                    .Hole(h) => if expr_mentions_name(m, h, target, shadow) { return true }
+                    .HoleSpec { expr: h, .. } => if expr_mentions_name(m, h, target, shadow) { return true }
+                    _ => {}
+                }
+            }
+            false
+        }
+        .TStr { holes, .. } => {
+            for h in holes { if expr_mentions_name(m, h.expr, target, shadow) { return true } }
+            false
+        }
+        .Return(v) | .Break(v) => v is .Some(inner) && expr_mentions_name(m, inner, target, shadow)
+        .Range { start, end, .. } => {
+            (start is .Some(lo) && expr_mentions_name(m, lo, target, shadow))
+                || (end is .Some(hi) && expr_mentions_name(m, hi, target, shadow))
+        }
+        _ => false
+    }
+}
+
+priv fn stmt_mentions_name(m: lina.syntax.Module, sid: lina.syntax.StmtId, target: str, shadow: Set<str>) -> bool {
+    if shadow.contains(target) { return false }
+    match m.stmt(sid).kind {
+        .Let { value, otherwise, .. } | .LetPat { value, otherwise, .. } => {
+            expr_mentions_name(m, value, target, shadow)
+                || (otherwise is .Some(b) && block_mentions_name(m, b, target, shadow))
+        }
+        .Assign { target: tgt, value, .. } => {
+            expr_mentions_name(m, tgt, target, shadow) || expr_mentions_name(m, value, target, shadow)
+        }
+        .Expr(e) | .Check(e) | .Collect(e) | .Raise(e) | .Yield(e) => expr_mentions_name(m, e, target, shadow)
+        .Return(v) | .Break(v) => v is .Some(e) && expr_mentions_name(m, e, target, shadow)
+        .While { cond, body } => {
+            expr_mentions_name(m, cond, target, shadow) || block_mentions_name(m, body, target, shadow)
+        }
+        .WhileLet { pat, value, body } => {
+            if expr_mentions_name(m, value, target, shadow) { return true }
+            let inner = shadow.clone()
+            if pat_binds_name(pat, target) { let _ = inner.insert(target.clone()) }
+            block_mentions_name(m, body, target, inner)
+        }
+        .Loop(b) => block_mentions_name(m, b, target, shadow)
+        .For { binders, iter, guard, body, .. } => {
+            if expr_mentions_name(m, iter, target, shadow) { return true }
+            let inner = shadow.clone()
+            for bn in binders { if bn == target { let _ = inner.insert(target.clone()) } }
+            (guard is .Some(g) && expr_mentions_name(m, g, target, inner))
+                || block_mentions_name(m, body, target, inner)
+        }
+        .ForCollect { binders, iter, guard, body, .. } => {
+            if expr_mentions_name(m, iter, target, shadow) { return true }
+            let inner = shadow.clone()
+            for bn in binders { if bn == target { let _ = inner.insert(target.clone()) } }
+            (guard is .Some(g) && expr_mentions_name(m, g, target, inner))
+                || expr_mentions_name(m, body, target, inner)
+        }
+        _ => false
+    }
+}
+
+priv fn block_mentions_name(m: lina.syntax.Module, bid: lina.syntax.BlockId, target: str, shadow: Set<str>) -> bool {
+    let cur = shadow.clone()
+    let b = m.block(bid)
+    for sid in b.stmts {
+        if stmt_mentions_name(m, sid, target, cur) { return true }
+        match m.stmt(sid).kind {
+            .Let { name, .. } => if name == target { let _ = cur.insert(target.clone()) }
+            .LetPat { pat, .. } => if pat_binds_name(pat, target) { let _ = cur.insert(target.clone()) }
+            _ => {}
+        }
+    }
+    b.tail is .Some(t) && expr_mentions_name(m, t, target, cur)
+}
+
+/// True when `for inout h in iter { body }` passes `for inout`'s checker rules.
+priv fn can_rewrite_for_inout(
+    m: lina.syntax.Module,
+    checked: lina.check.Checked,
+    iter: lina.syntax.ExprId,
+    body: lina.syntax.BlockId,
+    root_name: str,
+) -> bool {
+    if !is_place_path(m, iter) { return false }
+    if !(checked.unwrap_refined(checked.expr_ty[iter.raw]) is .List(_)) { return false }
+    if block_mentions_name(m, body, root_name, Set.new()) { return false }
+    if lina.check.root_global(checked, m, iter) is .Some(g) {
+        if checked.globals[g].is_const { return false }
+        if lina.check.block_uses_world_fn(checked, m, body) { return false }
+    }
+    true
+}
+
 priv fn try_rewrite_for_elem(
     m: lina.syntax.Module,
     checked: lina.check.Checked,
@@ -584,7 +788,7 @@ priv fn try_rewrite_for_elem(
     if !scan.has_member_write { return false }
     let root_opt = place_root_name(m, iter)
     let roots: Set<str> = Set.new()
-    if root_opt is .Some(rn) { let _ = roots.insert(rn) }
+    if root_opt is .Some(rn) { let _ = roots.insert(rn.clone()) }
     let rebinds = block_rebinds_name(m, body, h)
     let changes_len = block_mutates_root_len(m, body, roots)
     if !scan.bad_use && !rebinds && !changes_len {
@@ -595,6 +799,14 @@ priv fn try_rewrite_for_elem(
             let iter_e = iter_loc.span.end.to_u64()
             let iter_text = loc.text[iter_s..iter_e].clone()
             if find_for_header_range(loc.text, loc.span.start.to_u64(), iter_e, h) is .Some((hs, he)) {
+                if root_opt is .Some(rn) && can_rewrite_for_inout(m, checked, iter, body, rn) {
+                    if !has_span_overlap(buckets[bi].edits, hs, hs) {
+                        buckets[bi].edits.push(TextEdit { start: hs, end: hs, replacement: "inout " })
+                        buckets[bi].calls_rewritten += 1
+                        return true
+                    }
+                    return false
+                }
                 let idx_name = "${h}_i"
                 let n: u64 = 1
                 while loc.text.contains(idx_name) {
@@ -1209,7 +1421,7 @@ priv fn collect_elem_block(
         let loc = sm.locate(st.span)
         if should_skip_file(loc.file, skip_dir) { continue }
         match st.kind {
-            .For { binders, iter, body, skip_null: false, guard: .None } => {
+            .For { binders, iter, body, skip_null: false, guard: .None, inout: false } => {
                 if try_rewrite_for_elem(m, checked, sm, skip_dir, st.span, binders, iter, body, mut buckets, mut idx_map, mut warnings) {
                     continue
                 }
@@ -1484,7 +1696,7 @@ priv fn has_elem_cand_block(m: lina.syntax.Module, sm: lina.load.SourceMap, skip
         let loc = sm.locate(st.span)
         let in_skip = should_skip_file(loc.file, skip_dir)
         match st.kind {
-            .For { binders, iter, body, skip_null: false, guard: .None } => {
+            .For { binders, iter, body, skip_null: false, guard: .None, inout: false } => {
                 if !in_skip && binders.len() == 1 && binders[0] != "_" && is_place_path(m, iter) {
                     let scan = ElemUseScan {}
                     scan_elem_block(m, body, binders[0], false, mut scan)
@@ -1607,7 +1819,7 @@ priv fn has_elem_write_cand(m: lina.syntax.Module, sm: lina.load.SourceMap, skip
                 if has_elem_cand_block(m, sm, skip_dir, def.body) { return true }
             }
             .Stmt(sid) => match m.stmt(sid).kind {
-                .For { binders, iter, body, skip_null: false, guard: .None } => {
+                .For { binders, iter, body, skip_null: false, guard: .None, inout: false } => {
                     if !should_skip_file(sm.locate(m.stmt(sid).span).file, skip_dir)
                         && binders.len() == 1 && binders[0] != "_" && is_place_path(m, iter) {
                         let scan = ElemUseScan {}
@@ -1646,10 +1858,13 @@ priv fn collect_elem_write_rewrites(
                 let loc = sm.locate(m.stmt(sid).span)
                 if should_skip_file(loc.file, skip_dir) || skip_elem.contains(lina.load.normalize_path(loc.file)) { continue }
                 match m.stmt(sid).kind {
-                    .For { binders, iter, body, skip_null: false, guard: .None } => {
+                    .For { binders, iter, body, skip_null: false, guard: .None, inout: false } => {
                         if !try_rewrite_for_elem(m, checked, sm, skip_dir, m.stmt(sid).span, binders, iter, body, mut buckets, mut idx_map, mut warnings) {
                             collect_elem_block(m, checked, sm, skip_dir, body, mut buckets, mut idx_map, mut warnings)
                         }
+                    }
+                    .For { body, .. } => {
+                        collect_elem_block(m, checked, sm, skip_dir, body, mut buckets, mut idx_map, mut warnings)
                     }
                     .Expr(e) => collect_elem_expr(m, checked, sm, skip_dir, e, mut buckets, mut idx_map, mut warnings)
                     _ => {}
