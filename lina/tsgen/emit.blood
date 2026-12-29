@@ -45,6 +45,17 @@ priv fn finally_stmt(m: Source, id: lina.syntax.ExprId) -> Option<str> fails { U
     .Some("try ${blocks[0]} finally ${blocks[1]}")
 }
 
+// A fallible function already propagates by throwing in JS. Only a nullable
+// producer needs to test the returned value and leave its caller.
+priv fn fallible_call(m: Source, id: lina.syntax.ExprId) -> bool {
+    let .Call { callee, .. } = m.tree.expr(id).kind else { return false }
+    let .Name(n) = m.tree.expr(callee).kind else { return false }
+    for item in m.tree.items {
+        if item is .Fn(f) && f.name == n && f.ret is .Some(t) { return m.tree.type_expr(t).kind is .Fallible(_) }
+    }
+    false
+}
+
 priv fn body(m: Source, id: lina.syntax.BlockId, returns: bool) -> str fails { Unsupported } {
     let block = m.tree.block(id)
     let out = "{\n"
@@ -53,7 +64,8 @@ priv fn body(m: Source, id: lina.syntax.BlockId, returns: bool) -> str fails { U
         let st = m.tree.stmt(s)
         if st.kind is .Let { name, ty, value, unwrap: false, otherwise: .None } && m.tree.expr(value).kind is .Try(v) {
             let n = ident(name)
-            out.push("let $n${annotation(m, ty)?} = ${expr(m, v)?};\nif ($n == null) return null;\n")
+            out.push("let $n${annotation(m, ty)?} = ${expr(m, v)?};\n")
+            if !fallible_call(m, v) { out.push("if ($n == null) return null;\n") }
             continue
         }
         if st.kind is .Let { name, ty, value, unwrap: false, otherwise: .None } && name != "_" {
@@ -67,7 +79,14 @@ priv fn body(m: Source, id: lina.syntax.BlockId, returns: bool) -> str fails { U
             // The initializer of a shadow sees the old binding in Lina.
             let shadows = for e in m.tree.exprs {
                 if e.span.start >= init.span.start && e.span.end <= init.span.end && e.kind is .Name(n) && n == name {
-                    break true
+                    // References inside callbacks run after initialization and can
+                    // capture the binding being declared.
+                    let delayed = for inner in m.tree.exprs {
+                        if inner.span.start >= init.span.start && inner.span.end <= init.span.end
+                            && inner.span.start <= e.span.start && inner.span.end >= e.span.end
+                            && (inner.kind is .Lambda { .. } || inner.kind is .TypedLambda { .. }) { break true }
+                    } else { false }
+                    if !delayed { break true }
                 }
             } else { false }
             if shadows {
@@ -154,7 +173,15 @@ priv fn statement(m: Source, id: lina.syntax.StmtId) -> str fails { Unsupported 
                 }
             }
             if m.tree.expr(value).kind is .Name(_) && shape(m, value) == "list" { init = "$init.slice()" }
-            if name == "_" { "$init;" } else { "let ${ident(name)}$ann = $init;" }
+            // TypeScript preserves discriminant narrowing through immutable aliases.
+            let binding = "let"
+            if m.tree.expr(value).kind is .Field { .. } {
+                binding = "const"
+                for st in m.tree.stmts {
+                    if st.kind is .Assign { target, .. } && m.tree.expr(target).kind is .Name(n) && n == name { binding = "let"; break }
+                }
+            }
+            if name == "_" { "$init;" } else { "$binding ${ident(name)}$ann = $init;" }
         }
         .LetPat { pat: .Bind { name, .. }, value, otherwise: .None, .. } => {
             "let [${ident(name)}] = ${expr(m, value)?};"
@@ -183,6 +210,7 @@ priv fn statement(m: Source, id: lina.syntax.StmtId) -> str fails { Unsupported 
         }
         .Assign { target, op, value } => {
             if op.is_none() && m.tree.expr(target).kind is .Name(n) && m.tree.expr(value).kind is .Try(v) {
+                if fallible_call(m, v) { return "${ident(n)} = ${expr(m, v)?};" }
                 return "{ const __next = ${expr(m, v)?}; if (__next == null) return null; ${ident(n)} = __next; }"
             }
             if m.tree.expr(target).kind is .Index { base, index } && column(shape(m, base)) && column(shape(m, index)) {
@@ -267,7 +295,11 @@ priv fn declaration(m: Source, attrs: [lina.syntax.Attr], name: str, type_only: 
                         _ => "{ $symbol as $local }"
                     }
                     let kind = if type_only { "type " } else { "" }
-                    let line = "import $kind$clause from ${std.json.encode(a[1])};\n"
+                    let attributes = if !type_only && a[1].ends_with(".json") { " with { type: 'json' }" } else { "" }
+                    let spec = if m.companion && (a[1].starts_with("./") || a[1].starts_with("../")) {
+                        relative_import(".", std.path.normalize(std.path.join(m.module_dir, a[1])))
+                    } else { std.json.encode(a[1]) }
+                    let line = "import $kind$clause from $spec$attributes;\n"
                     if !out.contains(line) { out.push(line) }
                 }
                 return .None
@@ -276,6 +308,23 @@ priv fn declaration(m: Source, attrs: [lina.syntax.Attr], name: str, type_only: 
         }
     }
     .Some(prefix)
+}
+
+// Module exports are imported as a group. JS bindings local to the module
+// must also be in scope when a top-level test refers to them directly.
+priv fn used_in_tests(m: Source, attrs: [lina.syntax.Attr], name: str) -> bool {
+    if !marked(attrs, "import") && !marked(attrs, "default_import") && !marked(attrs, "ns_import") { return false }
+    for e in m.tree.exprs {
+        if e.kind is .Name(n) && n == name {
+            for item in m.tree.items {
+                if item is .Stmt(id) {
+                    let span = m.tree.stmt(id).span
+                    if span.start <= e.span.start && span.end >= e.span.end { return true }
+                }
+            }
+        }
+    }
+    false
 }
 
 priv fn generate(m: Source, tests: bool) -> str fails { Unsupported } {
@@ -295,7 +344,14 @@ priv fn generate(m: Source, tests: bool) -> str fails { Unsupported } {
     }
     let checks = ""
     for item in m.tree.items {
-        if m.companion && !(item is .Stmt(_)) { continue }
+        if m.companion && !(item is .Stmt(_)) {
+            let needed = match item {
+                .Fn(f) => used_in_tests(m, f.attrs, f.name)
+                .Const(c) => used_in_tests(m, c.attrs, c.name)
+                _ => false
+            }
+            if !needed { continue }
+        }
         match item {
             .Fn(f) => {
                 if f.pact is .Some(pact) && (pact == "Upgrade" || pact == "FromList") {
@@ -416,6 +472,19 @@ priv fn protected_body(m: Source, x: lina.syntax.ExprId, returns: bool) -> str f
     "{ $prefix${expr(m, x)?}; }"
 }
 
+// JS handlers inspecting the thrown Error need the object. Lina string
+// handlers still receive the rendered message.
+priv fn handles_object(m: Source, handler: lina.syntax.ExprId, name: str) -> bool {
+    let span = m.tree.expr(handler).span
+    for e in m.tree.exprs {
+        if e.span.start < span.start || e.span.end > span.end { continue }
+        if e.kind is .Call { callee, args } && !args.is_empty()
+            && m.tree.expr(callee).kind is .Name(n) && (n == "is_error" || n == "js_as" || n == "js_instanceof")
+            && m.tree.expr(args[0].value).kind is .Name(arg) && arg == name { return true }
+    }
+    false
+}
+
 priv fn absolve(m: Source, inner: lina.syntax.ExprId, handler: lina.syntax.ExprId, returns: bool) -> str fails { Unsupported } {
     let h = m.tree.expr(handler)
     let (name, result) = match h.kind {
@@ -423,7 +492,9 @@ priv fn absolve(m: Source, inner: lina.syntax.ExprId, handler: lina.syntax.ExprI
         .TypedLambda { params, body: ret, is_async: false, .. } if params.len() == 1 => (params[0].name.clone(), ret)
         _ => fail Unsupported { at: h.span.start, reason: "absolve handler" }
     }
-    let bind = if name == "_" { "" } else { "const ${ident(name)} = __error instanceof Error ? __error.message : String(__error);" }
+    let bind = if name == "_" { "" }
+        else if handles_object(m, result, name) { "const ${ident(name)} = __error;" }
+        else { "const ${ident(name)} = __error instanceof Error ? __error.message : String(__error);" }
     "try ${protected_body(m, inner, returns)?} catch (__error) { if (__error instanceof Error && Symbol.for('lina.fault') in __error) throw __error; $bind ${protected_body(m, result, returns)?} }"
 }
 
