@@ -1,0 +1,194 @@
+namespace lina.lsp
+
+/// Replaces `source[start..end]` with `text` using UTF-8 byte offsets.
+/// Use `utf16_offset_to_byte` and `byte_offset_to_utf16` at UTF-16 editor boundaries.
+@derive(Eq, Show)
+pub struct TextEdit {
+    pub start: u64
+    pub end: u64
+    pub text: str
+}
+
+/// Closed edit plan produced by a refactoring action.
+@derive(Eq, Show)
+pub struct RefactorPlan {
+    pub title: str
+    pub edits: Vec<TextEdit>
+}
+
+/// Failure returned when a refactoring requires a source file that parses and checks cleanly.
+@derive(Eq, Show)
+pub struct RefactorError {
+    pub message: str
+}
+
+/// Byte offset of the start of the line containing `at`.
+priv fn line_start(src: str, at: u64) -> u64 {
+    let i = if at <= src.len() { at } else { src.len() }
+    while i > 0 {
+        if src.byte(i - 1) == '\n' { return i }
+        i -= 1
+    }
+    0
+}
+
+/// Leading spaces and tabs of the line containing `at`.
+priv fn indent_of(src: str, at: u64) -> str {
+    let ls = line_start(src, at)
+    let lim = if at <= src.len() { at } else { src.len() }
+    let hi = ls
+    while hi < lim && (src.byte(hi) == ' ' || src.byte(hi) == '\t') {
+        hi += 1
+    }
+    src[ls..hi].clone()
+}
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+/// Applies non-overlapping byte-range edits to `src` from back to front so offsets remain valid.
+pub fn apply_edits(src: str, edits: [TextEdit]) -> str {
+    let sorted: Vec<TextEdit> = []
+    for e in edits {
+        sorted.push(TextEdit { start: e.start, end: e.end, text: e.text.clone() })
+    }
+    // Sort descending by `start` (ties break descending by `end`).
+    sorted.sort_by { a, b =>
+        if a.start > b.start {
+            .Less
+        } else if a.start < b.start {
+            .Greater
+        } else if a.end > b.end {
+            .Less
+        } else if a.end < b.end {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+    let out = src.clone()
+    for e in sorted {
+        let s = if e.start <= out.len() { e.start } else { out.len() }
+        let end_off = if e.end <= out.len() { e.end } else { out.len() }
+        let lo = if s <= end_off { s } else { end_off }
+        let hi = if end_off >= s { end_off } else { s }
+        let next = out[0..lo].clone()
+        next.push(e.text)
+        next.push(out[hi..out.len()])
+        out = move next
+    }
+    out
+}
+
+/// Splice plan for filling missing `match` arms: replace `source[from..to]` with `text`
+/// and place the caret at `cursor_at` (relative to the spliced text when past `to`).
+@derive(Eq, Show)
+pub struct MatchArmsPlan {
+    pub from: u64
+    pub to: u64
+    pub text: str
+    pub cursor_at: u64
+    pub count: u64
+}
+
+/// Converts a `MatchArmsPlan` into the shared `RefactorPlan` edit list.
+pub fn MatchArmsPlan.to_plan(p: MatchArmsPlan) -> RefactorPlan {
+    let word = if p.count == 1 { "arm" } else { "arms" }
+    RefactorPlan {
+        title: "Add ${p.count} missing match $word"
+        edits: [TextEdit { start: p.from, end: p.to, text: p.text.clone() }]
+    }
+}
+
+/// Finds the last `}` strictly before `end_off` in `src`.
+priv fn rfind_byte(src: str, lo: u64, hi: u64, want: u8) -> Option<u64> {
+    let i = if hi <= src.len() { hi } else { src.len() }
+    let start = if lo <= i { lo } else { i }
+    while i > start {
+        i -= 1
+        if src.byte(i) == want { return .Some(i) }
+    }
+    .None
+}
+
+/// Finds the first `want` byte in `src[lo..hi]`.
+priv fn find_byte_in(src: str, lo: u64, hi: u64, want: u8) -> Option<u64> {
+    let end_off = if hi <= src.len() { hi } else { src.len() }
+    let i = if lo <= end_off { lo } else { end_off }
+    while i < end_off {
+        if src.byte(i) == want { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+/// Builds arm skeletons for every pattern missing from the innermost `match` covering byte
+/// `offset` in `source`. Uses `lina.check.Checked.missing_match_arms` so errors elsewhere in
+/// the file do not block filling an incomplete match. Returns `.None` when `offset` is outside
+/// a match, the match uses `!`, or the match is already exhaustive.
+pub fn match_arms(source: str, offset: u64) -> Option<MatchArmsPlan> {
+    let parsed = try lina.syntax.parse(source)
+    let .Ok(m) = parsed else { return .None }
+    let best_id: Option<u32> = .None
+    let best_len: u64 = std.u64.MAX
+    let best_scrut_end: u64 = 0
+    let best_span = lina.syntax.Span { start: 0, end: 0 }
+    for i in 0..m.exprs.len() {
+        let ex = m.exprs[i]
+        if ex.kind is .Match { scrutinee, has_panic, .. } {
+            if has_panic { continue }
+            let sp = ex.span
+            let s = sp.start.to_u64()
+            let e = sp.end.to_u64()
+            if s <= offset && offset <= e && e - s < best_len {
+                best_len = e - s
+                best_id = .Some(i.to_u32())
+                best_scrut_end = m.expr(scrutinee).span.end.to_u64()
+                best_span = sp
+            }
+        }
+    }
+    let .Some(match_raw) = best_id else { return .None }
+    let checked = lina.check.check(m)
+    let .Some(pats) = checked.missing_match_arms.get_view(match_raw) else { return .None }
+    if pats.len() == 0 { return .None }
+    let span_start = best_span.start.to_u64()
+    let span_end = best_span.end.to_u64()
+    let .Some(close) = rfind_byte(source, span_start, span_end, '}') else { return .None }
+    let .Some(open) = find_byte_in(source, best_scrut_end, span_end, '{') else { return .None }
+    let from = close
+    while from > open + 1 && is_ascii_ws(source.byte(from - 1)) {
+        from -= 1
+    }
+    let mpad = indent_of(source, span_start)
+    let apad = mpad.clone()
+    apad.push("    ")
+    let bpad = apad.clone()
+    bpad.push("    ")
+    let text = ""
+    let cursor_rel: u64 = 0
+    for i in 0..pats.len() {
+        let pat = pats[i]
+        if i == 0 {
+            cursor_rel = 1 + apad.len() + pat.len() + 6 + bpad.len()
+        }
+        text.push("\n")
+        text.push(apad)
+        text.push(pat)
+        text.push(" => {\n")
+        text.push(bpad)
+        text.push("\n")
+        text.push(apad)
+        text.push("},")
+    }
+    text.push("\n")
+    text.push(mpad)
+    .Some(MatchArmsPlan {
+        from
+        to: close
+        text
+        cursor_at: from + cursor_rel
+        count: pats.len()
+    })
+}
