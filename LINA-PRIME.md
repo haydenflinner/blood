@@ -398,6 +398,8 @@ Library:
 - `list.each(f)` gives the list of results, as `map` does, and its lambda
   may change the variables it captures.
 - `str.sed` returns `str`. Raw bytes across `fs`, `bytes`, `crypto`, `http`, `net`, and `process` use `bytes::Bytes` (and `[int]` coerces to `bytes::Bytes` on std kit calls).
+- **Default alphabet for string generators**: Lina′ does not yet ship a random or enumerated string generator in `lina/std`, `lina/explore`, or `lina/rt` (old Lina's `Arbitrary` for `str` in `crates/library/src/arb.lina:69` has not been ported; `std::explore` takes caller-supplied actions). Any string generator added for property, fuzz, or explore runs must include all four UTF-8 classes in its default alphabet alongside ASCII: accented Latin (two-byte, e.g. `é`, `ü`, `Ä`), CJK (three-byte, e.g. `日`, `本`, `漢`), supplementary-plane emoji (four-byte, e.g. `😀`, `🚀`), and at least one joined emoji sequence (ZWJ, e.g. `👨‍👩‍👧`).
+- **Known string casing limit**: `to_upper`, `to_lower`, and `capitalize` use Blood's simple 1-to-1 scalar mapping (`std.text.upper` / `std.text.lower`), so multi-scalar mappings (`"straße".to_upper() == "STRASSE"`, `"İ".to_lower() == "i\u{0307}"`) differ from old Lina's Rust `str` casing until full SpecialCasing is used.
 - Killing a whole process group is not available: the granular host surface
   has no call for a negative pid, and this work does not widen it.
 - `pkg/tls` behind `std::http` is unaudited (Blood's own statement).
