@@ -1,0 +1,293 @@
+/// Bounded `machine` exploration built directly on [[Session]] (`r[lina.machine.explore]`,
+/// `r[lina.machine.counterexample]`).
+///
+/// Uses [[Session]] for the BFS queue, visited set, depth tracking, state-cap budget, and
+/// parent links; layers edge recording, `max_depth` frontier checking, and `eventually`
+/// lasso-cycle DFS on top.
+namespace lina.explore
+
+/// Outcome of exploring one `machine` declaration.
+@derive(Copy, Eq, Show)
+pub enum MachineStatus {
+    /// Exhaustively explored within bounds; all invariants and liveness checks held.
+    Passed
+    /// An `invariant` returned `false` on a reachable state.
+    InvariantViolated
+    /// A reachable cycle (including stuttering/self-loop deadlocks) never satisfied an `eventually` predicate.
+    EventuallyViolated
+    /// `max_states` or `max_depth` stopped the search before finishing. Never reported as `Passed`.
+    Capped
+}
+
+/// Complete exploration report for one `machine` declaration.
+pub struct MachineOutcome {
+    pub name: str
+    pub status: MachineStatus
+    pub states_explored: u64
+    pub max_depth_reached: u64
+    pub property: str = ""
+    pub property_kind: str = ""
+    pub cap_reason: str = ""
+    pub cycle_start: Option<u64> = .None
+    /// `(action_label, rendered_state)` steps from an initial state to the violation/cycle.
+    pub trace: Vec<(str, str)> = []
+}
+
+/// Human-readable single- or multi-line report including the shortest counterexample trace.
+pub fn MachineOutcome.format_human(o: MachineOutcome) -> str {
+    let status_word = match o.status {
+        .Passed => "passed"
+        .InvariantViolated => "invariant_violated"
+        .EventuallyViolated => "eventually_violated"
+        .Capped => "capped"
+    }
+    let out = "machine `${o.name}`: $status_word (${o.states_explored} states, max depth ${o.max_depth_reached})"
+    if o.property.len() > 0 {
+        out.push(" — ${o.property_kind} `${o.property}` failed")
+    }
+    if o.cap_reason.len() > 0 {
+        out.push(" — search capped at ${o.cap_reason}")
+    }
+    for i in 0..o.trace.len() {
+        let (act, st) = o.trace[i]
+        let tag = if o.cycle_start is .Some(cs) && cs == i { " [cycle start]" } else { "" }
+        out.push("\n  [$i] $act -> $st$tag")
+    }
+    if o.cycle_start is .Some(cs) {
+        out.push("\n  ... loops back to step [$cs]")
+    }
+    out
+}
+
+priv struct MachineEdge {
+    action: str
+    target: u64
+}
+
+priv fn build_machine_trace<S>(
+    sess: Session<S, str>,
+    rendered: [str],
+    leaf: u64,
+) -> Vec<(str, str)> {
+    let rev: Vec<u64> = []
+    let cur: Option<u64> = .Some(leaf)
+    while cur is .Some(ix) {
+        rev.push(ix)
+        cur = sess.parent_of(ix)
+    }
+    let out: Vec<(str, str)> = []
+    let k = rev.len()
+    while k > 0u64 {
+        k -= 1u64
+        let ix = rev[k]
+        let label = sess.via_of(ix) ?? "init"
+        out.push((label, rendered[ix].clone()))
+    }
+    out
+}
+
+priv fn dfs_lasso(
+    cur: u64,
+    edges: [Vec<MachineEdge>],
+    satisfies: [bool],
+    mut visited: Vec<bool>,
+    mut stack: Vec<u64>,
+    mut actions: Vec<str>,
+    mut on_stack: Vec<Option<u64>>,
+) -> Option<(Vec<u64>, Vec<str>, u64)> {
+    on_stack[cur] = .Some(stack.len())
+    stack.push(cur)
+
+    for e in edges[cur] {
+        if satisfies[e.target] { continue }
+        if on_stack[e.target] is .Some(pos) {
+            let path = stack.clone()
+            path.push(e.target)
+            let acts = actions.clone()
+            acts.push(e.action.clone())
+            return .Some((path, acts, pos))
+        }
+        if !visited[e.target] {
+            actions.push(e.action.clone())
+            let found = dfs_lasso(e.target, edges, satisfies, mut visited, mut stack, mut actions, mut on_stack)
+            if found is .Some(_) {
+                return found
+            }
+            actions.truncate(actions.len() - 1u64)
+        }
+    }
+
+    stack.truncate(stack.len() - 1u64)
+    on_stack[cur] = .None
+    visited[cur] = true
+    .None
+}
+
+priv fn find_bad_lasso<S>(
+    sess: Session<S, str>,
+    edges: [Vec<MachineEdge>],
+    satisfies: [bool],
+) -> Option<(Vec<u64>, Vec<str>, u64)> {
+    let n = sess.len()
+    let visited = Vec.filled(n, false)
+    let on_stack: Vec<Option<u64>> = Vec.filled(n, .None)
+    let stack: Vec<u64> = []
+    let actions: Vec<str> = []
+    for root in 0..n {
+        if sess.depth_of(root) != 0u64 || satisfies[root] { continue }
+        let found = dfs_lasso(root, edges, satisfies, mut visited, mut stack, mut actions, mut on_stack)
+        if found is .Some(_) { return found }
+    }
+    .None
+}
+
+/// Explores a bounded `machine` breadth-first from `init_states()` through `step_names`
+/// up to `max_states` and `max_depth`, reusing [[Session]] for BFS state management.
+///
+/// Checks every invariant on every reached state (returning the shortest counterexample on
+/// violation), checks every `eventually` predicate for reachable cycles where it never holds,
+/// and reports `MachineStatus.Capped` if a bound stops exploration before completion.
+pub fn explore_machine<S: std.Storable + std.Clone>(
+    name: str,
+    max_states: u64,
+    max_depth: u64,
+    init_states: fn() -> Vec<(str, S)>,
+    step_names: [str],
+    apply_step: fn(u64, S) -> S,
+    inv_names: [str],
+    check_inv: fn(u64, S) -> bool,
+    evt_names: [str],
+    check_evt: fn(u64, S) -> bool,
+    render: fn(S) -> str,
+) -> MachineOutcome {
+    let cap_states = if max_states == 0u64 { 1u64 } else { max_states }
+    let cfg = SearchConfig { max_depth, max_states: cap_states }
+    let sess: Session<S, str> = Session.empty(name, cfg)
+    let rendered: Vec<str> = []
+    let edges: Vec<Vec<MachineEdge>> = []
+    let key_to_idx: std.Map<str, u64> = std.Map.new()
+    let cap_reason = ""
+
+    let inits = init_states()
+    for (label, st) in inits {
+        let key = render(st.clone())
+        if sess.seen_contains(key) { continue }
+        let .Some(idx) = sess.add_init(label, st.clone(), key.clone()) else {
+            if cap_reason.len() == 0 { cap_reason = "max_states=$cap_states" }
+            break
+        }
+        key_to_idx.insert(key.clone(), idx)
+        rendered.push(key)
+        edges.push([])
+        for ii in 0..inv_names.len() {
+            if !check_inv(ii, st.clone()) {
+                return MachineOutcome {
+                    name: name.clone()
+                    status: .InvariantViolated
+                    states_explored: sess.bfs_states
+                    max_depth_reached: sess.max_depth_reached
+                    property: inv_names[ii].clone()
+                    property_kind: "invariant"
+                    trace: build_machine_trace(sess, rendered, idx)
+                }
+            }
+        }
+    }
+
+    while sess.next_bfs() is .Some((cur, cur_state)) {
+        for si in 0..step_names.len() {
+            let act = step_names[si]
+            let next = apply_step(si, cur_state.clone())
+            let key = render(next.clone())
+            if key_to_idx.lookup(key) is .Some(existing) {
+                edges[cur].push(MachineEdge { action: act.clone(), target: existing })
+                continue
+            }
+            let .Some(next_idx) = sess.push_bfs(cur, act.clone(), next.clone(), key.clone()) else {
+                if cap_reason.len() == 0 { cap_reason = "max_states=$cap_states" }
+                break
+            }
+            key_to_idx.insert(key.clone(), next_idx)
+            rendered.push(key)
+            edges.push([])
+            edges[cur].push(MachineEdge { action: act.clone(), target: next_idx })
+            for ii in 0..inv_names.len() {
+                if !check_inv(ii, next.clone()) {
+                    return MachineOutcome {
+                        name: name.clone()
+                        status: .InvariantViolated
+                        states_explored: sess.bfs_states
+                        max_depth_reached: sess.max_depth_reached
+                        property: inv_names[ii].clone()
+                        property_kind: "invariant"
+                        trace: build_machine_trace(sess, rendered, next_idx)
+                    }
+                }
+            }
+        }
+        if sess.hit_budget { break }
+    }
+
+    // Check whether any frontier node at `max_depth` has an unvisited successor.
+    if cap_reason.len() == 0 && step_names.len() > 0 {
+        for idx in 0..sess.len() {
+            if sess.depth_of(idx) < max_depth { continue }
+            let st = sess.model_at(idx)
+            for si in 0..step_names.len() {
+                let next = apply_step(si, st.clone())
+                let key = render(next)
+                if !sess.seen_contains(key) {
+                    cap_reason = "max_depth=$max_depth"
+                    break
+                }
+            }
+            if cap_reason.len() > 0 { break }
+        }
+    }
+
+    for ei in 0..evt_names.len() {
+        let satisfies: Vec<bool> = Vec.filled(sess.len(), false)
+        for i in 0..sess.len() {
+            satisfies[i] = check_evt(ei, sess.model_at(i))
+        }
+        if find_bad_lasso(sess, edges, satisfies) is .Some((path, acts, cycle_start)) {
+            let trace: Vec<(str, str)> = []
+            for p in 0..path.len() {
+                let node_idx = path[p]
+                let act = if p == 0u64 {
+                    sess.via_of(node_idx) ?? "init"
+                } else {
+                    acts[p - 1u64].clone()
+                }
+                trace.push((act, rendered[node_idx].clone()))
+            }
+            return MachineOutcome {
+                name: name.clone()
+                status: .EventuallyViolated
+                states_explored: sess.bfs_states
+                max_depth_reached: sess.max_depth_reached
+                property: evt_names[ei].clone()
+                property_kind: "eventually"
+                cycle_start: .Some(cycle_start)
+                trace
+            }
+        }
+    }
+
+    if cap_reason.len() > 0 {
+        return MachineOutcome {
+            name: name.clone()
+            status: .Capped
+            states_explored: sess.bfs_states
+            max_depth_reached: sess.max_depth_reached
+            cap_reason
+        }
+    }
+
+    MachineOutcome {
+        name: name.clone()
+        status: .Passed
+        states_explored: sess.bfs_states
+        max_depth_reached: sess.max_depth_reached
+    }
+}
