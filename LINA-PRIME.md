@@ -299,18 +299,26 @@ Language:
 - **One level of null.** `T??` is `T?`. A variant pattern matches a `T?`
   value directly.
 - **Float `==` is refused.** Compare with a tolerance or an ordering.
-- **An error is its message text.** `raise` takes text (a template string is
-  rendered where it is raised); `catch |e|` binds a `str`. `raise` of an enum
-  value is refused (70 sites in `memex-blood-port/runtime/blood_compress.lina`;
-  the edits are in `dsa-tools-corpus-edits.patch`). `e is Template`
-  and `e.holes()` on an error are refused with that explanation. One file in
-  the owner's tree uses them (`host/web/lessons/tyro-kit.lina`, the block at
-  lines 988-990 and the `check _bad_flag_holes == 2` line).
-- **There is no `any` type.** A caught error is `str`, so a handler
-  parameter written `e: any` becomes `e: str`. Three sites under `tools/`
-  (`memex-blood-port/runtime/blood_rt.lina:4695` and `:4738`, which match the
-  error against enum variants and need that match rewritten over the text,
-  and `memex-bots/botd.lina:632`).
+- **Closed per-program typed errors; raised templates render to `str`.**
+  `raise` accepts text (`str`), template strings (`t"..."`, rendered to `str`
+  where raised), and concrete non-linear `enum` or `struct` values. Each
+  compiled program synthesizes one closed `LinaError` enum (`Text(str)` plus
+  one variant per distinct raised type) and elaborates `T!` to
+  `Result<T, LinaError>`, wrapping host `@blood` `Result<T, str>` errors as
+  `LinaError.Text` at the boundary. `lina.check` infers each function's closed
+  raised-type set to a fixed point across `?` and direct `T!` returns, and
+  checks optional `T!ErrType` / `T!(E1 | E2)` annotations when written. In
+  `catch |e|` (and `absolve |e|`), `e` is `str` when the caught set is
+  text-only, `E` when it is one concrete type `{E}`, and the closed error
+  value when mixed — matched exhaustively by type, variant, or struct pattern
+  without a `_ =>` arm (an arm outside the caught set is refused as
+  unreachable), while `f"{e}"` and `str` slots format via `Show`. Because a
+  raised template is rendered to `str` where raised, `e is Template` and
+  `e.holes()` on a caught error remain refused (`host/web/lessons/tyro-kit.lina`,
+  the block at lines 988-990 and the `check _bad_flag_holes == 2` line).
+- **There is no `any` type.** Write the concrete error type (or `str` for
+  text errors), or omit the type annotation on `catch |e|`
+  (`tools/memex-bots/botd.lina:632`).
 - **Union types (`T | Undef`) are not in native Lina′.** The files that use
   them (`host/web/memex/*.lina`) are served by the TypeScript generator and
   the VM.
