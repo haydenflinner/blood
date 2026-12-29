@@ -1,0 +1,525 @@
+namespace lina.sysx.regex
+
+/// A compiled regular expression value carrying its normalized pattern text.
+/// Follows `lina.str.re` and Rust's `std::regex::Regex`.
+@derive(Eq, Ord, Hash, Show)
+pub struct Regex {
+    pub pattern: str
+}
+
+priv enum Engine {
+    Linear(regex.Matcher)
+    Pcre(regex.PcreMatcher)
+}
+
+/// Normalizes a `re"..."` body: a JavaScript-form `/pattern/flags` body maps its `i`, `m`,
+/// and `s` flags onto an inline `(?ims)` prefix; `g`, `u`, `y`, `d`, and `v` are ignored because
+/// the methods select single vs. all matches by name.
+pub fn re_body_pattern(body: str) -> str {
+    if body.len() >= 2 && body.byte(0) == '/' {
+        let slash: Option<u64> = .None
+        let i = body.len()
+        while i > 1 {
+            i -= 1
+            if body.byte(i) == '/' {
+                slash = .Some(i)
+                break
+            }
+        }
+        if slash is .Some(pos) {
+            let flags = body[pos + 1..body.len()]
+            let all_ok = true
+            let inline = ""
+            for k in 0..flags.len() {
+                let b = flags.byte(k)
+                if b == 'i' || b == 'm' || b == 's' {
+                    inline.push_byte(b)
+                } else if b == 'g' || b == 'u' || b == 'y' || b == 'd' || b == 'v' {
+                    // Accepted JS flag that changes nothing in method-named matching.
+                } else {
+                    all_ok = false
+                    break
+                }
+            }
+            if all_ok {
+                let pat = body[1..pos].clone()
+                if inline.len() == 0 {
+                    return pat
+                }
+                return "(?$inline)$pat"
+            }
+        }
+    }
+    body.clone()
+}
+
+/// Builds a `Regex` value from a `re"..."` literal body.
+pub fn re_lit(body: str) -> Regex {
+    Regex { pattern: re_body_pattern(body) }
+}
+
+/// Compiles `pattern` using `pkg/regex`'s linear-time `Matcher`, falling back to `compile_pcre`
+/// for patterns needing lookbehind, positive lookahead, or backreferences.
+priv fn compile_engine(pattern: str) -> Result<Engine, str> {
+    let opts = regex.CompileOptions { budget: .Runtime }
+    match (try regex.Matcher.compile(pattern, opts)) {
+        .Ok(m) => return .Ok(.Linear(m))
+        .Err(e1) => {
+            match (try regex.compile_pcre(pattern)) {
+                .Ok(pm) => return .Ok(.Pcre(pm))
+                .Err(_) => return .Err("invalid regex `$pattern`: ${e1.why}")
+            }
+        }
+    }
+}
+
+priv fn step_scalar(hay: str, pos: u64) -> u64 {
+    if pos >= hay.len() { return hay.len() + 1 }
+    let d = std.text.decode_char(hay, pos)
+    if d.len == 0 { pos + 1 } else { pos + d.len }
+}
+
+priv fn slice_span(hay: str, sp: regex.Span) -> str {
+    if sp.lo <= sp.hi && sp.hi <= hay.len() {
+        let bs: [u8] = hay
+        std.text.from_utf8_lossy(bs[sp.lo..sp.hi])
+    } else {
+        ""
+    }
+}
+
+priv fn pike_caps_to_vec(hay: str, caps: regex.Captures) -> Vec<str> {
+    let n = caps.len()
+    let out: Vec<str> = Vec.with_capacity(n)
+    for i in 0..n {
+        if caps.text(hay, i) is .Some(s) {
+            out.push(s)
+        } else {
+            out.push("")
+        }
+    }
+    out
+}
+
+priv fn pcre_caps_to_vec(hay: str, caps: [Option<regex.Span>]) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(caps.len())
+    for entry in caps {
+        if entry is .Some(sp) {
+            out.push(slice_span(hay, sp))
+        } else {
+            out.push("")
+        }
+    }
+    out
+}
+
+priv fn is_tpl_ident(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || b == '_'
+}
+
+priv fn parse_u64_ascii(s: str) -> Option<u64> {
+    if s.len() == 0 { return .None }
+    let v: u64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' { return .None }
+        v = v * 10 + (b - '0').to_u64()
+    }
+    .Some(v)
+}
+
+priv fn expand_pcre_template_into(
+    tpl: str,
+    hay: str,
+    pm: regex.PcreMatcher,
+    caps: [Option<regex.Span>],
+    mut out: std.bytes.Bytes,
+) {
+    let i: u64 = 0
+    let n = tpl.len()
+    while i < n {
+        let b = tpl.byte(i)
+        if b != '$' || i + 1 >= n {
+            out.push_byte(b)
+            i += 1
+            continue
+        }
+        let nb = tpl.byte(i + 1)
+        if nb == '$' {
+            out.push_byte('$')
+            i += 2
+        } else if nb >= '0' && nb <= '9' && (i + 2 >= n || !is_tpl_ident(tpl.byte(i + 2))) {
+            let idx = (nb - '0').to_u64()
+            if idx < caps.len() && caps[idx] is .Some(sp) {
+                let bs: [u8] = hay
+                if sp.lo <= sp.hi && sp.hi <= bs.len { out.push_bytes(bs[sp.lo..sp.hi]) }
+            }
+            i += 2
+        } else if nb == '{' {
+            let j = i + 2
+            while j < n && tpl.byte(j) != '}' { j += 1 }
+            if j < n && j > i + 2 {
+                let key = tpl[i + 2..j]
+                let idx_opt: Option<u64> = match parse_u64_ascii(key) {
+                    .Some(idx) => .Some(idx)
+                    .None => match pm.capture_index(key) {
+                        .Some(idx) => .Some(idx.to_u64())
+                        .None => .None
+                    }
+                }
+                if idx_opt is .Some(idx) && idx < caps.len() && caps[idx] is .Some(sp) {
+                    let bs: [u8] = hay
+                    if sp.lo <= sp.hi && sp.hi <= bs.len { out.push_bytes(bs[sp.lo..sp.hi]) }
+                }
+                i = j + 1
+            } else {
+                out.push_byte('$')
+                i += 1
+            }
+        } else if is_tpl_ident(nb) {
+            let j = i + 2
+            while j < n && is_tpl_ident(tpl.byte(j)) { j += 1 }
+            let key = tpl[i + 1..j]
+            let idx_opt: Option<u64> = match parse_u64_ascii(key) {
+                .Some(idx) => .Some(idx)
+                .None => match pm.capture_index(key) {
+                    .Some(idx) => .Some(idx.to_u64())
+                    .None => .None
+                }
+            }
+            if idx_opt is .Some(idx) && idx < caps.len() && caps[idx] is .Some(sp) {
+                let bs: [u8] = hay
+                if sp.lo <= sp.hi && sp.hi <= bs.len { out.push_bytes(bs[sp.lo..sp.hi]) }
+            }
+            i = j
+        } else {
+            out.push_byte('$')
+            i += 1
+        }
+    }
+}
+
+priv fn bytes_to_str_lossy(move b: std.bytes.Bytes) -> str {
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+/// Validates and compiles `pattern` at run time.
+pub fn re_new(pattern: str) -> Result<Regex, str> {
+    match compile_engine(pattern) {
+        .Ok(_) => .Ok(Regex { pattern: pattern.clone() })
+        .Err(e) => .Err(e)
+    }
+}
+
+/// Returns the pattern text of `re`.
+pub fn re_source(re: Regex) -> str {
+    re.pattern.clone()
+}
+
+/// Whether `re` matches anywhere in `text`.
+pub fn re_is_match(re: Regex, text: str) -> bool {
+    match compile_engine(re.pattern) {
+        .Ok(.Linear(m)) => regex.is_match(m, text)
+        .Ok(.Pcre(pm)) => pm.is_match(text)
+        .Err(_) => false
+    }
+}
+
+/// The first match of `re` in `text`, or `.None` when nothing matches.
+pub fn re_find(re: Regex, text: str) -> Option<str> {
+    match compile_engine(re.pattern) {
+        .Ok(.Linear(m)) => match regex.find(m, text) {
+            .Some(sp) => .Some(slice_span(text, sp))
+            .None => .None
+        }
+        .Ok(.Pcre(pm)) => match pm.find(text) {
+            .Some(sp) => .Some(slice_span(text, sp))
+            .None => .None
+        }
+        .Err(_) => .None
+    }
+}
+
+priv fn pcre_find_all_spans(pm: regex.PcreMatcher, text: str) -> Vec<regex.Span> {
+    let out: Vec<regex.Span> = []
+    let pos: u64 = 0
+    let last_end: Option<u64> = .None
+    while pos <= text.len() {
+        let .Some(sp) = pm.find_at(text, pos) else { break }
+        if sp.lo == sp.hi {
+            if last_end is .Some(le) && le == sp.lo {
+                pos = step_scalar(text, sp.hi)
+                continue
+            }
+            out.push(sp)
+            last_end = .Some(sp.hi)
+            pos = step_scalar(text, sp.hi)
+        } else {
+            out.push(sp)
+            last_end = .Some(sp.hi)
+            pos = sp.hi
+        }
+    }
+    out
+}
+
+/// Every non-overlapping match of `re` in `text`.
+pub fn re_find_all(re: Regex, text: str) -> Vec<str> {
+    match compile_engine(re.pattern) {
+        .Ok(.Linear(m)) => {
+            let spans = regex.find_all(m, text)
+            let out: Vec<str> = Vec.with_capacity(spans.len())
+            for i in 0..spans.len() {
+                out.push(slice_span(text, spans.get(i)))
+            }
+            out
+        }
+        .Ok(.Pcre(pm)) => {
+            let spans = pcre_find_all_spans(pm, text)
+            let out: Vec<str> = Vec.with_capacity(spans.len())
+            for sp in spans { out.push(slice_span(text, sp)) }
+            out
+        }
+        .Err(_) => []
+    }
+}
+
+/// Groups of the first match of `re` in `text` (`[full, g1, ...]`), or `[]` on no match.
+pub fn re_captures(re: Regex, text: str) -> Vec<str> {
+    match compile_engine(re.pattern) {
+        .Ok(.Linear(_)) => {
+            match (try regex.pike_unicode(re.pattern)) {
+                .Ok(p) => {
+                    let w = p.work()
+                    match regex.captures(p, mut w, text) {
+                        .Some(caps) => pike_caps_to_vec(text, caps)
+                        .None => []
+                    }
+                }
+                .Err(_) => []
+            }
+        }
+        .Ok(.Pcre(pm)) => match pm.captures_at(text, 0) {
+            .Some(caps) => pcre_caps_to_vec(text, caps.view_of())
+            .None => []
+        }
+        .Err(_) => []
+    }
+}
+
+/// Groups of every non-overlapping match of `re` in `text` (`[[full, g1, ...], ...]`).
+pub fn re_captures_all(re: Regex, text: str) -> Vec<Vec<str>> {
+    match compile_engine(re.pattern) {
+        .Ok(.Linear(m)) => {
+            let list = regex.pike_captures_all_bytes(m, text)
+            let out: Vec<Vec<str>> = Vec.with_capacity(list.len())
+            for i in 0..list.len() {
+                out.push(pike_caps_to_vec(text, list.get(i)))
+            }
+            out
+        }
+        .Ok(.Pcre(pm)) => {
+            let out: Vec<Vec<str>> = []
+            let pos: u64 = 0
+            let last_end: Option<u64> = .None
+            while pos <= text.len() {
+                let .Some(caps) = pm.captures_at(text, pos) else { break }
+                if caps.len() == 0 { break }
+                let .Some(sp) = caps[0] else { break }
+                if sp.lo == sp.hi {
+                    if last_end is .Some(le) && le == sp.lo {
+                        pos = step_scalar(text, sp.hi)
+                        continue
+                    }
+                    out.push(pcre_caps_to_vec(text, caps.view_of()))
+                    last_end = .Some(sp.hi)
+                    pos = step_scalar(text, sp.hi)
+                } else {
+                    out.push(pcre_caps_to_vec(text, caps.view_of()))
+                    last_end = .Some(sp.hi)
+                    pos = sp.hi
+                }
+            }
+            out
+        }
+        .Err(_) => []
+    }
+}
+
+/// Replaces the first match of `re` in `text` with `rep` (`$1`, `$name`, `$$`).
+pub fn re_replace(re: Regex, text: str, rep: str) -> str {
+    match compile_engine(re.pattern) {
+        .Ok(.Linear(_)) => {
+            match (try regex.pike_unicode(re.pattern)) {
+                .Ok(p) => {
+                    let w = p.work()
+                    let .Some(caps) = regex.captures(p, mut w, text) else { return text.clone() }
+                    let .Some(sp) = caps.get(0) else { return text.clone() }
+                    let hay: [u8] = text
+                    let out = std.bytes.Bytes.with_capacity(text.len() + rep.len())
+                    out.push_bytes(hay[0..sp.lo])
+                    regex.expand_template_into(rep, hay, caps, mut out)
+                    out.push_bytes(hay[sp.hi..hay.len])
+                    bytes_to_str_lossy(move out)
+                }
+                .Err(_) => text.clone()
+            }
+        }
+        .Ok(.Pcre(pm)) => {
+            let .Some(caps) = pm.captures_at(text, 0) else { return text.clone() }
+            if caps.len() == 0 { return text.clone() }
+            let .Some(sp) = caps[0] else { return text.clone() }
+            let hay: [u8] = text
+            let out = std.bytes.Bytes.with_capacity(text.len() + rep.len())
+            out.push_bytes(hay[0..sp.lo])
+            expand_pcre_template_into(rep, text, pm, caps.view_of(), mut out)
+            out.push_bytes(hay[sp.hi..hay.len])
+            bytes_to_str_lossy(move out)
+        }
+        .Err(_) => text.clone()
+    }
+}
+
+/// Replaces every non-overlapping match of `re` in `text` with `rep` (`$1`, `$name`, `$$`).
+pub fn re_replace_all(re: Regex, text: str, rep: str) -> str {
+    match compile_engine(re.pattern) {
+        .Ok(.Linear(m)) => {
+            let list = regex.pike_captures_all_bytes(m, text)
+            if list.len() == 0 { return text.clone() }
+            let hay: [u8] = text
+            let out = std.bytes.Bytes.with_capacity(text.len() + rep.len())
+            let cursor: u64 = 0
+            for i in 0..list.len() {
+                let caps = list.get(i)
+                if caps.get(0) is .Some(sp) {
+                    if sp.lo > cursor { out.push_bytes(hay[cursor..sp.lo]) }
+                    regex.expand_template_into(rep, hay, caps, mut out)
+                    cursor = sp.hi
+                }
+            }
+            if cursor < hay.len { out.push_bytes(hay[cursor..hay.len]) }
+            bytes_to_str_lossy(move out)
+        }
+        .Ok(.Pcre(pm)) => {
+            let hay: [u8] = text
+            let out = std.bytes.Bytes.with_capacity(text.len() + rep.len())
+            let cursor: u64 = 0
+            let pos: u64 = 0
+            let last_end: Option<u64> = .None
+            while pos <= text.len() {
+                let .Some(caps) = pm.captures_at(text, pos) else { break }
+                if caps.len() == 0 { break }
+                let .Some(sp) = caps[0] else { break }
+                if sp.lo == sp.hi {
+                    if last_end is .Some(le) && le == sp.lo {
+                        pos = step_scalar(text, sp.hi)
+                        continue
+                    }
+                    if sp.lo > cursor { out.push_bytes(hay[cursor..sp.lo]) }
+                    expand_pcre_template_into(rep, text, pm, caps.view_of(), mut out)
+                    cursor = sp.hi
+                    last_end = .Some(sp.hi)
+                    pos = step_scalar(text, sp.hi)
+                } else {
+                    if sp.lo > cursor { out.push_bytes(hay[cursor..sp.lo]) }
+                    expand_pcre_template_into(rep, text, pm, caps.view_of(), mut out)
+                    cursor = sp.hi
+                    last_end = .Some(sp.hi)
+                    pos = sp.hi
+                }
+            }
+            if cursor < hay.len { out.push_bytes(hay[cursor..hay.len]) }
+            bytes_to_str_lossy(move out)
+        }
+        .Err(_) => text.clone()
+    }
+}
+
+/// Splits `text` on every non-overlapping match of `re`.
+pub fn re_split(re: Regex, text: str) -> Vec<str> {
+    let spans: Vec<regex.Span> = match compile_engine(re.pattern) {
+        .Ok(.Linear(m)) => {
+            let raw = regex.find_all(m, text)
+            let v: Vec<regex.Span> = Vec.with_capacity(raw.len())
+            for i in 0..raw.len() { v.push(raw.get(i)) }
+            v
+        }
+        .Ok(.Pcre(pm)) => pcre_find_all_spans(pm, text)
+        .Err(_) => return [text.clone()]
+    }
+    let out: Vec<str> = []
+    let cursor: u64 = 0
+    for sp in spans {
+        if sp.lo >= cursor && sp.hi <= text.len() {
+            out.push(slice_span(text, regex.Span { lo: cursor, hi: sp.lo }))
+            cursor = sp.hi
+        }
+    }
+    out.push(slice_span(text, regex.Span { lo: cursor, hi: text.len() }))
+    out
+}
+
+/// Free function `regex::is_match(pattern, text) -> bool!`.
+pub fn re_pattern_is_match(pattern: str, text: str) -> Result<bool, str> {
+    match compile_engine(pattern) {
+        .Ok(.Linear(m)) => .Ok(regex.is_match(m, text))
+        .Ok(.Pcre(pm)) => .Ok(pm.is_match(text))
+        .Err(e) => .Err(e)
+    }
+}
+
+/// Free function `regex::find(pattern, text) -> str!` (`""` when nothing matches).
+pub fn re_pattern_find(pattern: str, text: str) -> Result<str, str> {
+    match compile_engine(pattern) {
+        .Ok(.Linear(m)) => match regex.find(m, text) {
+            .Some(sp) => .Ok(slice_span(text, sp))
+            .None => .Ok("")
+        }
+        .Ok(.Pcre(pm)) => match pm.find(text) {
+            .Some(sp) => .Ok(slice_span(text, sp))
+            .None => .Ok("")
+        }
+        .Err(e) => .Err(e)
+    }
+}
+
+/// Free function `regex::find_all(pattern, text) -> [str]!`.
+pub fn re_pattern_find_all(pattern: str, text: str) -> Result<Vec<str>, str> {
+    let re = re_new(pattern)?
+    .Ok(re_find_all(re, text))
+}
+
+/// Free function `regex::captures(pattern, text) -> [str]!`.
+pub fn re_pattern_captures(pattern: str, text: str) -> Result<Vec<str>, str> {
+    let re = re_new(pattern)?
+    .Ok(re_captures(re, text))
+}
+
+/// Free function `regex::captures_all(pattern, text) -> [[str]]!`.
+pub fn re_pattern_captures_all(pattern: str, text: str) -> Result<Vec<Vec<str>>, str> {
+    let re = re_new(pattern)?
+    .Ok(re_captures_all(re, text))
+}
+
+/// Free function `regex::replace(pattern, text, rep) -> str!`.
+pub fn re_pattern_replace(pattern: str, text: str, rep: str) -> Result<str, str> {
+    let re = re_new(pattern)?
+    .Ok(re_replace(re, text, rep))
+}
+
+/// Free function `regex::replace_all(pattern, text, rep) -> str!`.
+pub fn re_pattern_replace_all(pattern: str, text: str, rep: str) -> Result<str, str> {
+    let re = re_new(pattern)?
+    .Ok(re_replace_all(re, text, rep))
+}
+
+/// Free function `regex::split(pattern, text) -> [str]!`.
+pub fn re_pattern_split(pattern: str, text: str) -> Result<Vec<str>, str> {
+    let re = re_new(pattern)?
+    .Ok(re_split(re, text))
+}
+
+/// Replaces every non-overlapping match of `pattern` in `text` with `replacement` (`str.sed`).
+pub fn str_sed(text: str, pattern: str, replacement: str) -> str {
+    re_replace_all(Regex { pattern: pattern.clone() }, text, replacement)
+}

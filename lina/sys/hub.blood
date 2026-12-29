@@ -1,0 +1,875 @@
+namespace lina.sys
+
+/// Internal linear entry keeping an `IoChild` paired with its `detached` flag.
+priv struct HubChild {
+    child: std.sys.IoChild
+    detached: bool
+}
+
+/// Per-program host resource table threaded through `@hub` bound functions as `mut hub: Hub`.
+///
+/// Owns linear OS handles (`IoChild`s today; signal watchers, file locks, and sockets next)
+/// addressed by integer slot ids returned to Lina′ code as plain values.
+pub struct Hub {
+    priv children: Vec<Option<HubChild>>
+    priv out_bufs: Vec<std.bytes.Bytes>
+    priv err_bufs: Vec<std.bytes.Bytes>
+    priv out_eof: Vec<bool>
+    priv err_eof: Vec<bool>
+    priv exited: Vec<bool>
+    priv pids: Vec<i64>
+    priv exit_codes: Vec<Option<i64>>
+    priv exit_signals: Vec<Option<str>>
+    /// Backlog of events for children not selected by an earlier `poll_events` call:
+    /// `(kind, id, text, code, signal)` where `kind` is `0` Stdout, `1` Stderr, `2` Exited, `3` Signal.
+    priv pending: Vec<(i64, i64, str, Option<i64>, Option<str>)>
+    priv signal_watcher: Option<std.sys.SignalWatcher>
+    priv watched_signals: Vec<std.sys.Signal>
+    priv locks: Vec<Option<std.os.Fd>>
+    priv tcp_conns: Vec<Option<std.os.Fd>>
+    priv tcp_listeners: Vec<Option<std.os.Fd>>
+}
+
+/// Creates an empty host handle table.
+pub fn Hub.new() -> Hub {
+    Hub {
+        children: Vec.new_linear<Option<HubChild>>()
+        out_bufs: []
+        err_bufs: []
+        out_eof: []
+        err_eof: []
+        exited: []
+        pids: []
+        exit_codes: []
+        exit_signals: []
+        pending: []
+        signal_watcher: .None
+        watched_signals: []
+        locks: Vec.new_linear<Option<std.os.Fd>>()
+        tcp_conns: Vec.new_linear<Option<std.os.Fd>>()
+        tcp_listeners: Vec.new_linear<Option<std.os.Fd>>()
+    }
+}
+
+priv fn dispose_hub_child(move entry: HubChild) needs { std.sys.Process } {
+    let HubChild { child, detached } = move entry
+    if detached {
+        let det = std.sys.IoChild.detach(move child)
+        match move det {
+            .Ok(_) => {}
+            .Err(err) => {
+                let std.sys.IoDetachError { child: ch, error: _ } = move err
+                std.sys.IoChild.abort(move ch)
+            }
+        }
+    } else {
+        std.sys.IoChild.abort(move child)
+    }
+}
+
+/// Releases all remaining handles owned by `hub`. Non-detached live children are aborted
+/// (killed and reaped, matching Rust Lina's `ProcessHubInner::drop`); detached children are
+/// detached so they keep running.
+pub fn Hub.close(move hub: Hub) needs { std.sys.Process, std.sys.Signals, std.sys.Fs, std.sys.Net } {
+    let Hub { children, out_bufs: _, err_bufs: _, out_eof: _, err_eof: _, exited: _, pids: _, exit_codes: _, exit_signals: _, pending: _, signal_watcher, watched_signals: _, locks, tcp_conns, tcp_listeners } = move hub
+    match move signal_watcher {
+        .Some(w) => {
+            let _ = try std.sys.SignalWatcher.close(move w)
+        }
+        .None => {}
+    }
+    Vec.drain_with(move tcp_conns) { move slot =>
+        match move slot {
+            .Some(fd) => std.sys.Net.close_quiet(move fd)
+            .None => {}
+        }
+    }
+    Vec.drain_with(move tcp_listeners) { move slot =>
+        match move slot {
+            .Some(fd) => std.sys.Net.close_quiet(move fd)
+            .None => {}
+        }
+    }
+    Vec.drain_with(move locks) { move slot =>
+        match move slot {
+            .Some(fd) => std.sys.Fs.close_quiet(move fd)
+            .None => {}
+        }
+    }
+    Vec.drain_with(move children) { move slot =>
+        match move slot {
+            .Some(entry) => dispose_hub_child(move entry)
+            .None => {}
+        }
+    }
+}
+
+priv fn put_net_fd(mut slots: Vec<Option<std.os.Fd>>, idx: u64, move fd: std.os.Fd) needs { std.sys.Net } {
+    let prev = std.mem.replace(mut slots.items[idx], .Some(move fd))
+    match move prev {
+        .Some(old) => std.sys.Net.close_quiet(move old)
+        .None => {}
+    }
+}
+
+priv fn resolve_addrs(host: str, port: u16) -> Result<Vec<std.sys.SocketAddr>, str> needs { std.sys.Dns } {
+    match (try std.sys.SocketAddr.parse_ip(host, port)) {
+        .Ok(a) => .Ok([a])
+        .Err(_) => {
+            let ips = match (try std.sys.Dns.resolve(host)) {
+                .Ok(list) => list
+                .Err(e) => return .Err("resolve `$host:$port`: $e")
+            }
+            match (try std.sys.SocketAddr.from_dns(ips, port)) {
+                .Ok(list) => .Ok(list)
+                .Err(e) => .Err("resolve `$host:$port`: $e")
+            }
+        }
+    }
+}
+
+/// Opens a TCP connection to `host:port` within `timeout_ms` (default 5000 ms), returning its handle id.
+pub fn net_tcp_connect(mut hub: Hub, host: str, port: i64, timeout_ms: Option<i64>) -> Result<i64, str> needs { std.sys.Net, std.sys.Dns } {
+    if port <= 0i64 || port > 65535i64 {
+        return .Err("std::net::tcp_connect: invalid port $port")
+    }
+    let addrs = match resolve_addrs(host, port.to_u16()) {
+        .Ok(list) => list
+        .Err(e) => return .Err(e)
+    }
+    let ts = timeout_spec(timeout_ms)
+    let last_err = "std::net::tcp_connect: $host:$port resolved to no address"
+    for addr in addrs {
+        match (try std.sys.Net.connect(addr, .Some(ts))) {
+            .Ok(fd) => {
+                let _ = try std.sys.Net.set_nonblocking(fd, true)
+                let id = hub.tcp_conns.len_linear().to_i64()
+                Vec.push_linear(mut hub.tcp_conns, .Some(move fd))
+                return .Ok(id)
+            }
+            .Err(e) => last_err = "std::net::tcp_connect: $e"
+        }
+    }
+    .Err(last_err)
+}
+
+/// Binds a TCP listener on `host:port` (defaults `"127.0.0.1"` and ephemeral `0`).
+/// Returns `(id, port, addr)`.
+pub fn net_tcp_listen(mut hub: Hub, port: Option<i64>, host: Option<str>) -> Result<(i64, i64, str), str> needs { std.sys.Net, std.sys.Dns } {
+    let want = match port {
+        .Some(p) if p >= 0i64 && p <= 65535i64 => p.to_u16()
+        .Some(p) => return .Err("std::net::tcp_listen: bad port $p")
+        .None => 0u16
+    }
+    let bind_host = match host {
+        .Some(h) if h.trim().len() > 0 => h.trim()
+        _ => "127.0.0.1"
+    }
+    let addrs = match resolve_addrs(bind_host, want) {
+        .Ok(list) if list.len() > 0 => list
+        .Ok(_) => return .Err("std::net::tcp_listen: `$bind_host` resolved to no address")
+        .Err(e) => return .Err(e.clone())
+    }
+    let listener = match (try std.sys.Net.listen(addrs[0], std.sys.ListenOptions {})) {
+        .Ok(fd) => fd
+        .Err(e) => return .Err("std::net::tcp_listen $bind_host:$want: $e")
+    }
+    let _ = try std.sys.Net.set_nonblocking(listener, true)
+    let local_port = match (try std.sys.Net.local_port(listener)) {
+        .Ok(p) => p.to_i64()
+        .Err(e) => {
+            std.sys.Net.close_quiet(move listener)
+            return .Err("std::net::tcp_listen: local_port: $e")
+        }
+    }
+    let id = hub.tcp_listeners.len_linear().to_i64()
+    Vec.push_linear(mut hub.tcp_listeners, .Some(move listener))
+    .Ok((id, local_port, "$bind_host:$local_port"))
+}
+
+/// Accepts one incoming TCP connection on `listener_id`, waiting up to `timeout_ms` (default 1000 ms).
+/// Returns `.Ok(.None)` when no connection arrived before the deadline.
+pub fn net_tcp_accept(mut hub: Hub, listener_id: i64, timeout_ms: Option<i64>) -> Result<Option<i64>, str> needs { std.sys.Net, std.sys.Clock } {
+    if listener_id < 0i64 || listener_id.to_u64() >= hub.tcp_listeners.len_linear() {
+        return .Err("std::net::tcp_accept: unknown/closed listener $listener_id")
+    }
+    let wait_ms = match timeout_ms {
+        .Some(v) if v >= 0i64 => v
+        .Some(_) => 0i64
+        .None => 1000i64
+    }
+    let deadline_ms = (std.sys.Clock.wall().ns / 1_000_000i64) + wait_ms
+    let idx = listener_id.to_u64()
+    loop {
+        let slot = std.mem.replace(mut hub.tcp_listeners.items[idx], .None)
+        let .Some(listener) = move slot else {
+            return .Err("std::net::tcp_accept: unknown/closed listener $listener_id")
+        }
+        let accepted = try std.sys.Net.accept_nonblocking(listener)
+        put_net_fd(mut hub.tcp_listeners, idx, move listener)
+        match move accepted {
+            .Ok(conn) => {
+                let _ = try std.sys.Net.set_nonblocking(conn, true)
+                let cid = hub.tcp_conns.len_linear().to_i64()
+                Vec.push_linear(mut hub.tcp_conns, .Some(move conn))
+                return .Ok(.Some(cid))
+            }
+            .Err(std.sys.IoError { kind: .WouldBlock, .. }) => {
+                let now_ms = std.sys.Clock.wall().ns / 1_000_000i64
+                if now_ms >= deadline_ms { return .Ok(.None) }
+                let rem = deadline_ms - now_ms
+                let step = if rem < 5i64 { rem } else { 5i64 }
+                std.sys.Clock.sleep(std.time.millis(step))
+            }
+            .Err(e) => return .Err("std::net::tcp_accept: $e")
+        }
+    }
+}
+
+/// Writes raw bytes (`0..=255`) to TCP connection `conn_id`, returning bytes written.
+pub fn net_tcp_write(mut hub: Hub, conn_id: i64, data: Vec<i64>) -> Result<i64, str> needs { std.sys.Net } {
+    if conn_id < 0i64 || conn_id.to_u64() >= hub.tcp_conns.len_linear() {
+        return .Err("std::net::tcp_write: unknown/closed conn $conn_id")
+    }
+    let bytes: Vec<u8> = Vec.with_capacity(data.len())
+    for b in data {
+        if b < 0i64 || b > 255i64 {
+            return .Err("std::net::tcp_write: byte value $b is out of range 0..=255")
+        }
+        bytes.push(b.to_u8())
+    }
+    let idx = conn_id.to_u64()
+    let slot = std.mem.replace(mut hub.tcp_conns.items[idx], .None)
+    let .Some(fd) = move slot else {
+        return .Err("std::net::tcp_write: unknown/closed conn $conn_id")
+    }
+    let res = try std.sys.Net.send(fd, bytes.view_of())
+    put_net_fd(mut hub.tcp_conns, idx, move fd)
+    match res {
+        .Ok(()) => .Ok(bytes.len().to_i64())
+        .Err(e) => .Err("std::net::tcp_write: $e")
+    }
+}
+
+/// Reads up to `max_bytes` raw bytes from TCP connection `conn_id` within `timeout_ms` (default 5000 ms).
+/// Returns `[]` on EOF.
+pub fn net_tcp_read(mut hub: Hub, conn_id: i64, max_bytes: i64, timeout_ms: Option<i64>) -> Result<Vec<i64>, str> needs { std.sys.Net, std.sys.Clock } {
+    if conn_id < 0i64 || conn_id.to_u64() >= hub.tcp_conns.len_linear() {
+        return .Err("std::net::tcp_read: unknown/closed conn $conn_id")
+    }
+    if max_bytes <= 0i64 {
+        return .Err("std::net::tcp_read: max_bytes must be > 0, got $max_bytes")
+    }
+    let wait_ms = match timeout_ms {
+        .Some(v) if v >= 1i64 => v
+        .Some(_) => 1i64
+        .None => 5000i64
+    }
+    let deadline_ms = (std.sys.Clock.wall().ns / 1_000_000i64) + wait_ms
+    let idx = conn_id.to_u64()
+    let buf = std.bytes.Bytes.new()
+    loop {
+        let slot = std.mem.replace(mut hub.tcp_conns.items[idx], .None)
+        let .Some(fd) = move slot else {
+            return .Err("std::net::tcp_read: unknown/closed conn $conn_id")
+        }
+        let res = try std.sys.Net.recv_upto(fd, mut buf, max_bytes.to_u64())
+        put_net_fd(mut hub.tcp_conns, idx, move fd)
+        match res {
+            .Ok(_) => {
+                let out: Vec<i64> = Vec.with_capacity(buf.len())
+                for b in buf.view_of() { out.push(b.to_i64()) }
+                return .Ok(out)
+            }
+            .Err(std.sys.IoError { kind: .WouldBlock, .. }) => {
+                let now_ms = std.sys.Clock.wall().ns / 1_000_000i64
+                if now_ms >= deadline_ms { return .Err("std::net::tcp_read: timed out") }
+                let rem = deadline_ms - now_ms
+                let step = if rem < 5i64 { rem } else { 5i64 }
+                std.sys.Clock.sleep(std.time.millis(step))
+            }
+            .Err(e) => return .Err("std::net::tcp_read: $e")
+        }
+    }
+}
+
+/// Closes TCP connection `conn_id`. Closing an already-closed or unknown handle is a no-op.
+pub fn net_tcp_close(mut hub: Hub, conn_id: i64) needs { std.sys.Net } {
+    if conn_id < 0i64 || conn_id.to_u64() >= hub.tcp_conns.len_linear() { return }
+    let slot = std.mem.replace(mut hub.tcp_conns.items[conn_id.to_u64()], .None)
+    match move slot {
+        .Some(fd) => std.sys.Net.close_quiet(move fd)
+        .None => {}
+    }
+}
+
+/// Closes TCP listener `listener_id`. Closing an already-closed or unknown handle is a no-op.
+pub fn net_tcp_unlisten(mut hub: Hub, listener_id: i64) needs { std.sys.Net } {
+    if listener_id < 0i64 || listener_id.to_u64() >= hub.tcp_listeners.len_linear() { return }
+    let slot = std.mem.replace(mut hub.tcp_listeners.items[listener_id.to_u64()], .None)
+    match move slot {
+        .Some(fd) => std.sys.Net.close_quiet(move fd)
+        .None => {}
+    }
+}
+
+priv fn try_acquire_lock(mut hub: Hub, path: str, exclusive: bool) -> Result<Option<i64>, str> needs { std.sys.Fs } {
+    let fd = match (try std.sys.Fs.open(path, .ReadWriteCreate)) {
+        .Ok(f) => f
+        .Err(e) => return .Err("open lock file `$path`: $e")
+    }
+    let mode: std.os.FlockMode = if exclusive { .ExclusiveNonBlocking } else { .SharedNonBlocking }
+    match (try std.sys.Fs.lock(fd, mode)) {
+        .Ok(()) => {
+            let id = hub.locks.len_linear().to_i64()
+            Vec.push_linear(mut hub.locks, .Some(move fd))
+            .Ok(.Some(id))
+        }
+        .Err(std.sys.IoError { kind: .WouldBlock, .. }) => {
+            std.sys.Fs.close_quiet(move fd)
+            .Ok(.None)
+        }
+        .Err(e) => {
+            std.sys.Fs.close_quiet(move fd)
+            .Err("lock `$path`: $e")
+        }
+    }
+}
+
+/// Acquires a non-blocking exclusive advisory lock on `path`.
+/// Raises `"busy: ..."` if another holder already holds the lock.
+pub fn fs_lock_exclusive(mut hub: Hub, path: str) -> Result<i64, str> needs { std.sys.Fs } {
+    match try_acquire_lock(mut hub, path, true) {
+        .Ok(.Some(id)) => .Ok(id)
+        .Ok(.None) => .Err("busy: lock already held on `$path`")
+        .Err(e) => .Err(e.clone())
+    }
+}
+
+/// Non-blocking exclusive advisory lock on `path`. Returns `.Some(id)`, `.None` when busy, or `.Err` on failure.
+pub fn fs_try_lock_exclusive(mut hub: Hub, path: str) -> Result<Option<i64>, str> needs { std.sys.Fs } {
+    try_acquire_lock(mut hub, path, true)
+}
+
+/// Non-blocking shared advisory lock on `path`. Returns `.Some(id)`, `.None` when busy, or `.Err` on failure.
+pub fn fs_try_lock_shared(mut hub: Hub, path: str) -> Result<Option<i64>, str> needs { std.sys.Fs } {
+    try_acquire_lock(mut hub, path, false)
+}
+
+/// Releases advisory file lock `id` and closes its descriptor.
+pub fn fs_unlock(mut hub: Hub, id: i64) -> Result<(), str> needs { std.sys.Fs } {
+    if id < 0i64 || id.to_u64() >= hub.locks.len_linear() {
+        return .Err("unknown file lock handle $id")
+    }
+    let idx = id.to_u64()
+    let slot = std.mem.replace(mut hub.locks.items[idx], .None)
+    match move slot {
+        .Some(fd) => {
+            let _ = try std.sys.Fs.lock(fd, .Unlock)
+            std.sys.Fs.close_quiet(move fd)
+            .Ok(())
+        }
+        .None => .Err("file lock handle $id is already closed")
+    }
+}
+
+priv fn signal_name_of(s: std.sys.Signal) -> str {
+    match s {
+        .Int => "SIGINT"
+        .Term => "SIGTERM"
+        .Hup => "SIGHUP"
+        .Quit => "SIGQUIT"
+        .Usr1 => "SIGUSR1"
+        .Usr2 => "SIGUSR2"
+    }
+}
+
+priv fn parse_watched_signal(name: str) -> Result<std.sys.Signal, str> {
+    let upper = std.text.ascii_upper_str(name)
+    match upper {
+        "SIGINT" | "INT" => .Ok(.Int)
+        "SIGTERM" | "TERM" => .Ok(.Term)
+        "SIGHUP" | "HUP" => .Ok(.Hup)
+        "SIGQUIT" | "QUIT" => .Ok(.Quit)
+        "SIGUSR1" | "USR1" => .Ok(.Usr1)
+        "SIGUSR2" | "USR2" => .Ok(.Usr2)
+        _ => .Err("unsupported signal `$name` for trap_signals")
+    }
+}
+
+/// Installs OS signal traps for the named POSIX signals (e.g. `["SIGINT", "SIGTERM"]`) so they
+/// arrive as `ProcEvent::Signal { name }` events from `process::poll_events`.
+pub fn sys_trap_signals(mut hub: Hub, names: Vec<str>) -> Result<(), str> needs { std.sys.Signals } {
+    let next = hub.watched_signals.clone()
+    for name in names {
+        let sig = match parse_watched_signal(name) {
+            .Ok(s) => s
+            .Err(e) => return .Err(e)
+        }
+        let seen = false
+        for existing in next {
+            if existing == sig {
+                seen = true
+                break
+            }
+        }
+        if !seen { next.push(sig) }
+    }
+    let old = std.mem.replace(mut hub.signal_watcher, .None)
+    match move old {
+        .Some(w) => {
+            let _ = try std.sys.SignalWatcher.close(move w)
+        }
+        .None => {}
+    }
+    if next.len() == 0 {
+        hub.watched_signals = []
+        return .Ok(())
+    }
+    match (try std.sys.Signals.open(next.clone())) {
+        .Ok(w) => {
+            let prev = std.mem.replace(mut hub.signal_watcher, .Some(move w))
+            match move prev {
+                .Some(pw) => {
+                    let _ = try std.sys.SignalWatcher.close(move pw)
+                }
+                .None => {}
+            }
+            hub.watched_signals = next
+            .Ok(())
+        }
+        .Err(e) => .Err("trap_signals: $e")
+    }
+}
+
+priv fn drain_hub_signals(mut hub: Hub, mut out: Vec<(i64, i64, str, Option<i64>, Option<str>)>) needs { std.sys.Signals } {
+    let held = std.mem.replace(mut hub.signal_watcher, .None)
+    match move held {
+        .Some(w) => {
+            while true {
+                match (try std.sys.Signals.try_recv(w)) {
+                    .Ok(.Some(sig)) => out.push((3i64, 0i64, signal_name_of(sig), .None, .None))
+                    _ => break
+                }
+            }
+            let prev = std.mem.replace(mut hub.signal_watcher, .Some(move w))
+            match move prev {
+                .Some(pw) => {
+                    let _ = try std.sys.SignalWatcher.close(move pw)
+                }
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+}
+
+priv fn push_hub_child(mut hub: Hub, move child: std.sys.IoChild, detached: bool, pid: i64) -> i64 {
+    let id = hub.children.len_linear().to_i64()
+    Vec.push_linear(mut hub.children, .Some(HubChild { child, detached }))
+    hub.out_bufs.push(std.bytes.Bytes.new())
+    hub.err_bufs.push(std.bytes.Bytes.new())
+    hub.out_eof.push(false)
+    hub.err_eof.push(false)
+    hub.exited.push(false)
+    hub.pids.push(pid)
+    hub.exit_codes.push(.None)
+    hub.exit_signals.push(.None)
+    id
+}
+
+priv fn take_hub_child(mut hub: Hub, id: i64) -> Option<HubChild> {
+    if id < 0i64 || id.to_u64() >= hub.children.len_linear() {
+        return .None
+    }
+    let idx = id.to_u64()
+    std.mem.replace(mut hub.children.items[idx], .None)
+}
+
+priv fn put_hub_child(mut hub: Hub, id: i64, move entry: HubChild) needs { std.sys.Process } {
+    let idx = id.to_u64()
+    let prev = std.mem.replace(mut hub.children.items[idx], .Some(move entry))
+    match move prev {
+        .Some(old) => dispose_hub_child(move old)
+        .None => {}
+    }
+}
+
+priv fn cache_hub_exit(mut hub: Hub, id: i64, code: Option<i64>, signal: Option<str>) {
+    let idx = id.to_u64()
+    hub.exit_codes[idx] = code
+    hub.exit_signals[idx] = signal.clone()
+}
+
+priv fn parse_stdio_stream(mode: str, is_stderr: bool) -> Result<std.sys.Stream, str> {
+    match mode {
+        "pipe" | "piped" | "bytes" => .Ok(.Capture)
+        "inherit" => .Ok(.Inherit)
+        "ignore" | "null" => .Ok(.Null)
+        other => {
+            let which = if is_stderr { "stderr" } else { "stdout" }
+            .Err("invalid $which mode `$other`: expected \"pipe\", \"piped\", \"bytes\", \"inherit\", or \"ignore\"")
+        }
+    }
+}
+
+priv fn parse_stdin_mode(mode: str) -> Result<std.sys.StdinMode, str> {
+    match mode {
+        "pipe" | "piped" => .Ok(.Pipe)
+        "inherit" => .Ok(.Inherit)
+        "ignore" | "null" => .Ok(.Null)
+        other => .Err("invalid stdin mode `$other`: expected \"pipe\", \"piped\", \"inherit\", or \"ignore\"")
+    }
+}
+
+/// Spawns `cmd` with `args` and options, storing the linear `IoChild` in `hub` and returning `(id, pid)`.
+pub fn process_spawn(
+    mut hub: Hub,
+    cmd: str,
+    args: Vec<str>,
+    cwd: Option<str>,
+    env: std.OrderedMap<str, str>,
+    detached: bool,
+    stdin_mode: str,
+    stdout_mode: str,
+    stderr_mode: str,
+) -> Result<(i64, i64), str> needs { std.sys.Process, std.sys.Env } {
+    let in_mode = match parse_stdin_mode(stdin_mode) {
+        .Ok(m) => m
+        .Err(e) => return .Err(e)
+    }
+    let out_stream = match parse_stdio_stream(stdout_mode, false) {
+        .Ok(s) => s
+        .Err(e) => return .Err(e)
+    }
+    let err_stream = match parse_stdio_stream(stderr_mode, true) {
+        .Ok(s) => s
+        .Err(e) => return .Err(e)
+    }
+    let command = build_command(cmd, args.view_of(), cwd, env)
+    let opts = std.sys.SpawnOptions {
+        stdin: in_mode
+        stdout: out_stream
+        stderr: err_stream
+        own_group: detached
+        reset_sigpipe: false
+        detached
+    }
+    let child = match (try std.sys.spawn_io(command, opts)) {
+        .Ok(ch) => ch
+        .Err(e) => return .Err("spawn `$cmd`: $e")
+    }
+    let pid = child.pid().to_i64()
+    let id = push_hub_child(mut hub, move child, detached, pid)
+    .Ok((id, pid))
+}
+
+priv fn drain_complete_lines(kind: i64, id: i64, mut buf: std.bytes.Bytes, mut out: Vec<(i64, i64, str, Option<i64>, Option<str>)>) {
+    while true {
+        let bs = buf.view_of()
+        let nl: Option<u64> = .None
+        for i in 0..bs.len() {
+            if bs[i] == '\n' {
+                nl = .Some(i)
+                break
+            }
+        }
+        let .Some(pos) = nl else { break }
+        let end = if pos > 0 && bs[pos - 1] == '\r' { pos - 1 } else { pos }
+        let line = std.text.from_utf8_lossy(bs[0..end])
+        let rest = bs[pos + 1..bs.len()].to_vec()
+        buf = std.bytes.Bytes.from_vec(move rest)
+        out.push((kind, id, line, .None, .None))
+    }
+}
+
+priv fn flush_remaining_line(kind: i64, id: i64, mut buf: std.bytes.Bytes, mut out: Vec<(i64, i64, str, Option<i64>, Option<str>)>) {
+    if buf.len() == 0 { return }
+    let bs = buf.view_of()
+    let end = bs.len()
+    while end > 0 && (bs[end - 1] == '\n' || bs[end - 1] == '\r') {
+        end -= 1
+    }
+    if end > 0 {
+        out.push((kind, id, std.text.from_utf8_lossy(bs[0..end]), .None, .None))
+    }
+    buf.clear()
+}
+
+priv fn exit_code_opt(status: std.sys.Exit) -> Option<i64> {
+    match status {
+        .Code { code } => .Some(code.to_i64())
+        _ => .None
+    }
+}
+
+priv fn poll_one_child(
+    mut hub: Hub,
+    id: i64,
+    slice_ns: u64,
+    mut out: Vec<(i64, i64, str, Option<i64>, Option<str>)>,
+) needs { std.sys.Process } {
+    if id < 0i64 || id.to_u64() >= hub.children.len_linear() { return }
+    let idx = id.to_u64()
+    if hub.exited[idx] { return }
+    let chunk = std.bytes.Bytes.new()
+    if take_hub_child(mut hub, id) is .Some(entry) {
+        let HubChild { child, detached } = move entry
+        if !hub.out_eof[idx] {
+            while true {
+                chunk.clear()
+                match (try child.read_stdout_within(mut chunk, slice_ns)) {
+                    .Ok(0) => {
+                        hub.out_eof[idx] = true
+                        flush_remaining_line(0i64, id, mut hub.out_bufs[idx], mut out)
+                        break
+                    }
+                    .Ok(_) => {
+                        hub.out_bufs[idx].push_bytes(chunk.view_of())
+                        drain_complete_lines(0i64, id, mut hub.out_bufs[idx], mut out)
+                    }
+                    .Err(_) => break
+                }
+            }
+        }
+        if !hub.err_eof[idx] {
+            while true {
+                chunk.clear()
+                match (try child.read_stderr_within(mut chunk, slice_ns)) {
+                    .Ok(0) => {
+                        hub.err_eof[idx] = true
+                        flush_remaining_line(1i64, id, mut hub.err_bufs[idx], mut out)
+                        break
+                    }
+                    .Ok(_) => {
+                        hub.err_bufs[idx].push_bytes(chunk.view_of())
+                        drain_complete_lines(1i64, id, mut hub.err_bufs[idx], mut out)
+                    }
+                    .Err(_) => break
+                }
+            }
+        }
+        if hub.exit_codes[idx] is .None && hub.exit_signals[idx] is .None {
+            let waited: Option<Option<std.sys.Exit>> = try child.try_wait()
+            if waited is .Some(.Some(st)) {
+                cache_hub_exit(mut hub, id, exit_code_opt(st), exit_signal_of(st))
+            }
+        }
+        let has_exit = hub.exit_codes[idx] is .Some(_) || hub.exit_signals[idx] is .Some(_)
+        if has_exit && hub.out_eof[idx] && hub.err_eof[idx] {
+            hub.exited[idx] = true
+            out.push((2i64, id, "", hub.exit_codes[idx], hub.exit_signals[idx].clone()))
+            let _ = try std.sys.IoChild.close_exit(move child)
+            return
+        }
+        put_hub_child(mut hub, id, HubChild { child, detached })
+    } else if !hub.exited[idx] && (hub.exit_codes[idx] is .Some(_) || hub.exit_signals[idx] is .Some(_)) {
+        flush_remaining_line(0i64, id, mut hub.out_bufs[idx], mut out)
+        flush_remaining_line(1i64, id, mut hub.err_bufs[idx], mut out)
+        hub.exited[idx] = true
+        out.push((2i64, id, "", hub.exit_codes[idx], hub.exit_signals[idx].clone()))
+    }
+}
+
+priv fn event_wanted(ev_kind: i64, ev_id: i64, wanted: [i64]) -> bool {
+    if ev_kind == 3i64 { return true }
+    for w in wanted {
+        if w == ev_id { return true }
+    }
+    false
+}
+
+/// Polls events from the given child ids, waiting up to `timeout_ms` (default 100 ms).
+/// Returns `(kind, id, text, code, signal)` tuples (`0` Stdout, `1` Stderr, `2` Exited, `3` Signal).
+pub fn process_poll_events(
+    mut hub: Hub,
+    child_ids: Vec<i64>,
+    timeout_ms: Option<i64>,
+) -> Vec<(i64, i64, str, Option<i64>, Option<str>)> needs { std.sys.Process, std.sys.Clock, std.sys.Signals } {
+    let out: Vec<(i64, i64, str, Option<i64>, Option<str>)> = []
+    drain_hub_signals(mut hub, mut out)
+    let keep: Vec<(i64, i64, str, Option<i64>, Option<str>)> = []
+    for ev in std.mem.take(mut hub.pending) {
+        if event_wanted(ev.0, ev.1, child_ids.view_of()) {
+            out.push(ev.clone())
+        } else {
+            keep.push(ev.clone())
+        }
+    }
+    hub.pending = keep
+    if out.len() > 0 { return out }
+
+    let wait_ms = match timeout_ms {
+        .Some(v) => if v < 0i64 { 0i64 } else { v }
+        .None => 100i64
+    }
+    let start_ms = std.sys.Clock.wall().ns / 1_000_000i64
+    let deadline_ms = start_ms + wait_ms
+    loop {
+        drain_hub_signals(mut hub, mut out)
+        for cid in child_ids.view_of() {
+            poll_one_child(mut hub, cid, 0u64, mut out)
+        }
+        if out.len() > 0 { break }
+        let now_ms = std.sys.Clock.wall().ns / 1_000_000i64
+        if now_ms >= deadline_ms { break }
+        let rem_ms = deadline_ms - now_ms
+        let step_ms = if rem_ms < 5i64 { rem_ms } else { 5i64 }
+        std.sys.Clock.sleep(std.time.millis(step_ms))
+    }
+    out
+}
+
+/// Returns the OS PID recorded for child handle `id`, or `0` if unknown.
+pub fn process_child_pid(mut hub: Hub, id: i64) -> i64 {
+    if id < 0i64 || id.to_u64() >= hub.pids.len() { return 0i64 }
+    hub.pids[id.to_u64()]
+}
+
+/// Sends signal `sig` (default `"SIGTERM"`) to child `id`. Succeeds silently if already exited.
+pub fn process_child_kill(mut hub: Hub, id: i64, sig: Option<str>) -> Result<(), str> needs { std.sys.Process } {
+    if id < 0i64 || id.to_u64() >= hub.pids.len() {
+        return .Err("unknown child handle $id")
+    }
+    let idx = id.to_u64()
+    if hub.exited[idx] || hub.exit_codes[idx] is .Some(_) || hub.exit_signals[idx] is .Some(_) {
+        return .Ok(())
+    }
+    let sname = match sig {
+        .Some(s) => s
+        .None => "SIGTERM"
+    }
+    match process_kill_pid(hub.pids[idx], sname) {
+        .Ok(_) => .Ok(())
+        .Err(e) => .Err(e.clone())
+    }
+}
+
+/// Returns `(code, signal)` if child `id` has exited, or `.None` while still running (or unknown).
+pub fn process_child_try_wait(mut hub: Hub, id: i64) -> Option<(Option<i64>, Option<str>)> needs { std.sys.Process } {
+    if id < 0i64 || id.to_u64() >= hub.children.len_linear() { return .None }
+    let idx = id.to_u64()
+    if hub.exit_codes[idx] is .Some(_) || hub.exit_signals[idx] is .Some(_) {
+        return .Some((hub.exit_codes[idx], hub.exit_signals[idx].clone()))
+    }
+    let .Some(entry) = take_hub_child(mut hub, id) else { return .None }
+    let HubChild { child, detached } = move entry
+    let res = try child.try_wait()
+    put_hub_child(mut hub, id, HubChild { child, detached })
+    match res {
+        .Ok(.Some(st)) => {
+            let code = exit_code_opt(st)
+            let sig = exit_signal_of(st)
+            cache_hub_exit(mut hub, id, code, sig.clone())
+            .Some((code, sig))
+        }
+        _ => .None
+    }
+}
+
+/// Blocks until child `id` exits and returns `(code, signal)`.
+pub fn process_child_wait(mut hub: Hub, id: i64) -> Result<(Option<i64>, Option<str>), str> needs { std.sys.Process } {
+    if id < 0i64 || id.to_u64() >= hub.children.len_linear() {
+        return .Err("unknown child handle $id")
+    }
+    let idx = id.to_u64()
+    if hub.exit_codes[idx] is .Some(_) || hub.exit_signals[idx] is .Some(_) {
+        return .Ok((hub.exit_codes[idx], hub.exit_signals[idx].clone()))
+    }
+    let .Some(entry) = take_hub_child(mut hub, id) else {
+        return .Err("unknown child handle $id")
+    }
+    let HubChild { child, detached: _ } = move entry
+    match (try std.sys.IoChild.wait(move child)) {
+        .Ok(st) => {
+            let code = exit_code_opt(st)
+            let sig = exit_signal_of(st)
+            cache_hub_exit(mut hub, id, code, sig.clone())
+            .Ok((code, sig))
+        }
+        .Err(e) => .Err("wait child $id: $e")
+    }
+}
+
+/// Writes UTF-8 `data` to child `id`'s piped stdin.
+pub fn process_child_write_stdin(mut hub: Hub, id: i64, data: str) -> Result<(), str> needs { std.sys.Process } {
+    let .Some(entry) = take_hub_child(mut hub, id) else {
+        return .Err("unknown child handle $id")
+    }
+    let HubChild { child, detached } = move entry
+    let res = try child.write_all(data)
+    put_hub_child(mut hub, id, HubChild { child, detached })
+    match res {
+        .Ok(()) => .Ok(())
+        .Err(e) => .Err("write_stdin: $e")
+    }
+}
+
+/// Writes raw bytes (`0..=255`) to child `id`'s piped stdin.
+pub fn process_child_write_stdin_bytes(mut hub: Hub, id: i64, data: Vec<i64>) -> Result<(), str> needs { std.sys.Process } {
+    let bytes: Vec<u8> = Vec.with_capacity(data.len())
+    for b in data {
+        if b < 0i64 || b > 255i64 {
+            return .Err("stdin byte $b is out of range 0..=255")
+        }
+        bytes.push(b.to_u8())
+    }
+    let .Some(entry) = take_hub_child(mut hub, id) else {
+        return .Err("unknown child handle $id")
+    }
+    let HubChild { child, detached } = move entry
+    let res = try child.write_all(bytes.view_of())
+    put_hub_child(mut hub, id, HubChild { child, detached })
+    match res {
+        .Ok(()) => .Ok(())
+        .Err(e) => .Err("write_stdin_bytes: $e")
+    }
+}
+
+/// Closes child `id`'s piped stdin so it observes EOF.
+pub fn process_child_close_stdin(mut hub: Hub, id: i64) needs { std.sys.Process } {
+    let .Some(entry) = take_hub_child(mut hub, id) else { return }
+    let HubChild { child, detached } = move entry
+    child.close_stdin()
+    put_hub_child(mut hub, id, HubChild { child, detached })
+}
+
+/// Reads available raw bytes from child `id`'s stdout pipe (returns `[]` at EOF or timeout).
+pub fn process_child_read_stdout_bytes(mut hub: Hub, id: i64) -> Result<Vec<i64>, str> needs { std.sys.Process } {
+    let .Some(entry) = take_hub_child(mut hub, id) else {
+        return .Err("unknown child handle $id")
+    }
+    let HubChild { child, detached } = move entry
+    let buf = std.bytes.Bytes.new()
+    let res = try child.read_stdout_within(mut buf, 50_000_000u64)
+    put_hub_child(mut hub, id, HubChild { child, detached })
+    match res {
+        .Ok(_) => {
+            let out: Vec<i64> = Vec.with_capacity(buf.len())
+            for b in buf.view_of() { out.push(b.to_i64()) }
+            .Ok(out)
+        }
+        .Err(std.sys.IoError { kind: .TimedOut, .. }) => .Ok([])
+        .Err(e) => .Err("read_stdout_bytes: $e")
+    }
+}
+
+/// Reads available raw bytes from child `id`'s stderr pipe (returns `[]` at EOF or timeout).
+pub fn process_child_read_stderr_bytes(mut hub: Hub, id: i64) -> Result<Vec<i64>, str> needs { std.sys.Process } {
+    let .Some(entry) = take_hub_child(mut hub, id) else {
+        return .Err("unknown child handle $id")
+    }
+    let HubChild { child, detached } = move entry
+    let buf = std.bytes.Bytes.new()
+    let res = try child.read_stderr_within(mut buf, 50_000_000u64)
+    put_hub_child(mut hub, id, HubChild { child, detached })
+    match res {
+        .Ok(_) => {
+            let out: Vec<i64> = Vec.with_capacity(buf.len())
+            for b in buf.view_of() { out.push(b.to_i64()) }
+            .Ok(out)
+        }
+        .Err(std.sys.IoError { kind: .TimedOut, .. }) => .Ok([])
+        .Err(e) => .Err("read_stderr_bytes: $e")
+    }
+}
