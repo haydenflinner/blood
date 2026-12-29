@@ -4,14 +4,28 @@ namespace lina.tools.conformance
 @derive(Eq, Show)
 pub enum Expectation {
     /// `compile_error(src) != null` or `compile_error(src) == "..."`.
-    ExpectRefusal(str)
+    ExpectRefusal { src: str, message: Option<str> }
+    /// `compile_error(src) == null` (must parse and check cleanly).
+    ExpectCompiles(str)
     /// `runs_clean(src)`.
-    ExpectAccept(str)
-    /// Requires running the program or evaluating checks.
-    Undecidable
+    ExpectRunsClean(str)
+    /// `!runs_clean(src)`.
+    ExpectNotClean(str)
+    /// `failed_checks(src) == N`.
+    ExpectFailedChecks { src: str, count: u64 }
+    /// `prints(src) == expected`.
+    ExpectPrints { src: str, expected: str }
+    /// `runtime_error(src) == null`, `== "msg"`, or `(runtime_error(src) ?? "").contains("msg")`.
+    ExpectRuntimeError { src: str, expected: Option<str>, contains: bool }
+    /// Plain Lina `check <expr>` line evaluated by running the generated Blood test.
+    PlainExpr(str)
+    /// Compound `&&` of kit assertions (such as the self-checks in `kit.lina`).
+    ExpectAll(Vec<Expectation>)
+    /// Cannot be run standalone (for example calls `vm::run_source` or runner-internal helpers).
+    Undecidable(str)
 }
 
-/// One parsed `check` case from a `*.test.lina` file.
+/// One parsed `check` case from a conformance file.
 @derive(Eq, Show)
 pub struct Case {
     pub file: str
@@ -21,32 +35,35 @@ pub struct Case {
     pub expect: Expectation
 }
 
-/// Outcome of running one `Case` through `lina.syntax.parse` and `lina.check.check`.
+/// Outcome of evaluating one conformance `Case`.
 @derive(Copy, Eq, Show)
 pub enum Verdict {
     Agree
     Disagree
+    Refused
     Undecidable
 }
 
-/// A case where Lina′ disagreed with the expectation.
+/// A case whose outcome was not `Agree`.
 @derive(Eq, Show)
-pub struct Disagreement {
+pub struct Finding {
     pub file: str
     pub line: u64
     pub rule: str
+    pub verdict: Verdict
     pub expected: str
     pub got: str
     pub expr: str
 }
 
-/// Per-rule counts aggregated across one or more `*.test.lina` files.
+/// Per-rule counts aggregated across one or more conformance files.
 @derive(Eq, Show)
 pub struct RuleStats {
     pub rule: str
     pub total: u64
     pub agree: u64
     pub disagree: u64
+    pub refused: u64
     pub undecidable: u64
 }
 
@@ -56,9 +73,19 @@ pub struct Report {
     pub total: u64
     pub agree: u64
     pub disagree: u64
+    pub refused: u64
     pub undecidable: u64
+    pub elapsed_ns: u64
     pub rules: Vec<RuleStats>
-    pub disagreements: Vec<Disagreement>
+    pub findings: Vec<Finding>
+}
+
+/// Execution context for running generated packages in a single shared workspace.
+pub struct Runner {
+    pub shared_root: str
+    pub rt_src: str
+    pub blood: str
+    pub next_id: u64 = 0
 }
 
 priv struct ParsedStr {
@@ -116,6 +143,177 @@ priv fn skip_ws(s: str, start: u64) -> u64 {
     i
 }
 
+/// Parses a single `fn_name("...")` call, returning the decoded argument and rest after `)`.
+priv fn parse_str_call(t: str, fn_name: str) -> Option<(str, str)> {
+    let prefix = "$fn_name("
+    if !t.starts_with(prefix) { return .None }
+    let arg_at = skip_ws(t, prefix.len())
+    let .Some(lit) = parse_string_lit(t, arg_at) else { return .None }
+    let after_str = skip_ws(t, lit.end)
+    if after_str >= t.len() || t.byte(after_str) != ')' { return .None }
+    let tail = t[after_str + 1..t.len()].trim()
+    .Some((lit.value, tail))
+}
+
+/// Parses `== "..."` with nothing trailing, returning the decoded right-hand string.
+priv fn parse_eq_str(tail: str) -> Option<str> {
+    if !tail.starts_with("==") { return .None }
+    let rhs_at = skip_ws(tail, 2)
+    let .Some(lit) = parse_string_lit(tail, rhs_at) else { return .None }
+    if tail[lit.end..tail.len()].trim().len() != 0 { return .None }
+    .Some(lit.value)
+}
+
+/// Parses `== <nonnegative integer>` with nothing trailing.
+priv fn parse_eq_u64(tail: str) -> Option<u64> {
+    if !tail.starts_with("==") { return .None }
+    let rhs = tail[2..tail.len()].trim()
+    let parsed: Option<u64> = try std.num.parse_u64(rhs)
+    parsed
+}
+
+/// Splits `s` on top-level `&&` outside strings, parens, and braces.
+priv fn split_top_and(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let in_str = false
+    let paren: i64 = 0
+    let brace: i64 = 0
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if in_str {
+            if b == '\\' && i + 1 < s.len() {
+                i += 2
+                continue
+            }
+            if b == '"' { in_str = false }
+            i += 1
+            continue
+        }
+        if b == '"' {
+            in_str = true
+        } else if b == '(' {
+            paren += 1
+        } else if b == ')' {
+            paren -= 1
+        } else if b == '{' {
+            brace += 1
+        } else if b == '}' {
+            brace -= 1
+        } else if b == '&' && paren == 0 && brace == 0 && i + 1 < s.len() && s.byte(i + 1) == '&' {
+            out.push(s[start..i].trim())
+            i += 2
+            start = i
+            continue
+        }
+        i += 1
+    }
+    if out.len() > 0 {
+        out.push(s[start..s.len()].trim())
+    }
+    out
+}
+
+priv fn is_kit_atom(s: str) -> bool {
+    s.starts_with("compile_error(")
+        || s.starts_with("runtime_error(")
+        || s.starts_with("(runtime_error(")
+        || s.starts_with("failed_checks(")
+        || s.starts_with("runs_clean(")
+        || s.starts_with("!runs_clean(")
+        || s.starts_with("prints(")
+}
+
+priv fn classify_atom(t: str) -> Expectation {
+    if parse_str_call(t, "compile_error") is .Some((src, tail)) {
+        if tail == "!= null" {
+            return .ExpectRefusal { src, message: .None }
+        }
+        if tail == "== null" {
+            return .ExpectCompiles(src)
+        }
+        if parse_eq_str(tail) is .Some(msg) {
+            return .ExpectRefusal { src, message: .Some(msg) }
+        }
+        return .Undecidable("unrecognized compile_error assertion")
+    }
+    if parse_str_call(t, "runs_clean") is .Some((src, tail)) && tail.len() == 0 {
+        return .ExpectRunsClean(src)
+    }
+    if t.starts_with("!") {
+        let inner = t[1..t.len()].trim()
+        if parse_str_call(inner, "runs_clean") is .Some((src, tail)) && tail.len() == 0 {
+            return .ExpectNotClean(src)
+        }
+    }
+    if parse_str_call(t, "failed_checks") is .Some((src, tail)) {
+        if parse_eq_u64(tail) is .Some(count) {
+            return .ExpectFailedChecks { src, count }
+        }
+        return .Undecidable("unrecognized failed_checks assertion")
+    }
+    if parse_str_call(t, "prints") is .Some((src, tail)) {
+        if parse_eq_str(tail) is .Some(expected) {
+            return .ExpectPrints { src, expected }
+        }
+        return .Undecidable("unrecognized prints assertion")
+    }
+    if parse_str_call(t, "runtime_error") is .Some((src, tail)) {
+        if tail == "== null" {
+            return .ExpectRuntimeError { src, expected: .None, contains: false }
+        }
+        if parse_eq_str(tail) is .Some(msg) {
+            return .ExpectRuntimeError { src, expected: .Some(msg), contains: false }
+        }
+        return .Undecidable("unrecognized runtime_error assertion")
+    }
+    if t.starts_with("(runtime_error(") {
+        let inner = t[1..t.len()].trim()
+        if parse_str_call(inner, "runtime_error") is .Some((src, tail)) {
+            let trimmed_tail = tail.trim()
+            if trimmed_tail.starts_with("?? \"\")") {
+                let after = trimmed_tail["?? \"\")".len()..trimmed_tail.len()].trim()
+                let contains_prefix = ".contains("
+                if after.starts_with(contains_prefix) {
+                    let arg_at = skip_ws(after, contains_prefix.len())
+                    if parse_string_lit(after, arg_at) is .Some(lit) {
+                        let end_at = skip_ws(after, lit.end)
+                        if end_at < after.len() && after.byte(end_at) == ')' && after[end_at + 1..after.len()].trim().len() == 0 {
+                            return .ExpectRuntimeError { src, expected: .Some(lit.value), contains: true }
+                        }
+                    }
+                }
+            }
+        }
+        return .Undecidable("unrecognized runtime_error contains assertion")
+    }
+    if t.contains("vm::run_source(") {
+        return .Undecidable("needs std::vm::run_source host API")
+    }
+    .PlainExpr(t.clone())
+}
+
+/// Classifies a single `check <expr>` body.
+pub fn classify_check(expr: str) -> Expectation {
+    let t = expr.trim()
+    let parts = split_top_and(t)
+    if parts.len() > 1 {
+        let any_kit = false
+        for p in parts {
+            if is_kit_atom(p) { any_kit = true }
+        }
+        if any_kit {
+            let all: Vec<Expectation> = []
+            for p in parts {
+                all.push(classify_atom(p))
+            }
+            return .ExpectAll(all)
+        }
+    }
+    classify_atom(t)
+}
+
 /// Extracts the rule id from a `// r[verify ID]` comment line, if present.
 priv fn rule_from_comment(line: str) -> Option<str> {
     let trimmed = line.trim()
@@ -166,50 +364,7 @@ priv fn scan_line(mut st: ScanState, line: str) {
     }
 }
 
-/// Classifies a single `check <expr>` body.
-pub fn classify_check(expr: str) -> Expectation {
-    let t = expr.trim()
-    let ce_prefix = "compile_error("
-    if t.starts_with(ce_prefix) {
-        let arg_at = skip_ws(t, ce_prefix.len())
-        if parse_string_lit(t, arg_at) is .Some(lit) {
-            let after_str = skip_ws(t, lit.end)
-            if after_str < t.len() && t.byte(after_str) == ')' {
-                let tail = t[after_str + 1..t.len()].trim()
-                if tail == "!= null" {
-                    return .ExpectRefusal(lit.value)
-                }
-                if tail.starts_with("== ") {
-                    let rhs_at = skip_ws(tail, 3)
-                    if parse_string_lit(tail, rhs_at) is .Some(msg_lit) {
-                        let rest = tail[msg_lit.end..tail.len()].trim()
-                        if rest.len() == 0 {
-                            return .ExpectRefusal(lit.value)
-                        }
-                    }
-                }
-            }
-        }
-        return .Undecidable
-    }
-    let rc_prefix = "runs_clean("
-    if t.starts_with(rc_prefix) {
-        let arg_at = skip_ws(t, rc_prefix.len())
-        if parse_string_lit(t, arg_at) is .Some(lit) {
-            let after_str = skip_ws(t, lit.end)
-            if after_str < t.len() && t.byte(after_str) == ')' {
-                let tail = t[after_str + 1..t.len()].trim()
-                if tail.len() == 0 {
-                    return .ExpectAccept(lit.value)
-                }
-            }
-        }
-        return .Undecidable
-    }
-    .Undecidable
-}
-
-/// Parses every `// r[verify ID]`-tagged top-level `check` case in `src`.
+/// Parses every top-level `check` case in `src`, assigning each to the preceding `// r[verify ID]`.
 pub fn parse_cases(file: str, src: str) -> Vec<Case> {
     let lines = src.lines()
     let out: Vec<Case> = []
@@ -248,15 +403,43 @@ pub fn parse_cases(file: str, src: str) -> Vec<Case> {
     out
 }
 
-/// Returns `Some(reason)` when Lina′ refuses `src`, or `None` when it parses and checks cleanly.
+/// Outcome of compiling `src` through `lina.syntax` and `lina.check` (and optionally `lina.elab`).
+priv enum CompileOutcome {
+    Refused(str)
+    Accepted { emitted: lina.elab.Emitted, ns: str }
+}
+
+priv fn sanitize_line(s: str) -> str {
+    let out = ""
+    let from: u64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '\n' {
+            out.push(s[from..i])
+            out.push("\\n")
+            from = i + 1
+        } else if b == '\r' {
+            out.push(s[from..i])
+            from = i + 1
+        } else if b == '\t' {
+            out.push(s[from..i])
+            out.push(" ")
+            from = i + 1
+        }
+    }
+    out.push(s[from..s.len()])
+    out.trim()
+}
+
+/// Checks `src` with `lina.syntax` and `lina.check`, returning the first refusal message if any.
 priv fn check_source(src: str) -> Option<str> {
     let parsed = try lina.syntax.parse(src)
     match parsed {
-        .Err(e) => .Some("parse: ${e.message}")
+        .Err(e) => .Some("parse: ${sanitize_line(e.message)}")
         .Ok(m) => {
             let checked = lina.check.check(m)
             if checked.diags.len() > 0 {
-                .Some("check: ${checked.diags[0].message}")
+                .Some("check: ${sanitize_line(checked.diags[0].message)}")
             } else {
                 .None
             }
@@ -264,48 +447,289 @@ priv fn check_source(src: str) -> Option<str> {
     }
 }
 
-/// Runs a single conformance `Case` through `lina.syntax` and `lina.check`.
-pub fn evaluate_case(c: Case) -> (Verdict, Option<Disagreement>) {
-    match c.expect {
-        .Undecidable => (.Undecidable, .None)
-        .ExpectRefusal(src) => {
-            if check_source(src) is .Some(_) {
-                (.Agree, .None)
+priv fn compile_source(src: str, ns: str, file: str) -> CompileOutcome {
+    let parsed = try lina.syntax.parse(src)
+    match parsed {
+        .Err(e) => .Refused("parse: ${sanitize_line(e.message)}")
+        .Ok(m) => {
+            let checked = lina.check.check(m)
+            if checked.diags.len() > 0 {
+                .Refused("check: ${sanitize_line(checked.diags[0].message)}")
             } else {
-                (.Disagree, .Some(Disagreement {
-                    file: c.file.clone()
-                    line: c.line
-                    rule: c.rule.clone()
-                    expected: "refusal"
-                    got: "accepted"
-                    expr: c.expr.clone()
-                }))
-            }
-        }
-        .ExpectAccept(src) => {
-            if check_source(src) is .Some(reason) {
-                (.Disagree, .Some(Disagreement {
-                    file: c.file.clone()
-                    line: c.line
-                    rule: c.rule.clone()
-                    expected: "accept"
-                    got: reason
-                    expr: c.expr.clone()
-                }))
-            } else {
-                (.Agree, .None)
+                let emitted = lina.elab.emit(m, checked, ns, file, src)
+                .Accepted { emitted, ns: ns.clone() }
             }
         }
     }
 }
 
-/// Evaluates all `cases` and aggregates per-rule and overall statistics.
-pub fn run_cases(files: u64, cases: [Case]) -> Report {
+/// Maps Blood's built-in trap names to the runtime error message Lina specifies.
+pub fn blood_trap_to_lina(trap: str) -> str {
+    if trap == "integer_overflow" {
+        "integer arithmetic overflowed"
+    } else if trap == "division_by_zero" {
+        "divided by zero"
+    } else if trap == "bounds_check" {
+        "index out of bounds"
+    } else {
+        trap.clone()
+    }
+}
+
+priv fn next_ns(mut runner: Runner) -> str {
+    runner.next_id += 1
+    "c_${runner.next_id}"
+}
+
+priv fn make_finding(c: Case, verdict: Verdict, expected: str, got: str) -> Finding {
+    Finding {
+        file: c.file.clone()
+        line: c.line
+        rule: c.rule.clone()
+        verdict
+        expected: sanitize_line(expected)
+        got: sanitize_line(got)
+        expr: c.expr.clone()
+    }
+}
+
+priv enum ExecResult {
+    FrontendRefused(str)
+    BloodRefused(str)
+    Ran {
+        exit_code: u8
+        stdout: str
+        stderr: str
+        trap: Option<str>
+        checks_passed: u64
+        checks_failed: u64
+    }
+}
+
+/// Compiles and runs `src` through `lina.syntax` -> `lina.check` -> `lina.elab` -> `blood`.
+priv fn compile_and_exec(mut runner: Runner, src: str, file: str, run_tests: bool) -> ExecResult needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let ns = next_ns(mut runner)
+    let compiled = compile_source(src, ns, file)
+    let .Accepted { emitted, ns } = compiled else {
+        if compiled is .Refused(msg) { return .FrontendRefused(msg) }
+        return .FrontendRefused("refused")
+    }
+    let main_present = has_main(emitted.code)
+    let num_checks = emitted.checks
+    let place = place_of(ns, emitted.uses_ui, runner.shared_root, runner.rt_src)
+    let _ = sync_package(place, ns, emitted)?
+
+    let exit_code: u8 = 0
+    let stdout = ""
+    let stderr = ""
+    let trap: Option<str> = .None
+    let checks_passed: u64 = 0
+    let checks_failed: u64 = 0
+
+    if main_present {
+        let ran = run_command(runner.blood, place.root, blood_args_run(ns))?
+        if ran.exit_code != 0u8 && (is_blood_refusal(ran.stderr) || is_blood_refusal(ran.stdout)) {
+            let msg = if ran.stderr.trim().len() > 0 { ran.stderr } else { ran.stdout }
+            return .BloodRefused("blood refused: ${first_nonempty_line(msg)}")
+        }
+        exit_code = ran.exit_code
+        trap = extract_trap_reason(ran.stderr)
+        stdout = ran.stdout.clone()
+        stderr = ran.stderr.clone()
+    }
+    if run_tests && num_checks > 0 {
+        let ran = run_command(runner.blood, place.root, blood_args_test(place.target))?
+        let outcome = parse_test_outcome(ran.exit_code, ran.stdout, ran.stderr)
+        if outcome.refused > 0 {
+            return .BloodRefused("blood refused: ${outcome.detail}")
+        }
+        if !outcome.recognized {
+            return .BloodRefused("blood test unrecognized: ${outcome.detail}")
+        }
+        checks_passed = outcome.passed
+        checks_failed = outcome.failed
+        if trap.is_none() && outcome.trap is .Some(t) {
+            trap = .Some(t)
+        }
+        if exit_code == 0u8 && ran.exit_code != 0u8 {
+            exit_code = ran.exit_code
+        }
+    } else if !main_present && num_checks == 0 {
+        let ran = run_command(runner.blood, place.root, blood_args_check(place.target))?
+        if ran.exit_code != 0u8 {
+            let msg = if ran.stderr.trim().len() > 0 { ran.stderr } else { ran.stdout }
+            return .BloodRefused("blood refused: ${first_nonempty_line(msg)}")
+        }
+    }
+    .Ran { exit_code, stdout, stderr, trap, checks_passed, checks_failed }
+}
+
+priv fn evaluate_expectation(mut runner: Runner, c: Case, expect: Expectation) -> (Verdict, Option<Finding>) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    match expect {
+        .Undecidable(why) => (.Undecidable, .Some(make_finding(c, .Undecidable, "runnable check", why)))
+        .ExpectRefusal { src, .. } => {
+            if check_source(src) is .Some(_) {
+                (.Agree, .None)
+            } else {
+                (.Disagree, .Some(make_finding(c, .Disagree, "compile refusal", "accepted")))
+            }
+        }
+        .ExpectCompiles(src) => {
+            if check_source(src) is .Some(reason) {
+                (.Refused, .Some(make_finding(c, .Refused, "compiles", reason)))
+            } else {
+                (.Agree, .None)
+            }
+        }
+        .ExpectRunsClean(src) => {
+            match compile_and_exec(mut runner, src, c.file, true)? {
+                .FrontendRefused(msg) => (.Refused, .Some(make_finding(c, .Refused, "runs clean", msg)))
+                .BloodRefused(msg) => (.Disagree, .Some(make_finding(c, .Disagree, "runs clean", msg)))
+                .Ran { exit_code, trap, checks_failed, .. } => {
+                    if exit_code == 0u8 && trap.is_none() && checks_failed == 0 {
+                        (.Agree, .None)
+                    } else if trap is .Some(t) {
+                        (.Disagree, .Some(make_finding(c, .Disagree, "runs clean", "runtime error: ${blood_trap_to_lina(t)}")))
+                    } else if checks_failed > 0 {
+                        (.Disagree, .Some(make_finding(c, .Disagree, "runs clean", "$checks_failed check(s) failed")))
+                    } else {
+                        (.Disagree, .Some(make_finding(c, .Disagree, "runs clean", "exit $exit_code")))
+                    }
+                }
+            }
+        }
+        .ExpectNotClean(src) => {
+            match compile_and_exec(mut runner, src, c.file, true)? {
+                .FrontendRefused(msg) => (.Refused, .Some(make_finding(c, .Refused, "does not run clean", msg)))
+                .BloodRefused(msg) => (.Disagree, .Some(make_finding(c, .Disagree, "does not run clean", msg)))
+                .Ran { exit_code, trap, checks_failed, .. } => {
+                    if exit_code != 0u8 || trap.is_some() || checks_failed > 0 {
+                        (.Agree, .None)
+                    } else {
+                        (.Disagree, .Some(make_finding(c, .Disagree, "does not run clean", "ran clean")))
+                    }
+                }
+            }
+        }
+        .ExpectFailedChecks { src, count } => {
+            match compile_and_exec(mut runner, src, c.file, true)? {
+                .FrontendRefused(msg) => (.Refused, .Some(make_finding(c, .Refused, "$count failed check(s)", msg)))
+                .BloodRefused(msg) => (.Disagree, .Some(make_finding(c, .Disagree, "$count failed check(s)", msg)))
+                .Ran { checks_failed, trap, .. } => {
+                    if checks_failed == count {
+                        (.Agree, .None)
+                    } else if trap is .Some(t) && count == 0 {
+                        (.Disagree, .Some(make_finding(c, .Disagree, "0 failed check(s)", "runtime error: ${blood_trap_to_lina(t)}")))
+                    } else {
+                        (.Disagree, .Some(make_finding(c, .Disagree, "$count failed check(s)", "$checks_failed failed check(s)")))
+                    }
+                }
+            }
+        }
+        .ExpectPrints { src, expected } => {
+            match compile_and_exec(mut runner, src, c.file, false)? {
+                .FrontendRefused(msg) => (.Refused, .Some(make_finding(c, .Refused, "prints \"$expected\"", msg)))
+                .BloodRefused(msg) => (.Disagree, .Some(make_finding(c, .Disagree, "prints \"$expected\"", msg)))
+                .Ran { exit_code, stdout, trap, .. } => {
+                    if trap is .Some(t) {
+                        (.Disagree, .Some(make_finding(c, .Disagree, "prints \"$expected\"", "runtime error: ${blood_trap_to_lina(t)}")))
+                    } else if exit_code != 0u8 {
+                        (.Disagree, .Some(make_finding(c, .Disagree, "prints \"$expected\"", "exit $exit_code")))
+                    } else if stdout == expected {
+                        (.Agree, .None)
+                    } else {
+                        (.Disagree, .Some(make_finding(c, .Disagree, "prints \"$expected\"", "printed \"$stdout\"")))
+                    }
+                }
+            }
+        }
+        .ExpectRuntimeError { src, expected, contains } => {
+            match compile_and_exec(mut runner, src, c.file, true)? {
+                .FrontendRefused(msg) => {
+                    let want = if expected is .Some(m) { "runtime error \"$m\"" } else { "no runtime error" }
+                    (.Refused, .Some(make_finding(c, .Refused, want, msg)))
+                }
+                .BloodRefused(msg) => {
+                    let want = if expected is .Some(m) { "runtime error \"$m\"" } else { "no runtime error" }
+                    (.Disagree, .Some(make_finding(c, .Disagree, want, msg)))
+                }
+                .Ran { trap, .. } => {
+                    match expected {
+                        .None => {
+                            if trap is .Some(t) {
+                                (.Disagree, .Some(make_finding(c, .Disagree, "no runtime error", "runtime error \"${blood_trap_to_lina(t)}\"")))
+                            } else {
+                                (.Agree, .None)
+                            }
+                        }
+                        .Some(want_msg) => {
+                            if trap is .Some(t) {
+                                let mapped = blood_trap_to_lina(t)
+                                let ok = if contains {
+                                    mapped.contains(want_msg) || t.contains(want_msg)
+                                } else {
+                                    mapped == want_msg || t == want_msg
+                                }
+                                if ok {
+                                    (.Agree, .None)
+                                } else {
+                                    (.Disagree, .Some(make_finding(c, .Disagree, "runtime error \"$want_msg\"", "runtime error \"$mapped\"")))
+                                }
+                            } else {
+                                (.Disagree, .Some(make_finding(c, .Disagree, "runtime error \"$want_msg\"", "no runtime error")))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        .PlainExpr(body) => {
+            let src = "check $body"
+            match compile_and_exec(mut runner, src, c.file, true)? {
+                .FrontendRefused(msg) => (.Refused, .Some(make_finding(c, .Refused, "check passes", msg)))
+                .BloodRefused(msg) => (.Disagree, .Some(make_finding(c, .Disagree, "check passes", msg)))
+                .Ran { exit_code, trap, checks_passed, checks_failed, .. } => {
+                    if exit_code == 0u8 && trap.is_none() && checks_failed == 0 && checks_passed > 0 {
+                        (.Agree, .None)
+                    } else if trap is .Some(t) {
+                        (.Disagree, .Some(make_finding(c, .Disagree, "check passes", "runtime error: ${blood_trap_to_lina(t)}")))
+                    } else {
+                        (.Disagree, .Some(make_finding(c, .Disagree, "check passes", "check failed ($checks_failed failed)")))
+                    }
+                }
+            }
+        }
+        .ExpectAll(items) => {
+            let worst: Verdict = .Agree
+            let first_bad: Option<Finding> = .None
+            for item in items {
+                let (v, f) = evaluate_expectation(mut runner, c, item)?
+                if v != .Agree {
+                    if first_bad.is_none() {
+                        worst = v
+                        first_bad = f
+                    } else if worst == .Undecidable && (v == .Refused || v == .Disagree) {
+                        worst = v
+                        first_bad = f
+                    }
+                }
+            }
+            (worst, first_bad)
+        }
+    }
+}
+
+/// Evaluates all `cases` in `runner`'s shared workspace and aggregates per-rule statistics.
+pub fn run_cases(mut runner: Runner, files: u64, cases: [Case]) -> Report needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    let t0 = std.sys.Clock.now()
+    sync_runtime(runner.shared_root, runner.rt_src)?
+
     let rule_idx: Map<str, u64> = Map.new()
     let rules: Vec<RuleStats> = []
-    let disagreements: Vec<Disagreement> = []
+    let findings: Vec<Finding> = []
     let agree: u64 = 0
     let disagree: u64 = 0
+    let refused: u64 = 0
     let undecidable: u64 = 0
 
     for c in cases {
@@ -314,12 +738,12 @@ pub fn run_cases(files: u64, cases: [Case]) -> Report {
             .None => {
                 let k = rules.len()
                 rule_idx.insert(c.rule.clone(), k)
-                rules.push(RuleStats { rule: c.rule.clone(), total: 0, agree: 0, disagree: 0, undecidable: 0 })
+                rules.push(RuleStats { rule: c.rule.clone(), total: 0, agree: 0, disagree: 0, refused: 0, undecidable: 0 })
                 k
             }
         }
         rules[idx].total += 1
-        let (verdict, diff) = evaluate_case(c)
+        let (verdict, finding) = evaluate_expectation(mut runner, c, c.expect)?
         match verdict {
             .Agree => {
                 agree += 1
@@ -328,14 +752,52 @@ pub fn run_cases(files: u64, cases: [Case]) -> Report {
             .Disagree => {
                 disagree += 1
                 rules[idx].disagree += 1
-                if diff is .Some(d) { disagreements.push(d) }
+                if finding is .Some(f) { findings.push(f) }
+            }
+            .Refused => {
+                refused += 1
+                rules[idx].refused += 1
+                if finding is .Some(f) { findings.push(f) }
             }
             .Undecidable => {
                 undecidable += 1
                 rules[idx].undecidable += 1
+                if finding is .Some(f) { findings.push(f) }
             }
         }
     }
 
-    Report { files, total: cases.len(), agree, disagree, undecidable, rules, disagreements }
+    let elapsed_ns = std.sys.Clock.now() - t0
+    Report { files, total: cases.len(), agree, disagree, refused, undecidable, elapsed_ns, rules, findings }
+}
+
+priv fn verdict_name(v: Verdict) -> str {
+    match v {
+        .Agree => "agree"
+        .Disagree => "disagree"
+        .Refused => "refused"
+        .Undecidable => "undecidable"
+    }
+}
+
+/// Formats elapsed nanoseconds as seconds with one decimal place, e.g. `1.2s`.
+pub fn format_duration(elapsed_ns: u64) -> str {
+    let secs = elapsed_ns.to_f64() / 1_000_000_000.0
+    "${std.text.fmt_f64_fixed(secs, 1)}s"
+}
+
+/// Renders the per-rule table, summary line, and one line per non-agreeing case.
+pub fn format_report(report: Report) -> str {
+    let out = "rule\ttotal\tagree\tdisagree\trefused\tundecidable\n"
+    for r in report.rules {
+        out.push("${r.rule}\t${r.total}\t${r.agree}\t${r.disagree}\t${r.refused}\t${r.undecidable}\n")
+    }
+    out.push("\nconformance: ${report.files} files, ${report.rules.len()} rules, ${report.total} cases, ${report.agree} agree, ${report.disagree} disagree, ${report.refused} refused, ${report.undecidable} undecidable (${format_duration(report.elapsed_ns)})\n")
+    if report.findings.len() > 0 {
+        out.push("\nnon-agreeing cases:\n")
+        for f in report.findings {
+            out.push("  ${f.file}:${f.line} [${f.rule}] ${verdict_name(f.verdict)} | expected ${f.expected} | got ${f.got}\n")
+        }
+    }
+    out
 }
