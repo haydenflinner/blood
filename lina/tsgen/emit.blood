@@ -24,6 +24,23 @@ priv fn parameters(m: Source, params: [lina.syntax.Param]) -> str fails { Unsupp
     std.text.join(parts, ", ")
 }
 
+priv fn finally_stmt(m: Source, id: lina.syntax.ExprId) -> Option<str> fails { Unsupported } {
+    let .Call { callee, args } = m.tree.expr(id).kind else { return .None }
+    if !(m.tree.expr(callee).kind is .Name(n) && n == "js_finally") || args.len() != 2 { return .None }
+    let blocks: Vec<str> = []
+    for arg in args {
+        let e = m.tree.expr(arg.value)
+        let inner = match e.kind {
+            .Lambda { params, body: x, .. } if params.is_empty() => x
+            .TypedLambda { params, body: x, .. } if params.is_empty() => x
+            _ => fail Unsupported { at: e.span.start, reason: "js_finally requires two zero-argument closures" }
+        }
+        if m.tree.expr(inner).kind is .Block(b) { blocks.push(body(m, b, false)?) }
+        else { blocks.push("{ ${expr(m, inner)?}; }") }
+    }
+    .Some("try ${blocks[0]} finally ${blocks[1]}")
+}
+
 priv fn body(m: Source, id: lina.syntax.BlockId, returns: bool) -> str fails { Unsupported } {
     let block = m.tree.block(id)
     let out = "{\n"
@@ -56,15 +73,18 @@ priv fn body(m: Source, id: lina.syntax.BlockId, returns: bool) -> str fails { U
         out.push("${statement(m, s)?}\n")
     }
     if block.tail is .Some(x) {
-        if !returns && m.tree.expr(x).kind is .Match { scrutinee, arms, .. } {
+        if finally_stmt(m, x)? is .Some(code) { out.push(code) }
+        else if !returns && m.tree.expr(x).kind is .Match { scrutinee, arms, .. } {
             out.push(match_expr(m, scrutinee, arms, true)?)
         } else if !returns && m.tree.expr(x).kind is .Block(nested) {
             out.push(body(m, nested, false)?)
         } else if m.tree.expr(x).kind is .Absolve { body: inner, handler } {
             out.push(absolve(m, inner, handler, returns)?)
         } else if m.tree.expr(x).kind is .For { binders, iter, body: inner, guard: .None, skip_null: false, is_collect: false }
-            && binders.len() == 1 && m.tree.expr(inner).kind is .Block(b) {
-            out.push(for_loop(m, binders[0], iter, b)?)
+            && m.tree.expr(inner).kind is .Block(b) {
+            out.push(for_loop(m, binders, iter, b)?)
+        } else if m.tree.expr(x).kind is .Loop(b) {
+            out.push("while (true) ${body(m, b, false)?}")
         } else if m.tree.expr(x).kind is .If { otherwise, .. } && (!returns || otherwise.is_none() || no_else(m, x)) {
             out.push("${conditional(m, x)?}\n")
         } else {
@@ -77,8 +97,14 @@ priv fn body(m: Source, id: lina.syntax.BlockId, returns: bool) -> str fails { U
     out
 }
 
-priv fn for_loop(m: Source, binder: str, iter: lina.syntax.ExprId, b: lina.syntax.BlockId) -> str fails { Unsupported } {
-    let name = ident(binder)
+priv fn for_loop(m: Source, binders: [str], iter: lina.syntax.ExprId, b: lina.syntax.BlockId) -> str fails { Unsupported } {
+    if binders.is_empty() { fail Unsupported { at: m.tree.expr(iter).span.start, reason: "empty for pattern" } }
+    if binders.len() > 1 {
+        let names: Vec<str> = []
+        for n in binders { names.push(if n == "_" { "" } else { ident(n) }) }
+        return "for (const [${std.text.join(names, ", ")}] of ${expr(m, iter)?}) ${body(m, b, false)?}"
+    }
+    let name = ident(binders[0])
     if m.tree.expr(iter).kind is .Range { start: .Some(lo), end: .Some(hi), inclusive } {
         let op = if inclusive { "<=" } else { "<" }
         let limit = "__end${m.tree.expr(iter).span.start}"
@@ -106,17 +132,26 @@ priv fn statement(m: Source, id: lina.syntax.StmtId) -> str fails { Unsupported 
     match s.kind {
         .Let { name, ty, value, unwrap: false, otherwise: .None, .. } => {
             let init = expr(m, value)?
+            if m.tree.expr(value).kind is .Name(_) && shape(m, value) == "list" { init = "$init.slice()" }
             if name == "_" { "$init;" } else { "let ${ident(name)}${annotation(m, ty)?} = $init;" }
+        }
+        .LetPat { pat: .Bind { name, .. }, value, otherwise: .None, .. } => {
+            "let [${ident(name)}] = ${expr(m, value)?};"
         }
         .LetPat { pat: .Tuple { elems, .. }, value, otherwise: .None, .. } => {
             let names: Vec<str> = []
             for part in elems {
+                if part is .Wild(_) { names.push(""); continue }
                 let .Bind { name, .. } = part else { fail Unsupported { at, reason: "tuple pattern" } }
                 names.push(ident(name))
             }
             "let [${std.text.join(names, ", ")}] = ${expr(m, value)?};"
         }
         .Assign { target, op, value } => {
+            if m.tree.expr(target).kind is .Index { base, index } && shape(m, base) == "list" {
+                let prefix = if op is .Some(o) { operator(o, at)? } else { "" }
+                return "${expr(m, base)?}[${expr(m, index)?}] $prefix= ${expr(m, value)?};"
+            }
             if m.tree.expr(target).kind is .Index { base, index } && shape(m, base) == "dict" {
                 if op.is_some() { fail Unsupported { at, reason: "compound dictionary assignment" } }
                 return "${expr(m, base)?}.set(${expr(m, index)?}, ${expr(m, value)?});"
@@ -131,6 +166,7 @@ priv fn statement(m: Source, id: lina.syntax.StmtId) -> str fails { Unsupported 
             "${expr(m, target)?} $prefix= ${expr(m, value)?};"
         }
         .Expr(x) => {
+            if finally_stmt(m, x)? is .Some(code) { return code.clone() }
             if m.tree.expr(x).kind is .Block(b) { return body(m, b, false)? }
             if m.tree.expr(x).kind is .Match { scrutinee, arms, .. } { return match_expr(m, scrutinee, arms, true)? }
             if m.tree.expr(x).kind is .Absolve { body: inner, handler } { return absolve(m, inner, handler, false)? }
@@ -144,12 +180,8 @@ priv fn statement(m: Source, id: lina.syntax.StmtId) -> str fails { Unsupported 
         .Continue => "continue;"
         .Break(.None) => "break;"
         .While { cond, body: b } => "while (${expr(m, cond)?}) ${body(m, b, false)?}"
-        .For { binders, iter, body: b, guard: .None, skip_null: false } if binders.len() == 1 => {
-            for_loop(m, binders[0], iter, b)?
-        }
-        .For { binders, iter, body: b, guard: .None, skip_null: false } if binders.len() == 2 => {
-            "for (const [${ident(binders[0])}, ${ident(binders[1])}] of ${expr(m, iter)?}) ${body(m, b, false)?}"
-        }
+        .Loop(b) => "while (true) ${body(m, b, false)?}"
+        .For { binders, iter, body: b, guard: .None, skip_null: false } => for_loop(m, binders, iter, b)?
         _ => fail Unsupported { at, reason: "statement" }
     }
 }
@@ -203,6 +235,12 @@ priv fn generate(m: Source, tests: bool) -> str fails { Unsupported } {
             break
         }
     }
+    for e in m.tree.exprs {
+        if e.kind is .MethodCall { name, .. } && (name == "key" || name == "unique" || name == "membership" || name == "index_of") {
+            out.push(collections(m.ts))
+            break
+        }
+    }
     let checks = ""
     for item in m.tree.items {
         if m.companion && !(item is .Stmt(_)) { continue }
@@ -230,7 +268,12 @@ priv fn generate(m: Source, tests: bool) -> str fails { Unsupported } {
                 let .Some(prefix) = declaration(m, c.attrs, c.name, false, tests || m.svelte, mut out)? else { continue }
                 let binding = "const"
                 for attr in c.attrs {
-                    if attr.args[0] == "mutable" { binding = "let" }
+                    if !attr.args.is_empty() && attr.args[0] == "mutable" { binding = "let" }
+                }
+                if binding == "let" && m.tree.expr(c.value).kind is .Call { callee, args } && args.is_empty()
+                    && m.tree.expr(callee).kind is .Name(n) && n == "js_uninit" {
+                    out.push("${prefix}let ${ident(c.name)}${annotation(m, c.ty)?};\n")
+                    continue
                 }
                 out.push("${prefix}$binding ${ident(c.name)}${annotation(m, c.ty)?} = ${expr(m, c.value)?};\n")
             }
