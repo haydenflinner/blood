@@ -158,6 +158,12 @@ State on 2026-12-28 (run `lina test lina/examples` for the live answer):
   on the built-in `Clock` and `Random`, so a `check` can pin the time and
   the seed. A handler is passed as a hidden generic parameter, the same
   way top-level state is, so calls are direct and nothing is shared.
+  A function that installs a handler for its callback says so after the
+  parameter (`fn under(run: () -> int needs { Clock })`), and a closure
+  given there may use the pact with no handler around it; a function and
+  a closure that share one lent handler need nothing written, the
+  function hands it over for each call (`lina/examples/callback_needs.lina`).
+  A closure kept as a value cannot use a handler from outside it.
 - **A second engine.** `lina/vm` (built by a separate agent on this
   frontend) checks a source and runs it on a register tape in 0.19 ms
   natively and 12 ms cold in a browser, for the subset it supports; see

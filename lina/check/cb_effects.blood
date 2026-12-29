@@ -1,0 +1,543 @@
+namespace lina.check
+
+/// One handler in force at some point of a body, seen as what a callback could be given.
+@derive(Copy)
+priv struct CbSupplier {
+    pact: u32
+    source: EffectArgSource
+    /// When supplied by the enclosing function's `needs { ... }`, `(fn_idx, need_pos)`.
+    fn_need: Option<(u32, u64)> = .None
+    /// When supplied by a `with` binding, `(with_expr_raw, bind_idx)`.
+    with_site: Option<(u32, u64)> = .None
+    /// When a callback parameter hands this handler to the closure being checked:
+    /// `(function, parameter index)` of that parameter.
+    cb_site: Option<(u32, u32)> = .None
+    /// Index in `Checker.cb_lex` of the handler in force where the closure is written. The
+    /// closure uses that one when the parameter turns out not to hand this pact.
+    lex: Option<u32> = .None
+}
+
+/// A call through a function-typed parameter, with the handlers in force at the call.
+priv struct CbCall {
+    call: u32
+    key: (u32, u32)
+    at: lina.syntax.Span
+    active: Vec<CbSupplier>
+}
+
+/// A callback parameter given on as an argument, with the handlers in force there.
+priv struct CbForward {
+    arg: u32
+    from: (u32, u32)
+    /// The parameter that receives it, when that is a parameter of a Lina function.
+    to: Option<(u32, u32)>
+    at: lina.syntax.Span
+    active: Vec<CbSupplier>
+}
+
+/// One use, inside a closure, of a handler that the closure's callback parameter may hand it.
+@derive(Copy)
+priv struct CbUse {
+    key: (u32, u32)
+    pact: u32
+    /// The call or effect-call expression (`ExprId.raw`).
+    expr: u32
+    /// Position in `call_effect_args[expr]`, or `.None` for a `P::method(..)` call.
+    arg: Option<u64>
+    lex: Option<u32>
+}
+
+/// True when the handler of pact `p` can be handed to a callback. It travels as one closed
+/// enum over the pact's impls, so the pact has no type parameters, no associated types and
+/// no generic impl.
+priv fn pact_hands_to_callbacks(out: Checked, p: u32) -> bool {
+    let pi = p.to_u64()
+    if pi >= out.pacts.len() { return false }
+    if out.pacts[pi].is_builtin || is_builtin_std_trait_pact(out, p) { return false }
+    if out.pacts[pi].type_params.len() > 0 || out.pacts[pi].assoc_types.len() > 0 { return false }
+    for imp in out.pact_impls {
+        if imp.pact == p && !imp.is_builtin && imp.impl_params.len() > 0 { return false }
+    }
+    true
+}
+
+/// Resolves `needs { P }` written after the parameters of `def` (function `f`) into
+/// `Checker.cb_fx_declared`. An unknown pact, or one that cannot be handed, is refused.
+priv fn resolve_param_effect_needs(mut c: Checker, def: lina.syntax.FnDef, f: u32) {
+    for k in 0..def.params.len() {
+        if def.params[k].needs.len() == 0 { continue }
+        let span = def.params[k].span
+        let pname = def.params[k].name.clone()
+        let names: Vec<str> = def.params[k].needs.clone()
+        let pacts: Vec<u32> = []
+        for name in names {
+            let found = find_pact(c, name)
+            let builtin = match found {
+                .Some(p) => c.out.pacts[p].is_builtin || is_builtin_std_trait_pact(c.out, p)
+                .None => name == "Clock" || name == "Random"
+            }
+            if builtin {
+                report(mut c, span, "`$name` is built in and cannot be listed in `needs` of the callback `$pname`: a closure uses the `$name` in force where it is written")
+                continue
+            }
+            let .Some(p) = found else {
+                report(mut c, span, "no pact is named `$name` here (cannot list it in `needs` of `$pname`)")
+                continue
+            }
+            if !pact_hands_to_callbacks(c.out, p) {
+                report(mut c, span, "`$name` cannot be given to the callback `$pname`: a pact with type parameters, associated types or a generic impl has no single handler type")
+                continue
+            }
+            if !pacts.contains(p) { pacts.push(p) }
+        }
+        if pacts.len() > 0 { c.cb_fx_declared.insert((f, k.to_u32()), pacts) }
+    }
+}
+
+/// The active effect at `i` as a supplier.
+priv fn supplier_of(c: Checker, i: u64) -> CbSupplier {
+    CbSupplier {
+        pact: c.active_effects[i].pact
+        source: c.active_effects[i].source
+        fn_need: c.active_effects[i].fn_need
+        with_site: c.active_effects[i].with_site
+        cb_site: c.active_effects[i].cb_site
+        lex: c.active_effects[i].cb_lex
+    }
+}
+
+/// The handlers in force now, outermost first.
+priv fn active_suppliers(c: Checker) -> Vec<CbSupplier> {
+    let out: Vec<CbSupplier> = []
+    for i in 0..c.active_effects.len() { out.push(supplier_of(c, i)) }
+    out
+}
+
+/// The innermost supplier of pact `p` in `active`.
+priv fn supplier_in(active: [CbSupplier], p: u32) -> Option<CbSupplier> {
+    let i = active.len()
+    while i > 0 {
+        i -= 1
+        if active[i].pact == p { return .Some(active[i]) }
+    }
+    .None
+}
+
+/// Puts the handlers that parameter `k` of function `f` may hand to a closure in force, for
+/// checking a closure given to it: the pacts written on the parameter, and the pacts `f`
+/// itself needs when a handler for them is in force where the closure is written. Returns the
+/// length to cut `active_effects` back to.
+priv fn push_callback_effects(mut c: Checker, f: u32, k: u64, span: lina.syntax.Span) -> u64 {
+    let saved = c.active_effects.len()
+    let key = (f, k.to_u32())
+    let declared: Vec<u32> = c.cb_fx_declared.lookup(key) ?? []
+    for p in declared {
+        c.active_effects.push(ActiveEffect { pact: p, source: .Param(p), lent: true, owned: false, cb_site: .Some(key), span })
+    }
+    let fi = f.to_u64()
+    if fi >= c.out.fn_effect_needs.len() { return saved }
+    let held: Vec<u32> = c.out.fn_effect_needs[fi].clone()
+    for p in held {
+        if declared.contains(p) || !pact_hands_to_callbacks(c.out, p) { continue }
+        let found: Option<u64> = .None
+        let i = saved
+        while i > 0 {
+            i -= 1
+            if c.active_effects[i].pact == p {
+                found = .Some(i)
+                break
+            }
+        }
+        let .Some(li) = found else { continue }
+        let at = c.cb_lex.len().to_u32()
+        c.cb_lex.push(supplier_of(c, li))
+        c.active_effects.push(ActiveEffect { pact: p, source: .Param(p), lent: true, owned: false, cb_site: .Some(key), cb_lex: .Some(at), span })
+    }
+    saved
+}
+
+/// Records that expression `expr` uses the active effect at `ae_idx`, when a callback
+/// parameter may hand that handler. `arg` is its position among the call's handler arguments.
+priv fn note_cb_use(mut c: Checker, ae_idx: u64, expr: u32, arg: Option<u64>) {
+    let .Some(key) = c.active_effects[ae_idx].cb_site else { return }
+    let pact = c.active_effects[ae_idx].pact
+    let lex = c.active_effects[ae_idx].cb_lex
+    c.cb_uses.push(CbUse { key, pact, expr, arg, lex })
+    let _ = note_cb_read(mut c, supplier_of(c, ae_idx))
+}
+
+/// Adds `p` to the list at `key` of `map`. Returns true when it was not there.
+priv fn add_cb_pact(mut map: Map<(u32, u32), Vec<u32>>, key: (u32, u32), p: u32) -> bool {
+    let list: Vec<u32> = map.lookup(key) ?? []
+    if list.contains(p) { return false }
+    list.push(p)
+    map.insert(key, move list)
+    true
+}
+
+/// Records that a closure uses handler `s`, for every callback parameter that may hand it:
+/// the one the closure is given to, and the ones of the closures it is written inside.
+/// Returns true when that is new.
+priv fn note_cb_read(mut c: Checker, s: CbSupplier) -> bool {
+    let changed = false
+    let cur = s
+    while true {
+        let .Some(key) = cur.cb_site else { break }
+        if add_cb_pact(mut c.cb_fx_read, key, cur.pact) { changed = true }
+        let .Some(li) = cur.lex else { break }
+        cur = c.cb_lex[li.to_u64()]
+    }
+    changed
+}
+
+/// Records that the closures given to parameter `key` change the handler of `pact`.
+/// Returns true when that is new.
+priv fn note_cb_mut(mut c: Checker, key: (u32, u32), pact: u32) -> bool {
+    add_cb_pact(mut c.cb_fx_mut, key, pact)
+}
+
+/// The handler function `f` itself was given for pact `p` by its `needs { .. }`.
+priv fn own_need(c: Checker, f: u32, p: u32) -> Option<CbSupplier> {
+    let fi = f.to_u64()
+    if fi >= c.out.fn_effect_needs.len() { return .None }
+    for k in 0..c.out.fn_effect_needs[fi].len() {
+        if c.out.fn_effect_needs[fi][k] == p {
+            return .Some(CbSupplier { pact: p, source: .Param(p), fn_need: .Some((f, k)) })
+        }
+    }
+    .None
+}
+
+/// True when the `needs { .. }` handler of function `f` for pact `p` is changed by `f`.
+priv fn own_need_is_mut(c: Checker, f: u32, p: u32) -> bool {
+    let fi = f.to_u64()
+    if fi >= c.out.fn_effect_needs.len() || fi >= c.out.fn_effect_mut.len() { return false }
+    for k in 0..c.out.fn_effect_needs[fi].len() {
+        if c.out.fn_effect_needs[fi][k] == p { return k < c.out.fn_effect_mut[fi].len() && c.out.fn_effect_mut[fi][k] }
+    }
+    false
+}
+
+/// True when handler `s`, in force inside a function, is the one that function was given by
+/// its own `needs { .. }`: directly, or handed back to a closure written under it.
+priv fn reaches_own_need(c: Checker, s: CbSupplier) -> bool {
+    let cur = s
+    while true {
+        let .Some(_) = cur.cb_site else { break }
+        let .Some(li) = cur.lex else { return false }
+        cur = c.cb_lex[li.to_u64()]
+    }
+    cur.fn_need is .Some(_)
+}
+
+/// The handler of pact `p` that callback parameter `key` is given where `active` is in
+/// force. A pact written on the parameter gets the handler in force there. Any other pact
+/// keeps the handler in force where the closure was written, which is the one the function
+/// was given: that one is named even under a `with` of the function's own. `.None` when
+/// no handler is in force, or when the function's own handler cannot be named there.
+priv fn handler_for_callback(c: Checker, key: (u32, u32), p: u32, active: [CbSupplier]) -> Option<CbSupplier> {
+    let .Some(s) = supplier_in(active, p) else { return .None }
+    let declared: Vec<u32> = c.cb_fx_declared.lookup(key) ?? []
+    if declared.contains(p) || reaches_own_need(c, s) { return .Some(s) }
+    if s.cb_site is .None { return own_need(c, key.0, p) }
+    .None
+}
+
+/// Marks supplier `s` as changed by its user (an `inout self` method runs on it), and with it
+/// every handler a closure may fall back to. Returns true when anything was newly marked.
+priv fn mark_supplier_mut(mut c: Checker, s: CbSupplier) -> bool {
+    let changed = false
+    let cur = s
+    while true {
+        if cur.fn_need is .Some((f_idx, k)) {
+            let fi = f_idx.to_u64()
+            if fi < c.out.fn_effect_mut.len() && k < c.out.fn_effect_mut[fi].len() && !c.out.fn_effect_mut[fi][k] {
+                c.out.fn_effect_mut[fi][k] = true
+                changed = true
+            }
+        }
+        if cur.with_site is .Some((we, bi)) {
+            if c.out.with_bindings.lookup(we) is .Some(list) {
+                if bi < list.len() && !list[bi].mut_used {
+                    list[bi].mut_used = true
+                    c.out.with_bindings.insert(we, move list)
+                    changed = true
+                }
+            }
+        }
+        let .Some(key) = cur.cb_site else { break }
+        if note_cb_mut(mut c, key, cur.pact) { changed = true }
+        let .Some(li) = cur.lex else { break }
+        cur = c.cb_lex[li.to_u64()]
+    }
+    changed
+}
+
+/// True when parameter `key` can hand pact `p`: `p` is written on it, or its function needs `p`.
+priv fn param_may_hand(c: Checker, key: (u32, u32), p: u32) -> bool {
+    let declared: Vec<u32> = c.cb_fx_declared.lookup(key) ?? []
+    if declared.contains(p) { return true }
+    let fi = key.0.to_u64()
+    fi < c.out.fn_effect_needs.len() && c.out.fn_effect_needs[fi].contains(p) && pact_hands_to_callbacks(c.out, p)
+}
+
+/// The pacts parameter `key` hands to its callback, in the order they lead the callback's
+/// arguments. Settled by `settle_handed`; empty before it has run.
+priv fn handed_pacts(c: Checker, key: (u32, u32)) -> Vec<u32> {
+    c.cb_fx_handed.lookup(key) ?? []
+}
+
+/// Every callback parameter that has a pact written on it or whose closures use a handler.
+priv fn callback_keys(c: Checker) -> Vec<(u32, u32)> {
+    let keys: Vec<(u32, u32)> = []
+    for k in c.cb_fx_declared.keys_view() {
+        if !keys.contains(k) { keys.push(k) }
+    }
+    for k in c.cb_fx_mut.keys_view() {
+        if !keys.contains(k) { keys.push(k) }
+    }
+    for k in c.cb_fx_read.keys_view() {
+        if !keys.contains(k) { keys.push(k) }
+    }
+    for k in c.cb_fx_handed.keys_view() {
+        if !keys.contains(k) { keys.push(k) }
+    }
+    keys
+}
+
+/// Settles which pacts each callback parameter hands (`Checker.cb_fx_handed`), once it is
+/// known which handlers are changed. A parameter hands the pacts written on it, the pacts
+/// its closures change, and the pacts its closures read while the function changes that
+/// handler itself: in each case the closure cannot keep hold of the handler where it is
+/// written, because the function it is given to holds it for the length of the call. A pact
+/// the function needs and neither side changes is not handed; those closures keep the
+/// handler in force where they are written. A callback given on takes its pacts with it.
+priv fn settle_handed(mut c: Checker) {
+    let calls = std.mem.take(mut c.cb_calls)
+    let forwards = std.mem.take(mut c.cb_forwards)
+    while true {
+        let changed = false
+        for key in callback_keys(c) {
+            let declared: Vec<u32> = c.cb_fx_declared.lookup(key) ?? []
+            for p in declared {
+                if add_cb_pact(mut c.cb_fx_handed, key, p) { changed = true }
+            }
+            let muts: Vec<u32> = c.cb_fx_mut.lookup(key) ?? []
+            for p in muts {
+                if add_cb_pact(mut c.cb_fx_handed, key, p) { changed = true }
+            }
+            let reads: Vec<u32> = c.cb_fx_read.lookup(key) ?? []
+            for p in reads {
+                if own_need_is_mut(c, key.0, p) && add_cb_pact(mut c.cb_fx_handed, key, p) { changed = true }
+            }
+        }
+        // A handler passed to a callback from inside a closure is a use by that closure.
+        for call in calls {
+            for p in handed_pacts(c, call.key) {
+                if handler_for_callback(c, call.key, p, call.active) is .Some(s) {
+                    if note_cb_read(mut c, s) { changed = true }
+                }
+            }
+        }
+        for fw in forwards {
+            for p in handed_pacts(c, fw.from) {
+                if fw.to is .Some(to) && param_may_hand(c, to, p) {
+                    if add_cb_pact(mut c.cb_fx_handed, to, p) { changed = true }
+                } else if handler_for_callback(c, fw.from, p, fw.active) is .Some(s) {
+                    if note_cb_read(mut c, s) { changed = true }
+                }
+            }
+        }
+        if !changed { break }
+    }
+    c.cb_calls = move calls
+    c.cb_forwards = move forwards
+    // One order for every build: the pacts written on the parameter, then the rest by index.
+    for key in callback_keys(c) {
+        let all = handed_pacts(c, key)
+        if all.len() == 0 { continue }
+        let ordered: Vec<u32> = c.cb_fx_declared.lookup(key) ?? []
+        let rest: Vec<u32> = []
+        for p in all {
+            if ordered.contains(p) { continue }
+            let placed = false
+            let next: Vec<u32> = []
+            for q in rest {
+                if !placed && q > p {
+                    next.push(p)
+                    placed = true
+                }
+                next.push(q)
+            }
+            if !placed { next.push(p) }
+            rest = move next
+        }
+        for p in rest { ordered.push(p) }
+        c.cb_fx_handed.insert(key, move ordered)
+    }
+}
+
+/// Where supplier `s` comes from once it is settled which parameters hand which pacts: a
+/// handler that its parameter does not hand is the one in force where the closure is written.
+priv fn settled_source(c: Checker, s: CbSupplier) -> EffectArgSource {
+    let cur = s
+    while true {
+        let .Some(key) = cur.cb_site else { break }
+        if handed_pacts(c, key).contains(cur.pact) { break }
+        let .Some(li) = cur.lex else { break }
+        cur = c.cb_lex[li.to_u64()]
+    }
+    cur.source
+}
+
+/// Records a call through local `slot` when it is a function-typed parameter of the function
+/// being checked, with the handlers in force at the call.
+priv fn note_callback_call(mut c: Checker, id: lina.syntax.ExprId, slot: u32, at: lina.syntax.Span) {
+    let .Some(key) = callback_key_of(c, slot) else { return }
+    c.cb_calls.push(CbCall { call: id.raw, key, at, active: active_suppliers(c) })
+}
+
+/// Records that callback parameter `slot` is given on as argument `id` to parameter `to`.
+priv fn note_callback_forward(mut c: Checker, id: lina.syntax.ExprId, slot: u32, to: Option<(u32, u32)>, at: lina.syntax.Span) {
+    let .Some(from) = callback_key_of(c, slot) else { return }
+    c.cb_forwards.push(CbForward { arg: id.raw, from, to, at, active: active_suppliers(c) })
+}
+
+/// `(function, parameter index)` of local `slot` when it is a function-typed parameter of
+/// the function being checked.
+priv fn callback_key_of(c: Checker, slot: u32) -> Option<(u32, u32)> {
+    if !c.in_fn { return .None }
+    let .Some(cf) = c.fn_idx else { return .None }
+    let fi = cf.to_u64()
+    if fi >= c.out.fns.len() { return .None }
+    for k in 0..c.out.fns[fi].params.len() {
+        if c.out.fns[fi].params[k].slot == slot && c.out.fns[fi].params[k].ty is .Fn { .. } {
+            return .Some((cf, k.to_u32()))
+        }
+    }
+    .None
+}
+
+/// One round of carrying "the callback changes its handler" from callback parameters to
+/// whoever supplies that handler: the function that calls the callback, or the parameter the
+/// callback is given on to. Returns true when anything changed.
+priv fn grow_callback_muts(mut c: Checker) -> bool {
+    let changed = false
+    let calls = std.mem.take(mut c.cb_calls)
+    for call in calls {
+        let muts: Vec<u32> = c.cb_fx_mut.lookup(call.key) ?? []
+        for p in muts {
+            if handler_for_callback(c, call.key, p, call.active) is .Some(s) {
+                if mark_supplier_mut(mut c, s) { changed = true }
+            }
+        }
+    }
+    c.cb_calls = move calls
+    let forwards = std.mem.take(mut c.cb_forwards)
+    for fw in forwards {
+        let muts: Vec<u32> = c.cb_fx_mut.lookup(fw.from) ?? []
+        for p in muts {
+            if fw.to is .Some(to) && param_may_hand(c, to, p) {
+                if note_cb_mut(mut c, to, p) { changed = true }
+            } else if handler_for_callback(c, fw.from, p, fw.active) is .Some(s) {
+                if mark_supplier_mut(mut c, s) { changed = true }
+            }
+        }
+    }
+    c.cb_forwards = move forwards
+    changed
+}
+
+/// The refusal for callback `key` at a place where it cannot be given its handler of pact
+/// `p`: none is in force, or the one in force is not the one its closure was written under.
+priv fn callback_handler_refusal(c: Checker, key: (u32, u32), p: u32, active: [CbSupplier]) -> str {
+    let fname = c.out.fns[key.0].name.clone()
+    let cb = c.out.fns[key.0].params[key.1.to_u64()].name.clone()
+    let pname = c.out.pacts[p].name.clone()
+    if supplier_in(active, p) is .None {
+        return "`$cb` needs `$pname` here and no handler is in force: add `needs { $pname }` to `$fname` or wrap this in `with $pname = handler { .. }`"
+    }
+    "`$cb` uses the `$pname` handler that `$fname` was given, and a different `$pname` handler is in force here: write `needs { $pname }` after the parameter `$cb` of `$fname` to give it this one"
+}
+
+/// Settles callback handlers after `inout self` use has been carried everywhere. Fills the
+/// tables the emitter reads (`cb_fx`, `cb_fx_mut`, `cb_call_fx`, `cb_forward_fx`,
+/// `cb_fx_pacts`), points each closure use at the handler it ends up with, and refuses a call
+/// through a callback where a handler the callback needs is not in force.
+priv fn resolve_callback_effects(mut c: Checker) {
+    settle_handed(mut c)
+    c.out.cb_fx_pacts = Vec.filled(c.out.pacts.len(), false)
+    for key in callback_keys(c) {
+        let pacts = handed_pacts(c, key)
+        if pacts.len() == 0 { continue }
+        let fi = key.0.to_u64()
+        let k = key.1.to_u64()
+        if fi >= c.out.fns.len() || k >= c.out.fns[fi].params.len() || fi >= c.fn_local_ranges.len() { continue }
+        let slot = c.out.fns[fi].params[k].slot
+        let range = c.fn_local_ranges[fi]
+        if slot < range.0 || slot >= range.1 { continue }
+        let muts: Vec<u32> = c.cb_fx_mut.lookup(key) ?? []
+        let flags: Vec<bool> = []
+        for p in pacts {
+            flags.push(muts.contains(p))
+            c.out.cb_fx_pacts[p.to_u64()] = true
+        }
+        c.out.cb_fx.insert(slot, pacts)
+        c.out.cb_fx_mut.insert(slot, flags)
+    }
+    let uses = std.mem.take(mut c.cb_uses)
+    for u in uses {
+        if handed_pacts(c, u.key).contains(u.pact) { continue }
+        let .Some(li) = u.lex else { continue }
+        let src = settled_source(c, c.cb_lex[li.to_u64()])
+        if u.arg is .Some(i) {
+            if c.out.call_effect_args.lookup(u.expr) is .Some(list) {
+                if i < list.len() {
+                    list[i] = src
+                    c.out.call_effect_args.insert(u.expr, move list)
+                }
+            }
+        } else if c.out.effect_calls.lookup(u.expr) is .Some(info) {
+            c.out.effect_calls.insert(u.expr, EffectCallInfo { pact: info.pact, method: info.method, source: src, is_mut: info.is_mut })
+        }
+    }
+    let calls = std.mem.take(mut c.cb_calls)
+    for call in calls {
+        let pacts = handed_pacts(c, call.key)
+        if pacts.len() == 0 { continue }
+        let srcs: Vec<EffectArgSource> = []
+        for p in pacts {
+            if handler_for_callback(c, call.key, p, call.active) is .Some(s) {
+                srcs.push(settled_source(c, s))
+            } else {
+                report(mut c, call.at, callback_handler_refusal(c, call.key, p, call.active))
+                srcs.push(.Param(p))
+            }
+        }
+        c.out.cb_call_fx.insert(call.call, srcs)
+    }
+    let forwards = std.mem.take(mut c.cb_forwards)
+    for fw in forwards {
+        let pacts = handed_pacts(c, fw.from)
+        if pacts.len() == 0 { continue }
+        let given: Vec<u32> = if fw.to is .Some(to) { handed_pacts(c, to) } else { [] }
+        let given_declared: Vec<u32> = if fw.to is .Some(to) { c.cb_fx_declared.lookup(to) ?? [] } else { [] }
+        let from_declared: Vec<u32> = c.cb_fx_declared.lookup(fw.from) ?? []
+        let srcs: Vec<EffectArgSource> = []
+        for p in pacts {
+            if given.contains(p) {
+                // The receiver hands its own handler on. A callback that keeps the handler
+                // its closure was written under can take that only when it is the same one.
+                let same = from_declared.contains(p) || (!given_declared.contains(p) && (supplier_in(fw.active, p) is .Some(s) && reaches_own_need(c, s)))
+                if !same { report(mut c, fw.at, callback_handler_refusal(c, fw.from, p, fw.active)) }
+                srcs.push(.Param(p))
+            } else if handler_for_callback(c, fw.from, p, fw.active) is .Some(s) {
+                srcs.push(settled_source(c, s))
+            } else {
+                report(mut c, fw.at, callback_handler_refusal(c, fw.from, p, fw.active))
+                srcs.push(.Param(p))
+            }
+        }
+        c.out.cb_forward_fx.insert(fw.arg, srcs)
+    }
+}
