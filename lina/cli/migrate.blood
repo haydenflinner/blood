@@ -32,17 +32,21 @@ priv fn has_edit(edits: [TextEdit], start: u32, end: u32, rep: str) -> bool {
 /// Applies non-overlapping span edits to `src`, preserving every unedited byte verbatim.
 pub fn apply_text_edits(src: str, edits: [TextEdit]) -> str {
     if edits.len() == 0 { return src.clone() }
-    let sorted = edits.to_vec()
-    sorted.sort_by { a, b =>
+    let order: Vec<u64> = Vec.with_capacity(edits.len())
+    for i in 0..edits.len() { order.push(i) }
+    order.sort_by { ia, ib =>
+        let a = edits[ia]
+        let b = edits[ib]
         if a.start < b.start { .Less }
         else if a.start > b.start { .Greater }
         else if a.end < b.end { .Less }
         else if a.end > b.end { .Greater }
-        else { .Equal }
+        else { ia.cmp(ib) }
     }
     let out = ""
     let cursor: u64 = 0
-    for e in sorted {
+    for idx in order {
+        let e = edits[idx]
         let s = e.start.to_u64()
         let en = e.end.to_u64()
         if s > en || en > src.len() || s < cursor { continue }
@@ -233,13 +237,6 @@ priv fn ensure_bucket(mut buckets: Vec<FileEditBucket>, mut idx_map: Map<str, u6
     i
 }
 
-priv fn is_short_circuit_op(op: lina.syntax.BinOp) -> bool {
-    match op {
-        .And | .Or | .Coalesce => true
-        _ => false
-    }
-}
-
 priv fn walk_hoist_expr(
     m: lina.syntax.Module,
     id: lina.syntax.ExprId,
@@ -250,19 +247,29 @@ priv fn walk_hoist_expr(
 ) {
     let e = m.expr(id)
     match e.kind {
-        // Never hoist out of a lambda body or the right side of a short-circuit operator.
-        .Lambda { .. } | .TypedLambda { .. } => {}
-        .Binary { op, lhs, rhs } => {
-            walk_hoist_expr(m, lhs, stmt_start, arm_bounds, mut targets, mut arm_map)
-            if !is_short_circuit_op(op) {
-                walk_hoist_expr(m, rhs, stmt_start, arm_bounds, mut targets, mut arm_map)
+        .Lambda { body, .. } | .TypedLambda { body, .. } => {
+            if m.expr(body).kind is .Block(bb) {
+                walk_hoist_block(m, bb, mut targets, mut arm_map)
+            } else {
+                let ab = m.expr(body).span
+                walk_hoist_expr(m, body, ab.start, .Some((ab.start, ab.end)), mut targets, mut arm_map)
             }
         }
-        // Only hoist from `body` of `catch`/`absolve`, never from `handler` (runs only on error).
+        .Binary { op, lhs, rhs } => {
+            if op == .Pipe {
+                targets.insert(e.span.start, stmt_start)
+                if arm_bounds is .Some(ab) { arm_map.insert(e.span.start, ab) }
+            }
+            walk_hoist_expr(m, lhs, stmt_start, arm_bounds, mut targets, mut arm_map)
+            walk_hoist_expr(m, rhs, stmt_start, arm_bounds, mut targets, mut arm_map)
+        }
+        // Only hoist from `body` of `catch`/`absolve`, never from `handler` unless it is a block.
         .Catch { body, handler, .. } | .Absolve { body, handler } => {
             walk_hoist_expr(m, body, stmt_start, arm_bounds, mut targets, mut arm_map)
             if m.expr(handler).kind is .Block(hb) {
                 walk_hoist_block(m, hb, mut targets, mut arm_map)
+            } else if m.expr(handler).kind is .Lambda { .. } || m.expr(handler).kind is .TypedLambda { .. } {
+                walk_hoist_expr(m, handler, stmt_start, arm_bounds, mut targets, mut arm_map)
             }
         }
         .Call { callee, args } | .GenericCall { callee, args, .. } | .OptionalCall { callee, args } => {
@@ -300,14 +307,22 @@ priv fn walk_hoist_expr(
             walk_hoist_expr(m, cond, stmt_start, arm_bounds, mut targets, mut arm_map)
             walk_hoist_block(m, then, mut targets, mut arm_map)
             if otherwise is .Some(o) {
-                if m.expr(o).kind is .Block(ob) { walk_hoist_block(m, ob, mut targets, mut arm_map) }
+                if m.expr(o).kind is .Block(ob) {
+                    walk_hoist_block(m, ob, mut targets, mut arm_map)
+                } else {
+                    walk_hoist_expr(m, o, stmt_start, arm_bounds, mut targets, mut arm_map)
+                }
             }
         }
         .IfLet { value, then, otherwise, .. } => {
             walk_hoist_expr(m, value, stmt_start, arm_bounds, mut targets, mut arm_map)
             walk_hoist_block(m, then, mut targets, mut arm_map)
             if otherwise is .Some(o) {
-                if m.expr(o).kind is .Block(ob) { walk_hoist_block(m, ob, mut targets, mut arm_map) }
+                if m.expr(o).kind is .Block(ob) {
+                    walk_hoist_block(m, ob, mut targets, mut arm_map)
+                } else {
+                    walk_hoist_expr(m, o, stmt_start, arm_bounds, mut targets, mut arm_map)
+                }
             }
         }
         .While { cond, body } => {
@@ -319,13 +334,20 @@ priv fn walk_hoist_expr(
             walk_hoist_block(m, body, mut targets, mut arm_map)
         }
         .Loop(b) | .Block(b) => walk_hoist_block(m, b, mut targets, mut arm_map)
-        .For { iter, body, .. } => {
+        .For { iter, guard, body, .. } => {
             walk_hoist_expr(m, iter, stmt_start, arm_bounds, mut targets, mut arm_map)
-            if m.expr(body).kind is .Block(bb) { walk_hoist_block(m, bb, mut targets, mut arm_map) }
+            if guard is .Some(g) { walk_hoist_expr(m, g, stmt_start, arm_bounds, mut targets, mut arm_map) }
+            if m.expr(body).kind is .Block(bb) {
+                walk_hoist_block(m, bb, mut targets, mut arm_map)
+            } else {
+                let ab = m.expr(body).span
+                walk_hoist_expr(m, body, ab.start, .Some((ab.start, ab.end)), mut targets, mut arm_map)
+            }
         }
         .Match { scrutinee, arms, .. } => {
             walk_hoist_expr(m, scrutinee, stmt_start, arm_bounds, mut targets, mut arm_map)
             for arm in arms {
+                if arm.guard is .Some(g) { walk_hoist_expr(m, g, stmt_start, arm_bounds, mut targets, mut arm_map) }
                 if m.expr(arm.body).kind is .Block(ab) {
                     walk_hoist_block(m, ab, mut targets, mut arm_map)
                 } else {
@@ -400,13 +422,20 @@ priv fn walk_hoist_stmt(m: lina.syntax.Module, sid: lina.syntax.StmtId, mut targ
             walk_hoist_block(m, body, mut targets, mut arm_map)
         }
         .Loop(b) => walk_hoist_block(m, b, mut targets, mut arm_map)
-        .For { iter, body, .. } => {
+        .For { iter, guard, body, .. } => {
             walk_hoist_expr(m, iter, stmt_start, .None, mut targets, mut arm_map)
+            if guard is .Some(g) { walk_hoist_expr(m, g, stmt_start, .None, mut targets, mut arm_map) }
             walk_hoist_block(m, body, mut targets, mut arm_map)
         }
-        .ForCollect { iter, body, .. } => {
+        .ForCollect { iter, guard, body, .. } => {
             walk_hoist_expr(m, iter, stmt_start, .None, mut targets, mut arm_map)
-            if m.expr(body).kind is .Block(bb) { walk_hoist_block(m, bb, mut targets, mut arm_map) }
+            if guard is .Some(g) { walk_hoist_expr(m, g, stmt_start, .None, mut targets, mut arm_map) }
+            if m.expr(body).kind is .Block(bb) {
+                walk_hoist_block(m, bb, mut targets, mut arm_map)
+            } else {
+                let ab = m.expr(body).span
+                walk_hoist_expr(m, body, ab.start, .Some((ab.start, ab.end)), mut targets, mut arm_map)
+            }
         }
         _ => {}
     }
@@ -707,7 +736,29 @@ priv fn try_hoist_temp_arg(
         tmp_counter += 1
         tmp_name = "lina_${param_name}_${tmp_counter}"
     }
-    let arg_text = text[a0..a1].clone()
+    let raw_arg_text = text[a0..a1].clone()
+    let inner_edits: Vec<TextEdit> = []
+    let kept_edits: Vec<TextEdit> = []
+    for e in buckets[bi].edits {
+        let is_decl = e.start == e.end && e.replacement.trim_start().starts_with("let ")
+        if !is_decl && e.start >= arg_start && e.end <= arg_end && !(e.start == arg_start && e.end == arg_end && e.start != e.end) {
+            inner_edits.push(TextEdit {
+                start: e.start - arg_start
+                end: e.end - arg_start
+                replacement: e.replacement.clone()
+            })
+        } else {
+            kept_edits.push(e.clone())
+        }
+    }
+    if inner_edits.len() > 0 {
+        buckets[bi].edits = kept_edits
+    }
+    let arg_text = if inner_edits.len() > 0 {
+        apply_text_edits(raw_arg_text, inner_edits)
+    } else {
+        raw_arg_text
+    }
     let needs_ty = arg_text == "[]" || arg_text == "{:}" || arg_text == "{}" || arg_text == "null" || arg_text == "dict::new()" || arg_text.starts_with("{") || arg_text.starts_with("|")
     let ty_ann = if needs_ty && param_ty_hint is .Some(ts) { ": $ts" } else { "" }
 
@@ -1260,6 +1311,16 @@ pub fn migrate_program(prog: lina.load.LoadedProgram, skip_dir: Option<str> = .N
     for b in buckets {
         let local_macros = file_macro_spans.lookup(b.path) ?? []
         let all_edits: Vec<TextEdit> = []
+        for ah in b.arm_hoists {
+            let inside = for msp in local_macros {
+                if ah.arm_start >= msp.start && ah.arm_end <= msp.end { break true }
+            } else {
+                false
+            }
+            if !inside {
+                all_edits.push(TextEdit { start: ah.arm_start, end: ah.arm_start, replacement: "{ ${ah.decls}" })
+            }
+        }
         for e in b.edits {
             let inside = for msp in local_macros {
                 if e.start >= msp.start && e.end <= msp.end { break true }
@@ -1275,7 +1336,6 @@ pub fn migrate_program(prog: lina.load.LoadedProgram, skip_dir: Option<str> = .N
                 false
             }
             if !inside {
-                all_edits.push(TextEdit { start: ah.arm_start, end: ah.arm_start, replacement: "{ ${ah.decls}" })
                 all_edits.push(TextEdit { start: ah.arm_end, end: ah.arm_end, replacement: " }" })
             }
         }
