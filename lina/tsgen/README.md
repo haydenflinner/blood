@@ -22,6 +22,13 @@ checks. `--tests-only` emits a standalone Node suite. Each top-level
 check is a separate test. `--store` requires a `.svelte.ts` destination.
 `--check` compares existing output with this emitter's current bytes.
 
+Use ES modules for generated suites. Checks before a later top-level
+assignment use top-level `await` so they observe the value at that point.
+Format specifications use the parser in `lina.rt`. Generated helpers use
+BigInt for exact rounding and radix conversion. Target ES2022 or newer.
+For `use std::parse::Value`, keep the `std` directory beside the binary
+or set `LINA_HOME` to its parent.
+
 ## Project jobs
 
 Run `"$TSGEN_BIN" sync` from a scratch project root containing
