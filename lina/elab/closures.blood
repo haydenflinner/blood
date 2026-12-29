@@ -37,8 +37,9 @@ priv fn capture_ty(c: lina.check.Checked, k: u32, slot: u32) -> lina.check.Ty {
 
 /// The value of closure `k` where it is written: its variant, holding a copy of each
 /// local it reads.
-priv fn closure_value(c: lina.check.Checked, k: u32) -> str {
-    if c.closures[k].local { return "()" }
+priv fn closure_value(c: lina.check.Checked, orig_k: u32) -> str {
+    let k = c.mono_closure_map.lookup(orig_k) ?? orig_k
+    if c.closures[k].local || c.closures[k].mono_template { return "()" }
     let s = "Fn${c.closures[k].ty + 1}.${variant_name(c, k)}"
     if c.closures[k].captures.len() == 0 { return s }
     s.push(" { ")
@@ -103,6 +104,299 @@ priv fn fn_type_referenced(c: lina.check.Checked, t: u32) -> bool {
     false
 }
 
+priv fn emit_local_closure_body(
+    m: lina.syntax.Module,
+    c: lina.check.Checked,
+    c_cl: lina.check.Checked,
+    k: u64,
+    params: [lina.check.Ty],
+    loc_ret: lina.check.Ty,
+    fn_caps: [u16],
+    global_caps: [u16],
+    cap_pacts: [bool],
+    mut bodies: str,
+) {
+    let cl_acc = c.world.closure_world(k.to_u32())
+    let cl_hub = c.hub.closure_uses_hub(k.to_u32())
+    let cl_rx = c.rx_hub.closure_uses_hub(k.to_u32())
+    let cl_db = c.db_hub.closure_uses_hub(k.to_u32())
+    let cl_ws = c.ws_hub.closure_uses_hub(k.to_u32())
+    let own = "lina_closure_${k + 1}"
+    let tparams_text = ""
+    let active_tparams: Vec<lina.check.TypeParamInfo> = []
+    if c.closures[k].owner_fn is .Some(of) && c.fns[of].type_params.len() > 0 {
+        let any_param = lina.check.has_param(loc_ret)
+        for pt in params {
+            if c.closures[k].mono_args.len() > 0 {
+                if lina.check.has_param(lina.check.subst_ty(pt, c.closures[k].mono_args)) { any_param = true }
+            } else if lina.check.has_param(pt) {
+                any_param = true
+            }
+        }
+        for slot in c.closures[k].captures {
+            if lina.check.has_param(capture_ty(c_cl, k.to_u32(), slot)) { any_param = true }
+        }
+        if any_param {
+            tparams_text = type_params_text(c, c.fns[of].type_params, [])
+            active_tparams = c.fns[of].type_params.clone()
+        }
+    }
+    let head = "pub fn $own$tparams_text("
+    let n: u64 = 0
+    if cl_acc.needs_world() {
+        head.push(world_param_decl(cl_acc))
+        n += 1
+    }
+    if cl_hub {
+        if n > 0 { head.push(", ") }
+        head.push(hub_param_decl(true))
+        n += 1
+    }
+    if cl_rx {
+        if n > 0 { head.push(", ") }
+        head.push(rx_param_decl(true))
+        n += 1
+    }
+    if cl_db {
+        if n > 0 { head.push(", ") }
+        head.push(db_param_decl(true))
+        n += 1
+    }
+    if cl_ws {
+        if n > 0 { head.push(", ") }
+        head.push(ws_param_decl(true))
+        n += 1
+    }
+    for slot in c.closures[k].captures {
+        let captured = ident(c_cl.locals[slot].name)
+        if n > 0 { head.push(", ") }
+        let cty = capture_ty(c_cl, k.to_u32(), slot)
+        let cty_t = if lina.check.is_callback_param(c_cl, slot) {
+            callback_ty_text(c_cl, cty)
+        } else {
+            ty_text(c_cl, cty)
+        }
+        if c.closures[k].changes.contains(slot) {
+            head.push("mut $captured: $cty_t")
+        } else {
+            head.push("$captured: $cty_t")
+        }
+        n += 1
+    }
+    for i in 0..c.closures[k].params.len() {
+        let slot = c.closures[k].params[i]
+        if n > 0 { head.push(", ") }
+        if c_cl.locals[slot].mutated { head.push("move ") }
+        head.push("${ident(c_cl.locals[slot].name)}: ${ty_text(c_cl, c_cl.locals[slot].ty)}")
+        n += 1
+    }
+    head.push(")")
+    let tail: Tail = .Discard
+    if !(loc_ret is .Unit) {
+        head.push(" -> ${ty_text(c_cl, loc_ret)}")
+        tail = .Exit
+    }
+    let body = lina.syntax.ExprId { raw: c.closures[k].body }
+    let cl_caps = expr_cap_scan(m, c_cl, body, fn_caps, global_caps)
+    head.push(cap_needs_text(cl_caps))
+    let be = m.expr(body)
+    let move_matches: Vec<u32> = if be.kind is .Block(b) {
+        find_move_matches(m, c_cl, b, c.closures[k].floor)
+    } else {
+        []
+    }
+    let o = Out {
+        floor: c.closures[k].floor,
+        ret_fallible_unit: loc_ret is .Fallible(.Unit),
+        move_matches,
+        active_tparams,
+        world_mode: if cl_acc.needs_world() { .Field } else { .None },
+        cap_pacts: copy_cap_pacts(cap_pacts),
+    }
+    if be.kind is .Block(b) {
+        bodies.push("$head ${ok_unit_tail(m, b, loc_ret, block(mut o, m, c_cl, b, tail, 0), 0)}\n\n")
+    } else {
+        let line = tail_text(mut o, m, c_cl, body, tail, 1)
+        bodies.push("$head {\n")
+        flush(mut o, mut bodies, line, 1)
+        bodies.push("}\n\n")
+    }
+}
+
+priv fn emit_escaping_closure_body(
+    m: lina.syntax.Module,
+    c: lina.check.Checked,
+    c_cl: lina.check.Checked,
+    k: u64,
+    variant: str,
+    ret: lina.check.Ty,
+    is_mut_fn: bool,
+    fn_caps: [u16],
+    global_caps: [u16],
+    cap_pacts: [bool],
+    mut variants: str,
+    mut arms: str,
+    mut mut_arms: str,
+    mut bodies: str,
+    mut type_caps: u16,
+) {
+    let cl_acc = c.world.closure_world(k.to_u32())
+    let cl_hub = c.hub.closure_uses_hub(k.to_u32())
+    let cl_rx = c.rx_hub.closure_uses_hub(k.to_u32())
+    let cl_db = c.db_hub.closure_uses_hub(k.to_u32())
+    let cl_ws = c.ws_hub.closure_uses_hub(k.to_u32())
+    let own = "lina_closure_${k + 1}"
+    let head = "pub fn $own("
+    let pass = ""
+    let n: u64 = 0
+    if cl_acc.needs_world() {
+        head.push(world_param_decl(cl_acc))
+        pass.push(world_pass_arg(cl_acc, false))
+        n += 1
+    }
+    if cl_hub {
+        if n > 0 {
+            head.push(", ")
+            pass.push(", ")
+        }
+        head.push(hub_param_decl(true))
+        pass.push(hub_pass_arg(true, false))
+        n += 1
+    }
+    if cl_rx {
+        if n > 0 {
+            head.push(", ")
+            pass.push(", ")
+        }
+        head.push(rx_param_decl(true))
+        pass.push(rx_pass_arg(true, false))
+        n += 1
+    }
+    if cl_db {
+        if n > 0 {
+            head.push(", ")
+            pass.push(", ")
+        }
+        head.push(db_param_decl(true))
+        pass.push(db_pass_arg(true, false))
+        n += 1
+    }
+    if cl_ws {
+        if n > 0 {
+            head.push(", ")
+            pass.push(", ")
+        }
+        head.push(ws_param_decl(true))
+        pass.push(ws_pass_arg(true, false))
+        n += 1
+    }
+    if c.closures[k].captures.len() > 0 {
+        variants.push(" { ")
+        arms.push(" { ")
+    }
+    let fields_pat = ""
+    let fields_rebuild = ""
+    let mut_pass = pass.clone()
+    let held: u64 = 0
+    for slot in c.closures[k].captures {
+        let captured = ident(c_cl.locals[slot].name)
+        let changed = c.closures[k].changes.contains(slot)
+        if held > 0 {
+            variants.push(", ")
+            arms.push(", ")
+            fields_pat.push(", ")
+            fields_rebuild.push(", ")
+        }
+        held += 1
+        if n > 0 {
+            head.push(", ")
+            pass.push(", ")
+            mut_pass.push(", ")
+        }
+        let cap_t = ty_text(c_cl, capture_ty(c_cl, k.to_u32(), slot))
+        variants.push("$captured: $cap_t")
+        arms.push(captured)
+        fields_pat.push(captured)
+        fields_rebuild.push("$captured: $captured")
+        if changed {
+            head.push("mut $captured: $cap_t")
+            pass.push("mut $captured")
+            mut_pass.push("mut $captured")
+        } else {
+            head.push("$captured: $cap_t")
+            pass.push(captured)
+            mut_pass.push(captured)
+        }
+        n += 1
+    }
+    if c.closures[k].captures.len() > 0 {
+        variants.push(" }")
+        arms.push(" }")
+    }
+    for i in 0..c.closures[k].params.len() {
+        let slot = c.closures[k].params[i]
+        if n > 0 {
+            head.push(", ")
+            pass.push(", ")
+            mut_pass.push(", ")
+        }
+        if c_cl.locals[slot].mutated {
+            head.push("move ")
+            pass.push("move ")
+            mut_pass.push("move ")
+        }
+        head.push("${ident(c_cl.locals[slot].name)}: ${ty_text(c_cl, c_cl.locals[slot].ty)}")
+        pass.push("a$i")
+        mut_pass.push("a$i")
+        n += 1
+    }
+    arms.push(" => $own($pass)\n")
+    if is_mut_fn {
+        let pat_s = if held > 0 { ".$variant { $fields_pat }" } else { ".$variant" }
+        let reb_s = if held > 0 { ".$variant { $fields_rebuild }" } else { ".$variant" }
+        if ret is .Unit {
+            mut_arms.push("        $pat_s => {\n            $own($mut_pass)\n            f = $reb_s\n        }\n")
+        } else {
+            mut_arms.push("        $pat_s => {\n            let lina_r = $own($mut_pass)\n            f = $reb_s\n            lina_r\n        }\n")
+        }
+    }
+    head.push(")")
+    let tail: Tail = .Discard
+    if !(ret is .Unit) {
+        head.push(" -> ${ty_text(c_cl, ret)}")
+        tail = .Exit
+    }
+    let body = lina.syntax.ExprId { raw: c.closures[k].body }
+    let cl_caps = if k < c.closures.len() && c.fns.len() + c.fn_types.len() + k < fn_caps.len() {
+        fn_caps[c.fns.len() + c.fn_types.len() + k] | expr_cap_scan(m, c_cl, body, fn_caps, global_caps)
+    } else {
+        expr_cap_scan(m, c_cl, body, fn_caps, global_caps)
+    }
+    type_caps |= cl_caps
+    head.push(cap_needs_text(cl_caps))
+    let be = m.expr(body)
+    let move_matches: Vec<u32> = if be.kind is .Block(b) {
+        find_move_matches(m, c_cl, b, c.closures[k].floor)
+    } else {
+        []
+    }
+    let o = Out {
+        floor: c.closures[k].floor,
+        ret_fallible_unit: ret is .Fallible(.Unit),
+        move_matches,
+        world_mode: if cl_acc.needs_world() { .Field } else { .None },
+        cap_pacts: copy_cap_pacts(cap_pacts),
+    }
+    if be.kind is .Block(b) {
+        bodies.push("$head ${ok_unit_tail(m, b, ret, block(mut o, m, c_cl, b, tail, 0), 0)}\n\n")
+    } else {
+        let line = tail_text(mut o, m, c_cl, body, tail, 1)
+        bodies.push("$head {\n")
+        flush(mut o, mut bodies, line, 1)
+        bodies.push("}\n\n")
+    }
+}
+
 /// The enum for function type `t`, its `call`, and one function per closure body.
 /// Local closures emit direct Blood functions with `mut` changed captures and no enum variant.
 priv fn fn_type_text(m: lina.syntax.Module, c: lina.check.Checked, t: u32, fn_caps: [u16], global_caps: [u16], cap_pacts: [bool]) -> str {
@@ -116,106 +410,21 @@ priv fn fn_type_text(m: lina.syntax.Module, c: lina.check.Checked, t: u32, fn_ca
     let is_mut_fn = t.to_u64() < c.fn_type_mutates.len() && c.fn_type_mutates[t.to_u64()]
     let type_caps: u16 = 0u16
     for k in 0..c.closures.len() {
-        if c.closures[k].ty != t { continue }
+        if c.closures[k].ty != t || c.closures[k].mono_template { continue }
         if c.closures[k].local {
-            let cl_acc = c.world.closure_world(k.to_u32())
-            let cl_hub = c.hub.closure_uses_hub(k.to_u32())
-            let cl_rx = c.rx_hub.closure_uses_hub(k.to_u32())
-            let cl_db = c.db_hub.closure_uses_hub(k.to_u32())
-            let cl_ws = c.ws_hub.closure_uses_hub(k.to_u32())
-            let own = "lina_closure_${k + 1}"
-            let tparams_text = ""
-            let active_tparams: Vec<lina.check.TypeParamInfo> = []
-            if c.closures[k].owner_fn is .Some(of) && c.fns[of].type_params.len() > 0 {
-                let any_param = lina.check.has_param(ret)
-                for pt in params { if lina.check.has_param(pt) { any_param = true } }
-                for slot in c.closures[k].captures {
-                    if lina.check.has_param(capture_ty(c, k.to_u32(), slot)) { any_param = true }
-                }
-                if any_param {
-                    tparams_text = type_params_text(c, c.fns[of].type_params, [])
-                    active_tparams = c.fns[of].type_params.clone()
-                }
-            }
-            let head = "pub fn $own$tparams_text("
-            let n: u64 = 0
-            if cl_acc.needs_world() {
-                head.push(world_param_decl(cl_acc))
-                n += 1
-            }
-            if cl_hub {
-                if n > 0 { head.push(", ") }
-                head.push(hub_param_decl(true))
-                n += 1
-            }
-            if cl_rx {
-                if n > 0 { head.push(", ") }
-                head.push(rx_param_decl(true))
-                n += 1
-            }
-            if cl_db {
-                if n > 0 { head.push(", ") }
-                head.push(db_param_decl(true))
-                n += 1
-            }
-            if cl_ws {
-                if n > 0 { head.push(", ") }
-                head.push(ws_param_decl(true))
-                n += 1
-            }
-            for slot in c.closures[k].captures {
-                let captured = ident(c.locals[slot].name)
-                if n > 0 { head.push(", ") }
-                let cty = capture_ty(c, k.to_u32(), slot)
-                let cty_t = if lina.check.is_callback_param(c, slot) {
-                    callback_ty_text(c, cty)
-                } else {
-                    ty_text(c, cty)
-                }
-                if c.closures[k].changes.contains(slot) {
-                    head.push("mut $captured: $cty_t")
-                } else {
-                    head.push("$captured: $cty_t")
-                }
-                n += 1
-            }
-            for i in 0..c.closures[k].params.len() {
-                let slot = c.closures[k].params[i]
-                if n > 0 { head.push(", ") }
-                if c.locals[slot].mutated { head.push("move ") }
-                head.push("${ident(c.locals[slot].name)}: ${ty_text(c, c.locals[slot].ty)}")
-                n += 1
-            }
-            head.push(")")
-            let tail: Tail = .Discard
-            if !(ret is .Unit) {
-                head.push(" -> ${ty_text(c, ret)}")
-                tail = .Exit
-            }
-            let body = lina.syntax.ExprId { raw: c.closures[k].body }
-            let cl_caps = expr_cap_scan(m, c, body, fn_caps, global_caps)
-            head.push(cap_needs_text(cl_caps))
-            let be = m.expr(body)
-            let move_matches: Vec<u32> = if be.kind is .Block(b) {
-                find_move_matches(m, c, b, c.closures[k].floor)
+            if c.closures[k].mono_args.len() > 0 {
+                let c_cl = specialize_checked_for_mono(
+                    c,
+                    .None,
+                    c.closures[k].mono_args,
+                    c.closures[k].mono_calls,
+                    c.closures[k].mono_json_calls,
+                    c.closures[k].mono_closures,
+                )
+                let loc_ret = lina.check.subst_ty(ret, c.closures[k].mono_args)
+                emit_local_closure_body(m, c, c_cl, k, params, loc_ret, fn_caps, global_caps, cap_pacts, mut bodies)
             } else {
-                []
-            }
-            let o = Out {
-                floor: c.closures[k].floor,
-                ret_fallible_unit: ret is .Fallible(.Unit),
-                move_matches,
-                active_tparams,
-                world_mode: if cl_acc.needs_world() { .Field } else { .None },
-                cap_pacts: copy_cap_pacts(cap_pacts),
-            }
-            if be.kind is .Block(b) {
-                bodies.push("$head ${ok_unit_tail(m, b, ret, block(mut o, m, c, b, tail, 0), 0)}\n\n")
-            } else {
-                let line = tail_text(mut o, m, c, body, tail, 1)
-                bodies.push("$head {\n")
-                flush(mut o, mut bodies, line, 1)
-                bodies.push("}\n\n")
+                emit_local_closure_body(m, c, c, k, params, ret, fn_caps, global_caps, cap_pacts, mut bodies)
             }
             continue
         }
@@ -252,162 +461,23 @@ priv fn fn_type_text(m: lina.syntax.Module, c: lina.check.Checked, t: u32, fn_ca
                     mut_arms.push("        .$variant => {\n            let lina_r = $ncall\n            f = .$variant\n            lina_r\n        }\n")
                 }
             }
+        } else if c.closures[k].mono_args.len() > 0 {
+            let c_cl = specialize_checked_for_mono(
+                c,
+                .None,
+                c.closures[k].mono_args,
+                c.closures[k].mono_calls,
+                c.closures[k].mono_json_calls,
+                c.closures[k].mono_closures,
+            )
+            emit_escaping_closure_body(m, c, c_cl, k, variant, ret, is_mut_fn, fn_caps, global_caps, cap_pacts, mut variants, mut arms, mut mut_arms, mut bodies, mut type_caps)
         } else {
-            let cl_acc = c.world.closure_world(k.to_u32())
-            let cl_hub = c.hub.closure_uses_hub(k.to_u32())
-            let cl_rx = c.rx_hub.closure_uses_hub(k.to_u32())
-            let cl_db = c.db_hub.closure_uses_hub(k.to_u32())
-            let cl_ws = c.ws_hub.closure_uses_hub(k.to_u32())
-            let own = "lina_closure_${k + 1}"
-            let head = "pub fn $own("
-            let pass = ""
-            let n: u64 = 0
-            if cl_acc.needs_world() {
-                head.push(world_param_decl(cl_acc))
-                pass.push(world_pass_arg(cl_acc, false))
-                n += 1
-            }
-            if cl_hub {
-                if n > 0 {
-                    head.push(", ")
-                    pass.push(", ")
-                }
-                head.push(hub_param_decl(true))
-                pass.push(hub_pass_arg(true, false))
-                n += 1
-            }
-            if cl_rx {
-                if n > 0 {
-                    head.push(", ")
-                    pass.push(", ")
-                }
-                head.push(rx_param_decl(true))
-                pass.push(rx_pass_arg(true, false))
-                n += 1
-            }
-            if cl_db {
-                if n > 0 {
-                    head.push(", ")
-                    pass.push(", ")
-                }
-                head.push(db_param_decl(true))
-                pass.push(db_pass_arg(true, false))
-                n += 1
-            }
-            if cl_ws {
-                if n > 0 {
-                    head.push(", ")
-                    pass.push(", ")
-                }
-                head.push(ws_param_decl(true))
-                pass.push(ws_pass_arg(true, false))
-                n += 1
-            }
-            if c.closures[k].captures.len() > 0 {
-                variants.push(" { ")
-                arms.push(" { ")
-            }
-            let fields_pat = ""
-            let fields_rebuild = ""
-            let mut_pass = pass.clone()
-            let held: u64 = 0
-            for slot in c.closures[k].captures {
-                let captured = ident(c.locals[slot].name)
-                let changed = c.closures[k].changes.contains(slot)
-                if held > 0 {
-                    variants.push(", ")
-                    arms.push(", ")
-                    fields_pat.push(", ")
-                    fields_rebuild.push(", ")
-                }
-                held += 1
-                if n > 0 {
-                    head.push(", ")
-                    pass.push(", ")
-                    mut_pass.push(", ")
-                }
-                variants.push("$captured: ${ty_text(c, capture_ty(c, k.to_u32(), slot))}")
-                arms.push(captured)
-                fields_pat.push(captured)
-                fields_rebuild.push("$captured: $captured")
-                if changed {
-                    head.push("mut $captured: ${ty_text(c, capture_ty(c, k.to_u32(), slot))}")
-                    pass.push("mut $captured")
-                    mut_pass.push("mut $captured")
-                } else {
-                    head.push("$captured: ${ty_text(c, capture_ty(c, k.to_u32(), slot))}")
-                    pass.push(captured)
-                    mut_pass.push(captured)
-                }
-                n += 1
-            }
-            if c.closures[k].captures.len() > 0 {
-                variants.push(" }")
-                arms.push(" }")
-            }
-            for i in 0..c.closures[k].params.len() {
-                let slot = c.closures[k].params[i]
-                if n > 0 {
-                    head.push(", ")
-                    pass.push(", ")
-                    mut_pass.push(", ")
-                }
-                if c.locals[slot].mutated {
-                    head.push("move ")
-                    pass.push("move ")
-                    mut_pass.push("move ")
-                }
-                head.push("${ident(c.locals[slot].name)}: ${ty_text(c, c.locals[slot].ty)}")
-                pass.push("a$i")
-                mut_pass.push("a$i")
-                n += 1
-            }
-            arms.push(" => $own($pass)\n")
-            if is_mut_fn {
-                let pat_s = if held > 0 { ".$variant { $fields_pat }" } else { ".$variant" }
-                let reb_s = if held > 0 { ".$variant { $fields_rebuild }" } else { ".$variant" }
-                if ret is .Unit {
-                    mut_arms.push("        $pat_s => {\n            $own($mut_pass)\n            f = $reb_s\n        }\n")
-                } else {
-                    mut_arms.push("        $pat_s => {\n            let lina_r = $own($mut_pass)\n            f = $reb_s\n            lina_r\n        }\n")
-                }
-            }
-            head.push(")")
-            let tail: Tail = .Discard
-            if !(ret is .Unit) {
-                head.push(" -> ${ty_text(c, ret)}")
-                tail = .Exit
-            }
-            let body = lina.syntax.ExprId { raw: c.closures[k].body }
-            let cl_caps = expr_cap_scan(m, c, body, fn_caps, global_caps)
-            type_caps |= cl_caps
-            head.push(cap_needs_text(cl_caps))
-            let be = m.expr(body)
-            let move_matches: Vec<u32> = if be.kind is .Block(b) {
-                find_move_matches(m, c, b, c.closures[k].floor)
-            } else {
-                []
-            }
-            let o = Out {
-                floor: c.closures[k].floor,
-                ret_fallible_unit: ret is .Fallible(.Unit),
-                move_matches,
-                world_mode: if cl_acc.needs_world() { .Field } else { .None },
-                cap_pacts: copy_cap_pacts(cap_pacts),
-            }
-            if be.kind is .Block(b) {
-                bodies.push("$head ${ok_unit_tail(m, b, ret, block(mut o, m, c, b, tail, 0), 0)}\n\n")
-            } else {
-                let line = tail_text(mut o, m, c, body, tail, 1)
-                bodies.push("$head {\n")
-                flush(mut o, mut bodies, line, 1)
-                bodies.push("}\n\n")
-            }
+            emit_escaping_closure_body(m, c, c, k, variant, ret, is_mut_fn, fn_caps, global_caps, cap_pacts, mut variants, mut arms, mut mut_arms, mut bodies, mut type_caps)
         }
         variants.push("\n")
     }
     if !has_escaping {
-        if !fn_type_referenced(c, t) && !mono_uses_fn_type(c, t) { return bodies }
+        if lina.check.has_param(c.fn_types[t]) || (!fn_type_referenced(c, t) && !mono_uses_fn_type(c, t)) { return bodies }
         let t_acc = c.world.fn_type_world(t)
         let t_hub = c.hub.fn_type_uses_hub(t)
         let t_rx = c.rx_hub.fn_type_uses_hub(t)

@@ -433,6 +433,18 @@ pub struct Checked {
     pub mono_json_fns: Vec<MonoJsonFn> = []
     /// Direct call sites redirected to a monomorphized JSON helper (`ExprId.raw -> Blood fn name`).
     pub mono_json_calls: Map<u32, str> = Map.new()
+    /// True per function (`Checked.fns`) monomorphized per concrete call site.
+    pub fn_generic_fns: Vec<bool> = []
+    /// Concrete specializations of function-generic functions and methods to emit.
+    pub mono_fns: Vec<MonoFn> = []
+    /// Direct call sites redirected to a monomorphized function (`ExprId.raw -> Blood fn name`).
+    pub mono_fn_calls: Map<u32, str> = Map.new()
+    /// Active template-to-specialized closure map while emitting a monomorphized body.
+    pub mono_closure_map: Map<u32, u32> = Map.new()
+    /// `(orig_fn, concrete_fn_type_idx)` edges for `.CallValue` inside monomorphized functions.
+    pub fn_mono_callees: Vec<(u32, u32)> = []
+    /// `(spec_closure_idx, concrete_fn_type_idx)` edges for `.CallValue` inside specialized closures.
+    pub closure_mono_callees: Vec<(u32, u32)> = []
     /// Runtime checks for inline refined types (`ExprId.raw` -> refined type index `r`).
     pub inline_refined_checks: Map<u32, u32> = Map.new()
     /// User-declared units (`unit Name;`, `unit Name: int;`, `unit Name = 3m;`).
@@ -551,12 +563,16 @@ priv struct Checker {
     bound_checks: Vec<BoundCheck> = []
     /// True only while resolving the top-level type of a generic function's parameter.
     allow_generic_fn: bool = false
+    /// True while resolving signatures or bodies of non-pact generic functions (monomorphizable `Fn` types).
+    allow_mono_fn_ty: bool = false
     /// Expression id currently allowed to evaluate to a bare generic callback parameter.
     cb_allow_expr: Option<u32> = .None
     /// Expression id currently being passed as a call-only callback argument (not a direct callee).
     cb_arg_expr: Option<u32> = .None
     /// Per-function, per-parameter flags for `Fn` params proven to only be called directly.
     call_only_params: Vec<Vec<bool>> = []
+    /// Per-function, per-parameter flags for generic `Fn` params that escape and stay first-class.
+    escaping_generic_params: Vec<Vec<bool>> = []
     /// Top-level `let` statement ids in the current function whose unannotated binding is returned.
     ret_hint_stmts: Vec<u32> = []
     /// Active `where` facts known to hold inside the function currently being checked.
@@ -617,6 +633,10 @@ priv struct Checker {
     with_seq: u32 = 0
     /// Free generic function calls recorded for monomorphizing generic JSON helpers.
     generic_json_calls: Vec<GenericJsonCall> = []
+    /// Generic function and method calls recorded for `mono_fn` specialization.
+    generic_fn_calls: Vec<GenericFnCall> = []
+    /// `[local_start, local_end)` range in `Checked.locals` for each function in `Checked.fns`.
+    fn_local_ranges: Vec<(u32, u32)> = []
     /// Call edges to functions with `needs { ... }` for propagating `inout self` mutability.
     effect_edges: Vec<EffectEdge> = []
     /// Stack of active `with Clock = Clock::fixed(...)` binding slot ids.
@@ -913,8 +933,10 @@ priv fn build_decl_checker(m: lina.syntax.Module) -> Checker {
             }
             let saved_tp = std.mem.take(mut c.type_params)
             let saved_self = c.self_ty.clone()
+            let saved_mono_allow = c.allow_mono_fn_ty
             let tp_infos = fn_type_params_for_impl(mut c, m, owner, enum_owner, def.type_params)
             c.type_params = tp_infos.clone()
+            c.allow_mono_fn_ty = tp_infos.len() > 0 && def.pact is .None && c.current_pact_impl is .None
             c.self_ty = if owner is .Some(o) {
                 .Some(owner_self_ty(c.out, o, tp_infos))
             } else if enum_owner is .Some(e) {
@@ -930,6 +952,7 @@ priv fn build_decl_checker(m: lina.syntax.Module) -> Checker {
                     if m.type_expr(t).kind is .Impl(bounds) {
                         ty = desugar_impl_param(mut c, m, bounds, mut tp_infos)
                         c.type_params = tp_infos.clone()
+                        c.allow_mono_fn_ty = tp_infos.len() > 0 && def.pact is .None && c.current_pact_impl is .None
                     } else {
                         let prev_allow = c.allow_generic_fn
                         c.allow_generic_fn = tp_infos.len() > 0
@@ -959,6 +982,7 @@ priv fn build_decl_checker(m: lina.syntax.Module) -> Checker {
             if def.ret is .Some(rt) { check_no_span(mut c, m.type_expr(rt).span, ret, "returned from a function") }
             c.type_params = saved_tp
             c.self_ty = saved_self
+            c.allow_mono_fn_ty = saved_mono_allow
             let exp_sym = check_fn_export(mut c, def, params, ret)
             let blood_bind = check_bound_fn(mut c, def, params, ret, tp_infos)
             let fn_ret: Ty = if blood_bind is .Some(b) && b.is_never { .Never } else { ret }
@@ -991,6 +1015,7 @@ priv fn build_decl_checker(m: lina.syntax.Module) -> Checker {
     // Prove which function-typed parameters are only called directly (never stored or returned)
     // before checking top-level `const`/`check`/statement items or function bodies.
     c.call_only_params = compute_call_only_params(c.out, m)
+    c.escaping_generic_params = compute_escaping_generic_params(c.out, m, c.call_only_params)
     c.fn_direct_raises = Vec.filled(c.out.fns.len(), [])
     c.fn_prop_edges = Vec.filled(c.out.fns.len(), [])
     c.fn_raise_sites = Vec.filled(c.out.fns.len(), [])
@@ -1094,6 +1119,7 @@ priv fn check_bodies_pass(mut c: Checker, m: lina.syntax.Module) {
     let next_fn: u64 = 0
     for item in m.items {
         if item is .Fn(def) {
+            let fn_local_lo = c.out.locals.len().to_u32()
             if !def.has_body {
                 for k in 0..c.out.fns[next_fn].params.len() {
                     let name = c.out.fns[next_fn].params[k].name.clone()
@@ -1103,12 +1129,14 @@ priv fn check_bodies_pass(mut c: Checker, m: lina.syntax.Module) {
                     if k < def.params.len() { note_local_def(mut c, slot, def.params[k].span) }
                     c.out.fns[next_fn].params[k].slot = slot
                 }
+                c.fn_local_ranges.push((fn_local_lo, c.out.locals.len().to_u32()))
                 c.locals.clear()
                 next_fn += 1
                 continue
             }
             if def.is_async {
                 report(mut c, def.span, "`async` functions are read by tsgen only: `lina check` and `lina run` do not run them yet")
+                c.fn_local_ranges.push((fn_local_lo, c.out.locals.len().to_u32()))
                 c.locals.clear()
                 next_fn += 1
                 continue
@@ -1128,6 +1156,7 @@ priv fn check_bodies_pass(mut c: Checker, m: lina.syntax.Module) {
                 }
             }
             if has_rest || has_opt_param {
+                c.fn_local_ranges.push((fn_local_lo, c.out.locals.len().to_u32()))
                 c.locals.clear()
                 next_fn += 1
                 continue
@@ -1135,6 +1164,7 @@ priv fn check_bodies_pass(mut c: Checker, m: lina.syntax.Module) {
             c.locals.clear()
             c.fn_idx = .Some(next_fn.to_u32())
             c.type_params = c.out.fns[next_fn].type_params.clone()
+            c.allow_mono_fn_ty = c.type_params.len() > 0 && c.out.fns[next_fn].pact_impl is .None
             c.self_ty = if c.out.fns[next_fn].owner is .Some(o) {
                 .Some(owner_self_ty(c.out, o, c.type_params))
             } else if c.out.fns[next_fn].enum_owner is .Some(e) {
@@ -1158,7 +1188,7 @@ priv fn check_bodies_pass(mut c: Checker, m: lina.syntax.Module) {
                 if c.param_declared_err_sets.lookup((next_fn.to_u32(), k.to_u32())) is .Some(pset) {
                     c.local_fallible_errs.insert(slot, pset)
                 }
-                if (c.out.fns[next_fn].type_params.len() > 0 && ty is .Fn { .. } && has_param(ty))
+                if (c.out.fns[next_fn].type_params.len() > 0 && ty is .Fn { .. } && has_param(ty) && !is_escaping_generic_param(c, next_fn.to_u32(), k))
                     || (ty is .Fn { .. } && is_call_only_param(c, next_fn.to_u32(), k)) {
                     c.out.callback_params.push(slot)
                 }
@@ -1206,8 +1236,10 @@ priv fn check_bodies_pass(mut c: Checker, m: lina.syntax.Module) {
             c.state = .None
             c.model = .None
             c.type_params = []
+            c.allow_mono_fn_ty = false
             c.self_ty = .None
             c.fn_idx = .None
+            c.fn_local_ranges.push((fn_local_lo, c.out.locals.len().to_u32()))
             next_fn += 1
         }
     }
@@ -1254,15 +1286,16 @@ pub fn check_with_sources(m: lina.syntax.Module, sources: [SourceFileSpan]) -> C
         check_call_bounds(mut c, bc.at, bc.callee, bc.args)
     }
     finalize_local_closures(mut c)
-    finalize_stateful_closures(mut c, m)
     finalize_effects(mut c)
+    collect_mono_specs(mut c)
+    finalize_mono_json_fns(mut c)
+    finalize_mono_fns(mut c, m)
+    finalize_stateful_closures(mut c, m)
     compute_hub(mut c.out, m)
     compute_world(mut c.out, m)
     compute_extern_needs(mut c, m)
     check_lost_changes(mut c, m)
     check_linear_uses(mut c, m)
-    collect_mono_specs(mut c)
-    finalize_mono_json_fns(mut c)
     record_call_source_files(mut c.out, m, sources)
     check_advice_lints(mut c, m, sources)
     c.out

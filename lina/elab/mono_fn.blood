@@ -1,0 +1,163 @@
+namespace lina.elab
+
+/// Builds a specialized view of `c` for emitting a concrete monomorphized function, method,
+/// or closure body with `args`, call redirects, and specialized closure mappings applied.
+priv fn specialize_checked_for_mono(
+    c: lina.check.Checked,
+    orig_fn: Option<u32>,
+    args: [lina.check.Ty],
+    calls: Map<u32, str>,
+    json_calls: Map<u32, str>,
+    closure_map: Map<u32, u32>,
+) -> lina.check.Checked {
+    let out = specialize_checked(c, args)
+    out.mono_fn_calls = calls.clone()
+    if json_calls.len() > 0 {
+        out.mono_json_calls = json_calls.clone()
+    }
+    out.mono_closure_map = closure_map.clone()
+    if closure_map.len() > 0 {
+        let remapped_local_calls: Map<u32, u32> = Map.new()
+        for raw in c.local_calls.keys_view() {
+            if c.local_calls.lookup(raw) is .Some(ck) {
+                remapped_local_calls.insert(raw, closure_map.lookup(ck) ?? ck)
+            }
+        }
+        out.local_calls = remapped_local_calls
+        let remapped_cb_args: Map<u32, u32> = Map.new()
+        for raw in c.local_cb_args.keys_view() {
+            if c.local_cb_args.lookup(raw) is .Some(ck) {
+                remapped_cb_args.insert(raw, closure_map.lookup(ck) ?? ck)
+            }
+        }
+        out.local_cb_args = remapped_cb_args
+    }
+    if orig_fn is .Some(f) && f.to_u64() < out.fns.len() {
+        let fns_copy = out.fns.clone()
+        let fi = f.to_u64()
+        let sub_params: Vec<lina.check.ParamInfo> = []
+        for p in fns_copy[fi].params {
+            sub_params.push(lina.check.ParamInfo {
+                name: p.name.clone()
+                ty: lina.check.subst_ty(p.ty, args)
+                slot: p.slot
+                inout: p.inout
+                default: p.default
+            })
+        }
+        fns_copy[fi].params = sub_params
+        fns_copy[fi].ret = lina.check.subst_ty(fns_copy[fi].ret, args)
+        out.fns = fns_copy
+    }
+    out
+}
+
+/// Emits specialized Blood functions for every concrete instantiation of a function-generic
+/// function or method recorded in `Checked.mono_fns`.
+priv fn emit_mono_fns(m: lina.syntax.Module, c: lina.check.Checked, fn_caps: [u16]) -> str {
+    if c.mono_fns.len() == 0 { return "" }
+    let out = ""
+    let fn_defs: Vec<lina.syntax.BlockId> = []
+    for item in m.items {
+        if item is .Fn(def) { fn_defs.push(def.body) }
+    }
+    for spec in c.mono_fns {
+        let f = spec.orig_fn
+        let def_body = fn_defs[f.to_u64()]
+        let c_spec = specialize_checked_for_mono(
+            c,
+            .Some(f),
+            spec.args,
+            spec.calls,
+            spec.json_calls,
+            spec.closures,
+        )
+        if spec.encode_tys.len() > 0 { c_spec.json_encode_tys = spec.encode_tys.clone() }
+        if spec.decode_tys.len() > 0 { c_spec.json_decode_tys = spec.decode_tys.clone() }
+        let ret_ty = lina.check.subst_ty(c.fns[f].ret, spec.args)
+        let tail: Tail = if !(ret_ty is .Unit) { .Exit } else { .Discard }
+        let ensures_fn: Option<u32> = if f.to_u64() < c.fn_ensures.len() && c.fn_ensures[f.to_u64()].len() > 0 {
+            .Some(f)
+        } else {
+            .None
+        }
+        let cap_pacts = compute_cap_pacts(c, fn_caps)
+        let o = Out {
+            move_matches: find_move_matches(m, c_spec, def_body, 0)
+            move_exprs: find_move_exprs_for(m, c_spec, def_body, 0, false)
+            ensures_fn
+            ret_fallible_unit: ret_ty is .Fallible(.Unit)
+            show_self_raw: show_self_raw_for_fn(c_spec, f)
+            world_mode: if c.world.fn_world(f).needs_world() { .Field } else { .None }
+            cur_fn: .Some(f)
+            cap_pacts: cap_pacts.clone()
+        }
+        let body_text = block(mut o, m, c_spec, def_body, tail, 0)
+        body_text = wrap_fn_contracts(m, c_spec, f, def_body, body_text)
+        if ret_ty is .Fallible(.Unit) && m.block(def_body).tail is .None {
+            let len = body_text.len()
+            if len > 0 && body_text.byte(len - 1) == '}' {
+                body_text = body_text[0..(len - 1)].clone()
+                body_text.push("    Result.Ok(())\n}")
+            }
+        }
+        let s = "pub fn ${ident(spec.name)}("
+        let lead_count: u64 = 0
+        let w_acc = c.world.fn_world(f)
+        if w_acc.needs_world() {
+            s.push(world_param_decl(w_acc))
+            lead_count += 1
+        }
+        if c.hub.fn_uses_hub(f) {
+            if lead_count > 0 { s.push(", ") }
+            s.push(hub_param_decl(true))
+            lead_count += 1
+        }
+        if c.rx_hub.fn_uses_hub(f) {
+            if lead_count > 0 { s.push(", ") }
+            s.push(rx_param_decl(true))
+            lead_count += 1
+        }
+        if c.db_hub.fn_uses_hub(f) {
+            if lead_count > 0 { s.push(", ") }
+            s.push(db_param_decl(true))
+            lead_count += 1
+        }
+        if c.ws_hub.fn_uses_hub(f) {
+            if lead_count > 0 { s.push(", ") }
+            s.push(ws_param_decl(true))
+            lead_count += 1
+        }
+        let eff_decl = effect_params_decl(c_spec, f, cap_pacts)
+        if eff_decl.len() > 0 {
+            if lead_count > 0 { s.push(", ") }
+            s.push(eff_decl)
+            lead_count += 1
+        }
+        if lead_count > 0 && c.fns[f].params.len() > 0 { s.push(", ") }
+        for k in 0..c.fns[f].params.len() {
+            if k > 0 { s.push(", ") }
+            let slot = c.fns[f].params[k].slot
+            if c.locals[slot].inout {
+                s.push("mut ")
+            } else if c.locals[slot].mutated {
+                s.push("move ")
+            }
+            let p_ty = lina.check.subst_ty(c.fns[f].params[k].ty, spec.args)
+            let p_ty_t = if lina.check.is_callback_param(c, slot) {
+                callback_ty_text(c_spec, p_ty)
+            } else {
+                ty_text(c_spec, p_ty)
+            }
+            s.push("${ident(c.fns[f].params[k].name)}: $p_ty_t")
+        }
+        s.push(")")
+        if !(ret_ty is .Unit) {
+            s.push(" -> ${ty_text(c_spec, ret_ty)}")
+        }
+        s.push(fn_needs_clause(c, f, fn_caps[f.to_u64()]))
+        s.push(" $body_text\n\n")
+        out.push(s)
+    }
+    out
+}

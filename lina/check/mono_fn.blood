@@ -1,0 +1,1660 @@
+namespace lina.check
+
+/// Maximum type-nesting depth permitted when instantiating recursive generic functions.
+priv const MAX_MONO_FN_TYPE_DEPTH: u64 = 32
+
+/// One concrete specialization of a function-generic function or method.
+pub struct MonoFn {
+    pub name: str
+    pub orig_fn: u32
+    pub args: Vec<Ty>
+    pub calls: Map<u32, str> = Map.new()
+    pub json_calls: Map<u32, str> = Map.new()
+    pub closures: Map<u32, u32> = Map.new()
+    pub encode_tys: Map<u32, Ty> = Map.new()
+    pub decode_tys: Map<u32, Ty> = Map.new()
+}
+
+/// A generic function or method call site recorded during type checking.
+pub struct GenericFnCall {
+    pub expr_raw: u32
+    pub callee: u32
+    pub caller: Option<u32>
+    pub args: Vec<Ty>
+    pub at: lina.syntax.Span
+}
+
+/// True when `idx` is a generic function or method monomorphized per concrete call site.
+pub fn Checked.is_fn_generic_fn(c: Checked, idx: u32) -> bool {
+    let i = idx.to_u64()
+    i < c.fn_generic_fns.len() && c.fn_generic_fns[i]
+}
+
+priv fn is_escaping_generic_param(c: Checker, f: u32, param_idx: u64) -> bool {
+    let fi = f.to_u64()
+    fi < c.escaping_generic_params.len()
+        && param_idx < c.escaping_generic_params[fi].len()
+        && c.escaping_generic_params[fi][param_idx]
+}
+
+priv fn is_escaping_generic_param_opt(c: Checker, f: u32, slot: Option<u64>) -> bool {
+    match slot {
+        .Some(k) => is_escaping_generic_param(c, f, k)
+        .None => false
+    }
+}
+
+@derive(Copy)
+priv struct EscParamEdge {
+    from_fn: u64
+    from_param: u64
+    to_fn: u64
+    to_param: u64
+}
+
+priv struct EscParamScan {
+    escaping: Vec<Vec<bool>>
+    is_cand: Vec<Vec<bool>>
+    edges: Vec<EscParamEdge> = []
+    free_by_name: Map<str, u64>
+    call_only: Vec<Vec<bool>>
+}
+
+priv fn hof_callback_arg_index(name: str, n_args: u64) -> Option<u64> {
+    match name {
+        "map" | "each" | "filter" | "where" | "any" | "all" | "count"
+        | "find" | "flat_map" | "sorted_by" | "sort_by" => {
+            if n_args == 1 { .Some(0) } else { .None }
+        }
+        "fold" | "collapse" => {
+            if n_args == 2 { .Some(1) } else { .None }
+        }
+        _ => .None
+    }
+}
+
+priv struct LocalClosureNameScan {
+    cands: Set<str> = Set.new()
+    disqualified: Set<str> = Set.new()
+}
+
+priv fn scan_local_closure_names_block(
+    m: lina.syntax.Module,
+    bid: lina.syntax.BlockId,
+    shadow: Set<str>,
+    mut st: LocalClosureNameScan,
+) {
+    let local_sh = shadow.clone()
+    let b = m.block(bid)
+    for sid in b.stmts {
+        scan_local_closure_names_stmt(m, sid, mut local_sh, mut st)
+    }
+    if b.tail is .Some(t) {
+        scan_local_closure_names_expr(m, t, local_sh, mut st)
+    }
+}
+
+priv fn scan_local_closure_names_stmt(
+    m: lina.syntax.Module,
+    sid: lina.syntax.StmtId,
+    mut shadow: Set<str>,
+    mut st: LocalClosureNameScan,
+) {
+    match m.stmt(sid).kind {
+        .Let { name, value, otherwise, .. } => {
+            let is_lam = m.expr(value).kind is .Lambda { .. } || m.expr(value).kind is .TypedLambda { .. }
+            if is_lam && !shadow.contains(name) && !st.cands.contains(name) {
+                let _ = st.cands.insert(name.clone())
+                match m.expr(value).kind {
+                    .Lambda { params, body, .. } => {
+                        let lb = shadow.clone()
+                        for p in params { let _ = lb.insert(p.clone()) }
+                        scan_local_closure_names_expr(m, body, lb, mut st)
+                    }
+                    .TypedLambda { params, body, .. } => {
+                        let lb = shadow.clone()
+                        for p in params { let _ = lb.insert(p.name.clone()) }
+                        scan_local_closure_names_expr(m, body, lb, mut st)
+                    }
+                    _ => {}
+                }
+            } else {
+                if st.cands.contains(name) {
+                    let _ = st.disqualified.insert(name.clone())
+                }
+                scan_local_closure_names_expr(m, value, shadow, mut st)
+                let _ = shadow.insert(name.clone())
+            }
+            if otherwise is .Some(b) {
+                scan_local_closure_names_block(m, b, shadow, mut st)
+            }
+        }
+        .LetPat { pat, value, otherwise, .. } => {
+            scan_local_closure_names_expr(m, value, shadow, mut st)
+            if otherwise is .Some(b) {
+                scan_local_closure_names_block(m, b, shadow, mut st)
+            }
+            bind_cb_pat(pat, mut shadow)
+        }
+        .Assign { target, value, .. } => {
+            if m.expr(target).kind is .Name(tn) && !shadow.contains(tn) && st.cands.contains(tn) {
+                let _ = st.disqualified.insert(tn.clone())
+            }
+            scan_local_closure_names_expr(m, target, shadow, mut st)
+            scan_local_closure_names_expr(m, value, shadow, mut st)
+        }
+        .Expr(e) | .Check(e) | .Collect(e) | .Raise(e) | .Yield(e) => {
+            scan_local_closure_names_expr(m, e, shadow, mut st)
+        }
+        .Return(v) | .Break(v) => {
+            if v is .Some(e) { scan_local_closure_names_expr(m, e, shadow, mut st) }
+        }
+        .While { cond, body } => {
+            scan_local_closure_names_expr(m, cond, shadow, mut st)
+            scan_local_closure_names_block(m, body, shadow, mut st)
+        }
+        .WhileLet { pat, value, body } => {
+            scan_local_closure_names_expr(m, value, shadow, mut st)
+            let lb = shadow.clone()
+            bind_cb_pat(pat, mut lb)
+            scan_local_closure_names_block(m, body, lb, mut st)
+        }
+        .Loop(b) => scan_local_closure_names_block(m, b, shadow, mut st)
+        .For { binders, iter, guard, body, .. } => {
+            scan_local_closure_names_expr(m, iter, shadow, mut st)
+            let lb = shadow.clone()
+            for bn in binders { let _ = lb.insert(bn.clone()) }
+            if guard is .Some(g) { scan_local_closure_names_expr(m, g, lb, mut st) }
+            scan_local_closure_names_block(m, body, lb, mut st)
+        }
+        .ForCollect { binders, iter, guard, body, .. } => {
+            scan_local_closure_names_expr(m, iter, shadow, mut st)
+            let lb = shadow.clone()
+            for bn in binders { let _ = lb.insert(bn.clone()) }
+            if guard is .Some(g) { scan_local_closure_names_expr(m, g, lb, mut st) }
+            scan_local_closure_names_expr(m, body, lb, mut st)
+        }
+        _ => {}
+    }
+}
+
+priv fn scan_local_closure_names_expr(
+    m: lina.syntax.Module,
+    id: lina.syntax.ExprId,
+    shadow: Set<str>,
+    mut st: LocalClosureNameScan,
+) {
+    match m.expr(id).kind {
+        .Name(n) => {
+            if !shadow.contains(n) && st.cands.contains(n) {
+                let _ = st.disqualified.insert(n.clone())
+            }
+        }
+        .Call { callee, args } | .GenericCall { callee, args, .. } => {
+            if m.expr(callee).kind is .Name(cn) && !shadow.contains(cn) && st.cands.contains(cn) {
+                for a in args { scan_local_closure_names_expr(m, a.value, shadow, mut st) }
+                return
+            }
+            scan_local_closure_names_expr(m, callee, shadow, mut st)
+            for a in args { scan_local_closure_names_expr(m, a.value, shadow, mut st) }
+        }
+        .MethodCall { recv, args, .. } | .GenericMethodCall { recv, args, .. } => {
+            scan_local_closure_names_expr(m, recv, shadow, mut st)
+            for a in args { scan_local_closure_names_expr(m, a.value, shadow, mut st) }
+        }
+        .OptionalCall { callee, args } => {
+            scan_local_closure_names_expr(m, callee, shadow, mut st)
+            for a in args { scan_local_closure_names_expr(m, a.value, shadow, mut st) }
+        }
+        .Lambda { params, body, .. } => {
+            let lb = shadow.clone()
+            for p in params { let _ = lb.insert(p.clone()) }
+            for cname in st.cands.items_view() { let _ = st.disqualified.insert(cname.clone()) }
+            scan_local_closure_names_expr(m, body, lb, mut st)
+        }
+        .TypedLambda { params, body, .. } => {
+            let lb = shadow.clone()
+            for p in params { let _ = lb.insert(p.name.clone()) }
+            for cname in st.cands.items_view() { let _ = st.disqualified.insert(cname.clone()) }
+            scan_local_closure_names_expr(m, body, lb, mut st)
+        }
+        .Field { base, .. } | .OptionalField { base, .. } | .Quantity { number: base, .. }
+        | .Unary { operand: base, .. } | .Try(base) | .Unwrap(base) | .Raise(base)
+        | .Collect(base) | .Is { value: base, .. } | .PrefixGlyph { operand: base, .. }
+        | .PostfixGlyph { operand: base, .. } | .Norm(base) | .Await(base) => {
+            scan_local_closure_names_expr(m, base, shadow, mut st)
+        }
+        .Index { base, index } | .OptionalIndex { base, index } => {
+            scan_local_closure_names_expr(m, base, shadow, mut st)
+            scan_local_closure_names_expr(m, index, shadow, mut st)
+        }
+        .Binary { lhs, rhs, .. } | .NamedOp { lhs, rhs, .. } => {
+            scan_local_closure_names_expr(m, lhs, shadow, mut st)
+            scan_local_closure_names_expr(m, rhs, shadow, mut st)
+        }
+        .ChainCmp { first, steps } => {
+            scan_local_closure_names_expr(m, first, shadow, mut st)
+            for step in steps { scan_local_closure_names_expr(m, step.rhs, shadow, mut st) }
+        }
+        .If { cond, then, otherwise } => {
+            scan_local_closure_names_expr(m, cond, shadow, mut st)
+            scan_local_closure_names_block(m, then, shadow, mut st)
+            if otherwise is .Some(o) { scan_local_closure_names_expr(m, o, shadow, mut st) }
+        }
+        .IfLet { pat, value, then, otherwise, .. } => {
+            scan_local_closure_names_expr(m, value, shadow, mut st)
+            let lb = shadow.clone()
+            bind_cb_pat(pat, mut lb)
+            scan_local_closure_names_block(m, then, lb, mut st)
+            if otherwise is .Some(o) { scan_local_closure_names_expr(m, o, shadow, mut st) }
+        }
+        .Block(b) | .Loop(b) => scan_local_closure_names_block(m, b, shadow, mut st)
+        .While { cond, body } => {
+            scan_local_closure_names_expr(m, cond, shadow, mut st)
+            scan_local_closure_names_block(m, body, shadow, mut st)
+        }
+        .WhileLet { pat, value, body } => {
+            scan_local_closure_names_expr(m, value, shadow, mut st)
+            let lb = shadow.clone()
+            bind_cb_pat(pat, mut lb)
+            scan_local_closure_names_block(m, body, lb, mut st)
+        }
+        .For { binders, iter, guard, body, .. } => {
+            scan_local_closure_names_expr(m, iter, shadow, mut st)
+            let lb = shadow.clone()
+            for bn in binders { let _ = lb.insert(bn.clone()) }
+            if guard is .Some(g) { scan_local_closure_names_expr(m, g, lb, mut st) }
+            scan_local_closure_names_expr(m, body, lb, mut st)
+        }
+        .Match { scrutinee, arms } => {
+            scan_local_closure_names_expr(m, scrutinee, shadow, mut st)
+            for arm in arms {
+                let lb = shadow.clone()
+                bind_cb_pat(arm.pat, mut lb)
+                if arm.guard is .Some(g) { scan_local_closure_names_expr(m, g, lb, mut st) }
+                scan_local_closure_names_expr(m, arm.body, lb, mut st)
+            }
+        }
+        .Absolve { body, handler } => {
+            scan_local_closure_names_expr(m, body, shadow, mut st)
+            let (binder, h_body) = absolve_parts(m, handler)
+            let lb = shadow.clone()
+            if binder is .Some(bn) { let _ = lb.insert(bn) }
+            scan_local_closure_names_expr(m, h_body, lb, mut st)
+        }
+        .Catch { body, binder, handler, .. } => {
+            scan_local_closure_names_expr(m, body, shadow, mut st)
+            let lb = shadow.clone()
+            if binder is .Some(bn) { let _ = lb.insert(bn.clone()) }
+            scan_local_closure_names_expr(m, handler, lb, mut st)
+        }
+        .StructLit { fields, base, .. } | .PathStructLit { fields, base, .. } => {
+            for f in fields { scan_local_closure_names_expr(m, f.value, shadow, mut st) }
+            if base is .Some(b) { scan_local_closure_names_expr(m, b, shadow, mut st) }
+        }
+        .ListLit(items) | .Tuple(items) | .SetLit(items) => {
+            for it in items { scan_local_closure_names_expr(m, it, shadow, mut st) }
+        }
+        .MapLit(entries) => {
+            for en in entries {
+                scan_local_closure_names_expr(m, en.key, shadow, mut st)
+                scan_local_closure_names_expr(m, en.value, shadow, mut st)
+            }
+        }
+        .With { bindings, body } => {
+            for b in bindings { scan_local_closure_names_expr(m, b.value, shadow, mut st) }
+            scan_local_closure_names_block(m, body, shadow, mut st)
+        }
+        .FStr(parts) => {
+            for p in parts {
+                match p {
+                    .Hole(h) | .HoleSpec { expr: h, .. } => scan_local_closure_names_expr(m, h, shadow, mut st)
+                    _ => {}
+                }
+            }
+        }
+        .TStr { holes, .. } => {
+            for h in holes { scan_local_closure_names_expr(m, h.expr, shadow, mut st) }
+        }
+        .Return(v) | .Break(v) => {
+            if v is .Some(e) { scan_local_closure_names_expr(m, e, shadow, mut st) }
+        }
+        .Range { start, end, .. } => {
+            if start is .Some(lo) { scan_local_closure_names_expr(m, lo, shadow, mut st) }
+            if end is .Some(hi) { scan_local_closure_names_expr(m, hi, shadow, mut st) }
+        }
+        _ => {}
+    }
+}
+
+priv fn find_local_only_closure_names(m: lina.syntax.Module, pnames: [str], bid: lina.syntax.BlockId) -> Set<str> {
+    let init_sh: Set<str> = Set.new()
+    for pn in pnames { let _ = init_sh.insert(pn.clone()) }
+    let st = LocalClosureNameScan {}
+    scan_local_closure_names_block(m, bid, init_sh, mut st)
+    let out: Set<str> = Set.new()
+    for cname in st.cands.items_view() {
+        if !st.disqualified.contains(cname) {
+            let _ = out.insert(cname.clone())
+        }
+    }
+    out
+}
+
+priv fn scan_esc_block(
+    mut s: EscParamScan,
+    m: lina.syntax.Module,
+    fi: u64,
+    pnames: [str],
+    local_closures: Set<str>,
+    bid: lina.syntax.BlockId,
+    shadow: Set<str>,
+    in_esc_lambda: bool,
+) {
+    let local_sh = shadow.clone()
+    let b = m.block(bid)
+    for sid in b.stmts {
+        scan_esc_stmt(mut s, m, fi, pnames, local_closures, sid, mut local_sh, in_esc_lambda)
+    }
+    if b.tail is .Some(t) {
+        scan_esc_expr(mut s, m, fi, pnames, local_closures, t, local_sh, in_esc_lambda)
+    }
+}
+
+priv fn scan_esc_stmt(
+    mut s: EscParamScan,
+    m: lina.syntax.Module,
+    fi: u64,
+    pnames: [str],
+    local_closures: Set<str>,
+    sid: lina.syntax.StmtId,
+    mut shadow: Set<str>,
+    in_esc_lambda: bool,
+) {
+    match m.stmt(sid).kind {
+        .Let { name, value, otherwise, .. } => {
+            if !in_esc_lambda && !shadow.contains(name) && local_closures.contains(name) {
+                match m.expr(value).kind {
+                    .Lambda { params, body, .. } => {
+                        let lb = shadow.clone()
+                        for p in params { let _ = lb.insert(p.clone()) }
+                        scan_esc_expr(mut s, m, fi, pnames, local_closures, body, lb, false)
+                    }
+                    .TypedLambda { params, body, .. } => {
+                        let lb = shadow.clone()
+                        for p in params { let _ = lb.insert(p.name.clone()) }
+                        scan_esc_expr(mut s, m, fi, pnames, local_closures, body, lb, false)
+                    }
+                    _ => scan_esc_expr(mut s, m, fi, pnames, local_closures, value, shadow, in_esc_lambda)
+                }
+            } else {
+                scan_esc_expr(mut s, m, fi, pnames, local_closures, value, shadow, in_esc_lambda)
+            }
+            if otherwise is .Some(b) {
+                scan_esc_block(mut s, m, fi, pnames, local_closures, b, shadow, in_esc_lambda)
+            }
+            let _ = shadow.insert(name.clone())
+        }
+        .LetPat { pat, value, otherwise, .. } => {
+            scan_esc_expr(mut s, m, fi, pnames, local_closures, value, shadow, in_esc_lambda)
+            if otherwise is .Some(b) {
+                scan_esc_block(mut s, m, fi, pnames, local_closures, b, shadow, in_esc_lambda)
+            }
+            bind_cb_pat(pat, mut shadow)
+        }
+        .Assign { target, value, .. } => {
+            scan_esc_expr(mut s, m, fi, pnames, local_closures, target, shadow, in_esc_lambda)
+            scan_esc_expr(mut s, m, fi, pnames, local_closures, value, shadow, in_esc_lambda)
+        }
+        .Expr(e) | .Check(e) | .Collect(e) | .Raise(e) | .Yield(e) => {
+            scan_esc_expr(mut s, m, fi, pnames, local_closures, e, shadow, in_esc_lambda)
+        }
+        .Return(v) | .Break(v) => {
+            if v is .Some(e) {
+                scan_esc_expr(mut s, m, fi, pnames, local_closures, e, shadow, in_esc_lambda)
+            }
+        }
+        .While { cond, body } => {
+            scan_esc_expr(mut s, m, fi, pnames, local_closures, cond, shadow, in_esc_lambda)
+            scan_esc_block(mut s, m, fi, pnames, local_closures, body, shadow, in_esc_lambda)
+        }
+        .WhileLet { pat, value, body } => {
+            scan_esc_expr(mut s, m, fi, pnames, local_closures, value, shadow, in_esc_lambda)
+            let lb = shadow.clone()
+            bind_cb_pat(pat, mut lb)
+            scan_esc_block(mut s, m, fi, pnames, local_closures, body, lb, in_esc_lambda)
+        }
+        .Loop(b) => scan_esc_block(mut s, m, fi, pnames, local_closures, b, shadow, in_esc_lambda)
+        .For { binders, iter, guard, body, .. } => {
+            scan_esc_expr(mut s, m, fi, pnames, local_closures, iter, shadow, in_esc_lambda)
+            let lb = shadow.clone()
+            for bn in binders { let _ = lb.insert(bn.clone()) }
+            if guard is .Some(g) { scan_esc_expr(mut s, m, fi, pnames, local_closures, g, lb, in_esc_lambda) }
+            scan_esc_block(mut s, m, fi, pnames, local_closures, body, lb, in_esc_lambda)
+        }
+        .ForCollect { binders, iter, guard, body, .. } => {
+            scan_esc_expr(mut s, m, fi, pnames, local_closures, iter, shadow, in_esc_lambda)
+            let lb = shadow.clone()
+            for bn in binders { let _ = lb.insert(bn.clone()) }
+            if guard is .Some(g) { scan_esc_expr(mut s, m, fi, pnames, local_closures, g, lb, in_esc_lambda) }
+            scan_esc_expr(mut s, m, fi, pnames, local_closures, body, lb, in_esc_lambda)
+        }
+        _ => {}
+    }
+}
+
+priv fn scan_esc_expr(
+    mut s: EscParamScan,
+    m: lina.syntax.Module,
+    fi: u64,
+    pnames: [str],
+    local_closures: Set<str>,
+    id: lina.syntax.ExprId,
+    shadow: Set<str>,
+    in_esc_lambda: bool,
+) {
+    match m.expr(id).kind {
+        .Name(n) => {
+            if cb_param_index(pnames, shadow, n) is .Some(k) && s.is_cand[fi][k] {
+                s.escaping[fi][k] = true
+            }
+        }
+        .Call { callee, args } | .GenericCall { callee, args, .. } => {
+            if m.expr(callee).kind is .Name(cn) {
+                if cb_param_index(pnames, shadow, cn) is .Some(k) && s.is_cand[fi][k] {
+                    if in_esc_lambda {
+                        s.escaping[fi][k] = true
+                    }
+                    for a in args {
+                        scan_esc_expr(mut s, m, fi, pnames, local_closures, a.value, shadow, in_esc_lambda)
+                    }
+                    return
+                }
+                if !shadow.contains(cn) && local_closures.contains(cn) {
+                    for a in args {
+                        scan_esc_expr(mut s, m, fi, pnames, local_closures, a.value, shadow, in_esc_lambda)
+                    }
+                    return
+                }
+                let callee_fi: Option<u64> = if !shadow.contains(cn) { s.free_by_name.lookup(cn) } else { .None }
+                let has_named = has_named_arg(args)
+                for i in 0..args.len() {
+                    let arg_val = args[i].value
+                    if !has_named && !in_esc_lambda && m.expr(arg_val).kind is .Name(an) {
+                        if cb_param_index(pnames, shadow, an) is .Some(from_k) && s.is_cand[fi][from_k] {
+                            if callee_fi is .Some(to_fi) {
+                                s.edges.push(EscParamEdge { from_fn: fi, from_param: from_k, to_fn: to_fi, to_param: i })
+                            } else {
+                                s.escaping[fi][from_k] = true
+                            }
+                            continue
+                        }
+                    }
+                    scan_esc_expr(mut s, m, fi, pnames, local_closures, arg_val, shadow, in_esc_lambda)
+                }
+                return
+            }
+            scan_esc_expr(mut s, m, fi, pnames, local_closures, callee, shadow, in_esc_lambda)
+            for a in args {
+                scan_esc_expr(mut s, m, fi, pnames, local_closures, a.value, shadow, in_esc_lambda)
+            }
+        }
+        .MethodCall { recv, name, args } | .GenericMethodCall { recv, name, args, .. } => {
+            scan_esc_expr(mut s, m, fi, pnames, local_closures, recv, shadow, in_esc_lambda)
+            let hof_cb_idx = hof_callback_arg_index(name, args.len())
+            for i in 0..args.len() {
+                let arg_val = args[i].value
+                if !in_esc_lambda && hof_cb_idx == .Some(i) {
+                    match m.expr(arg_val).kind {
+                        .Name(an) => {
+                            if cb_param_index(pnames, shadow, an) is .Some(k) && s.is_cand[fi][k] {
+                                continue
+                            }
+                            scan_esc_expr(mut s, m, fi, pnames, local_closures, arg_val, shadow, false)
+                        }
+                        .Lambda { params, body, .. } => {
+                            let lb = shadow.clone()
+                            for p in params { let _ = lb.insert(p.clone()) }
+                            scan_esc_expr(mut s, m, fi, pnames, local_closures, body, lb, false)
+                        }
+                        .TypedLambda { params, body, .. } => {
+                            let lb = shadow.clone()
+                            for p in params { let _ = lb.insert(p.name.clone()) }
+                            scan_esc_expr(mut s, m, fi, pnames, local_closures, body, lb, false)
+                        }
+                        _ => scan_esc_expr(mut s, m, fi, pnames, local_closures, arg_val, shadow, false)
+                    }
+                    continue
+                }
+                scan_esc_expr(mut s, m, fi, pnames, local_closures, arg_val, shadow, in_esc_lambda)
+            }
+        }
+        .OptionalCall { callee, args } => {
+            scan_esc_expr(mut s, m, fi, pnames, local_closures, callee, shadow, in_esc_lambda)
+            for a in args { scan_esc_expr(mut s, m, fi, pnames, local_closures, a.value, shadow, in_esc_lambda) }
+        }
+        .Absolve { body, handler } => {
+            scan_esc_expr(mut s, m, fi, pnames, local_closures, body, shadow, in_esc_lambda)
+            let (binder, h_body) = absolve_parts(m, handler)
+            let lb = shadow.clone()
+            if binder is .Some(bn) { let _ = lb.insert(bn) }
+            scan_esc_expr(mut s, m, fi, pnames, local_closures, h_body, lb, in_esc_lambda)
+        }
+        .Catch { body, binder, handler, .. } => {
+            scan_esc_expr(mut s, m, fi, pnames, local_closures, body, shadow, in_esc_lambda)
+            let lb = shadow.clone()
+            if binder is .Some(bn) { let _ = lb.insert(bn.clone()) }
+            scan_esc_expr(mut s, m, fi, pnames, local_closures, handler, lb, in_esc_lambda)
+        }
+        .Lambda { params, body, .. } => {
+            let lb = shadow.clone()
+            for p in params { let _ = lb.insert(p.clone()) }
+            scan_esc_expr(mut s, m, fi, pnames, local_closures, body, lb, true)
+        }
+        .TypedLambda { params, body, .. } => {
+            let lb = shadow.clone()
+            for p in params { let _ = lb.insert(p.name.clone()) }
+            scan_esc_expr(mut s, m, fi, pnames, local_closures, body, lb, true)
+        }
+        .Field { base, .. } | .OptionalField { base, .. } | .Quantity { number: base, .. }
+        | .Unary { operand: base, .. } | .Try(base) | .Unwrap(base) | .Raise(base)
+        | .Collect(base) | .Is { value: base, .. } | .PrefixGlyph { operand: base, .. }
+        | .PostfixGlyph { operand: base, .. } | .Norm(base) | .Await(base) => {
+            scan_esc_expr(mut s, m, fi, pnames, local_closures, base, shadow, in_esc_lambda)
+        }
+        .Index { base, index } | .OptionalIndex { base, index } => {
+            scan_esc_expr(mut s, m, fi, pnames, local_closures, base, shadow, in_esc_lambda)
+            scan_esc_expr(mut s, m, fi, pnames, local_closures, index, shadow, in_esc_lambda)
+        }
+        .Binary { lhs, rhs, .. } | .NamedOp { lhs, rhs, .. } => {
+            scan_esc_expr(mut s, m, fi, pnames, local_closures, lhs, shadow, in_esc_lambda)
+            scan_esc_expr(mut s, m, fi, pnames, local_closures, rhs, shadow, in_esc_lambda)
+        }
+        .ChainCmp { first, steps } => {
+            scan_esc_expr(mut s, m, fi, pnames, local_closures, first, shadow, in_esc_lambda)
+            for st in steps { scan_esc_expr(mut s, m, fi, pnames, local_closures, st.rhs, shadow, in_esc_lambda) }
+        }
+        .If { cond, then, otherwise } => {
+            scan_esc_expr(mut s, m, fi, pnames, local_closures, cond, shadow, in_esc_lambda)
+            scan_esc_block(mut s, m, fi, pnames, local_closures, then, shadow, in_esc_lambda)
+            if otherwise is .Some(o) { scan_esc_expr(mut s, m, fi, pnames, local_closures, o, shadow, in_esc_lambda) }
+        }
+        .IfLet { pat, value, then, otherwise, .. } => {
+            scan_esc_expr(mut s, m, fi, pnames, local_closures, value, shadow, in_esc_lambda)
+            let lb = shadow.clone()
+            bind_cb_pat(pat, mut lb)
+            scan_esc_block(mut s, m, fi, pnames, local_closures, then, lb, in_esc_lambda)
+            if otherwise is .Some(o) { scan_esc_expr(mut s, m, fi, pnames, local_closures, o, shadow, in_esc_lambda) }
+        }
+        .Block(b) | .Loop(b) => scan_esc_block(mut s, m, fi, pnames, local_closures, b, shadow, in_esc_lambda)
+        .While { cond, body } => {
+            scan_esc_expr(mut s, m, fi, pnames, local_closures, cond, shadow, in_esc_lambda)
+            scan_esc_block(mut s, m, fi, pnames, local_closures, body, shadow, in_esc_lambda)
+        }
+        .WhileLet { pat, value, body } => {
+            scan_esc_expr(mut s, m, fi, pnames, local_closures, value, shadow, in_esc_lambda)
+            let lb = shadow.clone()
+            bind_cb_pat(pat, mut lb)
+            scan_esc_block(mut s, m, fi, pnames, local_closures, body, lb, in_esc_lambda)
+        }
+        .For { binders, iter, guard, body, .. } => {
+            scan_esc_expr(mut s, m, fi, pnames, local_closures, iter, shadow, in_esc_lambda)
+            let lb = shadow.clone()
+            for bn in binders { let _ = lb.insert(bn.clone()) }
+            if guard is .Some(g) { scan_esc_expr(mut s, m, fi, pnames, local_closures, g, lb, in_esc_lambda) }
+            scan_esc_expr(mut s, m, fi, pnames, local_closures, body, lb, in_esc_lambda)
+        }
+        .Match { scrutinee, arms } => {
+            scan_esc_expr(mut s, m, fi, pnames, local_closures, scrutinee, shadow, in_esc_lambda)
+            for arm in arms {
+                let lb = shadow.clone()
+                bind_cb_pat(arm.pat, mut lb)
+                if arm.guard is .Some(g) { scan_esc_expr(mut s, m, fi, pnames, local_closures, g, lb, in_esc_lambda) }
+                scan_esc_expr(mut s, m, fi, pnames, local_closures, arm.body, lb, in_esc_lambda)
+            }
+        }
+        .StructLit { fields, base, .. } | .PathStructLit { fields, base, .. } => {
+            for f in fields { scan_esc_expr(mut s, m, fi, pnames, local_closures, f.value, shadow, in_esc_lambda) }
+            if base is .Some(b) { scan_esc_expr(mut s, m, fi, pnames, local_closures, b, shadow, in_esc_lambda) }
+        }
+        .ListLit(items) | .Tuple(items) | .SetLit(items) => {
+            for it in items { scan_esc_expr(mut s, m, fi, pnames, local_closures, it, shadow, in_esc_lambda) }
+        }
+        .MapLit(entries) => {
+            for en in entries {
+                scan_esc_expr(mut s, m, fi, pnames, local_closures, en.key, shadow, in_esc_lambda)
+                scan_esc_expr(mut s, m, fi, pnames, local_closures, en.value, shadow, in_esc_lambda)
+            }
+        }
+        .With { bindings, body } => {
+            for b in bindings { scan_esc_expr(mut s, m, fi, pnames, local_closures, b.value, shadow, in_esc_lambda) }
+            scan_esc_block(mut s, m, fi, pnames, local_closures, body, shadow, in_esc_lambda)
+        }
+        .FStr(parts) => {
+            for p in parts {
+                match p {
+                    .Hole(h) | .HoleSpec { expr: h, .. } => scan_esc_expr(mut s, m, fi, pnames, local_closures, h, shadow, in_esc_lambda)
+                    _ => {}
+                }
+            }
+        }
+        .TStr { holes, .. } => {
+            for h in holes { scan_esc_expr(mut s, m, fi, pnames, local_closures, h.expr, shadow, in_esc_lambda) }
+        }
+        .Return(v) | .Break(v) => {
+            if v is .Some(e) { scan_esc_expr(mut s, m, fi, pnames, local_closures, e, shadow, in_esc_lambda) }
+        }
+        .Range { start, end, .. } => {
+            if start is .Some(lo) { scan_esc_expr(mut s, m, fi, pnames, local_closures, lo, shadow, in_esc_lambda) }
+            if end is .Some(hi) { scan_esc_expr(mut s, m, fi, pnames, local_closures, hi, shadow, in_esc_lambda) }
+        }
+        _ => {}
+    }
+}
+
+/// Identifies function-typed parameters on generic functions that escape (stored, returned,
+/// or captured inside an escaping closure) so they remain first-class values under `mono_fn`.
+priv fn compute_escaping_generic_params(
+    out: Checked,
+    m: lina.syntax.Module,
+    call_only: [Vec<bool>],
+) -> Vec<Vec<bool>> {
+    let nf = out.fns.len()
+    let escaping: Vec<Vec<bool>> = []
+    let is_cand: Vec<Vec<bool>> = []
+    let free_by_name: Map<str, u64> = Map.new()
+    let dup_free: Set<str> = Set.new()
+    for fi in 0..nf {
+        let f = out.fns[fi]
+        let np = f.params.len()
+        escaping.push(Vec.filled(np, false))
+        let cand = Vec.filled(np, false)
+        if f.type_params.len() > 0 && f.pact_impl is .None && f.blood_bind is .None {
+            for k in 0..np {
+                if f.params[k].ty is .Fn { .. } && has_param(f.params[k].ty) {
+                    cand[k] = true
+                }
+            }
+        }
+        is_cand.push(cand)
+        if f.owner is .None && f.enum_owner is .None && f.pact_impl is .None {
+            if free_by_name.lookup(f.name) is .Some(_) {
+                let _ = dup_free.insert(f.name.clone())
+            } else {
+                free_by_name.insert(f.name.clone(), fi)
+            }
+        }
+    }
+    for d in dup_free.items_view() {
+        let _ = free_by_name.remove(d)
+    }
+    let copy_co: Vec<Vec<bool>> = []
+    for row in call_only { copy_co.push(row.clone()) }
+    let s = EscParamScan { escaping, is_cand, free_by_name, call_only: copy_co }
+    let fi: u64 = 0
+    for item in m.items {
+        if item is .Fn(def) {
+            if fi < nf && def.has_body && !def.is_async && def.pact is .None && out.fns[fi].pact_impl is .None {
+                let any_c = false
+                let pnames: Vec<str> = []
+                for k in 0..out.fns[fi].params.len() {
+                    pnames.push(out.fns[fi].params[k].name.clone())
+                    if s.is_cand[fi][k] { any_c = true }
+                }
+                if any_c {
+                    let local_closures = find_local_only_closure_names(m, pnames, def.body)
+                    let shadow: Set<str> = Set.new()
+                    scan_esc_block(mut s, m, fi, pnames, local_closures, def.body, shadow, false)
+                }
+            }
+            fi += 1
+        }
+    }
+    let changed = true
+    while changed {
+        changed = false
+        for ed in s.edges {
+            if s.escaping[ed.from_fn][ed.from_param] { continue }
+            let bad_target = if ed.to_fn >= nf || ed.to_param >= out.fns[ed.to_fn].params.len() {
+                true
+            } else if s.is_cand[ed.to_fn][ed.to_param] {
+                s.escaping[ed.to_fn][ed.to_param]
+            } else {
+                !(ed.to_fn < s.call_only.len()
+                    && ed.to_param < s.call_only[ed.to_fn].len()
+                    && s.call_only[ed.to_fn][ed.to_param])
+            }
+            if bad_target {
+                s.escaping[ed.from_fn][ed.from_param] = true
+                changed = true
+            }
+        }
+    }
+    s.escaping
+}
+
+priv fn ty_needs_fn_mono(out: Checked, t: Ty) -> bool {
+    ty_contains_param_fn(t) || ty_refs_marked_with_param(t, out.fn_generic_structs, out.fn_generic_enums)
+}
+
+priv fn is_mono_owner_method(out: Checked, fi: u64) -> bool {
+    let f = out.fns[fi]
+    if f.pact_impl is .Some(_) { return false }
+    if f.owner is .Some(s) && out.is_fn_generic_struct(s) {
+        return f.type_params.len() == out.structs[s.to_u64()].type_params.len()
+    }
+    if f.enum_owner is .Some(e) && out.is_fn_generic_enum(e) {
+        return f.type_params.len() == out.enums[e.to_u64()].type_params.len()
+    }
+    false
+}
+
+priv fn expr_has_mono_fn_ty(out: Checked, m: lina.syntax.Module, id: lina.syntax.ExprId) -> bool {
+    let tgt = out.target[id.raw]
+    let skip_here = match tgt {
+        .InlineClosure(_) => true
+        .Closure(ck) => out.closures[ck.to_u64()].local
+        .Local(slot) => is_callback_param(out, slot)
+        _ => false
+    }
+    if !skip_here && ty_needs_fn_mono(out, out.expr_ty[id.raw]) {
+        return true
+    }
+    match m.expr(id).kind {
+        .Call { callee, args } | .GenericCall { callee, args, .. } | .OptionalCall { callee, args } => {
+            if expr_has_mono_fn_ty(out, m, callee) { return true }
+            for a in args { if expr_has_mono_fn_ty(out, m, a.value) { return true } }
+            false
+        }
+        .MethodCall { recv, args, .. } | .GenericMethodCall { recv, args, .. } => {
+            if expr_has_mono_fn_ty(out, m, recv) { return true }
+            for a in args { if expr_has_mono_fn_ty(out, m, a.value) { return true } }
+            false
+        }
+        .Lambda { body, .. } | .TypedLambda { body, .. } => expr_has_mono_fn_ty(out, m, body)
+        .Field { base, .. } | .OptionalField { base, .. } | .Quantity { number: base, .. }
+        | .Unary { operand: base, .. } | .Try(base) | .Unwrap(base) | .Raise(base)
+        | .Collect(base) | .Is { value: base, .. } | .PrefixGlyph { operand: base, .. }
+        | .PostfixGlyph { operand: base, .. } | .Norm(base) | .Await(base) => expr_has_mono_fn_ty(out, m, base)
+        .Index { base, index } | .OptionalIndex { base, index } => {
+            expr_has_mono_fn_ty(out, m, base) || expr_has_mono_fn_ty(out, m, index)
+        }
+        .Binary { lhs, rhs, .. } | .NamedOp { lhs, rhs, .. } => {
+            expr_has_mono_fn_ty(out, m, lhs) || expr_has_mono_fn_ty(out, m, rhs)
+        }
+        .ChainCmp { first, steps } => {
+            if expr_has_mono_fn_ty(out, m, first) { return true }
+            for st in steps { if expr_has_mono_fn_ty(out, m, st.rhs) { return true } }
+            false
+        }
+        .If { cond, then, otherwise } => {
+            expr_has_mono_fn_ty(out, m, cond)
+                || block_has_mono_fn_ty(out, m, then)
+                || (otherwise is .Some(o) && expr_has_mono_fn_ty(out, m, o))
+        }
+        .IfLet { value, then, otherwise, .. } => {
+            expr_has_mono_fn_ty(out, m, value)
+                || block_has_mono_fn_ty(out, m, then)
+                || (otherwise is .Some(o) && expr_has_mono_fn_ty(out, m, o))
+        }
+        .Block(b) | .Loop(b) => block_has_mono_fn_ty(out, m, b)
+        .While { cond, body } => expr_has_mono_fn_ty(out, m, cond) || block_has_mono_fn_ty(out, m, body)
+        .WhileLet { value, body, .. } => expr_has_mono_fn_ty(out, m, value) || block_has_mono_fn_ty(out, m, body)
+        .For { iter, guard, body, .. } => {
+            expr_has_mono_fn_ty(out, m, iter)
+                || (guard is .Some(g) && expr_has_mono_fn_ty(out, m, g))
+                || expr_has_mono_fn_ty(out, m, body)
+        }
+        .Match { scrutinee, arms } => {
+            if expr_has_mono_fn_ty(out, m, scrutinee) { return true }
+            for arm in arms {
+                if arm.guard is .Some(g) && expr_has_mono_fn_ty(out, m, g) { return true }
+                if expr_has_mono_fn_ty(out, m, arm.body) { return true }
+            }
+            false
+        }
+        .Catch { body, handler, .. } | .Absolve { body, handler } => {
+            expr_has_mono_fn_ty(out, m, body) || expr_has_mono_fn_ty(out, m, handler)
+        }
+        .StructLit { fields, base, .. } | .PathStructLit { fields, base, .. } => {
+            for f in fields { if expr_has_mono_fn_ty(out, m, f.value) { return true } }
+            base is .Some(b) && expr_has_mono_fn_ty(out, m, b)
+        }
+        .ListLit(items) | .Tuple(items) | .SetLit(items) => {
+            for it in items { if expr_has_mono_fn_ty(out, m, it) { return true } }
+            false
+        }
+        .MapLit(entries) => {
+            for en in entries {
+                if expr_has_mono_fn_ty(out, m, en.key) || expr_has_mono_fn_ty(out, m, en.value) { return true }
+            }
+            false
+        }
+        .With { bindings, body } => {
+            for b in bindings { if expr_has_mono_fn_ty(out, m, b.value) { return true } }
+            block_has_mono_fn_ty(out, m, body)
+        }
+        .FStr(parts) => {
+            for p in parts {
+                match p {
+                    .Hole(h) | .HoleSpec { expr: h, .. } => if expr_has_mono_fn_ty(out, m, h) { return true }
+                    _ => {}
+                }
+            }
+            false
+        }
+        .TStr { holes, .. } => {
+            for h in holes { if expr_has_mono_fn_ty(out, m, h.expr) { return true } }
+            false
+        }
+        .Return(v) | .Break(v) => v is .Some(e) && expr_has_mono_fn_ty(out, m, e)
+        .Range { start, end, .. } => {
+            (start is .Some(lo) && expr_has_mono_fn_ty(out, m, lo))
+                || (end is .Some(hi) && expr_has_mono_fn_ty(out, m, hi))
+        }
+        _ => false
+    }
+}
+
+priv fn stmt_has_mono_fn_ty(out: Checked, m: lina.syntax.Module, sid: lina.syntax.StmtId) -> bool {
+    match m.stmt(sid).kind {
+        .Let { value, otherwise, .. } | .LetPat { value, otherwise, .. } => {
+            expr_has_mono_fn_ty(out, m, value)
+                || (otherwise is .Some(b) && block_has_mono_fn_ty(out, m, b))
+        }
+        .Assign { target, value, .. } => {
+            expr_has_mono_fn_ty(out, m, target) || expr_has_mono_fn_ty(out, m, value)
+        }
+        .Expr(e) | .Check(e) | .Collect(e) | .Raise(e) | .Yield(e) => expr_has_mono_fn_ty(out, m, e)
+        .Return(v) | .Break(v) => v is .Some(e) && expr_has_mono_fn_ty(out, m, e)
+        .While { cond, body } => expr_has_mono_fn_ty(out, m, cond) || block_has_mono_fn_ty(out, m, body)
+        .WhileLet { value, body, .. } => expr_has_mono_fn_ty(out, m, value) || block_has_mono_fn_ty(out, m, body)
+        .Loop(b) => block_has_mono_fn_ty(out, m, b)
+        .For { iter, guard, body, .. } => {
+            expr_has_mono_fn_ty(out, m, iter)
+                || (guard is .Some(g) && expr_has_mono_fn_ty(out, m, g))
+                || block_has_mono_fn_ty(out, m, body)
+        }
+        .ForCollect { iter, guard, body, .. } => {
+            expr_has_mono_fn_ty(out, m, iter)
+                || (guard is .Some(g) && expr_has_mono_fn_ty(out, m, g))
+                || expr_has_mono_fn_ty(out, m, body)
+        }
+        _ => false
+    }
+}
+
+priv fn block_has_mono_fn_ty(out: Checked, m: lina.syntax.Module, bid: lina.syntax.BlockId) -> bool {
+    let b = m.block(bid)
+    for sid in b.stmts {
+        if stmt_has_mono_fn_ty(out, m, sid) { return true }
+    }
+    b.tail is .Some(t) && expr_has_mono_fn_ty(out, m, t)
+}
+
+priv fn ty_nesting_depth(t: Ty) -> u64 {
+    match t {
+        .Nullable(inner) | .List(inner) | .Selectable(inner) | .Fallible(inner)
+        | .Span(inner) | .Id(inner) | .View(inner) | .Set(inner) => 1 + ty_nesting_depth(inner)
+        .Dict(k, v) => {
+            let kd = ty_nesting_depth(k)
+            let vd = ty_nesting_depth(v)
+            1 + (if kd > vd { kd } else { vd })
+        }
+        .Tuple(elems) => {
+            let best: u64 = 0
+            for el in elems {
+                let d = ty_nesting_depth(el)
+                if d > best { best = d }
+            }
+            1 + best
+        }
+        .GenericStruct { args, .. } | .GenericEnum { args, .. } => {
+            let best: u64 = 0
+            for a in args {
+                let d = ty_nesting_depth(a)
+                if d > best { best = d }
+            }
+            1 + best
+        }
+        .Fn { params, ret } => {
+            let best = ty_nesting_depth(ret)
+            for p in params {
+                let d = ty_nesting_depth(p)
+                if d > best { best = d }
+            }
+            1 + best
+        }
+        _ => 1
+    }
+}
+
+priv fn max_args_depth(args: [Ty]) -> u64 {
+    let best: u64 = 0
+    for a in args {
+        let d = ty_nesting_depth(a)
+        if d > best { best = d }
+    }
+    best
+}
+
+priv fn mono_fn_symbol_name(out: Checked, orig_fn: u32, spec_idx: u64) -> str {
+    let f = out.fns[orig_fn.to_u64()]
+    if f.owner is .Some(s) {
+        "${out.structs[s.to_u64()].name}__${f.name}__mono_$spec_idx"
+    } else if f.enum_owner is .Some(e) {
+        "${out.enums[e.to_u64()].name}__${f.name}__mono_$spec_idx"
+    } else {
+        "${f.name}__mono_$spec_idx"
+    }
+}
+
+priv fn ensure_mono_fn(mut c: Checker, orig_fn: u32, args: [Ty], at: lina.syntax.Span) -> str {
+    for i in 0..c.out.mono_fns.len() {
+        if c.out.mono_fns[i].orig_fn == orig_fn && c.out.mono_fns[i].args == args {
+            return c.out.mono_fns[i].name.clone()
+        }
+    }
+    let spec_idx = c.out.mono_fns.len()
+    let name = mono_fn_symbol_name(c.out, orig_fn, spec_idx)
+    let encode_tys: Map<u32, Ty> = Map.new()
+    let decode_tys: Map<u32, Ty> = Map.new()
+    if c.out.json_fn_sites.lookup(orig_fn) is .Some(sites_ref) {
+        let sites = sites_ref.clone()
+        for site in sites {
+            let sub = subst_ty(site.ty, args)
+            let seen_s: Vec<u32> = []
+            let seen_e: Vec<u32> = []
+            let seen_app: Vec<Ty> = []
+            let verb = if site.is_decode { "decode" } else { "encode" }
+            if validate_json_ty(mut c, at, sub, "", verb, false, mut seen_s, mut seen_e, mut seen_app) {
+                if site.is_decode {
+                    decode_tys.insert(site.expr_raw, sub)
+                } else {
+                    encode_tys.insert(site.expr_raw, sub)
+                }
+            }
+        }
+    }
+    let spec_args: Vec<Ty> = []
+    for a in args { spec_args.push(a.clone()) }
+    c.out.mono_fns.push(MonoFn {
+        name: name.clone()
+        orig_fn
+        args: spec_args
+        encode_tys
+        decode_tys
+    })
+    name
+}
+
+priv fn push_unique_pair(mut pairs: Vec<(u32, u32)>, a: u32, b: u32) {
+    for p in pairs {
+        if p.0 == a && p.1 == b { return }
+    }
+    pairs.push((a, b))
+}
+
+priv fn lookup_struct_field_ty(out: Checked, recv_ty: Ty, field_name: str) -> Option<Ty> {
+    match recv_ty {
+        .Struct(s) => {
+            for f in out.structs[s.to_u64()].fields {
+                if f.name == field_name { return .Some(f.ty.clone()) }
+            }
+            .None
+        }
+        .GenericStruct { idx, args } => {
+            for f in out.structs[idx.to_u64()].fields {
+                if f.name == field_name { return .Some(subst_ty(f.ty, args)) }
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+priv fn scan_specialized_expr_tys(
+    mut c: Checker,
+    m: lina.syntax.Module,
+    id: lina.syntax.ExprId,
+    spec_args: [Ty],
+    owner_fn: u32,
+    enclosing_spec_closure: Option<u32>,
+    mut ms: Vec<MonoSpec>,
+    mut me: Vec<MonoSpec>,
+) {
+    let tgt = c.out.target[id.raw]
+    let reg_fn = match tgt {
+        .InlineClosure(_) => false
+        .Closure(ck) => !c.out.closures[ck.to_u64()].local
+        .Local(slot) => !is_callback_param(c.out, slot)
+        _ => true
+    }
+    let sub_ty = subst_ty(c.out.expr_ty[id.raw], spec_args)
+    let fn_structs = c.out.fn_generic_structs.clone()
+    let fn_enums = c.out.fn_generic_enums.clone()
+    let _ = scan_ty_for_mono(mut c, sub_ty, fn_structs, fn_enums, mut ms, mut me, reg_fn)
+
+    if tgt is .CallValue {
+        let callee_fn_ty: Option<Ty> = match m.expr(id).kind {
+            .Call { callee, .. } => {
+                if c.out.target[callee.raw] is .Local(slot) && is_callback_param(c.out, slot) {
+                    .None
+                } else {
+                    .Some(subst_ty(c.out.expr_ty[callee.raw], spec_args))
+                }
+            }
+            .MethodCall { recv, name, .. } => {
+                let rty = subst_ty(c.out.expr_ty[recv.raw], spec_args)
+                lookup_struct_field_ty(c.out, rty, name)
+            }
+            _ => .None
+        }
+        if callee_fn_ty is .Some(ft) && ft is .Fn { .. } && !has_param(ft) && !ty_has_error(ft) {
+            let t_idx = fn_type(mut c, ft)
+            if enclosing_spec_closure is .Some(sk) {
+                push_unique_pair(mut c.out.closure_mono_callees, sk, t_idx)
+            } else {
+                push_unique_pair(mut c.out.fn_mono_callees, owner_fn, t_idx)
+            }
+        }
+    }
+
+    match m.expr(id).kind {
+        .Call { callee, args } | .GenericCall { callee, args, .. } | .OptionalCall { callee, args } => {
+            scan_specialized_expr_tys(mut c, m, callee, spec_args, owner_fn, enclosing_spec_closure, mut ms, mut me)
+            for a in args {
+                scan_specialized_expr_tys(mut c, m, a.value, spec_args, owner_fn, enclosing_spec_closure, mut ms, mut me)
+            }
+        }
+        .MethodCall { recv, args, .. } | .GenericMethodCall { recv, args, .. } => {
+            scan_specialized_expr_tys(mut c, m, recv, spec_args, owner_fn, enclosing_spec_closure, mut ms, mut me)
+            for a in args {
+                scan_specialized_expr_tys(mut c, m, a.value, spec_args, owner_fn, enclosing_spec_closure, mut ms, mut me)
+            }
+        }
+        .Lambda { body, .. } | .TypedLambda { body, .. } => {
+            if tgt is .InlineClosure(_) {
+                scan_specialized_expr_tys(mut c, m, body, spec_args, owner_fn, enclosing_spec_closure, mut ms, mut me)
+            }
+        }
+        .Field { base, .. } | .OptionalField { base, .. } | .Quantity { number: base, .. }
+        | .Unary { operand: base, .. } | .Try(base) | .Unwrap(base) | .Raise(base)
+        | .Collect(base) | .Is { value: base, .. } | .PrefixGlyph { operand: base, .. }
+        | .PostfixGlyph { operand: base, .. } | .Norm(base) | .Await(base) => {
+            scan_specialized_expr_tys(mut c, m, base, spec_args, owner_fn, enclosing_spec_closure, mut ms, mut me)
+        }
+        .Index { base, index } | .OptionalIndex { base, index } => {
+            scan_specialized_expr_tys(mut c, m, base, spec_args, owner_fn, enclosing_spec_closure, mut ms, mut me)
+            scan_specialized_expr_tys(mut c, m, index, spec_args, owner_fn, enclosing_spec_closure, mut ms, mut me)
+        }
+        .Binary { lhs, rhs, .. } | .NamedOp { lhs, rhs, .. } => {
+            scan_specialized_expr_tys(mut c, m, lhs, spec_args, owner_fn, enclosing_spec_closure, mut ms, mut me)
+            scan_specialized_expr_tys(mut c, m, rhs, spec_args, owner_fn, enclosing_spec_closure, mut ms, mut me)
+        }
+        .ChainCmp { first, steps } => {
+            scan_specialized_expr_tys(mut c, m, first, spec_args, owner_fn, enclosing_spec_closure, mut ms, mut me)
+            for st in steps {
+                scan_specialized_expr_tys(mut c, m, st.rhs, spec_args, owner_fn, enclosing_spec_closure, mut ms, mut me)
+            }
+        }
+        .If { cond, then, otherwise } => {
+            scan_specialized_expr_tys(mut c, m, cond, spec_args, owner_fn, enclosing_spec_closure, mut ms, mut me)
+            scan_specialized_block_tys(mut c, m, then, spec_args, owner_fn, enclosing_spec_closure, mut ms, mut me)
+            if otherwise is .Some(o) {
+                scan_specialized_expr_tys(mut c, m, o, spec_args, owner_fn, enclosing_spec_closure, mut ms, mut me)
+            }
+        }
+        .IfLet { value, then, otherwise, .. } => {
+            scan_specialized_expr_tys(mut c, m, value, spec_args, owner_fn, enclosing_spec_closure, mut ms, mut me)
+            scan_specialized_block_tys(mut c, m, then, spec_args, owner_fn, enclosing_spec_closure, mut ms, mut me)
+            if otherwise is .Some(o) {
+                scan_specialized_expr_tys(mut c, m, o, spec_args, owner_fn, enclosing_spec_closure, mut ms, mut me)
+            }
+        }
+        .Block(b) | .Loop(b) => scan_specialized_block_tys(mut c, m, b, spec_args, owner_fn, enclosing_spec_closure, mut ms, mut me)
+        .While { cond, body } => {
+            scan_specialized_expr_tys(mut c, m, cond, spec_args, owner_fn, enclosing_spec_closure, mut ms, mut me)
+            scan_specialized_block_tys(mut c, m, body, spec_args, owner_fn, enclosing_spec_closure, mut ms, mut me)
+        }
+        .WhileLet { value, body, .. } => {
+            scan_specialized_expr_tys(mut c, m, value, spec_args, owner_fn, enclosing_spec_closure, mut ms, mut me)
+            scan_specialized_block_tys(mut c, m, body, spec_args, owner_fn, enclosing_spec_closure, mut ms, mut me)
+        }
+        .For { iter, guard, body, .. } => {
+            scan_specialized_expr_tys(mut c, m, iter, spec_args, owner_fn, enclosing_spec_closure, mut ms, mut me)
+            if guard is .Some(g) {
+                scan_specialized_expr_tys(mut c, m, g, spec_args, owner_fn, enclosing_spec_closure, mut ms, mut me)
+            }
+            scan_specialized_expr_tys(mut c, m, body, spec_args, owner_fn, enclosing_spec_closure, mut ms, mut me)
+        }
+        .Match { scrutinee, arms } => {
+            scan_specialized_expr_tys(mut c, m, scrutinee, spec_args, owner_fn, enclosing_spec_closure, mut ms, mut me)
+            for arm in arms {
+                if arm.guard is .Some(g) {
+                    scan_specialized_expr_tys(mut c, m, g, spec_args, owner_fn, enclosing_spec_closure, mut ms, mut me)
+                }
+                scan_specialized_expr_tys(mut c, m, arm.body, spec_args, owner_fn, enclosing_spec_closure, mut ms, mut me)
+            }
+        }
+        .Catch { body, handler, .. } | .Absolve { body, handler } => {
+            scan_specialized_expr_tys(mut c, m, body, spec_args, owner_fn, enclosing_spec_closure, mut ms, mut me)
+            scan_specialized_expr_tys(mut c, m, handler, spec_args, owner_fn, enclosing_spec_closure, mut ms, mut me)
+        }
+        .StructLit { fields, base, .. } | .PathStructLit { fields, base, .. } => {
+            for f in fields {
+                scan_specialized_expr_tys(mut c, m, f.value, spec_args, owner_fn, enclosing_spec_closure, mut ms, mut me)
+            }
+            if base is .Some(b) {
+                scan_specialized_expr_tys(mut c, m, b, spec_args, owner_fn, enclosing_spec_closure, mut ms, mut me)
+            }
+        }
+        .ListLit(items) | .Tuple(items) | .SetLit(items) => {
+            for it in items {
+                scan_specialized_expr_tys(mut c, m, it, spec_args, owner_fn, enclosing_spec_closure, mut ms, mut me)
+            }
+        }
+        .MapLit(entries) => {
+            for en in entries {
+                scan_specialized_expr_tys(mut c, m, en.key, spec_args, owner_fn, enclosing_spec_closure, mut ms, mut me)
+                scan_specialized_expr_tys(mut c, m, en.value, spec_args, owner_fn, enclosing_spec_closure, mut ms, mut me)
+            }
+        }
+        .With { bindings, body } => {
+            for b in bindings {
+                scan_specialized_expr_tys(mut c, m, b.value, spec_args, owner_fn, enclosing_spec_closure, mut ms, mut me)
+            }
+            scan_specialized_block_tys(mut c, m, body, spec_args, owner_fn, enclosing_spec_closure, mut ms, mut me)
+        }
+        .FStr(parts) => {
+            for p in parts {
+                match p {
+                    .Hole(h) | .HoleSpec { expr: h, .. } => {
+                        scan_specialized_expr_tys(mut c, m, h, spec_args, owner_fn, enclosing_spec_closure, mut ms, mut me)
+                    }
+                    _ => {}
+                }
+            }
+        }
+        .TStr { holes, .. } => {
+            for h in holes {
+                scan_specialized_expr_tys(mut c, m, h.expr, spec_args, owner_fn, enclosing_spec_closure, mut ms, mut me)
+            }
+        }
+        .Return(v) | .Break(v) => {
+            if v is .Some(e) {
+                scan_specialized_expr_tys(mut c, m, e, spec_args, owner_fn, enclosing_spec_closure, mut ms, mut me)
+            }
+        }
+        .Range { start, end, .. } => {
+            if start is .Some(lo) {
+                scan_specialized_expr_tys(mut c, m, lo, spec_args, owner_fn, enclosing_spec_closure, mut ms, mut me)
+            }
+            if end is .Some(hi) {
+                scan_specialized_expr_tys(mut c, m, hi, spec_args, owner_fn, enclosing_spec_closure, mut ms, mut me)
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn scan_specialized_stmt_tys(
+    mut c: Checker,
+    m: lina.syntax.Module,
+    sid: lina.syntax.StmtId,
+    spec_args: [Ty],
+    owner_fn: u32,
+    enclosing_spec_closure: Option<u32>,
+    mut ms: Vec<MonoSpec>,
+    mut me: Vec<MonoSpec>,
+) {
+    match m.stmt(sid).kind {
+        .Let { value, otherwise, .. } | .LetPat { value, otherwise, .. } => {
+            scan_specialized_expr_tys(mut c, m, value, spec_args, owner_fn, enclosing_spec_closure, mut ms, mut me)
+            if otherwise is .Some(b) {
+                scan_specialized_block_tys(mut c, m, b, spec_args, owner_fn, enclosing_spec_closure, mut ms, mut me)
+            }
+        }
+        .Assign { target, value, .. } => {
+            scan_specialized_expr_tys(mut c, m, target, spec_args, owner_fn, enclosing_spec_closure, mut ms, mut me)
+            scan_specialized_expr_tys(mut c, m, value, spec_args, owner_fn, enclosing_spec_closure, mut ms, mut me)
+        }
+        .Expr(e) | .Check(e) | .Collect(e) | .Raise(e) | .Yield(e) => {
+            scan_specialized_expr_tys(mut c, m, e, spec_args, owner_fn, enclosing_spec_closure, mut ms, mut me)
+        }
+        .Return(v) | .Break(v) => {
+            if v is .Some(e) {
+                scan_specialized_expr_tys(mut c, m, e, spec_args, owner_fn, enclosing_spec_closure, mut ms, mut me)
+            }
+        }
+        .While { cond, body } => {
+            scan_specialized_expr_tys(mut c, m, cond, spec_args, owner_fn, enclosing_spec_closure, mut ms, mut me)
+            scan_specialized_block_tys(mut c, m, body, spec_args, owner_fn, enclosing_spec_closure, mut ms, mut me)
+        }
+        .WhileLet { value, body, .. } => {
+            scan_specialized_expr_tys(mut c, m, value, spec_args, owner_fn, enclosing_spec_closure, mut ms, mut me)
+            scan_specialized_block_tys(mut c, m, body, spec_args, owner_fn, enclosing_spec_closure, mut ms, mut me)
+        }
+        .Loop(b) => scan_specialized_block_tys(mut c, m, b, spec_args, owner_fn, enclosing_spec_closure, mut ms, mut me)
+        .For { iter, guard, body, .. } => {
+            scan_specialized_expr_tys(mut c, m, iter, spec_args, owner_fn, enclosing_spec_closure, mut ms, mut me)
+            if guard is .Some(g) {
+                scan_specialized_expr_tys(mut c, m, g, spec_args, owner_fn, enclosing_spec_closure, mut ms, mut me)
+            }
+            scan_specialized_block_tys(mut c, m, body, spec_args, owner_fn, enclosing_spec_closure, mut ms, mut me)
+        }
+        .ForCollect { iter, guard, body, .. } => {
+            scan_specialized_expr_tys(mut c, m, iter, spec_args, owner_fn, enclosing_spec_closure, mut ms, mut me)
+            if guard is .Some(g) {
+                scan_specialized_expr_tys(mut c, m, g, spec_args, owner_fn, enclosing_spec_closure, mut ms, mut me)
+            }
+            scan_specialized_expr_tys(mut c, m, body, spec_args, owner_fn, enclosing_spec_closure, mut ms, mut me)
+        }
+        _ => {}
+    }
+}
+
+priv fn scan_specialized_block_tys(
+    mut c: Checker,
+    m: lina.syntax.Module,
+    bid: lina.syntax.BlockId,
+    spec_args: [Ty],
+    owner_fn: u32,
+    enclosing_spec_closure: Option<u32>,
+    mut ms: Vec<MonoSpec>,
+    mut me: Vec<MonoSpec>,
+) {
+    let b = m.block(bid)
+    for sid in b.stmts {
+        scan_specialized_stmt_tys(mut c, m, sid, spec_args, owner_fn, enclosing_spec_closure, mut ms, mut me)
+    }
+    if b.tail is .Some(t) {
+        scan_specialized_expr_tys(mut c, m, t, spec_args, owner_fn, enclosing_spec_closure, mut ms, mut me)
+    }
+}
+
+priv fn specialize_fn_instance(
+    mut c: Checker,
+    m: lina.syntax.Module,
+    orig_fn: u32,
+    spec_args: [Ty],
+    fn_bodies_opt: [Option<lina.syntax.BlockId>],
+    fn_generic_fns: [bool],
+    calls: [GenericFnCall],
+    orig_closures_len: u64,
+    mut ms: Vec<MonoSpec>,
+    mut me: Vec<MonoSpec>,
+    mut inner_calls: Map<u32, str>,
+    mut inner_json_calls: Map<u32, str>,
+    mut closure_map: Map<u32, u32>,
+) {
+    let fi = orig_fn.to_u64()
+    let fn_structs = c.out.fn_generic_structs.clone()
+    let fn_enums = c.out.fn_generic_enums.clone()
+    let sub_ret = subst_ty(c.out.fns[fi].ret, spec_args)
+    let _ = scan_ty_for_mono(mut c, sub_ret, fn_structs, fn_enums, mut ms, mut me, true)
+    let f_params = c.out.fns[fi].params.clone()
+    for p in f_params {
+        if p.ty is .Fn { .. } && is_callback_param(c.out, p.slot) { continue }
+        let sub_p = subst_ty(p.ty, spec_args)
+        let _ = scan_ty_for_mono(mut c, sub_p, fn_structs, fn_enums, mut ms, mut me, true)
+    }
+    if fi < c.fn_local_ranges.len() {
+        let (lo, hi) = c.fn_local_ranges[fi]
+        for slot in lo..hi {
+            if is_callback_param(c.out, slot) { continue }
+            if c.closure_of_local.lookup(slot) is .Some(ck) && c.out.closures[ck.to_u64()].local { continue }
+            let sub_l = subst_ty(c.out.locals[slot.to_u64()].ty, spec_args)
+            let _ = scan_ty_for_mono(mut c, sub_l, fn_structs, fn_enums, mut ms, mut me, true)
+        }
+    }
+    if fi < fn_bodies_opt.len() && fn_bodies_opt[fi] is .Some(bid) {
+        scan_specialized_block_tys(mut c, m, bid, spec_args, orig_fn, .None, mut ms, mut me)
+    }
+    for call in calls {
+        if call.caller != .Some(orig_fn) { continue }
+        let sub_args: Vec<Ty> = []
+        for a in call.args { sub_args.push(subst_ty(a, spec_args)) }
+        if !args_concrete(sub_args) { continue }
+        if call.callee.to_u64() < fn_generic_fns.len() && fn_generic_fns[call.callee.to_u64()] {
+            if max_args_depth(sub_args) > MAX_MONO_FN_TYPE_DEPTH {
+                let cname = c.out.fns[call.callee.to_u64()].name.clone()
+                report(mut c, call.at, "polymorphic recursion on `$cname` exceeded the specialization depth limit")
+                continue
+            }
+            let mname = ensure_mono_fn(mut c, call.callee, sub_args, call.at)
+            inner_calls.insert(call.expr_raw, mname)
+        } else if c.out.json_generic_fns.contains(call.callee) {
+            let jname = ensure_mono_json_fn(mut c, call.callee, sub_args, call.at)
+            inner_json_calls.insert(call.expr_raw, jname)
+        }
+    }
+    let spawned_closures: Vec<u32> = []
+    for ck in 0..orig_closures_len {
+        if c.out.closures[ck].owner_fn != .Some(orig_fn) { continue }
+        let orig_cl = c.out.closures[ck].clone()
+        let sub_fn_ty = subst_ty(c.out.fn_types[orig_cl.ty.to_u64()], spec_args)
+        let _ = scan_ty_for_mono(mut c, sub_fn_ty, fn_structs, fn_enums, mut ms, mut me, !orig_cl.local)
+        let conc_ty_idx = if orig_cl.local {
+            orig_cl.ty
+        } else if !has_param(sub_fn_ty) && !ty_has_error(sub_fn_ty) {
+            fn_type(mut c, sub_fn_ty)
+        } else {
+            orig_cl.ty
+        }
+        let sub_cap_tys: Map<u32, Ty> = Map.new()
+        for slot in orig_cl.capture_tys.keys_view() {
+            if orig_cl.capture_tys.lookup(slot) is .Some(nt) {
+                let snt = subst_ty(nt, spec_args)
+                let _ = scan_ty_for_mono(mut c, snt, fn_structs, fn_enums, mut ms, mut me, true)
+                sub_cap_tys.insert(slot, snt)
+            }
+        }
+        for cap_slot in orig_cl.captures {
+            let sct = subst_ty(c.out.locals[cap_slot.to_u64()].ty, spec_args)
+            let _ = scan_ty_for_mono(mut c, sct, fn_structs, fn_enums, mut ms, mut me, true)
+        }
+        let copy_args: Vec<Ty> = []
+        for a in spec_args { copy_args.push(a.clone()) }
+        let spec_k = c.out.closures.len().to_u32()
+        c.out.closures.push(ClosureInfo {
+            ty: conc_ty_idx
+            named: orig_cl.named
+            expr: orig_cl.expr
+            body: orig_cl.body
+            params: orig_cl.params
+            captures: orig_cl.captures
+            floor: orig_cl.floor
+            changes: orig_cl.changes
+            first_change: orig_cl.first_change
+            local: orig_cl.local
+            capture_tys: sub_cap_tys
+            capture_origins: orig_cl.capture_origins
+            owner_fn: .None
+            mono_template: false
+            mono_args: copy_args
+        })
+        closure_map.insert(ck.to_u32(), spec_k)
+        spawned_closures.push(spec_k)
+        scan_specialized_expr_tys(
+            mut c,
+            m,
+            lina.syntax.ExprId { raw: orig_cl.body },
+            spec_args,
+            orig_fn,
+            .Some(spec_k),
+            mut ms,
+            mut me,
+        )
+    }
+    for sk in spawned_closures {
+        c.out.closures[sk.to_u64()].mono_calls = inner_calls.clone()
+        c.out.closures[sk.to_u64()].mono_json_calls = inner_json_calls.clone()
+        c.out.closures[sk.to_u64()].mono_closures = closure_map.clone()
+    }
+}
+
+/// Discovers generic functions that store, return, or capture function values mentioning
+/// type parameters (or function-generic structs/enums), instantiates concrete specializations
+/// from call sites, and clones escaping body closures onto their concrete `FnN` enums.
+priv fn finalize_mono_fns(mut c: Checker, m: lina.syntax.Module) {
+    let nf = c.out.fns.len()
+    let fn_bodies_opt: Vec<Option<lina.syntax.BlockId>> = []
+    for item in m.items {
+        if item is .Fn(def) {
+            fn_bodies_opt.push(if def.has_body && !def.is_async { .Some(def.body) } else { .None })
+        }
+    }
+    let is_cand = Vec.filled(nf, false)
+    let fn_generic_fns = Vec.filled(nf, false)
+    let any_marked = false
+    for fi in 0..nf {
+        let f = c.out.fns[fi]
+        if f.type_params.len() == 0 || f.pact_impl is .Some(_) || f.blood_bind is .Some(_) { continue }
+        if fi >= fn_bodies_opt.len() || fn_bodies_opt[fi] is .None { continue }
+        if is_mono_owner_method(c.out, fi) { continue }
+        is_cand[fi] = true
+        let hit = ty_needs_fn_mono(c.out, f.ret)
+        if !hit {
+            for k in 0..f.params.len() {
+                let p = f.params[k]
+                if is_escaping_generic_param(c, fi.to_u32(), k) {
+                    hit = true
+                    break
+                }
+                if !(p.ty is .Fn { .. } && is_callback_param(c.out, p.slot)) && ty_needs_fn_mono(c.out, p.ty) {
+                    hit = true
+                    break
+                }
+            }
+        }
+        if !hit && fi < c.fn_local_ranges.len() {
+            let (lo, hi) = c.fn_local_ranges[fi]
+            for slot in lo..hi {
+                if is_callback_param(c.out, slot) { continue }
+                if c.closure_of_local.lookup(slot) is .Some(ck) && c.out.closures[ck.to_u64()].local {
+                    if !ty_refs_marked_with_param(c.out.locals[slot.to_u64()].ty, c.out.fn_generic_structs, c.out.fn_generic_enums) {
+                        continue
+                    }
+                }
+                if ty_needs_fn_mono(c.out, c.out.locals[slot.to_u64()].ty) {
+                    hit = true
+                    break
+                }
+            }
+        }
+        if !hit && fn_bodies_opt[fi] is .Some(bid) && block_has_mono_fn_ty(c.out, m, bid) {
+            hit = true
+        }
+        if hit {
+            fn_generic_fns[fi] = true
+            any_marked = true
+        }
+    }
+    for ck in 0..c.out.closures.len() {
+        let cl = c.out.closures[ck]
+        let .Some(of) = cl.owner_fn else { continue }
+        let fi = of.to_u64()
+        if fi >= nf || !is_cand[fi] || fn_generic_fns[fi] { continue }
+        let ft = c.out.fn_types[cl.ty.to_u64()]
+        let need = if !cl.local {
+            let cap_hit = for slot in cl.captures {
+                if is_callback_param(c.out, slot) || has_param(c.out.locals[slot.to_u64()].ty) || ty_needs_fn_mono(c.out, c.out.locals[slot.to_u64()].ty) {
+                    break true
+                }
+            } else {
+                false
+            }
+            has_param(ft) || ty_needs_fn_mono(c.out, ft) || cap_hit
+        } else {
+            let cap_hit = for slot in cl.captures {
+                if ty_refs_marked_with_param(c.out.locals[slot.to_u64()].ty, c.out.fn_generic_structs, c.out.fn_generic_enums) {
+                    break true
+                }
+            } else {
+                false
+            }
+            ty_refs_marked_with_param(ft, c.out.fn_generic_structs, c.out.fn_generic_enums) || cap_hit
+        }
+        if need {
+            fn_generic_fns[fi] = true
+            any_marked = true
+        }
+    }
+
+    let calls = std.mem.take(mut c.generic_fn_calls)
+    if any_marked {
+        let changed = true
+        while changed {
+            changed = false
+            for call in calls {
+                if call.callee.to_u64() >= nf || !fn_generic_fns[call.callee.to_u64()] { continue }
+                if call.caller is .Some(caller) {
+                    let ci = caller.to_u64()
+                    if ci < nf && is_cand[ci] && !fn_generic_fns[ci] && !args_concrete(call.args) {
+                        fn_generic_fns[ci] = true
+                        changed = true
+                    }
+                }
+            }
+        }
+    }
+
+    c.out.fn_generic_fns = fn_generic_fns.clone()
+    if !any_marked && c.out.mono_structs.len() == 0 && c.out.mono_enums.len() == 0 {
+        return
+    }
+
+    // Remove functions monomorphized here from `json_generic_fns` so only one pass emits them.
+    if c.out.json_generic_fns.len() > 0 {
+        let kept_json: Vec<u32> = []
+        for jfi in c.out.json_generic_fns {
+            if !c.out.is_fn_generic_fn(jfi) { kept_json.push(jfi) }
+        }
+        c.out.json_generic_fns = kept_json
+    }
+
+    let orig_closures_len = c.out.closures.len()
+    for ck in 0..orig_closures_len {
+        if c.out.closures[ck].owner_fn is .Some(of) {
+            let fi = of.to_u64()
+            if (fi < nf && fn_generic_fns[fi]) || is_mono_owner_method(c.out, fi) {
+                c.out.closures[ck].mono_template = true
+            }
+        }
+    }
+
+    for call in calls {
+        let callee_i = call.callee.to_u64()
+        if callee_i >= nf || !fn_generic_fns[callee_i] { continue }
+        if call.caller is .Some(caller) {
+            let ci = caller.to_u64()
+            if (ci < nf && fn_generic_fns[ci]) || is_mono_owner_method(c.out, ci) { continue }
+        }
+        if !args_concrete(call.args) { continue }
+        let mname = ensure_mono_fn(mut c, call.callee, call.args, call.at)
+        c.out.mono_fn_calls.insert(call.expr_raw, mname)
+    }
+
+    let ms = std.mem.take(mut c.out.mono_structs)
+    let me = std.mem.take(mut c.out.mono_enums)
+    let orig_ms_len = ms.len()
+    let orig_me_len = me.len()
+    let wi: u64 = 0
+    let msi: u64 = 0
+    let mei: u64 = 0
+    while wi < c.out.mono_fns.len() || msi < ms.len() || mei < me.len() {
+        if wi < c.out.mono_fns.len() {
+            let orig_fn = c.out.mono_fns[wi].orig_fn
+            let spec_args = c.out.mono_fns[wi].args.clone()
+            let inner_calls: Map<u32, str> = Map.new()
+            let inner_json_calls: Map<u32, str> = Map.new()
+            let closure_map: Map<u32, u32> = Map.new()
+            specialize_fn_instance(
+                mut c,
+                m,
+                orig_fn,
+                spec_args,
+                fn_bodies_opt,
+                fn_generic_fns,
+                calls,
+                orig_closures_len,
+                mut ms,
+                mut me,
+                mut inner_calls,
+                mut inner_json_calls,
+                mut closure_map,
+            )
+            c.out.mono_fns[wi].calls = inner_calls
+            c.out.mono_fns[wi].json_calls = inner_json_calls
+            c.out.mono_fns[wi].closures = closure_map
+            wi += 1
+        }
+        if msi < ms.len() {
+            let s_idx = ms[msi].orig_idx
+            let s_args = ms[msi].args.clone()
+            if msi >= orig_ms_len {
+                let fn_structs = c.out.fn_generic_structs.clone()
+                let fn_enums = c.out.fn_generic_enums.clone()
+                let fields = c.out.structs[s_idx.to_u64()].fields.clone()
+                for f in fields {
+                    let st = subst_ty(f.ty, s_args)
+                    let _ = scan_ty_for_mono(mut c, st, fn_structs, fn_enums, mut ms, mut me, true)
+                }
+            }
+            let inner_calls: Map<u32, str> = Map.new()
+            let inner_json_calls: Map<u32, str> = Map.new()
+            let closure_map: Map<u32, u32> = Map.new()
+            for fi in 0..nf {
+                if c.out.fns[fi].owner == .Some(s_idx) && is_mono_owner_method(c.out, fi) {
+                    specialize_fn_instance(
+                        mut c,
+                        m,
+                        fi.to_u32(),
+                        s_args,
+                        fn_bodies_opt,
+                        fn_generic_fns,
+                        calls,
+                        orig_closures_len,
+                        mut ms,
+                        mut me,
+                        mut inner_calls,
+                        mut inner_json_calls,
+                        mut closure_map,
+                    )
+                }
+            }
+            ms[msi].calls = inner_calls
+            ms[msi].json_calls = inner_json_calls
+            ms[msi].closures = closure_map
+            msi += 1
+        }
+        if mei < me.len() {
+            let e_idx = me[mei].orig_idx
+            let e_args = me[mei].args.clone()
+            if mei >= orig_me_len {
+                let fn_structs = c.out.fn_generic_structs.clone()
+                let fn_enums = c.out.fn_generic_enums.clone()
+                let variants = c.out.enums[e_idx.to_u64()].variants.clone()
+                for v in variants {
+                    for p in v.payload {
+                        let st = subst_ty(p, e_args)
+                        let _ = scan_ty_for_mono(mut c, st, fn_structs, fn_enums, mut ms, mut me, true)
+                    }
+                    for f in v.fields {
+                        let st = subst_ty(f.ty, e_args)
+                        let _ = scan_ty_for_mono(mut c, st, fn_structs, fn_enums, mut ms, mut me, true)
+                    }
+                }
+            }
+            let inner_calls: Map<u32, str> = Map.new()
+            let inner_json_calls: Map<u32, str> = Map.new()
+            let closure_map: Map<u32, u32> = Map.new()
+            for fi in 0..nf {
+                if c.out.fns[fi].enum_owner == .Some(e_idx) && is_mono_owner_method(c.out, fi) {
+                    specialize_fn_instance(
+                        mut c,
+                        m,
+                        fi.to_u32(),
+                        e_args,
+                        fn_bodies_opt,
+                        fn_generic_fns,
+                        calls,
+                        orig_closures_len,
+                        mut ms,
+                        mut me,
+                        mut inner_calls,
+                        mut inner_json_calls,
+                        mut closure_map,
+                    )
+                }
+            }
+            me[mei].calls = inner_calls
+            me[mei].json_calls = inner_json_calls
+            me[mei].closures = closure_map
+            mei += 1
+        }
+    }
+    c.out.mono_structs = ms
+    c.out.mono_enums = me
+}
