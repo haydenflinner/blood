@@ -4,7 +4,7 @@ priv fn is_ctor_lit_expr(m: lina.syntax.Module, id: lina.syntax.ExprId) -> bool 
     match m.expr(id).kind {
         .StructLit { .. } | .PathStructLit { .. } => true
         .Path { .. } => true
-        .Call { callee, .. } => m.expr(callee).kind is .Path { .. }
+        .Call { .. } => true
         _ => false
     }
 }
@@ -158,10 +158,277 @@ priv fn find_returned_let_stmts(m: lina.syntax.Module, body: lina.syntax.BlockId
     out
 }
 
+priv fn generic_list_call_fn(c: Checker, m: lina.syntax.Module, value: lina.syntax.ExprId) -> Option<u32> {
+    let .Call { callee, .. } = m.expr(value).kind else { return .None }
+    let f_opt: Option<u32> = match m.expr(callee).kind {
+        .Name(fn_name) => find_fn(c, fn_name, .None)
+        .Path { owner, name } => {
+            if find_struct(c, owner) is .Some(s) {
+                find_fn(c, name, .Some(s))
+            } else if find_enum(c, owner) is .Some(e) {
+                find_enum_fn(c, name, e)
+            } else {
+                find_fn(c, "${owner}::$name", .None)
+            }
+        }
+        _ => .None
+    }
+    if f_opt is .Some(f) && c.out.fns[f].type_params.len() > 0 && c.out.fns[f].ret is .List(.Param { .. }) {
+        return .Some(f)
+    }
+    .None
+}
+
+priv fn generic_enum_owner_of(c: Checker, m: lina.syntax.Module, value: lina.syntax.ExprId) -> Option<u32> {
+    let owner_opt: Option<str> = match m.expr(value).kind {
+        .Path { owner, .. } => .Some(owner.clone())
+        .PathStructLit { owner, .. } => .Some(owner.clone())
+        .Call { callee, .. } => match m.expr(callee).kind {
+            .Path { owner, .. } => .Some(owner.clone())
+            _ => .None
+        }
+        _ => .None
+    }
+    if owner_opt is .Some(owner) {
+        if find_enum(c, owner) is .Some(e) && c.out.enums[e].type_params.len() > 0 {
+            return .Some(e)
+        }
+    }
+    .None
+}
+
+priv fn ty_is_concrete(t: Ty) -> bool {
+    match t {
+        .Error | .Null | .Param { .. } | .Never => false
+        .Nullable(inner) | .List(inner) | .Selectable(inner) | .View(inner) | .Fallible(inner) | .Set(inner) | .Id(inner) | .Span(inner) => ty_is_concrete(inner)
+        .Dict(k, v) => ty_is_concrete(k) && ty_is_concrete(v)
+        .Tuple(elems) => {
+            for e in elems { if !ty_is_concrete(e) { return false } }
+            true
+        }
+        .GenericStruct { args, .. } | .GenericEnum { args, .. } => {
+            for a in args { if !ty_is_concrete(a) { return false } }
+            true
+        }
+        _ => true
+    }
+}
+
+priv fn peek_expr_ty(c: Checker, m: lina.syntax.Module, id: lina.syntax.ExprId, locals: Map<str, Ty>, depth: u64) -> Option<Ty> {
+    if depth > 8 { return .None }
+    match m.expr(id).kind {
+        .Int(_) => .Some(.Int)
+        .Float(_) => .Some(.Float)
+        .Bool(_) => .Some(.Bool)
+        .Str(_) => .Some(.Str)
+        .Name(n) => {
+            if locals.get_cloned(n) is .Some(t) && ty_is_concrete(t) { return .Some(t) }
+            if find_local(c, n) is .Some(slot) {
+                let t = c.out.locals[slot].ty.clone()
+                if ty_is_concrete(t) { return .Some(t) }
+            }
+            if find_global(c, n) is .Some(g) {
+                let t = c.out.globals[g].ty.clone()
+                if ty_is_concrete(t) { return .Some(t) }
+            }
+            .None
+        }
+        .StructLit { name, .. } => {
+            if find_struct(c, name) is .Some(s) && c.out.structs[s].type_params.len() == 0 {
+                return .Some(.Struct(s))
+            }
+            .None
+        }
+        .Tuple(elems) => {
+            let ts: Vec<Ty> = []
+            for el in elems {
+                let .Some(et) = peek_expr_ty(c, m, el, locals, depth + 1) else { return .None }
+                ts.push(et)
+            }
+            .Some(.Tuple(ts))
+        }
+        .Field { base, name } => {
+            let .Some(bt) = peek_expr_ty(c, m, base, locals, depth + 1) else { return .None }
+            let bu = c.out.unwrap_refined(bt)
+            if bu is .Struct(s) {
+                for f in c.out.structs[s].fields {
+                    if f.name == name && ty_is_concrete(f.ty) { return .Some(f.ty.clone()) }
+                }
+            }
+            .None
+        }
+        .Call { callee, args } => {
+            match m.expr(callee).kind {
+                .Name(fn_name) => {
+                    if find_fn(c, fn_name, .None) is .Some(f) && c.out.fns[f].type_params.len() == 0 && ty_is_concrete(c.out.fns[f].ret) {
+                        return .Some(c.out.fns[f].ret.clone())
+                    }
+                    .None
+                }
+                .Path { owner, name } => {
+                    if find_enum(c, owner) is .Some(e) {
+                        if c.out.enums[e].type_params.len() == 1 && args.len() == 1 {
+                            for v in c.out.enums[e].variants {
+                                if v.name == name && v.payload.len() == 1 && v.payload[0] is .Param { .. } {
+                                    if peek_expr_ty(c, m, args[0].value, locals, depth + 1) is .Some(pt) {
+                                        return .Some(.GenericEnum { idx: e, args: [pt] })
+                                    }
+                                }
+                            }
+                        }
+                        if find_enum_fn(c, name, e) is .Some(f) && c.out.fns[f].type_params.len() == 0 && ty_is_concrete(c.out.fns[f].ret) {
+                            return .Some(c.out.fns[f].ret.clone())
+                        }
+                    } else if find_struct(c, owner) is .Some(s) {
+                        if find_fn(c, name, .Some(s)) is .Some(f) && c.out.fns[f].type_params.len() == 0 && ty_is_concrete(c.out.fns[f].ret) {
+                            return .Some(c.out.fns[f].ret.clone())
+                        }
+                    } else if find_fn(c, "${owner}::$name", .None) is .Some(f) && c.out.fns[f].type_params.len() == 0 && ty_is_concrete(c.out.fns[f].ret) {
+                        return .Some(c.out.fns[f].ret.clone())
+                    }
+                    .None
+                }
+                _ => .None
+            }
+        }
+        .Index { base, .. } => {
+            let .Some(bt) = peek_expr_ty(c, m, base, locals, depth + 1) else { return .None }
+            let bu = c.out.unwrap_refined(bt)
+            if bu is .List(elem) && ty_is_concrete(elem) { return .Some(elem.clone()) }
+            .None
+        }
+        _ => .None
+    }
+}
+
+priv fn scan_expr_for_later_hint(
+    c: Checker,
+    m: lina.syntax.Module,
+    id: lina.syntax.ExprId,
+    target: str,
+    want_enum: Option<u32>,
+    locals: Map<str, Ty>,
+    depth: u64,
+) -> Option<Ty> {
+    if depth > 12 { return .None }
+    match m.expr(id).kind {
+        .MethodCall { recv, name, args } if want_enum is .None && (name == "push" || name == "add") && args.len() == 1 => {
+            if m.expr(recv).kind is .Name(rn) && rn == target {
+                if peek_expr_ty(c, m, args[0].value, locals, 0) is .Some(et) {
+                    return .Some(.List(et))
+                }
+            }
+            .None
+        }
+        .Block(bid) | .Loop(bid) => scan_block_for_later_hint(c, m, bid, 0, target, want_enum, locals, depth + 1)
+        .If { then, otherwise, .. } => {
+            if scan_block_for_later_hint(c, m, then, 0, target, want_enum, locals, depth + 1) is .Some(h) { return .Some(h) }
+            if otherwise is .Some(o) { return scan_expr_for_later_hint(c, m, o, target, want_enum, locals, depth + 1) }
+            .None
+        }
+        .IfLet { then, otherwise, .. } => {
+            if scan_block_for_later_hint(c, m, then, 0, target, want_enum, locals, depth + 1) is .Some(h) { return .Some(h) }
+            if otherwise is .Some(o) { return scan_expr_for_later_hint(c, m, o, target, want_enum, locals, depth + 1) }
+            .None
+        }
+        .While { body, .. } | .WhileLet { body, .. } => scan_block_for_later_hint(c, m, body, 0, target, want_enum, locals, depth + 1)
+        .For { body, .. } => scan_expr_for_later_hint(c, m, body, target, want_enum, locals, depth + 1)
+        .Match { arms, .. } => {
+            for a in arms {
+                if scan_expr_for_later_hint(c, m, a.body, target, want_enum, locals, depth + 1) is .Some(h) { return .Some(h) }
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+priv fn scan_stmt_for_later_hint(
+    c: Checker,
+    m: lina.syntax.Module,
+    sid: lina.syntax.StmtId,
+    target: str,
+    want_enum: Option<u32>,
+    mut locals: Map<str, Ty>,
+    depth: u64,
+) -> Option<Ty> {
+    if depth > 12 { return .None }
+    match m.stmt(sid).kind {
+        .Assign { target: lhs, op: .None, value } => {
+            if want_enum is .Some(e_idx) && m.expr(lhs).kind is .Name(ln) && ln == target {
+                if peek_expr_ty(c, m, value, locals, 0) is .Some(rt) {
+                    if rt is .GenericEnum { idx, .. } && idx == e_idx {
+                        return .Some(rt)
+                    }
+                }
+            }
+            scan_expr_for_later_hint(c, m, value, target, want_enum, locals, depth + 1)
+        }
+        .Let { name, ty, value, .. } => {
+            if scan_expr_for_later_hint(c, m, value, target, want_enum, locals, depth + 1) is .Some(h) { return .Some(h) }
+            if name != target && ty is .None {
+                if peek_expr_ty(c, m, value, locals, 0) is .Some(lt) {
+                    locals.insert(name.clone(), lt)
+                }
+            }
+            .None
+        }
+        .Expr(e) | .Assign { value: e, .. } => scan_expr_for_later_hint(c, m, e, target, want_enum, locals, depth + 1)
+        .While { body, .. } | .WhileLet { body, .. } | .Loop(body) => {
+            scan_block_for_later_hint(c, m, body, 0, target, want_enum, locals, depth + 1)
+        }
+        .For { body, .. } => scan_block_for_later_hint(c, m, body, 0, target, want_enum, locals, depth + 1)
+        _ => .None
+    }
+}
+
+priv fn scan_block_for_later_hint(
+    c: Checker,
+    m: lina.syntax.Module,
+    bid: lina.syntax.BlockId,
+    start_idx: u64,
+    target: str,
+    want_enum: Option<u32>,
+    locals: Map<str, Ty>,
+    depth: u64,
+) -> Option<Ty> {
+    if depth > 12 { return .None }
+    let lb = locals.clone()
+    let b = m.block(bid)
+    for i in start_idx..b.stmts.len() {
+        let sid = b.stmts[i]
+        if m.stmt(sid).kind is .Let { name, .. } && name == target {
+            break
+        }
+        if scan_stmt_for_later_hint(c, m, sid, target, want_enum, mut lb, depth + 1) is .Some(h) {
+            return .Some(h)
+        }
+    }
+    if b.tail is .Some(t) {
+        return scan_expr_for_later_hint(c, m, t, target, want_enum, lb, depth + 1)
+    }
+    .None
+}
+
+priv fn let_later_use_hint(c: Checker, m: lina.syntax.Module, bid: lina.syntax.BlockId, start_idx: u64, name: str, value: lina.syntax.ExprId) -> Option<Ty> {
+    if generic_list_call_fn(c, m, value) is .Some(_) {
+        let locals: Map<str, Ty> = Map.new()
+        return scan_block_for_later_hint(c, m, bid, start_idx, name, .None, locals, 0)
+    }
+    if generic_enum_owner_of(c, m, value) is .Some(e_idx) {
+        let locals: Map<str, Ty> = Map.new()
+        return scan_block_for_later_hint(c, m, bid, start_idx, name, .Some(e_idx), locals, 0)
+    }
+    .None
+}
+
 priv fn ret_matches_ctor(c: Checker, m: lina.syntax.Module, value: lina.syntax.ExprId, ret: Ty) -> bool {
     let target = match ret {
         .Fallible(inner) => inner
         _ => ret
+    }
+    if target is .List(_) && generic_list_call_fn(c, m, value) is .Some(_) {
+        return true
     }
     match m.expr(value).kind {
         .StructLit { name, .. } => {
@@ -187,8 +454,13 @@ priv fn infer_block(mut c: Checker, m: lina.syntax.Module, id: lina.syntax.Block
     let mark = c.locals.len()
     let nv_mark = c.narrow_variants.len()
     let diverged = false
-    for s in b.stmts {
-        if check_stmt(mut c, m, s) { diverged = true }
+    for i in 0..b.stmts.len() {
+        let s = b.stmts[i]
+        let later_hint: Option<Ty> = match m.stmt(s).kind {
+            .Let { name, ty: .None, value, .. } => let_later_use_hint(c, m, id, i + 1, name, value)
+            _ => .None
+        }
+        if check_stmt_with_hint(mut c, m, s, later_hint) { diverged = true }
     }
     let ty: Ty = if diverged { .Never } else { .Unit }
     if b.tail is .Some(t) {
@@ -210,8 +482,13 @@ priv fn infer_block_discarded(mut c: Checker, m: lina.syntax.Module, id: lina.sy
     let mark = c.locals.len()
     let nv_mark = c.narrow_variants.len()
     let diverged = false
-    for s in b.stmts {
-        if check_stmt(mut c, m, s) { diverged = true }
+    for i in 0..b.stmts.len() {
+        let s = b.stmts[i]
+        let later_hint: Option<Ty> = match m.stmt(s).kind {
+            .Let { name, ty: .None, value, .. } => let_later_use_hint(c, m, id, i + 1, name, value)
+            _ => .None
+        }
+        if check_stmt_with_hint(mut c, m, s, later_hint) { diverged = true }
     }
     if b.tail is .Some(t) {
         if infer_discarded_expr(mut c, m, t) { diverged = true }
@@ -249,6 +526,10 @@ priv fn infer_discarded_expr(mut c: Checker, m: lina.syntax.Module, e: lina.synt
 
 /// Checks one statement. Returns `true` when control never continues past it.
 priv fn check_stmt(mut c: Checker, m: lina.syntax.Module, id: lina.syntax.StmtId) -> bool {
+    check_stmt_with_hint(mut c, m, id, .None)
+}
+
+priv fn check_stmt_with_hint(mut c: Checker, m: lina.syntax.Module, id: lina.syntax.StmtId, later_hint: Option<Ty>) -> bool {
     let s = m.stmt(id)
     match s.kind {
         .Let { name, ty, value, unwrap, otherwise } => {
@@ -260,7 +541,7 @@ priv fn check_stmt(mut c: Checker, m: lina.syntax.Module, id: lina.syntax.StmtId
                 let val_hint: Option<Ty> = if c.ret_hint_stmts.contains(id.raw) && ret_matches_ctor(c, m, value, c.ret) {
                     .Some(c.ret.clone())
                 } else {
-                    .None
+                    later_hint
                 }
                 bound = infer(mut c, m, value, val_hint)
             }
