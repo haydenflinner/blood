@@ -43,6 +43,28 @@ for (const bad of ["let =", "check 2", "check false", "print(1 ~/ 0)", "print([1
 }
 assert.deepEqual(source(counter), first)
 
+// Vary the actual editor text. Include parsing, checking, lowering, model
+// updates, view construction and the host's UTF-8 decode in every sample.
+for (const [name, checks] of [["roster",10], ["expr_eval",8], ["closures",8], ["dicts",21], ["fallible",14], ["ui-counter",5], ["ui-timer",6], ["ui-crud",11]]) {
+    const text = example(name)
+    let frame = ""
+    const start = performance.now()
+    const run = load(bytes, (handle, method, data, request) => {
+        const status = plugin(handle, method, data, request)
+        if (status === 0 && handle === 1n) frame = new TextDecoder().decode(request)
+        return status
+    })
+    const result = run(text)
+    const first = performance.now() - start
+    assert.deepEqual(result, {ok: true, message: `ok: ${checks} checks\n`}, name + ": " + result.message)
+    if (name.startsWith("ui-")) assert.match(frame, /heading /)
+    const edited = text.replace("Clicks", "Presses") + "\n"
+    const warm = performance.now()
+    for (let i = 0; i < 100; i++) assert.equal(run(i % 2 ? edited : text).ok, true)
+    if (name === "ui-counter") assert.match(frame, /heading Presses/)
+    console.log(`${name} first ${first.toFixed(3)} ms, warm ${((performance.now() - warm) * 10).toFixed(3)} us`)
+}
+
 // Measure the raw column interface separately on an already compiled module.
 const start = performance.now()
 const module = new WebAssembly.Module(bytes)

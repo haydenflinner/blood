@@ -30,6 +30,7 @@ export function load(bytes, dispatch) {
 }
 
 export function plugin(id, method, data, request) {
+    if (id === 1n && method === 1 && !data.length) return 0
     if (request.length || id !== 7n || method !== 255) return 1
     if (data.length) data[0]++
     return 0
