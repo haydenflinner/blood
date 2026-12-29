@@ -1,0 +1,508 @@
+namespace lina.check
+
+/// One nominal refined type: `type Name = base where conds...`.
+/// Erased to `root` in emitted Blood with zero runtime wrapper.
+pub struct RefinedInfo {
+    pub name: str
+    /// Immediate base type (may be another `.Refined(parent)`).
+    pub base: Ty
+    /// Ultimate non-refined underlying type (`int`, `float`, `str`, quantity, ...).
+    pub root: Ty
+    /// This type's own `where` predicates (each referencing `it`).
+    pub conds: Vec<lina.syntax.ExprId>
+    pub span: lina.syntax.Span
+    /// Source-level `where` expressions, kept for checking and diagnostics.
+    pub resolved: bool = false
+}
+
+/// Unwraps any chain of `.Refined(r)` layers to the underlying non-refined type.
+pub fn Checked.unwrap_refined(out: Checked, t: Ty) -> Ty {
+    let cur = t.clone()
+    let guard: u64 = 0
+    while cur is .Refined(r) && guard < 32 {
+        cur = out.refined[r].root.clone()
+        guard += 1
+    }
+    cur
+}
+
+/// Returns true when `r` is the same refined type as `want` or inherits from it.
+pub fn Checked.refined_is_subtype(out: Checked, r: u32, want: u32) -> bool {
+    let cur: Option<u32> = .Some(r)
+    let guard: u64 = 0
+    while cur is .Some(idx) && guard < 32 {
+        if idx == want { return true }
+        cur = if out.refined[idx].base is .Refined(parent) { .Some(parent) } else { .None }
+        guard += 1
+    }
+    false
+}
+
+/// Collects refinement indices from outermost ancestor down to `r`.
+pub fn Checked.refined_chain(out: Checked, r: u32) -> Vec<u32> {
+    let rev: Vec<u32> = []
+    let cur: Option<u32> = .Some(r)
+    let guard: u64 = 0
+    while cur is .Some(idx) && guard < 32 {
+        rev.push(idx)
+        cur = if out.refined[idx].base is .Refined(parent) { .Some(parent) } else { .None }
+        guard += 1
+    }
+    let out_chain: Vec<u32> = []
+    let i = rev.len()
+    while i > 0 {
+        i -= 1
+        out_chain.push(rev[i])
+    }
+    out_chain
+}
+
+priv fn find_refined(c: Checker, name: str) -> Option<u32> {
+    for i in 0..c.out.refined.len() {
+        if c.out.refined[i].name == name { return .Some(i.to_u32()) }
+    }
+    .None
+}
+
+priv fn register_refined_slot(mut c: Checker, def: lina.syntax.TypeAliasDef) -> u32 {
+    let idx = c.out.refined.len().to_u32()
+    c.out.refined.push(RefinedInfo {
+        name: def.name.clone(),
+        base: .Error,
+        root: .Error,
+        conds: def.where_clauses.clone(),
+        span: def.span,
+    })
+    idx
+}
+
+/// Type-checks every refined type's `where` predicates with `it` bound to its base type.
+priv fn check_all_refined_conds(mut c: Checker, m: lina.syntax.Module) {
+    for i in 0..c.out.refined.len() {
+        if !c.out.refined[i].resolved { continue }
+        let base = c.out.refined[i].base.clone()
+        let conds = c.out.refined[i].conds.clone()
+        let mark = c.locals.len()
+        let saved_facts = std.mem.take(mut c.where_facts)
+        let it_slot = bind(mut c, "it", base, false)
+        // Make parent refinement facts visible while checking the child's predicates.
+        if c.out.refined[i].base is .Refined(parent) {
+            add_refined_facts_for_slot(mut c, m, it_slot, parent)
+        }
+        for cond in conds {
+            expect(mut c, m, cond, .Bool)
+        }
+        c.where_facts = saved_facts
+        c.locals.truncate(mark)
+    }
+}
+
+/// Loads all refinement facts of `r` (and its ancestors) for local `slot`.
+priv fn add_refined_facts_for_slot(mut c: Checker, m: lina.syntax.Module, slot: u32, r: u32) {
+    let chain = c.out.refined_chain(r)
+    for idx in chain {
+        for cond in c.out.refined[idx].conds.clone() {
+            extract_where_facts_for_it(c.out, m, cond, slot, mut c.where_facts)
+        }
+    }
+}
+
+/// Like `extract_where_facts`, but maps bare `it` names to `it_slot` (used for refined
+/// type predicates whose `it` slot is distinct from the parameter's slot).
+priv fn extract_where_facts_for_it(out_tbl: Checked, m: lina.syntax.Module, id: lina.syntax.ExprId, it_slot: u32, mut out: Vec<WhereFact>) {
+    let e = m.expr(id)
+    match e.kind {
+        .Binary { op: .And, lhs, rhs } => {
+            extract_where_facts_for_it(out_tbl, m, lhs, it_slot, mut out)
+            extract_where_facts_for_it(out_tbl, m, rhs, it_slot, mut out)
+        }
+        .ChainCmp { first, steps } => {
+            let prev = first
+            for st in steps {
+                extract_cmp_fact_for_it(out_tbl, m, st.op, prev, st.rhs, it_slot, mut out)
+                prev = st.rhs
+            }
+        }
+        .Binary { op, lhs, rhs } if is_cmp_op(op) => extract_cmp_fact_for_it(out_tbl, m, op, lhs, rhs, it_slot, mut out)
+        .Unary { op: .Not, operand } => {
+            if is_it_or_slot(out_tbl, m, operand) {
+                out.push(.BoolVar { slot: it_slot, want: false })
+            } else if m.expr(operand).kind is .Binary { op, lhs, rhs } {
+                if negate_cmp(op) is .Some(nop) {
+                    if is_it_or_slot(out_tbl, m, lhs) && const_expr_val(out_tbl, m, rhs) is .Some(rv) {
+                        out.push(.Cmp { slot: it_slot, op: nop, rhs: rv })
+                    } else if is_it_or_slot(out_tbl, m, rhs) && const_expr_val(out_tbl, m, lhs) is .Some(lv) {
+                        out.push(.Cmp { slot: it_slot, op: flip_cmp(nop), rhs: lv })
+                    }
+                }
+            }
+        }
+        _ => {
+            if is_it_or_slot(out_tbl, m, id) {
+                out.push(.BoolVar { slot: it_slot, want: true })
+            }
+        }
+    }
+}
+
+priv fn is_it_or_slot(out_tbl: Checked, m: lina.syntax.Module, id: lina.syntax.ExprId) -> bool {
+    let _ = out_tbl
+    if m.expr(id).kind is .Name(n) && n == "it" { return true }
+    false
+}
+
+priv fn extract_cmp_fact_for_it(out_tbl: Checked, m: lina.syntax.Module, op: lina.syntax.BinOp, lhs: lina.syntax.ExprId, rhs: lina.syntax.ExprId, it_slot: u32, mut out: Vec<WhereFact>) {
+    if is_it_or_slot(out_tbl, m, lhs) && const_expr_val(out_tbl, m, rhs) is .Some(rv) {
+        out.push(.Cmp { slot: it_slot, op, rhs: rv })
+        return
+    }
+    if is_it_or_slot(out_tbl, m, rhs) && const_expr_val(out_tbl, m, lhs) is .Some(lv) {
+        out.push(.Cmp { slot: it_slot, op: flip_cmp(op), rhs: lv })
+        return
+    }
+    if m.expr(lhs).kind is .MethodCall { recv, name, args } && name == "len" && args.len() == 0 && is_it_or_slot(out_tbl, m, recv) {
+        if const_expr_val(out_tbl, m, rhs) is .Some(.Int(rv)) {
+            out.push(.LenCmp { slot: it_slot, op, rhs: rv })
+            return
+        }
+    }
+    if m.expr(rhs).kind is .MethodCall { recv, name, args } && name == "len" && args.len() == 0 && is_it_or_slot(out_tbl, m, recv) {
+        if const_expr_val(out_tbl, m, lhs) is .Some(.Int(lv)) {
+            out.push(.LenCmp { slot: it_slot, op: flip_cmp(op), rhs: lv })
+        }
+    }
+}
+
+/// Evaluates a constant expression of literals (including `+`, `-`, `*`, `/`, `%`,
+/// unary `-`/`!`, string `+`, and scaled quantities).
+priv fn const_expr_val(out_tbl: Checked, m: lina.syntax.Module, id: lina.syntax.ExprId) -> Option<WhereVal> {
+    let e = m.expr(id)
+    match e.kind {
+        .Int(v) => .Some(.Int(v))
+        .Float(v) => .Some(.Float(v))
+        .Bool(b) => .Some(.Bool(b))
+        .Str(s) => .Some(.Str(s.clone()))
+        .Quantity { number, unit } => {
+            let .Some(nv) = const_expr_val(out_tbl, m, number) else { return .None }
+            let scale: f64 = if out_tbl.target[id.raw] is .Unit(s) {
+                s
+            } else if parse_unit_expr(unit) is .Some(u) {
+                u.scale
+            } else {
+                return .None
+            }
+            match nv {
+                .Int(v) => if out_tbl.expr_ty[id.raw] is .IntQuantity(_) {
+                    .Some(.Int(v * scale.to_i64()))
+                } else {
+                    .Some(.Float(v.to_f64() * scale))
+                }
+                .Float(v) => .Some(.Float(v * scale))
+                _ => .None
+            }
+        }
+        .Unary { op: .Neg, operand } => match const_expr_val(out_tbl, m, operand) {
+            .Some(.Int(v)) => if v != std.i64.MIN { .Some(.Int(0 - v)) } else { .None }
+            .Some(.Float(v)) => .Some(.Float(0.0 - v))
+            _ => .None
+        }
+        .Unary { op: .Not, operand } => match const_expr_val(out_tbl, m, operand) {
+            .Some(.Bool(b)) => .Some(.Bool(!b))
+            _ => .None
+        }
+        .Binary { op, lhs, rhs } => {
+            let .Some(lv) = const_expr_val(out_tbl, m, lhs) else { return .None }
+            let .Some(rv) = const_expr_val(out_tbl, m, rhs) else { return .None }
+            eval_const_bin(op, lv, rv)
+        }
+        _ => .None
+    }
+}
+
+priv fn eval_const_bin(op: lina.syntax.BinOp, lv: WhereVal, rv: WhereVal) -> Option<WhereVal> {
+    if is_cmp_op(op) {
+        if eval_val_cmp(op, lv, rv) is .Some(b) { return .Some(.Bool(b)) }
+        return .None
+    }
+    match (op, lv, rv) {
+        (.Add, .Int(a), .Int(b)) => .Some(.Int(a + b))
+        (.Sub, .Int(a), .Int(b)) => .Some(.Int(a - b))
+        (.Mul, .Int(a), .Int(b)) => .Some(.Int(a * b))
+        (.Div, .Int(a), .Int(b)) => if b != 0 { .Some(.Float(a.to_f64() / b.to_f64())) } else { .None }
+        (.Rem, .Int(a), .Int(b)) => if b != 0 { .Some(.Int(a % b)) } else { .None }
+        (.Add, .Float(a), .Float(b)) => .Some(.Float(a + b))
+        (.Sub, .Float(a), .Float(b)) => .Some(.Float(a - b))
+        (.Mul, .Float(a), .Float(b)) => .Some(.Float(a * b))
+        (.Div, .Float(a), .Float(b)) => if b != 0.0 { .Some(.Float(a / b)) } else { .None }
+        (.Add, .Int(a), .Float(b)) => .Some(.Float(a.to_f64() + b))
+        (.Add, .Float(a), .Int(b)) => .Some(.Float(a + b.to_f64()))
+        (.Sub, .Int(a), .Float(b)) => .Some(.Float(a.to_f64() - b))
+        (.Sub, .Float(a), .Int(b)) => .Some(.Float(a - b.to_f64()))
+        (.Mul, .Int(a), .Float(b)) => .Some(.Float(a.to_f64() * b))
+        (.Mul, .Float(a), .Int(b)) => .Some(.Float(a * b.to_f64()))
+        (.Div, .Int(a), .Float(b)) => if b != 0.0 { .Some(.Float(a.to_f64() / b)) } else { .None }
+        (.Div, .Float(a), .Int(b)) => if b != 0 { .Some(.Float(a / b.to_f64())) } else { .None }
+        (.Add, .Str(a), .Str(b)) => {
+            let s = a.clone()
+            s.push(b)
+            .Some(.Str(s))
+        }
+        (.And, .Bool(a), .Bool(b)) => .Some(.Bool(a && b))
+        (.Or, .Bool(a), .Bool(b)) => .Some(.Bool(a || b))
+        _ => .None
+    }
+}
+
+/// Checks whether `from` fits `to` taking refined-type subtyping into account.
+/// A refined value (`Port`) fits its immediate base, any ancestor refined type,
+/// and anything its base fits (such as `float` or `int?`).
+priv fn fits_out(out: Checked, from: Ty, to: Ty) -> Option<Coercion> {
+    if fits(from, to) is .Some(co) { return .Some(co) }
+    if from is .Error || to is .Error || from is .Never { return .Some(.None) }
+    if from is .Refined(fr) {
+        if to is .Refined(tr) && out.refined_is_subtype(fr, tr) { return .Some(.None) }
+        return fits_out(out, out.refined[fr].base, to)
+    }
+    match to {
+        .Nullable(inner) => {
+            if from is .Null { return .Some(.None) }
+            match fits_out(out, from, inner) {
+                .Some(.None) => .Some(.Wrap)
+                .Some(.IntToFloat) => .Some(.IntToFloatWrap)
+                _ => .None
+            }
+        }
+        .Fallible(inner) => {
+            match fits_out(out, from, inner) {
+                .Some(.None) => .Some(.OkWrap)
+                .Some(.IntToFloat) => .Some(.IntToFloatOkWrap)
+                _ => .None
+            }
+        }
+        .Tuple(to_elems) => {
+            if from is .Tuple(from_elems) && from_elems.len() == to_elems.len() {
+                for i in 0..to_elems.len() {
+                    if fits_out(out, from_elems[i], to_elems[i]) is .None { return .None }
+                }
+                return .Some(.None)
+            }
+            .None
+        }
+        .Dict(tk, tv) => {
+            if from is .Dict(fk, fv) {
+                let k_ok = fits_out(out, fk, tk) is .Some(_)
+                let v_ok = fits_out(out, fv, tv) is .Some(_)
+                if k_ok && v_ok { .Some(.None) } else { .None }
+            } else {
+                .None
+            }
+        }
+        _ => .None
+    }
+}
+
+/// Describes a refined type's full condition list for error messages.
+priv fn refined_conds_text(out: Checked, m: lina.syntax.Module, r: u32) -> str {
+    let chain = out.refined_chain(r)
+    let s = ""
+    let first = true
+    for idx in chain {
+        for cond in out.refined[idx].conds {
+            if !first { s.push(" && ") }
+            s.push(show_where_expr(m, cond, ""))
+            first = false
+        }
+    }
+    s
+}
+
+/// Evaluates `atom` substituting constant value `cv` for `it`.
+priv fn eval_refined_const_expr(out_tbl: Checked, m: lina.syntax.Module, id: lina.syntax.ExprId, cv: WhereVal) -> Option<WhereVal> {
+    let e = m.expr(id)
+    match e.kind {
+        .Name(n) if n == "it" => .Some(cv.clone())
+        .MethodCall { recv, name, args } if name == "len" && args.len() == 0 => {
+            if eval_refined_const_expr(out_tbl, m, recv, cv) is .Some(.Str(s)) {
+                let n: i64 = 0
+                for _ in s.chars() { n += 1 }
+                return .Some(.Int(n))
+            }
+            .None
+        }
+        .MethodCall { recv, name, args } if args.len() == 1 => {
+            if eval_refined_const_expr(out_tbl, m, recv, cv) is .Some(.Str(s)) {
+                if const_expr_val(out_tbl, m, args[0].value) is .Some(.Str(pat)) {
+                    if name == "contains" { return .Some(.Bool(s.contains(pat))) }
+                    if name == "starts_with" { return .Some(.Bool(s.starts_with(pat))) }
+                    if name == "ends_with" { return .Some(.Bool(s.ends_with(pat))) }
+                }
+            }
+            .None
+        }
+        .Unary { op: .Not, operand } => match eval_refined_const_expr(out_tbl, m, operand, cv) {
+            .Some(.Bool(b)) => .Some(.Bool(!b))
+            _ => .None
+        }
+        .Unary { op: .Neg, operand } => match eval_refined_const_expr(out_tbl, m, operand, cv) {
+            .Some(.Int(v)) => if v != std.i64.MIN { .Some(.Int(0 - v)) } else { .None }
+            .Some(.Float(v)) => .Some(.Float(0.0 - v))
+            _ => .None
+        }
+        .Binary { op, lhs, rhs } => {
+            let .Some(lv) = eval_refined_const_expr(out_tbl, m, lhs, cv) else { return .None }
+            let .Some(rv) = eval_refined_const_expr(out_tbl, m, rhs, cv) else { return .None }
+            eval_const_bin(op, lv, rv)
+        }
+        _ => const_expr_val(out_tbl, m, id)
+    }
+}
+
+priv fn prove_refined_cmp_for_val(c: Checker, m: lina.syntax.Module, op: lina.syntax.BinOp, lhs: lina.syntax.ExprId, rhs: lina.syntax.ExprId, val_id: lina.syntax.ExprId, val_const: Option<WhereVal>, val_slot: Option<u32>) -> WhereProof {
+    if val_const is .Some(cv) {
+        let lv = eval_refined_const_expr(c.out, m, lhs, cv)
+        let rv = eval_refined_const_expr(c.out, m, rhs, cv)
+        if lv is .Some(l) && rv is .Some(r) {
+            if eval_val_cmp(op, l, r) is .Some(ok) {
+                if ok { return .Proved }
+                return .Disproved("is false for `${format_where_val(cv)}`")
+            }
+        }
+    }
+    if val_slot is .Some(slot) {
+        if m.expr(lhs).kind is .Name(n) && n == "it" {
+            if const_expr_val(c.out, m, rhs) is .Some(rv) {
+                return check_cmp_against_facts(c, slot, op, rv)
+            }
+        }
+        if m.expr(rhs).kind is .Name(n) && n == "it" {
+            if const_expr_val(c.out, m, lhs) is .Some(lv) {
+                return check_cmp_against_facts(c, slot, flip_cmp(op), lv)
+            }
+        }
+        if m.expr(lhs).kind is .MethodCall { recv, name, args } && name == "len" && args.len() == 0 && m.expr(recv).kind is .Name(n) && n == "it" {
+            if const_expr_val(c.out, m, rhs) is .Some(.Int(rv)) {
+                return check_len_against_facts(c, slot, op, rv)
+            }
+        }
+        if m.expr(rhs).kind is .MethodCall { recv, name, args } && name == "len" && args.len() == 0 && m.expr(recv).kind is .Name(n) && n == "it" {
+            if const_expr_val(c.out, m, lhs) is .Some(.Int(lv)) {
+                return check_len_against_facts(c, slot, flip_cmp(op), lv)
+            }
+        }
+    }
+    let _ = val_id
+    .Unknown
+}
+
+/// Checks one refinement predicate expression against `val_id`.
+/// Returns `(true, "")` when proved, `(false, detail)` when disproved or unknown.
+priv fn prove_refined_expr(c: Checker, m: lina.syntax.Module, cond: lina.syntax.ExprId, val_id: lina.syntax.ExprId, val_const: Option<WhereVal>, val_slot: Option<u32>) -> WhereProof {
+    let e = m.expr(cond)
+    match e.kind {
+        .Binary { op: .And, lhs, rhs } => {
+            let l = prove_refined_expr(c, m, lhs, val_id, val_const, val_slot)
+            if l is .Disproved(_) { return l }
+            let r = prove_refined_expr(c, m, rhs, val_id, val_const, val_slot)
+            if r is .Disproved(_) { return r }
+            if l is .Proved && r is .Proved { .Proved } else { .Unknown }
+        }
+        .ChainCmp { first, steps } => {
+            let prev = first
+            let all_ok = true
+            for st in steps {
+                let p = prove_refined_cmp_for_val(c, m, st.op, prev, st.rhs, val_id, val_const, val_slot)
+                if p is .Disproved(_) { return p }
+                if !(p is .Proved) { all_ok = false }
+                prev = st.rhs
+            }
+            if all_ok { .Proved } else { .Unknown }
+        }
+        .Binary { op, lhs, rhs } if is_cmp_op(op) => prove_refined_cmp_for_val(c, m, op, lhs, rhs, val_id, val_const, val_slot)
+        _ => {
+            if val_const is .Some(cv) {
+                if eval_refined_const_expr(c.out, m, cond, cv) is .Some(.Bool(b)) {
+                    if b { return .Proved }
+                    return .Disproved("is false for `${format_where_val(cv)}`")
+                }
+            }
+            .Unknown
+        }
+    }
+}
+
+/// Checks whether expression `id` (with type `got`) can be proved to satisfy refined type `r`.
+/// If proved, returns the coercion to record; otherwise reports an error directing the user
+/// to `Name::from(x)` and returns `.None`.
+priv fn check_refined_slot(mut c: Checker, m: lina.syntax.Module, id: lina.syntax.ExprId, got: Ty, r: u32, wrap_nullable: bool) -> bool {
+    let root = c.out.refined[r].root.clone()
+    let base_co = fits_out(c.out, got, root)
+    if base_co is .None {
+        let want: Ty = if wrap_nullable { .Nullable(.Refined(r)) } else { .Refined(r) }
+        report_mismatch(mut c, m.expr(id).span, got, want)
+        return false
+    }
+    let val_const = const_expr_val(c.out, m, id)
+    let val_slot = local_slot_of(c.out, id)
+    let chain = c.out.refined_chain(r)
+    let all_proved = true
+    let failed_msg = ""
+    for idx in chain {
+        let conds = c.out.refined[idx].conds.clone()
+        for cond in conds {
+            let verdict = prove_refined_expr(c, m, cond, id, val_const, val_slot)
+            match verdict {
+                .Proved => {}
+                .Disproved(reason) => {
+                    let rname = c.out.refined[r].name.clone()
+                    let ctext = show_where_expr(m, cond, "")
+                    failed_msg = "cannot use this value as `$rname`: `$ctext` $reason; write `$rname::from(...)` for a runtime check"
+                    all_proved = false
+                }
+                .Unknown => {
+                    all_proved = false
+                }
+            }
+            if failed_msg.len() > 0 { break }
+        }
+        if failed_msg.len() > 0 { break }
+    }
+    if all_proved {
+        let final_co: Coercion = if wrap_nullable {
+            match base_co {
+                .Some(.IntToFloat) => .IntToFloatWrap
+                _ => .Wrap
+            }
+        } else {
+            match base_co {
+                .Some(co) => co
+                .None => .None
+            }
+        }
+        c.out.coerce[id.raw] = final_co
+        return true
+    }
+    if failed_msg.len() > 0 {
+        report(mut c, m.expr(id).span, failed_msg)
+        return false
+    }
+    let rname = c.out.refined[r].name.clone()
+    let conds_text = refined_conds_text(c.out, m, r)
+    let expr_text = show_where_expr(m, id, "")
+    let arg_hint = if expr_text == "<predicate>" { "x" } else { expr_text }
+    report(mut c, m.expr(id).span, "cannot prove `$arg_hint` satisfies `$rname` (`$conds_text`); write `$rname::from($arg_hint)` instead")
+    false
+}
+
+/// Checks `Name::from(x)` for a refined type `Name`, returning `Name?`.
+priv fn check_refined_from(mut c: Checker, m: lina.syntax.Module, at: lina.syntax.Span, id: lina.syntax.ExprId, r: u32, args: [lina.syntax.Arg]) -> Ty {
+    let rname = c.out.refined[r].name.clone()
+    let root = c.out.refined[r].root.clone()
+    if args.len() != 1 {
+        report(mut c, at, "`$rname::from` takes 1 argument, found ${args.len()}")
+        for a in args { let _ = infer(mut c, m, a.value, .None) }
+    } else {
+        expect(mut c, m, args[0].value, root)
+    }
+    c.out.target[id.raw] = .Builtin(.RefinedFrom(r))
+    .Nullable(.Refined(r))
+}
