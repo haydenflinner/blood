@@ -105,7 +105,7 @@ State on 2026-12-28 (run `lina test lina/examples` for the live answer):
   with `surface.wasm` (about 910 KB, no imports), the host scripts of
   `pkg/ui/web` and a page, checked in Chrome. `lina build --target web --watch` rebuilds on save in about 2 s and the
   open page reloads itself. Programs with a window are generated in their
-  own light workspace (`~/.cache/lina/ws-ui`, a mirror of the toolkit), so
+  own light workspace (`~/.cache/lina/<key>/ws-ui`, a mirror of the toolkit), so
   a new file is checked in about 8 s instead of 19 s and an added check in
   about 7 s instead of 12 s. Left: `ui::list`, window size and theme on
   `ui::run`, keeping the model across a reload.
