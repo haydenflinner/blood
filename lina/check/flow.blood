@@ -1,6 +1,6 @@
 namespace lina.check
 
-/// One enclosing loop, used to validate `break` and `continue`.
+/// One enclosing loop, used to validate `break`, `continue`, and `collect`.
 priv struct LoopFrame {
     /// Whether `break expr` is allowed here (`loop` allows it; `while`/`for` do not).
     takes_value: bool
@@ -8,6 +8,12 @@ priv struct LoopFrame {
     break_ty: Option<Ty>
     /// Whether any `break` statement was seen in this loop body.
     saw_break: bool = false
+    /// Whether this frame is a `for` loop (eligible to receive `collect`).
+    is_for: bool = false
+    /// Whether a `collect` statement or expression was seen in this `for` loop.
+    has_collect: bool = false
+    /// The element type collected by this `for` loop, once known.
+    collect_ty: Option<Ty> = .None
 }
 
 priv fn push_loop(mut c: Checker, takes_value: bool, hint: Option<Ty>) {
@@ -181,26 +187,95 @@ priv fn bind_for_vars(mut c: Checker, m: lina.syntax.Module, at: lina.syntax.Spa
     }
 }
 
-priv fn check_for(mut c: Checker, m: lina.syntax.Module, at: lina.syntax.Span, binders: [str], iter: lina.syntax.ExprId, body: lina.syntax.BlockId, skip_null: bool) {
+priv fn check_collect(mut c: Checker, m: lina.syntax.Module, at: lina.syntax.Span, val: lina.syntax.ExprId) -> Ty {
+    let target_idx: Option<u64> = .None
+    let i = c.loops.len()
+    while i > 0 {
+        i -= 1
+        if c.loops[i].is_for {
+            target_idx = .Some(i)
+            break
+        }
+    }
+    let .Some(idx) = target_idx else {
+        let _ = infer(mut c, m, val, .None)
+        report(mut c, at, "`collect` can only be used inside a `for` loop")
+        return .Unit
+    }
+    c.loops[idx].has_collect = true
+    let want = c.loops[idx].collect_ty.clone()
+    if want is .Some(w) {
+        expect(mut c, m, val, w)
+    } else {
+        let got = infer(mut c, m, val, .None)
+        if !(got is .Never) {
+            c.loops[idx].collect_ty = .Some(got)
+        }
+    }
+    .Unit
+}
+
+priv fn check_for(mut c: Checker, m: lina.syntax.Module, stmt_id: u32, at: lina.syntax.Span, binders: [str], iter: lina.syntax.ExprId, body: lina.syntax.BlockId, skip_null: bool, guard: Option<lina.syntax.ExprId>) {
     let mark = c.locals.len()
     bind_for_vars(mut c, m, at, binders, iter, skip_null)
-    push_loop(mut c, false, .None)
+    if guard is .Some(g) { expect(mut c, m, g, .Bool) }
+    c.loops.push(LoopFrame { takes_value: false, break_ty: .None, is_for: true })
     let _ = infer_block(mut c, m, body, .None)
+    let top = c.loops.len() - 1
+    if c.loops[top].has_collect {
+        let elem: Ty = if c.loops[top].collect_ty is .Some(t) { t.clone() } else { .Error }
+        c.out.for_stmt_collect.insert(stmt_id, elem)
+    }
     let _ = pop_loop(mut c)
     c.locals.truncate(mark)
 }
 
-priv fn check_for_expr(mut c: Checker, m: lina.syntax.Module, at: lina.syntax.Span, binders: [str], iter: lina.syntax.ExprId, body: lina.syntax.ExprId, skip_null: bool) -> Ty {
-    if !(m.expr(body).kind is .Block(_)) {
-        report(mut c, at, "`for ... collect` is not supported yet")
-        return .Error
-    }
+priv fn check_for_collect_stmt(mut c: Checker, m: lina.syntax.Module, stmt_id: u32, at: lina.syntax.Span, binders: [str], iter: lina.syntax.ExprId, body: lina.syntax.ExprId, skip_null: bool, guard: Option<lina.syntax.ExprId>) {
     let mark = c.locals.len()
     bind_for_vars(mut c, m, at, binders, iter, skip_null)
-    push_loop(mut c, false, .None)
-    let _ = infer(mut c, m, body, .None)
+    if guard is .Some(g) { expect(mut c, m, g, .Bool) }
+    c.loops.push(LoopFrame { takes_value: false, break_ty: .None, is_for: true, has_collect: true })
+    let got = infer(mut c, m, body, .None)
+    let elem: Ty = if got is .Never { .Error } else { got }
+    c.out.for_stmt_collect.insert(stmt_id, elem)
     let _ = pop_loop(mut c)
     c.locals.truncate(mark)
+}
+
+priv fn check_for_expr(mut c: Checker, m: lina.syntax.Module, expr_id: u32, at: lina.syntax.Span, binders: [str], iter: lina.syntax.ExprId, body: lina.syntax.ExprId, skip_null: bool, guard: Option<lina.syntax.ExprId>, is_collect: bool, hint: Option<Ty>) -> Ty {
+    let mark = c.locals.len()
+    bind_for_vars(mut c, m, at, binders, iter, skip_null)
+    if guard is .Some(g) { expect(mut c, m, g, .Bool) }
+    let elem_hint: Option<Ty> = match hint {
+        .Some(.List(inner)) => .Some(inner.clone())
+        .Some(.Nullable(.List(inner))) => .Some(inner.clone())
+        .Some(.Selectable(inner)) => .Some(inner.clone())
+        _ => .None
+    }
+    if is_collect {
+        c.loops.push(LoopFrame { takes_value: false, break_ty: .None, is_for: true, has_collect: true, collect_ty: elem_hint.clone() })
+        let got = infer(mut c, m, body, elem_hint)
+        let elem: Ty = if got is .Never || got is .Error {
+            if elem_hint is .Some(h) { h } else { .Error }
+        } else {
+            got
+        }
+        let _ = pop_loop(mut c)
+        c.locals.truncate(mark)
+        c.out.for_expr_collect.insert(expr_id, elem.clone())
+        return .List(elem)
+    }
+    c.loops.push(LoopFrame { takes_value: false, break_ty: .None, is_for: true, collect_ty: elem_hint.clone() })
+    let _ = infer(mut c, m, body, .None)
+    let top = c.loops.len() - 1
+    let has_collect = c.loops[top].has_collect
+    let elem: Ty = if c.loops[top].collect_ty is .Some(t) { t.clone() } else { .Error }
+    let _ = pop_loop(mut c)
+    c.locals.truncate(mark)
+    if has_collect {
+        c.out.for_expr_collect.insert(expr_id, elem.clone())
+        return .List(elem)
+    }
     .Unit
 }
 
