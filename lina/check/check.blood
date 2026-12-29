@@ -52,11 +52,12 @@ pub struct GlobalInfo {
 /// A method the language itself provides on a built-in type.
 @derive(Copy, Eq, Show)
 pub enum Builtin {
-    Min
-    Max
-    Abs
     /// `q.to(unit)`: the plain number of `q` in that unit.
     To
+    /// `S::draft()`: a `Draft<S>` with every field null.
+    DraftNew
+    /// `d.build()`: the struct, or null while a field without a default is null.
+    DraftBuild
 }
 
 /// What a name, call or method call refers to.
@@ -72,6 +73,12 @@ pub enum Target {
     /// Index into `Checked.fns`.
     Fn(u32)
     Builtin(Builtin)
+    /// A member of a built-in type; `member_of` on the receiver's type names it.
+    Member
+    /// A `?` that leaves the function with null.
+    BailNull
+    /// A `?` that leaves the function with this local, a parameter still as it came in.
+    BailWith(u32)
 }
 
 /// Everything the checker decided about one module. `expr_ty`, `coerce` and `target`
@@ -86,6 +93,8 @@ pub struct Checked {
     pub locals: Vec<LocalInfo> = []
     /// For each `let` statement, by `StmtId.raw`, the local it binds.
     pub let_slot: Vec<Option<u32>>
+    /// Per struct: whether the program names its `Draft`.
+    pub drafted: Vec<bool> = []
     pub diags: Vec<Diag> = []
 }
 
@@ -99,6 +108,8 @@ priv struct Checker {
     locals: Vec<Local> = []
     /// The return type of the function being checked.
     ret: Ty = Ty.Unit
+    /// The first parameter of the function being checked whose type is `ret`.
+    state: Option<u32> = .None
 }
 
 priv fn report(mut c: Checker, at: lina.syntax.Span, move message: str) {
@@ -155,6 +166,19 @@ priv fn mark_mutated(mut c: Checker, m: lina.syntax.Module, place: lina.syntax.E
         }
     }
     if c.out.target[at.raw] is .Local(slot) { c.out.locals[slot].mutated = true }
+}
+
+/// Whether `id` is a local, or a field or element reached from one.
+priv fn is_place(c: Checker, m: lina.syntax.Module, id: lina.syntax.ExprId) -> bool {
+    let at = id
+    loop {
+        match m.expr(at).kind {
+            .Field { base, .. } => at = base
+            .Index { base, .. } => at = base
+            _ => break
+        }
+    }
+    c.out.target[at.raw] is .Local(_)
 }
 
 /// A type as the programmer would write it.
@@ -251,7 +275,10 @@ priv fn resolve_type(mut c: Checker, m: lina.syntax.Module, id: lina.syntax.Type
         .Generic { name, args, .. } => {
             if name == "Selectable" && args.len() == 1 { return .Selectable(resolve_type(mut c, m, args[0])) }
             if name == "Draft" && args.len() == 1 {
-                if resolve_type(mut c, m, args[0]) is .Struct(s) { return .Draft(s) }
+                if resolve_type(mut c, m, args[0]) is .Struct(s) {
+                    c.out.drafted[s] = true
+                    return .Draft(s)
+                }
                 report(mut c, te.span, "`Draft` takes a struct")
                 return .Error
             }
@@ -279,6 +306,7 @@ priv fn fits(from: Ty, to: Ty) -> Option<Coercion> {
             }
         }
         .List(inner) => if from is .List(f) && f is .Error { .Some(.None) } else { .None }
+        .Selectable(inner) => if from is .List(f) && (f is .Error || f == inner) { .Some(.Select) } else { .None }
         _ => .None
     }
 }
@@ -420,15 +448,6 @@ priv fn check_args(mut c: Checker, m: lina.syntax.Module, at: lina.syntax.Span, 
 priv fn infer_builtin(mut c: Checker, m: lina.syntax.Module, id: lina.syntax.ExprId, recv: Ty, name: str, args: [lina.syntax.Arg]) -> Ty {
     let at = m.expr(id).span
     if number_dim(recv) is .Some(d) {
-        if (name == "min" || name == "max") && args.len() == 1 {
-            c.out.target[id.raw] = .Builtin(if name == "min" { .Min } else { .Max })
-            expect(mut c, m, args[0].value, recv)
-            return recv.clone()
-        }
-        if name == "abs" && args.len() == 0 {
-            c.out.target[id.raw] = .Builtin(.Abs)
-            return recv.clone()
-        }
         if name == "to" && args.len() == 1 && !(recv is .Int) {
             c.out.target[id.raw] = .Builtin(.To)
             let unit = infer(mut c, m, args[0].value, .None)
@@ -527,6 +546,19 @@ priv fn infer_kind(mut c: Checker, m: lina.syntax.Module, id: lina.syntax.ExprId
                     if f.name == name { return f.ty.clone() }
                 }
             }
+            if b is .Selectable(inner) {
+                if name == "items" { return .List(inner.clone()) }
+                if name == "selected" { return .Nullable(.Int) }
+            }
+            if b is .Draft(s) {
+                for f in c.out.structs[s].fields {
+                    if f.name == name { return if f.ty is .Nullable(_) { f.ty.clone() } else { .Nullable(f.ty.clone()) } }
+                }
+            }
+            if member_of(b, name) is .Some(mem) && mem.property {
+                c.out.target[id.raw] = .Member
+                return mem.ret.under(b)
+            }
             if !(b is .Error) {
                 let shown = c.out.show_ty(b)
                 report(mut c, at, "`$shown` has no field `$name`")
@@ -544,6 +576,12 @@ priv fn infer_kind(mut c: Checker, m: lina.syntax.Module, id: lina.syntax.ExprId
             .Error
         }
         .Call { callee, args } => {
+            if m.expr(callee).kind is .Path { owner, name } && name == "draft" && find_struct(c, owner) is .Some(s) {
+                if args.len() != 0 { report(mut c, at, "`draft` takes no arguments") }
+                c.out.target[id.raw] = .Builtin(.DraftNew)
+                c.out.drafted[s] = true
+                return .Draft(s)
+            }
             if m.expr(callee).kind is .Name(n) && find_local(c, n) is .None && find_fn(c, n, .None) is .Some(f) {
                 c.out.target[id.raw] = .Fn(f)
                 c.out.target[callee.raw] = .Fn(f)
@@ -563,6 +601,27 @@ priv fn infer_kind(mut c: Checker, m: lina.syntax.Module, id: lina.syntax.ExprId
                 c.out.target[id.raw] = .Fn(f)
                 check_args(mut c, m, at, args, f, 1)
                 return c.out.fns[f].ret.clone()
+            }
+            if r is .Draft(s) && name == "build" && args.len() == 0 {
+                c.out.target[id.raw] = .Builtin(.DraftBuild)
+                return .Nullable(.Struct(s))
+            }
+            if member_of(r, name) is .Some(mem) && !mem.property {
+                c.out.target[id.raw] = .Member
+                if args.len() != mem.params.len() { report(mut c, at, "`$name` takes ${mem.params.len()} argument(s), found ${args.len()}") }
+                for i in 0..args.len() {
+                    if i < mem.params.len() {
+                        expect(mut c, m, args[i].value, mem.params[i].under(r))
+                    } else {
+                        let _ = infer(mut c, m, args[i].value, .None)
+                    }
+                }
+                // The arguments are evaluated first, so a `?` among them still sees the receiver unchanged.
+                if mem.recv == .Mut {
+                    mark_mutated(mut c, m, recv)
+                    if !is_place(c, m, recv) { report(mut c, at, "`$name` changes its receiver, so the receiver must be a variable or a field of one") }
+                }
+                return mem.ret.under(r)
             }
             infer_builtin(mut c, m, id, r, name, args)
         }
@@ -628,6 +687,7 @@ priv fn infer_kind(mut c: Checker, m: lina.syntax.Module, id: lina.syntax.ExprId
         .ListLit(items) => {
             let elem: Ty = .Error
             if hint is .Some(h) && h is .List(inner) { elem = inner.clone() }
+            if hint is .Some(h) && h is .Selectable(inner) { elem = inner.clone() }
             for i in 0..items.len() {
                 if elem is .Error {
                     elem = infer(mut c, m, items[i], .None)
@@ -639,8 +699,17 @@ priv fn infer_kind(mut c: Checker, m: lina.syntax.Module, id: lina.syntax.ExprId
         }
         .Try(inner) => {
             let t = infer(mut c, m, inner, .None)
-            if !(c.ret is .Nullable(_)) {
-                report(mut c, at, "`?` here needs the function to return a type that can be null")
+            if c.ret is .Nullable(_) {
+                c.out.target[id.raw] = .BailNull
+            } else if c.state is .Some(slot) {
+                // Leaving early gives the caller its value back untouched.
+                c.out.target[id.raw] = .BailWith(slot)
+                if c.out.locals[slot].mutated {
+                    let name = c.out.locals[slot].name.clone()
+                    report(mut c, at, "`?` gives `$name` back as it came in, so it must come before the first change to `$name`")
+                }
+            } else {
+                report(mut c, at, "`?` here needs the function to return a type that can be null, or the type of one of its parameters")
             }
             if t is .Nullable(v) { return v.clone() }
             if !(t is .Error) {
@@ -774,6 +843,7 @@ pub fn check(m: lina.syntax.Module) -> Checked {
         }
         if item is .Enum(def) { report(mut c, def.span, "enums are not supported yet") }
     }
+    c.out.drafted = Vec.filled(c.out.structs.len(), false)
     let next_struct: u64 = 0
     for item in m.items {
         if item is .Struct(def) {
@@ -846,6 +916,10 @@ pub fn check(m: lina.syntax.Module) -> Checked {
                 c.out.fns[next_fn].params[k].slot = bind(mut c, name, ty, true)
             }
             c.ret = c.out.fns[next_fn].ret.clone()
+            c.state = .None
+            for p in c.out.fns[next_fn].params {
+                if c.state is .None && p.ty == c.ret && !(c.ret is .Unit) { c.state = .Some(p.slot) }
+            }
             let body = m.block(def.body)
             let hint: Option<Ty> = if c.ret is .Unit { .None } else { .Some(c.ret.clone()) }
             if hint is .Some(want) && body.tail is .None {
@@ -857,6 +931,7 @@ pub fn check(m: lina.syntax.Module) -> Checked {
             }
             let _ = infer_block(mut c, m, def.body, hint)
             c.ret = .Unit
+            c.state = .None
             next_fn += 1
         }
     }
