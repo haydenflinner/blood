@@ -154,6 +154,7 @@ priv struct Binding {
 
 priv struct Expander {
     macros: Vec<MacroDef> = []
+    decls: MacroDecls = MacroDecls {}
     expansions: u32 = 0
     depths: Vec<u32> = []
     origins: Vec<MacroOrigin> = []
@@ -208,9 +209,22 @@ priv fn is_macro_decl_at(toks: [MTok], i: u64) -> bool {
     (k == .LParen || k == .LBrace) && !toks[i + 2].newline_before
 }
 
+priv fn is_reflect_macro(name: str) -> bool {
+    name == "fields" || name == "variants" || name == "fns" || name == "sig"
+}
+
 priv fn needs_macro_pass(toks: [MTok]) -> bool {
     for i in 0..toks.len() {
         if is_macro_decl_at(toks, i) { return true }
+        if toks[i].kind == .Ident
+            && i + 2 < toks.len()
+            && toks[i + 1].kind == .Bang
+            && toks[i + 1].glued
+            && is_open_delim(toks[i + 2].kind)
+            && toks[i + 2].glued
+            && is_reflect_macro(toks[i].text) {
+            return true
+        }
     }
     false
 }
@@ -299,7 +313,7 @@ priv fn collect_pattern_names(pattern: [Matcher], mut out: Vec<str>) {
     for m in pattern {
         match m {
             .Tok { .. } => {}
-            .Frag { name, .. } => push_unique(mut out, name.clone())
+            .Frag { name, .. } => push_unique(mut out, name)
             .Repeat { inner, .. } => collect_pattern_names(inner, mut out)
         }
     }
@@ -309,7 +323,7 @@ priv fn collect_template_vars(template: [Trans], mut out: Vec<str>) {
     for tr in template {
         match tr {
             .Tok(_) => {}
-            .Var { name, .. } => push_unique(mut out, name.clone())
+            .Var { name, .. } => push_unique(mut out, name)
             .Repeat { inner, .. } => collect_template_vars(inner, mut out)
         }
     }
@@ -962,6 +976,813 @@ priv fn is_stmt_position(toks: [MTok], at: u64, close: u64) -> bool {
     next.newline_before || next.kind == .Semi || next.kind == .RBrace || next.kind == .Eof
 }
 
+// ---------------------------------------------------------------- reflection
+
+priv fn format_type_tokens(toks: [MTok], from: u64, to: u64) -> str {
+    let out = ""
+    for i in from..to {
+        let t = toks[i]
+        if t.kind == .DocComment { continue }
+        if out.len() > 0 && !t.glued {
+            // Keep compact spelling for common type punctuation (`str?`, `[str]`, `T<U>`).
+            let pk = toks[i - 1].kind
+            let k = t.kind
+            let glue = k == .Question || k == .Bang || k == .Comma || k == .RParen || k == .RBracket || k == .Gt
+                || k == .ColonColon || pk == .LParen || pk == .LBracket || pk == .Lt || pk == .ColonColon
+            if !glue { out.push(" ") }
+        }
+        out.push(t.text)
+    }
+    out
+}
+
+priv fn skip_angle_group(toks: [MTok], from: u64) -> u64 {
+    if from >= toks.len() || toks[from].kind != .Lt { return from }
+    let depth: u64 = 0
+    let i = from
+    while i < toks.len() {
+        if toks[i].kind == .Lt { depth += 1 }
+        if toks[i].kind == .Gt {
+            depth -= 1
+            if depth == 0 { return i + 1 }
+        }
+        i += 1
+    }
+    i
+}
+
+priv fn skip_attr_tokens(toks: [MTok], from: u64) -> (Option<ReflectMark>, u64) {
+    if from >= toks.len() || toks[from].kind != .At { return (.None, from) }
+    let i = from + 1
+    if i >= toks.len() { return (.None, i) }
+    let name = toks[i].text.clone()
+    i += 1
+    let args: Vec<str> = []
+    if i < toks.len() && toks[i].kind == .LParen {
+        if find_closer(toks, i) is .Some(close) {
+            let cur = ""
+            for j in i + 1..close {
+                if toks[j].kind == .Comma {
+                    let trimmed = cur.trim()
+                    if trimmed.len() > 0 { args.push(trimmed.clone()) }
+                    cur = ""
+                } else {
+                    if cur.len() > 0 && !toks[j].glued { cur.push(" ") }
+                    cur.push(toks[j].text)
+                }
+            }
+            let trimmed = cur.trim()
+            if trimmed.len() > 0 { args.push(trimmed.clone()) }
+            i = close + 1
+        }
+    }
+    (.Some(ReflectMark { name, args }), i)
+}
+
+priv fn set_struct(mut decls: MacroDecls, move s: ReflectStruct) {
+    for i in 0..decls.structs.len() {
+        if decls.structs[i].name == s.name {
+            decls.structs[i] = s
+            return
+        }
+    }
+    decls.structs.push(move s)
+}
+
+priv fn set_enum(mut decls: MacroDecls, move e: ReflectEnum) {
+    for i in 0..decls.enums.len() {
+        if decls.enums[i].name == e.name {
+            decls.enums[i] = e
+            return
+        }
+    }
+    decls.enums.push(move e)
+}
+
+priv fn set_fn(mut decls: MacroDecls, move f: ReflectFn) {
+    for i in 0..decls.fns.len() {
+        if decls.fns[i].name == f.name {
+            decls.fns[i] = f
+            return
+        }
+    }
+    decls.fns.push(move f)
+}
+
+priv fn collect_fn_sig(toks: [MTok], at: u64, owner: Option<str>, move doc: str, move marks: Vec<ReflectMark>) -> (ReflectFn, u64) {
+    let i = at + 1
+    let fname = if i < toks.len() { toks[i].text.clone() } else { "" }
+    let full_name = match owner {
+        .Some(o) => "${o}::$fname"
+        .None => fname
+    }
+    i += 1
+    i = skip_angle_group(toks, i)
+    let params: Vec<ReflectField> = []
+    if i < toks.len() && toks[i].kind == .LParen {
+        if find_closer(toks, i) is .Some(close) {
+            let j = i + 1
+            while j < close {
+                if toks[j].kind == .Comma || toks[j].kind == .DocComment || toks[j].kind == .KwInout {
+                    j += 1
+                    continue
+                }
+                let pname = toks[j].text.clone()
+                j += 1
+                let ty = ""
+                if j < close && toks[j].kind == .Colon {
+                    j += 1
+                    if j < close && toks[j].kind == .KwInout { j += 1 }
+                    let ty_start = j
+                    let depth: u64 = 0
+                    let angle: u64 = 0
+                    while j < close {
+                        let k = toks[j].kind
+                        if is_open_delim(k) { depth += 1 }
+                        else if is_close_delim(k) && depth > 0 { depth -= 1 }
+                        else if depth == 0 && k == .Lt { angle += 1 }
+                        else if depth == 0 && k == .Gt && angle > 0 { angle -= 1 }
+                        else if depth == 0 && angle == 0 && (k == .Comma || k == .Eq) { break }
+                        j += 1
+                    }
+                    ty = format_type_tokens(toks, ty_start, j)
+                }
+                let depth: u64 = 0
+                while j < close {
+                    let k = toks[j].kind
+                    if is_open_delim(k) { depth += 1 }
+                    else if is_close_delim(k) && depth > 0 { depth -= 1 }
+                    else if depth == 0 && k == .Comma { break }
+                    j += 1
+                }
+                params.push(ReflectField { name: pname, ty })
+            }
+            i = close + 1
+        }
+    }
+    let ret = ""
+    if i < toks.len() && toks[i].kind == .Arrow {
+        i += 1
+        let ty_start = i
+        let depth: u64 = 0
+        let angle: u64 = 0
+        while i < toks.len() {
+            let k = toks[i].kind
+            if is_open_delim(k) {
+                if depth == 0 && k == .LBrace { break }
+                depth += 1
+            } else if is_close_delim(k) && depth > 0 {
+                depth -= 1
+            } else if depth == 0 && k == .Lt {
+                angle += 1
+            } else if depth == 0 && k == .Gt && angle > 0 {
+                angle -= 1
+            } else if depth == 0 && angle == 0 && (k == .Semi || k == .At || k == .RBrace) {
+                break
+            } else if depth == 0 && toks[i].kind == .Ident && (toks[i].text == "needs" || toks[i].text == "where" || toks[i].text == "ensures" || toks[i].text == "requires") {
+                break
+            }
+            i += 1
+        }
+        ret = format_type_tokens(toks, ty_start, i)
+    }
+    // Skip trailing clauses (`@mark`, `needs`, `where`, `ensures`, `requires`) and body.
+    while i < toks.len() {
+        if toks[i].kind == .At {
+            let (mopt, next_i) = skip_attr_tokens(toks, i)
+            if mopt is .Some(mk) { marks.push(move mk) }
+            i = next_i
+        } else if toks[i].kind == .LBrace {
+            if find_closer(toks, i) is .Some(close) {
+                i = close + 1
+            } else {
+                i = toks.len()
+            }
+            break
+        } else if toks[i].kind == .Semi || toks[i].kind == .RBrace {
+            if toks[i].kind == .Semi { i += 1 }
+            break
+        } else if toks[i].kind == .KwFn {
+            break
+        } else {
+            i += 1
+        }
+    }
+    if ret == "" { ret = "()" }
+    (ReflectFn { name: full_name, params, ret, doc, marks }, i)
+}
+
+priv fn collect_struct_decl(toks: [MTok], at: u64) -> (ReflectStruct, u64) {
+    let i = at + 1
+    let name = if i < toks.len() { toks[i].text.clone() } else { "" }
+    i += 1
+    i = skip_angle_group(toks, i)
+    while i < toks.len() && toks[i].kind == .At {
+        let (_, ni) = skip_attr_tokens(toks, i)
+        i = ni
+    }
+    let fields: Vec<ReflectField> = []
+    if i < toks.len() && toks[i].kind == .LParen {
+        if find_closer(toks, i) is .Some(close) {
+            let j = i + 1
+            let idx: u64 = 0
+            while j < close {
+                if toks[j].kind == .Comma || toks[j].kind == .DocComment || toks[j].kind == .KwPub {
+                    j += 1
+                    continue
+                }
+                if toks[j].kind == .At {
+                    let (_, nj) = skip_attr_tokens(toks, j)
+                    j = nj
+                    continue
+                }
+                let ty_start = j
+                let depth: u64 = 0
+                let angle: u64 = 0
+                while j < close {
+                    let k = toks[j].kind
+                    if is_open_delim(k) { depth += 1 }
+                    else if is_close_delim(k) && depth > 0 { depth -= 1 }
+                    else if depth == 0 && k == .Lt { angle += 1 }
+                    else if depth == 0 && k == .Gt && angle > 0 { angle -= 1 }
+                    else if depth == 0 && angle == 0 && k == .Comma { break }
+                    j += 1
+                }
+                let ty = format_type_tokens(toks, ty_start, j)
+                if ty.len() > 0 {
+                    fields.push(ReflectField { name: "$idx", ty })
+                    idx += 1
+                }
+            }
+            return (ReflectStruct { name, fields }, close + 1)
+        }
+    }
+    if i < toks.len() && toks[i].kind == .LBrace {
+        if find_closer(toks, i) is .Some(close) {
+            let j = i + 1
+            while j < close {
+                if toks[j].kind == .Comma || toks[j].kind == .Semi || toks[j].kind == .DocComment || toks[j].kind == .KwPub {
+                    j += 1
+                    continue
+                }
+                if toks[j].kind == .At {
+                    let (_, nj) = skip_attr_tokens(toks, j)
+                    j = nj
+                    continue
+                }
+                if toks[j].kind == .KwFn {
+                    let (_, nj) = collect_fn_sig(toks, j, .Some(name.clone()), "", [])
+                    j = nj
+                    continue
+                }
+                let fname = toks[j].text.clone()
+                j += 1
+                if j >= close || toks[j].kind != .Colon {
+                    continue
+                }
+                j += 1
+                let ty_start = j
+                let depth: u64 = 0
+                let angle: u64 = 0
+                while j < close {
+                    let k = toks[j].kind
+                    if is_open_delim(k) { depth += 1 }
+                    else if is_close_delim(k) && depth > 0 { depth -= 1 }
+                    else if depth == 0 && k == .Lt { angle += 1 }
+                    else if depth == 0 && k == .Gt && angle > 0 { angle -= 1 }
+                    else if depth == 0 && angle == 0 && (k == .Comma || k == .Semi || k == .Eq || k == .At) { break }
+                    else if depth == 0 && angle == 0 && toks[j].newline_before && j > ty_start && toks[j].kind == .Ident {
+                        // Uncomma'd field on next line (`foo: int\nbar: str`).
+                        if j + 1 < close && toks[j + 1].kind == .Colon { break }
+                    }
+                    j += 1
+                }
+                let ty = format_type_tokens(toks, ty_start, j)
+                fields.push(ReflectField { name: fname, ty })
+                // Skip default expression and trailing field attrs.
+                if j < close && toks[j].kind == .Eq {
+                    j += 1
+                    let depth: u64 = 0
+                    while j < close {
+                        let k = toks[j].kind
+                        if is_open_delim(k) { depth += 1 }
+                        else if is_close_delim(k) && depth > 0 { depth -= 1 }
+                        else if depth == 0 && (k == .Comma || k == .Semi || k == .At) { break }
+                        else if depth == 0 && toks[j].newline_before && toks[j].kind == .Ident && j + 1 < close && toks[j + 1].kind == .Colon { break }
+                        j += 1
+                    }
+                }
+                while j < close && toks[j].kind == .At {
+                    let (_, nj) = skip_attr_tokens(toks, j)
+                    j = nj
+                }
+            }
+            return (ReflectStruct { name, fields }, close + 1)
+        }
+    }
+    (ReflectStruct { name, fields }, i)
+}
+
+priv fn collect_enum_decl(toks: [MTok], at: u64) -> (ReflectEnum, u64) {
+    let i = at + 1
+    let name = if i < toks.len() { toks[i].text.clone() } else { "" }
+    i += 1
+    i = skip_angle_group(toks, i)
+    while i < toks.len() && toks[i].kind == .At {
+        let (_, ni) = skip_attr_tokens(toks, i)
+        i = ni
+    }
+    let variants: Vec<ReflectVariant> = []
+    if i < toks.len() && toks[i].kind == .LBrace {
+        if find_closer(toks, i) is .Some(close) {
+            let j = i + 1
+            while j < close {
+                if toks[j].kind == .Comma || toks[j].kind == .Semi || toks[j].kind == .DocComment {
+                    j += 1
+                    continue
+                }
+                if toks[j].kind == .At {
+                    let (_, nj) = skip_attr_tokens(toks, j)
+                    j = nj
+                    continue
+                }
+                let vname = toks[j].text.clone()
+                j += 1
+                let fields: Vec<ReflectField> = []
+                let text = "$vname { }"
+                if j < close && toks[j].kind == .LBrace {
+                    if find_closer(toks, j) is .Some(vclose) {
+                        let k = j + 1
+                        let parts_txt: Vec<str> = []
+                        while k < vclose {
+                            if toks[k].kind == .Comma || toks[k].kind == .Semi || toks[k].kind == .DocComment {
+                                k += 1
+                                continue
+                            }
+                            if toks[k].kind == .At {
+                                let (_, nk) = skip_attr_tokens(toks, k)
+                                k = nk
+                                continue
+                            }
+                            let fn_name = toks[k].text.clone()
+                            k += 1
+                            if k >= vclose || toks[k].kind != .Colon { continue }
+                            k += 1
+                            let ty_start = k
+                            let depth: u64 = 0
+                            let angle: u64 = 0
+                            while k < vclose {
+                                let tk = toks[k].kind
+                                if is_open_delim(tk) { depth += 1 }
+                                else if is_close_delim(tk) && depth > 0 { depth -= 1 }
+                                else if depth == 0 && tk == .Lt { angle += 1 }
+                                else if depth == 0 && tk == .Gt && angle > 0 { angle -= 1 }
+                                else if depth == 0 && angle == 0 && (tk == .Comma || tk == .Semi || tk == .Eq || tk == .At) { break }
+                                k += 1
+                            }
+                            let fty = format_type_tokens(toks, ty_start, k)
+                            parts_txt.push("$fn_name: $fty")
+                            fields.push(ReflectField { name: fn_name, ty: fty })
+                            while k < vclose && toks[k].kind != .Comma && toks[k].kind != .Semi {
+                                k += 1
+                            }
+                        }
+                        if parts_txt.len() == 0 {
+                            text = "$vname { }"
+                        } else {
+                            text = "$vname { ${std.text.join(parts_txt, ", ")} }"
+                        }
+                        j = vclose + 1
+                    }
+                } else if j < close && toks[j].kind == .LParen {
+                    if find_closer(toks, j) is .Some(vclose) {
+                        let k = j + 1
+                        let idx: u64 = 0
+                        let parts_txt: Vec<str> = []
+                        while k < vclose {
+                            if toks[k].kind == .Comma {
+                                k += 1
+                                continue
+                            }
+                            let ty_start = k
+                            let depth: u64 = 0
+                            let angle: u64 = 0
+                            while k < vclose {
+                                let tk = toks[k].kind
+                                if is_open_delim(tk) { depth += 1 }
+                                else if is_close_delim(tk) && depth > 0 { depth -= 1 }
+                                else if depth == 0 && tk == .Lt { angle += 1 }
+                                else if depth == 0 && tk == .Gt && angle > 0 { angle -= 1 }
+                                else if depth == 0 && angle == 0 && tk == .Comma { break }
+                                k += 1
+                            }
+                            let fty = format_type_tokens(toks, ty_start, k)
+                            if fty.len() > 0 {
+                                parts_txt.push(fty.clone())
+                                fields.push(ReflectField { name: "$idx", ty: fty })
+                                idx += 1
+                            }
+                        }
+                        text = "$vname(${std.text.join(parts_txt, ", ")})"
+                        j = vclose + 1
+                    }
+                }
+                while j < close && toks[j].kind == .At {
+                    let (_, nj) = skip_attr_tokens(toks, j)
+                    j = nj
+                }
+                if j < close && toks[j].kind == .Str { j += 1 }
+                variants.push(ReflectVariant { name: vname, fields, text })
+            }
+            return (ReflectEnum { name, variants }, close + 1)
+        }
+    }
+    (ReflectEnum { name, variants }, i)
+}
+
+/// Pre-pass collecting `struct`, `enum`, `fn`, and `impl` declarations syntactically
+/// so reflection macros see items declared anywhere in the file or in `extra_decls`.
+pub fn collect_decls(src: str, toks: [Tok], move extra_decls: MacroDecls) -> MacroDecls {
+    let mtoks = toks_to_mtoks(src, toks)
+    collect_mtok_decls(mtoks, move extra_decls)
+}
+
+priv fn collect_mtok_decls(toks: [MTok], move extra_decls: MacroDecls) -> MacroDecls {
+    let decls = extra_decls
+    let pending_doc = ""
+    let pending_marks: Vec<ReflectMark> = []
+    let i: u64 = 0
+    while i < toks.len() {
+        let t = toks[i]
+        if t.kind == .DocComment {
+            let s = t.text
+            let start: u64 = if s.starts_with("/// ") { 4 } else if s.starts_with("///") { 3 } else { 0 }
+            let line = s[start..s.len()].clone()
+            if pending_doc.len() > 0 { pending_doc.push(" ") }
+            pending_doc.push(line)
+            i += 1
+            continue
+        }
+        if t.kind == .At {
+            let (mopt, next_i) = skip_attr_tokens(toks, i)
+            if mopt is .Some(mk) { pending_marks.push(move mk) }
+            i = next_i
+            continue
+        }
+        if t.kind == .KwPub || t.kind == .Semi {
+            i += 1
+            continue
+        }
+        if t.kind == .Ident && (t.text == "linear" || t.text == "value" || t.text == "opaque") && i + 1 < toks.len() && (toks[i + 1].kind == .KwStruct || toks[i + 1].kind == .KwEnum) {
+            i += 1
+            continue
+        }
+        if is_macro_decl_at(toks, i) {
+            let open = i + 2
+            if find_closer(toks, open) is .Some(close) {
+                i = close + 1
+                if toks[open].kind == .LParen && i < toks.len() && toks[i].kind == .LBrace {
+                    if find_closer(toks, i) is .Some(bc) { i = bc + 1 }
+                }
+            } else {
+                i += 1
+            }
+            pending_doc = ""
+            pending_marks = []
+            continue
+        }
+        if t.kind == .KwStruct {
+            let (sdef, next_i) = collect_struct_decl(toks, i)
+            set_struct(mut decls, move sdef)
+            pending_doc = ""
+            pending_marks = []
+            i = next_i
+            continue
+        }
+        if t.kind == .KwEnum {
+            let (edef, next_i) = collect_enum_decl(toks, i)
+            set_enum(mut decls, move edef)
+            pending_doc = ""
+            pending_marks = []
+            i = next_i
+            continue
+        }
+        if t.kind == .KwFn {
+            let doc = std.mem.replace(mut pending_doc, "")
+            let marks = std.mem.take(mut pending_marks)
+            let (fdef, next_i) = collect_fn_sig(toks, i, .None, move doc, move marks)
+            set_fn(mut decls, move fdef)
+            i = next_i
+            continue
+        }
+        if t.kind == .KwImpl {
+            let j = skip_angle_group(toks, i + 1)
+            let target = if j < toks.len() { toks[j].text.clone() } else { "" }
+            j += 1
+            j = skip_angle_group(toks, j)
+            if j < toks.len() && toks[j].kind == .KwFor {
+                j += 1
+                if j < toks.len() { target = toks[j].text.clone() }
+                j += 1
+                j = skip_angle_group(toks, j)
+            }
+            while j < toks.len() && toks[j].kind != .LBrace && toks[j].kind != .Eof { j += 1 }
+            if j < toks.len() && toks[j].kind == .LBrace {
+                if find_closer(toks, j) is .Some(close) {
+                    let k = j + 1
+                    let mdoc = ""
+                    let mmarks: Vec<ReflectMark> = []
+                    while k < close {
+                        if toks[k].kind == .DocComment {
+                            let s = toks[k].text
+                            let start: u64 = if s.starts_with("/// ") { 4 } else if s.starts_with("///") { 3 } else { 0 }
+                            let line = s[start..s.len()].clone()
+                            if mdoc.len() > 0 { mdoc.push(" ") }
+                            mdoc.push(line)
+                            k += 1
+                            continue
+                        }
+                        if toks[k].kind == .At {
+                            let (mopt, nk) = skip_attr_tokens(toks, k)
+                            if mopt is .Some(mk) { mmarks.push(move mk) }
+                            k = nk
+                            continue
+                        }
+                        if toks[k].kind == .KwFn {
+                            let d = std.mem.replace(mut mdoc, "")
+                            let ms = std.mem.take(mut mmarks)
+                            let (fdef, nk) = collect_fn_sig(toks, k, .Some(target.clone()), move d, move ms)
+                            set_fn(mut decls, move fdef)
+                            k = nk
+                            continue
+                        }
+                        k += 1
+                    }
+                    i = close + 1
+                    pending_doc = ""
+                    pending_marks = []
+                    continue
+                }
+            }
+            pending_doc = ""
+            pending_marks = []
+            i = j + 1
+            continue
+        }
+        if is_open_delim(t.kind) {
+            if find_closer(toks, i) is .Some(close) {
+                i = close + 1
+            } else {
+                i += 1
+            }
+            pending_doc = ""
+            pending_marks = []
+            continue
+        }
+        pending_doc = ""
+        pending_marks = []
+        i += 1
+    }
+    decls
+}
+
+priv fn quote_lina_str(s: str) -> str {
+    let out = "\""
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == '"' { out.push("\\\"") }
+        else if c == '\\' { out.push("\\\\") }
+        else if c == '\n' { out.push("\\n") }
+        else if c == '\r' { out.push("\\r") }
+        else if c == '\t' { out.push("\\t") }
+        else { out.push(s[i..i + 1]) }
+    }
+    out.push("\"")
+    out
+}
+
+priv fn relex_synth(code: str, call_span: Span, mark: u32, glued: bool, newline_before: bool) -> Vec<MTok> fails { Error } {
+    let raw = lex(code)?
+    let out: Vec<MTok> = []
+    for i in 0..raw.len() {
+        let rt = raw[i]
+        if rt.kind == .Eof { break }
+        out.push(MTok {
+            kind: rt.kind
+            span: call_span
+            text: slice_src(code, rt.span)
+            glued: if i == 0 { glued } else { rt.glued }
+            newline_before: if i == 0 { newline_before } else { rt.newline_before }
+            mark
+        })
+    }
+    out
+}
+
+priv fn find_reflect_struct(decls: MacroDecls, name: str) -> Option<u64> {
+    for i in 0..decls.structs.len() {
+        if decls.structs[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+priv fn find_reflect_enum(decls: MacroDecls, name: str) -> Option<u64> {
+    for i in 0..decls.enums.len() {
+        if decls.enums[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+priv fn find_reflect_fn(decls: MacroDecls, name: str) -> Option<u64> {
+    for i in 0..decls.fns.len() {
+        if decls.fns[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+priv fn fn_has_mark(f: ReflectFn, mark_name: str) -> bool {
+    for mk in f.marks {
+        if mk.name == mark_name { return true }
+    }
+    false
+}
+
+priv fn reflect_list_code(elem_ty: str, items: [str]) -> str {
+    if items.len() == 0 {
+        "{ let _empty: [$elem_ty] = []; _empty }"
+    } else {
+        let out = "["
+        for i in 0..items.len() {
+            if i > 0 { out.push(", ") }
+            out.push(items[i])
+        }
+        out.push("]")
+        out
+    }
+}
+
+priv fn reflect_field_value_code(f: ReflectField) -> str {
+    "StructField { name = ${quote_lina_str(f.name)}, ty = ${quote_lina_str(f.ty)} }"
+}
+
+priv fn reflect_fn_value_code(f: ReflectFn) -> str {
+    let ps: Vec<str> = []
+    for p in f.params {
+        ps.push("FnParam { name = ${quote_lina_str(p.name)}, ty = ${quote_lina_str(p.ty)} }")
+    }
+    let ms: Vec<str> = []
+    for mk in f.marks {
+        let margs: Vec<str> = []
+        for a in mk.args { margs.push(quote_lina_str(a)) }
+        ms.push("FnMark { name = ${quote_lina_str(mk.name)}, args = ${reflect_list_code("str", margs)} }")
+    }
+    "FnSig { name = ${quote_lina_str(f.name)}, params = ${reflect_list_code("FnParam", ps)}, ret = ${quote_lina_str(f.ret)}, doc = ${quote_lina_str(f.doc)}, marks = ${reflect_list_code("FnMark", ms)} }"
+}
+
+priv fn reflect_fn_hand_to(f: ReflectFn, mac: str) -> str {
+    let ps: Vec<str> = []
+    for p in f.params {
+        if p.ty.len() > 0 {
+            ps.push("${p.name}: ${p.ty}")
+        } else {
+            ps.push(p.name.clone())
+        }
+    }
+    "$mac!(${f.name}; (${std.text.join(ps, ", ")}) -> ${f.ret}; ${quote_lina_str(f.doc)})"
+}
+
+priv fn expand_reflect_call(mut ex: Expander, toks: [MTok], at: u64) -> (Vec<MTok>, u64) fails { Error } {
+    let name = toks[at].text.clone()
+    let open = at + 2
+    let .Some(close) = find_closer(toks, open) else {
+        fail Error { at: toks[open].span, message: "this `$name!` call has no closing bracket" }
+    }
+    let call_span = toks[at].span.join(toks[close].span)
+    let outer = toks[at].mark
+    let depth: u32 = if outer == 0 { 1 } else { ex.depths[outer.to_u64() - 1] + 1 }
+    if depth > MACRO_MAX_DEPTH || ex.expansions >= MACRO_MAX_EXPANSIONS {
+        fail Error { at: call_span, message: "`$name!` expands too deep (more than $MACRO_MAX_DEPTH levels)" }
+    }
+    // Parse arguments: `[target] [=> callback]`.
+    let args: Vec<MTok> = []
+    for j in open + 1..close {
+        if toks[j].kind != .DocComment {
+            args.push(MTok { kind: toks[j].kind, span: toks[j].span, text: toks[j].text.clone(), glued: toks[j].glued, newline_before: toks[j].newline_before, mark: toks[j].mark })
+        }
+    }
+    let target: Option<str> = .None
+    let callback: Option<str> = .None
+    let arrow_pos: Option<u64> = .None
+    for j in 0..args.len() {
+        if args[j].kind == .FatArrow {
+            arrow_pos = .Some(j)
+            break
+        }
+    }
+    let target_end = arrow_pos ?? args.len()
+    if target_end > 0 {
+        let tn = ""
+        for j in 0..target_end { tn.push(args[j].text) }
+        target = .Some(tn)
+    }
+    if arrow_pos is .Some(ap) {
+        if ap + 1 >= args.len() || args[ap + 1].kind != .Ident {
+            fail Error { at: call_span, message: "expected a macro name after `=>` in `$name!`" }
+        }
+        callback = .Some(args[ap + 1].text.clone())
+    }
+    let code = match name {
+        "fields" => {
+            let .Some(tname) = target else {
+                fail Error { at: call_span, message: "`fields!` expects a struct name" }
+            }
+            let .Some(si) = find_reflect_struct(ex.decls, tname) else {
+                fail Error { at: call_span, message: "unknown struct `$tname` in `fields!`" }
+            }
+            let sdef = ex.decls.structs[si]
+            match callback {
+                .Some(cb) => {
+                    let parts: Vec<str> = []
+                    for f in sdef.fields { parts.push("${f.name}: ${f.ty}") }
+                    "$cb!($tname; ${std.text.join(parts, ", ")})"
+                }
+                .None => {
+                    let parts: Vec<str> = []
+                    for f in sdef.fields { parts.push(reflect_field_value_code(f)) }
+                    reflect_list_code("StructField", parts)
+                }
+            }
+        }
+        "variants" => {
+            let .Some(tname) = target else {
+                fail Error { at: call_span, message: "`variants!` expects an enum name" }
+            }
+            let .Some(ei) = find_reflect_enum(ex.decls, tname) else {
+                fail Error { at: call_span, message: "unknown enum `$tname` in `variants!`" }
+            }
+            let edef = ex.decls.enums[ei]
+            match callback {
+                .Some(cb) => {
+                    let parts: Vec<str> = []
+                    for v in edef.variants { parts.push(v.text.clone()) }
+                    "$cb!($tname; ${std.text.join(parts, ", ")})"
+                }
+                .None => {
+                    let parts: Vec<str> = []
+                    for v in edef.variants {
+                        let fs: Vec<str> = []
+                        for f in v.fields { fs.push(reflect_field_value_code(f)) }
+                        parts.push("EnumVariant { name = ${quote_lina_str(v.name)}, fields = ${reflect_list_code("StructField", fs)} }")
+                    }
+                    reflect_list_code("EnumVariant", parts)
+                }
+            }
+        }
+        "fns" => {
+            let picked: Vec<u64> = []
+            for fi in 0..ex.decls.fns.len() {
+                if target is .Some(mname) {
+                    if fn_has_mark(ex.decls.fns[fi], mname) { picked.push(fi) }
+                } else {
+                    picked.push(fi)
+                }
+            }
+            match callback {
+                .Some(cb) => {
+                    let parts: Vec<str> = []
+                    for fi in picked { parts.push(reflect_fn_hand_to(ex.decls.fns[fi], cb)) }
+                    "[${std.text.join(parts, ", ")}]"
+                }
+                .None => {
+                    let parts: Vec<str> = []
+                    for fi in picked { parts.push(reflect_fn_value_code(ex.decls.fns[fi])) }
+                    reflect_list_code("FnSig", parts)
+                }
+            }
+        }
+        "sig" => {
+            let .Some(tname) = target else {
+                fail Error { at: call_span, message: "`sig!` expects a function name" }
+            }
+            let .Some(fi) = find_reflect_fn(ex.decls, tname) else {
+                fail Error { at: call_span, message: "unknown function `$tname` in `sig!`" }
+            }
+            let fdef = ex.decls.fns[fi]
+            match callback {
+                .Some(cb) => reflect_fn_hand_to(fdef, cb)
+                .None => reflect_fn_value_code(fdef)
+            }
+        }
+        _ => fail Error { at: call_span, message: "unknown reflection macro `$name!`" }
+    }
+    ex.expansions += 1
+    let mark = ex.expansions
+    ex.depths.push(depth)
+    ex.origins.push(MacroOrigin { span: call_span, name })
+    let out = relex_synth(code, call_span, mark, toks[at].glued, toks[at].newline_before)?
+    (out, close + 1)
+}
+
 priv fn expand_call(mut ex: Expander, toks: [MTok], at: u64) -> (Vec<MTok>, u64) fails { Error } {
     let name = toks[at].text.clone()
     let .Some(mi) = find_macro(ex, name) else {
@@ -1012,23 +1833,30 @@ priv fn expand_call(mut ex: Expander, toks: [MTok], at: u64) -> (Vec<MTok>, u64)
     (out, close + 1)
 }
 
-/// Expands `macro` declarations and calls over `toks`, returning the resulting
-/// token stream with synthesized texts and call-site origin metadata.
-pub fn expand_source(src: str, toks: [Tok], extra_decls: MacroDecls) -> ExpandedSource fails { Error } {
-    let _ = extra_decls
+/// Expands `macro` declarations, user macro calls, and reflection macros (`fields!`,
+/// `variants!`, `fns!`, `sig!`) over `toks`, returning the resulting token stream with
+/// synthesized texts and call-site origin metadata.
+pub fn expand_source(src: str, toks: [Tok], move extra_decls: MacroDecls) -> ExpandedSource fails { Error } {
     let mtoks = toks_to_mtoks(src, toks)
     if !needs_macro_pass(mtoks) {
         return ExpandedSource { toks: toks.to_vec(), synth_texts: [], origins: [] }
     }
-    let ex = Expander {}
-    let out: Vec<MTok> = []
+    let decls = collect_mtok_decls(mtoks, move extra_decls)
+    let ex = Expander { decls }
     let work: Vec<MTok> = mtoks
     let i: u64 = 0
     while i < work.len() {
         if is_macro_decl_at(work, i) {
             let (def, next_i) = parse_macro_decl(work, i)?
             ex.macros.push(move def)
-            i = next_i
+            let spliced: Vec<MTok> = Vec.with_capacity(work.len() - (next_i - i))
+            for j in 0..i {
+                spliced.push(MTok { kind: work[j].kind, span: work[j].span, text: work[j].text.clone(), glued: work[j].glued, newline_before: work[j].newline_before, mark: work[j].mark })
+            }
+            for j in next_i..work.len() {
+                spliced.push(MTok { kind: work[j].kind, span: work[j].span, text: work[j].text.clone(), glued: work[j].glued, newline_before: work[j].newline_before, mark: work[j].mark })
+            }
+            work = spliced
             continue
         }
         if work[i].kind == .Ident
@@ -1036,35 +1864,30 @@ pub fn expand_source(src: str, toks: [Tok], extra_decls: MacroDecls) -> Expanded
             && work[i + 1].kind == .Bang
             && work[i + 1].glued
             && is_open_delim(work[i + 2].kind)
-            && work[i + 2].glued
-            && find_macro(ex, work[i].text) is .Some(_) {
-            let (expanded, next_i) = expand_call(mut ex, work, i)?
-            // Re-scan expanded tokens so nested macro calls expand in place.
-            let spliced: Vec<MTok> = []
-            for et in move expanded { spliced.push(move et) }
-            for j in next_i..work.len() {
-                spliced.push(MTok {
-                    kind: work[j].kind
-                    span: work[j].span
-                    text: work[j].text.clone()
-                    glued: work[j].glued
-                    newline_before: work[j].newline_before
-                    mark: work[j].mark
-                })
+            && work[i + 2].glued {
+            let is_user = find_macro(ex, work[i].text) is .Some(_)
+            let is_refl = !is_user && is_reflect_macro(work[i].text)
+            if is_user || is_refl {
+                let (expanded, next_i) = if is_user {
+                    expand_call(mut ex, work, i)?
+                } else {
+                    expand_reflect_call(mut ex, work, i)?
+                }
+                // Splice in place so surrounding context (e.g. `let x = ...`) is preserved
+                // for statement-vs-expression checks on nested expansions.
+                let spliced: Vec<MTok> = Vec.with_capacity(i + expanded.len() + (work.len() - next_i))
+                for j in 0..i {
+                    spliced.push(MTok { kind: work[j].kind, span: work[j].span, text: work[j].text.clone(), glued: work[j].glued, newline_before: work[j].newline_before, mark: work[j].mark })
+                }
+                for et in move expanded { spliced.push(move et) }
+                for j in next_i..work.len() {
+                    spliced.push(MTok { kind: work[j].kind, span: work[j].span, text: work[j].text.clone(), glued: work[j].glued, newline_before: work[j].newline_before, mark: work[j].mark })
+                }
+                work = spliced
+                continue
             }
-            work = spliced
-            i = 0
-            continue
         }
-        out.push(MTok {
-            kind: work[i].kind
-            span: work[i].span
-            text: work[i].text.clone()
-            glued: work[i].glued
-            newline_before: work[i].newline_before
-            mark: work[i].mark
-        })
         i += 1
     }
-    mtoks_to_expanded(move out, move ex.origins)
+    mtoks_to_expanded(move work, move ex.origins)
 }
