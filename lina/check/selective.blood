@@ -1,0 +1,200 @@
+namespace lina.check
+
+/// True when `scrutinee` is the hidden binder of a selective `catch { Pattern => expr }`.
+priv fn is_selective_catch_scrutinee(m: lina.syntax.Module, scrutinee: lina.syntax.ExprId) -> bool {
+    let e = m.expr(scrutinee)
+    if e.kind is .Name(n) { return n == lina.syntax.SELECTIVE_CATCH_BINDER }
+    false
+}
+
+/// The error types of caught error type `scrut_ty` that the arms in `seen` do not fully
+/// handle. A selective `catch` propagates these unchanged. An enum whose arms handle some
+/// variants outright leaves only its other variants (`EnumVariant`), so a later `catch`
+/// need not handle the ones already handled.
+priv fn selective_catch_residual(out: Checked, seen: [Vec<NormPat>], scrut_ty: Ty) -> Vec<Ty> {
+    let rest: Vec<Ty> = []
+    match scrut_ty {
+        .Error | .Never => {}
+        .AnyErr(sid) => {
+            if sid.to_u64() < out.err_sets.len() {
+                let members = out.err_sets[sid.to_u64()]
+                for i in 0..members.len() {
+                    let midx = i.to_u32()
+                    let probe: NormPat = .ErrMember { idx: midx, inner: Box.new(.Wild) }
+                    if !is_useful(out, seen, [probe], [scrut_ty.clone()]) { continue }
+                    let left = members[i].clone()
+                    if left is .Enum(e) {
+                        let open: Vec<u32> = []
+                        for vi in 0..out.enums[e].variants.len() {
+                            let v = vi.to_u32()
+                            let vprobe: NormPat = .ErrMember { idx: midx, inner: Box.new(variant_probe(out, e, v)) }
+                            if is_useful(out, seen, [vprobe], [scrut_ty.clone()]) { open.push(v) }
+                        }
+                        push_enum_rest(out, mut rest, e, open)
+                    } else {
+                        let _ = add_err_ty(out, mut rest, left)
+                    }
+                }
+            }
+        }
+        .Enum(e) => {
+            let open: Vec<u32> = []
+            for vi in 0..out.enums[e].variants.len() {
+                let v = vi.to_u32()
+                if is_useful(out, seen, [variant_probe(out, e, v)], [scrut_ty.clone()]) { open.push(v) }
+            }
+            push_enum_rest(out, mut rest, e, open)
+        }
+        _ => {
+            if is_useful(out, seen, [.Wild], [scrut_ty.clone()]) { rest.push(scrut_ty.clone()) }
+        }
+    }
+    rest
+}
+
+/// A pattern for variant `v` of enum `e` with every payload and field a wildcard.
+priv fn variant_probe(out: Checked, e: u32, v: u32) -> NormPat {
+    let np = out.enums[e].variants[v].payload.len()
+    let nf = out.enums[e].variants[v].fields.len()
+    .Variant { idx: v, args: Vec.filled(np + nf, .Wild) }
+}
+
+/// Adds the variants `open` of enum `e` left unhandled to `rest` (the whole enum when none was handled).
+priv fn push_enum_rest(out: Checked, mut rest: Vec<Ty>, e: u32, open: [u32]) {
+    if open.len() == out.enums[e].variants.len() {
+        let _ = add_err_ty(out, mut rest, .Enum(e))
+        return
+    }
+    for v in open {
+        let _ = add_err_ty(out, mut rest, .EnumVariant(e, v))
+    }
+}
+
+/// After the arms of selective `catch` `id` are checked, sends the errors they leave unmatched
+/// to the enclosing `try` block or function. A function that cannot fail must handle them all.
+priv fn propagate_selective_residual(mut c: Checker, m: lina.syntax.Module, id: lina.syntax.ExprId, handler: lina.syntax.ExprId) {
+    let rest = c.out.catch_residual.lookup(handler.raw) ?? []
+    if rest.len() == 0 { return }
+    let at = m.expr(id).span
+    if c.try_depth == 0 && !(c.ret is .Fallible(_)) {
+        if c.ret is .Error { return }
+        let shown = format_err_slice(c.out, rest)
+        let ret = c.out.show_ty(c.ret)
+        report(mut c, at, "this `catch` does not handle `$shown`; add an arm for it, or return `$ret!` so it propagates")
+        return
+    }
+    for t in rest {
+        record_raised_ty(mut c, at, t)
+    }
+}
+
+/// True when `m` has a selective `catch { Pattern => expr }`.
+priv fn module_has_selective_catch(m: lina.syntax.Module) -> bool {
+    for ex in m.exprs {
+        if ex.kind is .Catch { selective: true, .. } { return true }
+    }
+    false
+}
+
+/// Re-runs the error-set prepass until the per-function sets stop growing. A selective `catch`
+/// re-raises what it leaves unmatched, so a chain of them needs one pass per link; the sets only
+/// grow, and the pass count is bounded by the number of functions.
+priv fn settle_selective_err_sets(m: lina.syntax.Module, move prev: Vec<Vec<Ty>>, move cur: Vec<Vec<Ty>>) -> Vec<Vec<Ty>> {
+    if !module_has_selective_catch(m) { return cur }
+    let limit = cur.len() + 1
+    let passes: u64 = 0
+    while prev != cur && passes < limit {
+        let probe = build_decl_checker(m)
+        probe.pre_fn_err_sets = cur.clone()
+        check_bodies_pass(mut probe, m)
+        let next = solve_err_set_fixpoint(probe.out, probe.fn_direct_raises, probe.fn_prop_edges)
+        apply_declared_err_overrides(probe.out, mut next)
+        prev = cur
+        cur = next
+        passes += 1
+    }
+    cur
+}
+
+/// Removes every `EnumVariant` of enum `e` from error set `set`.
+priv fn drop_enum_variants(mut set: Vec<Ty>, e: u32) {
+    let kept: Vec<Ty> = []
+    for t in set {
+        let same = if t is .EnumVariant(xe, _) { xe == e } else { false }
+        if !same { kept.push(t.clone()) }
+    }
+    set = kept
+}
+
+/// How many variants of enum `e` error set `set` holds one by one.
+priv fn enum_variants_in(set: [Ty], e: u32) -> u64 {
+    let n: u64 = 0
+    for t in set {
+        if t is .EnumVariant(xe, _) && xe == e { n += 1 }
+    }
+    n
+}
+
+/// True when error set `set` admits error type `t`: `t` itself, or the whole enum of variant `t`.
+priv fn err_set_covers(set: [Ty], t: Ty) -> bool {
+    let whole: Option<Ty> = if t is .EnumVariant(e, _) { .Some(.Enum(e)) } else { .None }
+    for s in set {
+        if s == t { return true }
+        if whole is .Some(w) && s == w { return true }
+    }
+    false
+}
+
+/// The pattern that matches error type `t` in caught set `set_id`, with the type a binding of
+/// it gets: its member, or for an enum held as single variants every one of them (a binding
+/// is then that variant when only one is left, else the whole enum).
+priv fn err_set_type_pat(out: Checked, set_id: u32, t: Ty) -> Option<(NormPat, Ty)> {
+    if set_id.to_u64() >= out.err_sets.len() { return .None }
+    let members = out.err_sets[set_id.to_u64()]
+    let alts: Vec<NormPat> = []
+    let last: Ty = t.clone()
+    for i in 0..members.len() {
+        if members[i] == t { return .Some((.ErrMember { idx: i.to_u32(), inner: Box.new(.Wild) }, t.clone())) }
+        let same = if t is .Enum(e) && members[i] is .EnumVariant(me, _) { me == e } else { false }
+        if same {
+            alts.push(.ErrMember { idx: i.to_u32(), inner: Box.new(.Wild) })
+            last = members[i].clone()
+        }
+    }
+    if alts.len() == 0 { return .None }
+    if alts.len() == 1 { return .Some((alts.pop() ?? .Wild, last)) }
+    .Some((.Or(alts), t.clone()))
+}
+
+/// The key `Checked.err_pat_member` files pattern `pat` under: where it starts.
+pub fn err_pat_key(m: lina.syntax.Module, pat: lina.syntax.Pat) -> u32 {
+    if pat is .Lit(eid) { return m.expr(eid).span.start }
+    pat_span_of(pat).start
+}
+
+/// Records which error type of a mixed caught set pattern `pat` tests (checked as `np`), so
+/// a lowering reads the answer instead of resolving the pattern again. A single variant is
+/// recorded as its whole enum, the type it travels as.
+priv fn note_err_pat_member(mut out: Checked, m: lina.syntax.Module, pat: lina.syntax.Pat, set_id: u32, np: NormPat) {
+    if set_id.to_u64() >= out.err_sets.len() { return }
+    let members = out.err_sets[set_id.to_u64()].clone()
+    let found: Option<Ty> = .None
+    let idxs: Vec<u32> = []
+    match np {
+        .ErrMember { idx, .. } => idxs.push(idx)
+        .Or(alts) => {
+            for a in alts {
+                if a is .ErrMember { idx, .. } { idxs.push(idx) } else { return }
+            }
+        }
+        _ => return
+    }
+    for i in idxs {
+        if i.to_u64() >= members.len() { return }
+        let t = members[i.to_u64()].clone()
+        let whole: Ty = if t is .EnumVariant(e, _) { .Enum(e) } else { t }
+        if found is .Some(prev) && prev != whole { return }
+        found = .Some(whole)
+    }
+    if found is .Some(t) { out.err_pat_member.insert(err_pat_key(m, pat), t) }
+}
