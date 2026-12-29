@@ -21,6 +21,8 @@ pub struct LoadedUnit {
     pub is_root: bool = false
     /// Maps each local `use "..." as k;` alias in this unit to the target unit index in `units`.
     pub alias_targets: Map<str, u64> = Map.new()
+    /// Unaliased `use "..."` dependency unit indices in `units`.
+    pub unaliased_deps: Vec<u64> = []
     /// Unqualified std-kit imports active in this unit.
     pub std_imports: Vec<StdImportLink> = []
 }
@@ -1608,8 +1610,8 @@ priv fn rename_pat_priv_types(move pat: lina.syntax.Pat, renames: Map<str, str>)
     }
 }
 
-/// Renames private (`!is_pub`) types in an included unaliased unit when their bare name
-/// collides with a type declared in the root file, a `pub` type, or a later unaliased unit.
+/// Renames colliding types (private or `pub`) in included unaliased units when their bare name
+/// collides with a type declared in the root file or a higher-precedence unaliased unit.
 priv fn rename_unit_priv_types(mut m: lina.syntax.Module, renames: Map<str, str>) {
     if renames.len() == 0 { return }
     for ti in 0..m.types.len() {
@@ -1710,33 +1712,36 @@ priv fn rename_unit_priv_types(mut m: lina.syntax.Module, renames: Map<str, str>
         let item = m.items[ii].clone()
         match item {
             .Struct(def) => {
-                if !def.is_pub {
-                    if renames.get_cloned(def.name) is .Some(mapped) {
-                        let nd = def
-                        nd.name = mapped
-                        let nms: Vec<lina.syntax.FnDef> = []
-                        for mf in move nd.methods {
-                            let nmf = mf
-                            nmf.owner = rename_opt_type(nmf.owner, renames)
-                            nms.push(nmf)
-                        }
-                        nd.methods = nms
-                        m.items[ii] = .Struct(nd)
+                if renames.get_cloned(def.name) is .Some(mapped) {
+                    let nd = def
+                    nd.name = mapped
+                    let nms: Vec<lina.syntax.FnDef> = []
+                    for mf in move nd.methods {
+                        let nmf = mf
+                        nmf.owner = rename_opt_type(nmf.owner, renames)
+                        nms.push(nmf)
                     }
+                    nd.methods = nms
+                    m.items[ii] = .Struct(nd)
                 }
             }
             .Enum(def) => {
-                if !def.is_pub {
-                    if renames.get_cloned(def.name) is .Some(mapped) {
-                        let nd = def
-                        nd.name = mapped
-                        m.items[ii] = .Enum(nd)
-                    }
+                if renames.get_cloned(def.name) is .Some(mapped) {
+                    let nd = def
+                    nd.name = mapped
+                    m.items[ii] = .Enum(nd)
+                }
+            }
+            .ExternService(def) => {
+                if renames.get_cloned(def.name) is .Some(mapped) {
+                    let nd = def
+                    nd.name = mapped
+                    m.items[ii] = .ExternService(nd)
                 }
             }
             .TypeAlias(def) => {
                 let nd = def
-                if !nd.is_pub && nd.owner is .None && nd.pact is .None {
+                if nd.owner is .None && nd.pact is .None {
                     if renames.get_cloned(nd.name) is .Some(mapped) {
                         nd.name = mapped
                     }
@@ -1766,17 +1771,28 @@ priv fn rename_unit_priv_types(mut m: lina.syntax.Module, renames: Map<str, str>
     }
 }
 
+/// Strict total order deciding which unaliased unit keeps the bare name of a colliding type:
+/// root beats non-root, `pub` beats private, and a later unit beats an earlier one.
+priv fn type_decl_outranks(units: [LoadedUnit], all_decls: [UnitDecls], j: u64, i: u64, nm: str) -> bool {
+    if units[j].is_root && !units[i].is_root { return true }
+    if units[i].is_root { return false }
+    let i_pub = all_decls[i].pub_types.contains(nm)
+    let j_pub = all_decls[j].pub_types.contains(nm)
+    if !i_pub && j_pub { return true }
+    if i_pub && !j_pub { return false }
+    j > i
+}
+
 priv fn compute_colliding_priv_types(units: [LoadedUnit], all_decls: [UnitDecls]) -> Vec<Map<str, str>> {
     let out: Vec<Map<str, str>> = []
     for i in 0..units.len() {
         let renames: Map<str, str> = Map.new()
         if !units[i].is_root && units[i].prefix is .None {
             for nm in all_decls[i].types.items_view() {
-                if all_decls[i].pub_types.contains(nm) { continue }
                 let collides = for j in 0..units.len() {
                     if j == i || units[j].prefix is .Some(_) { continue }
                     if !all_decls[j].types.contains(nm) { continue }
-                    if units[j].is_root || all_decls[j].pub_types.contains(nm) || j > i {
+                    if type_decl_outranks(units, all_decls, j, i, nm) {
                         break true
                     }
                 } else {
@@ -1788,6 +1804,41 @@ priv fn compute_colliding_priv_types(units: [LoadedUnit], all_decls: [UnitDecls]
             }
         }
         out.push(renames)
+    }
+    // Propagate renamed `pub` types to units that import the renamed unit unaliased
+    // and do not declare their own type of that name (unless they also import an unrenamed one).
+    for i in 0..units.len() {
+        let visited: Set<u64> = Set.new()
+        let queue: Vec<u64> = units[i].unaliased_deps.clone()
+        let kept_bare: Set<str> = Set.new()
+        let inherited: Map<str, str> = Map.new()
+        let qhead: u64 = 0
+        while qhead < queue.len() {
+            let d = queue[qhead]
+            qhead += 1
+            if !visited.insert(d) || units[d].prefix is .Some(_) { continue }
+            for nm in all_decls[d].pub_types.items_view() {
+                if all_decls[i].types.contains(nm) { continue }
+                match out[d].get_cloned(nm) {
+                    .Some(mapped) => {
+                        if !kept_bare.contains(nm) && !inherited.contains(nm) {
+                            inherited.insert(nm.clone(), mapped)
+                        }
+                    }
+                    .None => {
+                        let _ = kept_bare.insert(nm.clone())
+                    }
+                }
+            }
+            for grand in units[d].unaliased_deps {
+                if !visited.contains(grand) { queue.push(grand) }
+            }
+        }
+        inherited.for_each { nm, mapped =>
+            if !kept_bare.contains(nm) && !out[i].contains(nm) {
+                out[i].insert(nm.clone(), mapped.clone())
+            }
+        }
     }
     out
 }
