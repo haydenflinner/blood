@@ -243,6 +243,57 @@ boundary takes over the other's piece.
 - **Semantic break.** Value semantics changes the meaning of existing Lina
   programs that mutate through aliases.
 
+## 7a. Differences from Lina on purpose (the list for corpus migration)
+
+Each line is a rule of Lina′ that makes some existing Lina program need an
+edit. `lina migrate --write` makes the edits marked (auto) over a whole
+multi-file program; the others are hand edits and should stay few.
+
+Language:
+
+- **A value is its own.** Assigning or passing a struct, list or dict copies
+  it. A function that changes a parameter and does not return it is refused
+  as a lost change; the fix is `inout` on the parameter and `&name` at the
+  call (auto), and a temporary passed to such a parameter is first bound with
+  `let` (auto, for a call that is a statement or the value of a `let`).
+- **One level of null.** `T??` is `T?`. A variant pattern matches a `T?`
+  value directly.
+- **Float `==` is refused.** Compare with a tolerance or an ordering.
+- **An error is its message text.** `raise` takes text (a template string is
+  rendered where it is raised); `catch |e|` binds a `str`. `e is Template`
+  and `e.holes()` on an error are refused with that explanation. One file in
+  the owner's tree uses them (`host/web/lessons/tyro-kit.lina`, the block at
+  lines 988-990 and the `check _bad_flag_holes == 2` line).
+- **A type test that can never hold is refused**, not false.
+- **`machine` declarations are refused today**; a state machine is written
+  as an enum and functions.
+- **Comments are `//`.** A leading `#` line (literate headings in some
+  lesson files) is not a comment. Planned as (auto).
+- **A closure that escapes may not change a captured variable**; a local
+  closure that is only called in place may.
+- **Unknown backslash escapes keep the backslash**, so a regular expression
+  in a plain string reads as written; `re"..."` literals are checked when
+  the program is checked.
+- **Component blocks (`props`, `effect`, `html`, `style`) parse but do not
+  check.** They exist for the TypeScript generator only.
+- **Linear enums**: the declaration is accepted and a linear value that is
+  never used, or is thrown away, is refused. Exactly-once use across
+  branches, inside containers and through fields is not enforced yet.
+
+Library:
+
+- The std kits are Lina′ source (`lina/std/*.lina`) over bound host functions
+  (`lina/sys`, `lina/sysx`). A host handle (`Child`, a socket, a file lock)
+  is a plain id; using a closed one returns an error value.
+- `fs::*_bytes` use `[int]`. `str.sed` returns `str`.
+- Killing a whole process group is not available: the granular host surface
+  has no call for a negative pid, and this work does not widen it.
+- `pkg/tls` behind `std::http` is unaudited (Blood's own statement).
+
+Where the takeover stands is measured, not listed here: see the receipts
+file named in the final report (binary sizes, build time and memory, the
+smoke table of the owner's own commands).
+
 ## 8. Evidence (measured on this machine)
 
 - Baseline on branch `lina`: `blood check lina/` ok; `blood test lina/`
