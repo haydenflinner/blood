@@ -18,6 +18,7 @@ priv struct Site {
 }
 
 priv struct Builder {
+    priv narrowed: Map<str, Place> = Map.new()
     priv sites: Map<u32, Site> = Map.new()
     priv owner: str = ""
     priv tape: Vec<Step> = []
@@ -184,6 +185,20 @@ priv fn bind_body(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, 
     }
 }
 
+// A narrowed local is a second checker binding to the same register.
+// Restrict the source slot to the condition and uses to its lexical region.
+priv fn bind_narrow(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, cond: lina.syntax.ExprId, scope: lina.syntax.Span, name: str) {
+    let test_span = m.expr(cond).span
+    for i in 0..c.target.len() {
+        let at = m.exprs[i].span
+        if at.start >= test_span.start && at.end <= test_span.end && c.target[i] is .Local(slot)
+            && c.locals[slot].name == name && b.locals[slot] is .Some(p) {
+            bind_body(mut b, m, c, scope, name, p)
+            return
+        }
+    }
+}
+
 priv fn collect_column(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, iter: lina.syntax.ExprId, body: lina.syntax.ExprId, at: lina.syntax.Span) -> Place fails { Refusal } {
     // Only reads of this binder and literal broadcasts are effect-free.
     if c.expr_ty[iter.raw] is .List(.Float) && m.expr(body).kind is .Binary { op, lhs, rhs } {
@@ -306,7 +321,7 @@ priv fn ui_call(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, ca
         if spec.ret is .Text { return unary(mut b, .Outline, tree)? }
         let callback = reserve(mut b)?
         let arg = reserve(mut b)?
-        if args.len() == 3 { copy_into(mut b, arg, fields[3])? }
+        if args.len() >= 3 { copy_into(mut b, arg, fields[3])? }
         let event = b.strings.len().to_i64()
         b.strings.push(name.clone())
         put(mut b, .FindWidget, callback.start, tree.start, fields[2].start, false, event)
@@ -315,6 +330,7 @@ priv fn ui_call(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, ca
         let skip = branch(mut b, .Unless, found.start)
         let inputs: Vec<Place> = [model]
         if name != "click" { inputs.push(arg) }
+        if args.len() == 4 { inputs.push(fields[4]) }
         let updated = invoke(mut b, c, .CallValue, callback, inputs)?
         copy_into(mut b, result, updated)?
         patch(mut b, skip)
@@ -433,6 +449,23 @@ priv fn raw_expr(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, i
     let at = e.span
     let unit = Place { start: 0 }
     let target = c.target[id.raw]
+    if c.narrow_reads.lookup(id.raw) is .Some(key) {
+        return b.narrowed.lookup_str(key) ?? fail unsupported(at, "narrowed place")
+    }
+    let site = c.narrow_place_conds.lookup(id.raw)
+    if site.is_none() { site = c.narrow_place_exits.lookup(id.raw) }
+    if site.is_none() { site = c.narrow_place_flips.lookup(id.raw) }
+    if site is .Some(probe) {
+        let source = expression(mut b, m, c, probe.target)?
+        if probe.key is .Some(key_id) {
+            let key = expression(mut b, m, c, key_id)?
+            source = project(mut b, source, key, true)?
+        }
+        b.narrowed.insert(probe.shadow.clone(), source)
+    }
+    if !b.block_scopes.is_empty() && c.narrow_conds.lookup(id.raw) is .Some(narrow) {
+        bind_narrow(mut b, m, c, id, b.block_scopes[b.block_scopes.len() - 1], narrow)
+    }
     if target is .Builtin(.FloatInf) { return literal(mut b, 0, std.f64.INFINITY, true)? }
     if target is .Builtin(.FloatNegInf) { return literal(mut b, 0, -std.f64.INFINITY, true)? }
     if target is .Builtin(.FloatNan) { return literal(mut b, 0, std.f64.NAN, true)? }
@@ -577,7 +610,12 @@ priv fn raw_expr(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, i
             let x = expression(mut b, m, c, scrutinee)?
             let d = reserve(mut b)?
             let done: Vec<u64> = []
-            for arm in arms {
+            for i in 0..arms.len() {
+                let arm = arms[i]
+                // A return expression spans its keyword. The arm's lexical
+                // region also includes the value after that keyword.
+                let end = if i + 1 < arms.len() { arms[i + 1].span.start } else { at.end }
+                let scope = lina.syntax.Span { start: arm.span.start, end }
                 let alternatives: Vec<lina.syntax.Pat> = match arm.pat {
                     .Or { alts, .. } => alts.clone()
                     _ => [arm.pat.clone()]
@@ -585,7 +623,7 @@ priv fn raw_expr(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, i
                 for pat in alternatives {
                     let reject: Vec<u64> = []
                     let saved = b.locals.clone()
-                    pattern(mut b, m, c, arm.span, pat, c.expr_ty[scrutinee.raw], x, mut reject)?
+                    pattern(mut b, m, c, scope, pat, c.expr_ty[scrutinee.raw], x, mut reject)?
                     if arm.guard is .Some(g) {
                         let ok = expression(mut b, m, c, g)?
                         reject.push(branch(mut b, .Unless, ok.start))
@@ -601,6 +639,10 @@ priv fn raw_expr(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, i
             d
         }
         .If { cond, then, otherwise } => {
+            if c.narrow_flips.lookup(id.raw) is .Some(name) { bind_narrow(mut b, m, c, cond, at, name) }
+            if !b.block_scopes.is_empty() && c.narrow_exits.lookup(id.raw) is .Some(name) {
+                bind_narrow(mut b, m, c, cond, b.block_scopes[b.block_scopes.len() - 1], name)
+            }
             let test_value = expression(mut b, m, c, cond)?
             let no = branch(mut b, .Unless, test_value.start)
             let yes = block(mut b, m, c, then)?
@@ -697,6 +739,21 @@ priv fn raw_expr(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, i
                 let lo = expression(mut b, m, c, args[0].value)?
                 let hi = expression(mut b, m, c, args[1].value)?
                 put(mut b, .Slice, d.start, p.start, lo.start, false, hi.start)
+            } else if name == "slice_from" {
+                let lo = expression(mut b, m, c, args[0].value)?
+                let hi = unary(mut b, .Length, p)?
+                put(mut b, .Slice, d.start, p.start, lo.start, false, hi.start)
+            } else if name == "chars" { put(mut b, .Chars, d.start, p.start) }
+            else if name == "to_upper" { put(mut b, .Upper, d.start, p.start) }
+            else if name == "round" { put(mut b, .Round, d.start, p.start) }
+            else if name == "format" && args.len() == 1 && floating(c, recv) {
+                let digits = expression(mut b, m, c, args[0].value)?
+                put(mut b, .Fixed, d.start, p.start, digits.start)
+            } else if name == "clamp" && args.len() == 2 {
+                let lo = expression(mut b, m, c, args[0].value)?
+                let hi = expression(mut b, m, c, args[1].value)?
+                put(mut b, .Max, d.start, p.start, lo.start, floating(c, recv))
+                put(mut b, .Min, d.start, d.start, hi.start, floating(c, recv))
             } else if name == "trim" && c.expr_ty[recv.raw] is .Str {
                 put(mut b, .Trim, d.start, p.start)
             } else if (name == "starts_with" || name == "contains") && c.expr_ty[recv.raw] is .Str {
@@ -905,9 +962,10 @@ priv fn block(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, id: 
     let body = m.block(id)
     b.block_scopes.push(body.span)
     for s in body.stmts { statement(mut b, m, c, s)? }
+    let result: Option<Place> = .None
+    if body.tail is .Some(t) { result = .Some(expression(mut b, m, c, t)?) }
     let _ = b.block_scopes.pop() ?? body.span
-    if body.tail is .Some(t) { return .Some(expression(mut b, m, c, t)?) }
-    .None
+    result
 }
 
 @derive(Copy)

@@ -3,7 +3,7 @@ export function load(bytes, dispatch) {
     const module = new WebAssembly.Module(bytes)
     function lina_plugin(id, method, request, size, ptr, rows) {
         const data = new Float64Array(vm.memory.buffer, ptr >>> 0, rows)
-        return dispatch(id, method, data, new Uint8Array(vm.memory.buffer, request >>> 0, size))
+        return dispatch(BigInt.asUintN(64, id), method >>> 0, data, new Uint8Array(vm.memory.buffer, request >>> 0, size))
     }
     const vm = new WebAssembly.Instance(module, { env: { lina_plugin } }).exports
     vm.__wasm_call_ctors?.()

@@ -45,7 +45,7 @@ assert.deepEqual(source(counter), first)
 
 // Vary the actual editor text. Include parsing, checking, lowering, model
 // updates, view construction and the host's UTF-8 decode in every sample.
-for (const [name, checks] of [["roster",10], ["collect",15], ["iteration",17], ["enum_methods",15], ["tuples",21], ["dict_members",26], ["expr_eval",8], ["closures",8], ["dicts",21], ["fallible",14], ["ui-counter",5], ["ui-timer",6], ["ui-crud",11], ["ui-todo",14]]) {
+for (const [name, checks] of [["roster",10], ["collect",15], ["iteration",17], ["enum_methods",15], ["tuples",21], ["dict_members",26], ["expr_eval",8], ["closures",8], ["dicts",21], ["fallible",14], ["ui-counter",5], ["ui-timer",6], ["ui-crud",11], ["ui-todo",14], ["ui-temperature",12], ["ui-flight",22], ["ui-circles",19], ["ui-cells",23]]) {
     const text = example(name)
     let frame = ""
     let delivered = 0
@@ -63,7 +63,7 @@ for (const [name, checks] of [["roster",10], ["collect",15], ["iteration",17], [
     const first = performance.now() - start
     assert.deepEqual(result, {ok: true, message: `ok: ${checks} checks\n`}, name + ": " + result.message)
     if (name.startsWith("ui-")) assert.match(frame, /heading /)
-    const edited = text.replace("Clicks", "Presses").replace('heading("Timer")', 'heading("Clock")').replace('heading("CRUD")', 'heading("Roster")') + "\n"
+    const edited = text.replace("Clicks", "Presses").replace(/heading\("([^"]+)"\)/, 'heading("$1 edited")') + "\n"
     const warm = performance.now()
     for (let i = 0; i < 100; i++) {
         const edit = performance.now()
