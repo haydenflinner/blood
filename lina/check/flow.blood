@@ -12,6 +12,8 @@ priv struct LoopFrame {
     is_for: bool = false
     /// Whether a `collect` statement or expression was seen in this `for` loop.
     has_collect: bool = false
+    /// Whether this frame is a `for inout` loop (which cannot receive `collect`).
+    is_inout: bool = false
     /// The element type collected by this `for` loop, once known.
     collect_ty: Option<Ty> = .None
 }
@@ -239,6 +241,11 @@ priv fn check_collect(mut c: Checker, m: lina.syntax.Module, at: lina.syntax.Spa
         report(mut c, at, "`collect` can only be used inside a `for` loop")
         return .Unit
     }
+    if c.loops[idx].is_inout {
+        let _ = infer(mut c, m, val, .None)
+        report(mut c, at, "for inout changes the list in place; it cannot build a list")
+        return .Unit
+    }
     c.loops[idx].has_collect = true
     let want = c.loops[idx].collect_ty.clone()
     if want is .Some(w) {
@@ -252,8 +259,77 @@ priv fn check_collect(mut c: Checker, m: lina.syntax.Module, at: lina.syntax.Spa
     .Unit
 }
 
-priv fn check_for(mut c: Checker, m: lina.syntax.Module, stmt_id: u32, at: lina.syntax.Span, binders: [str], iter: lina.syntax.ExprId, body: lina.syntax.BlockId, skip_null: bool, guard: Option<lina.syntax.ExprId>) {
+/// Extracts the mutable place root of `iter` for `for inout`, returning
+/// `(local_slot, global_idx, root_name)` or `.None` when `iter` is not a mutable place.
+priv fn for_inout_root(c: Checker, m: lina.syntax.Module, iter: lina.syntax.ExprId) -> Option<(Option<u32>, Option<u32>, str)> {
+    let at = iter
+    loop {
+        match m.expr(at).kind {
+            .Field { base, .. } => at = base
+            .Index { base, .. } => {
+                if c.out.unwrap_refined(c.out.expr_ty[base.raw]) is .Dict(_, _) { return .None }
+                at = base
+            }
+            _ => break
+        }
+    }
+    match c.out.target[at.raw] {
+        .Local(slot) => .Some((.Some(slot), .None, c.out.locals[slot].name.clone()))
+        .Global(g) => {
+            if c.out.globals[g].is_const { .None } else { .Some((.None, .Some(g), c.out.globals[g].name.clone())) }
+        }
+        _ => .None
+    }
+}
+
+priv fn check_for(mut c: Checker, m: lina.syntax.Module, stmt_id: u32, at: lina.syntax.Span, binders: [str], iter: lina.syntax.ExprId, body: lina.syntax.BlockId, skip_null: bool, guard: Option<lina.syntax.ExprId>, inout: bool) {
     let mark = c.locals.len()
+    if inout {
+        let slots: Vec<u32> = []
+        let active_pushed = false
+        if m.expr(iter).kind is .Range { .. } {
+            report(mut c, at, "for inout needs a list that can be changed, such as a local, a field of one, or an inout parameter")
+            let slot = bind(mut c, binders[0].clone(), .Error, false)
+            c.out.locals[slot].inout = true
+            note_loop_binder(mut c, slot, at, mut slots)
+            c.out.loop_binders.insert(at.start, slots)
+        } else {
+            let prev_assign = c.in_assign_target
+            c.in_assign_target = true
+            let iter_ty = infer(mut c, m, iter, .None)
+            c.in_assign_target = prev_assign
+            let base_ty = c.out.unwrap_refined(iter_ty)
+            let root = for_inout_root(c, m, iter)
+            let elem: Ty = if base_ty is .List(inner) { inner.clone() } else { .Error }
+            if !(iter_ty is .Error) && (root is .None || !(base_ty is .List(_))) {
+                report(mut c, at, "for inout needs a list that can be changed, such as a local, a field of one, or an inout parameter")
+            } else if root is .Some((rl, rg, rname)) {
+                if rl is .Some(_) {
+                    mark_mutated(mut c, m, iter)
+                } else {
+                    c.out.has_top_mutation = true
+                }
+                c.active_for_inout.push(ActiveForInout { local: rl, global: rg, root_name: rname, binder: binders[0].clone() })
+                active_pushed = true
+            }
+            let slot = bind(mut c, binders[0].clone(), elem, false)
+            c.out.locals[slot].inout = true
+            note_loop_binder(mut c, slot, at, mut slots)
+            c.out.loop_binders.insert(at.start, slots)
+        }
+        if guard is .Some(g) { expect(mut c, m, g, .Bool) }
+        invalidate_loop_narrows(mut c, m, body)
+        let after_snap = snapshot_narrow(c)
+        c.loops.push(LoopFrame { takes_value: false, break_ty: .None, is_for: true, is_inout: true })
+        let _ = infer_block_discarded(mut c, m, body)
+        let _ = pop_loop(mut c)
+        if active_pushed {
+            c.active_for_inout.truncate(c.active_for_inout.len() - 1)
+        }
+        restore_narrow(mut c, after_snap)
+        c.locals.truncate(mark)
+        return
+    }
     bind_for_vars(mut c, m, at, binders, iter, skip_null)
     if guard is .Some(g) { expect(mut c, m, g, .Bool) }
     invalidate_loop_narrows(mut c, m, body)
