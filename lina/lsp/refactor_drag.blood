@@ -1,0 +1,446 @@
+namespace lina.lsp
+
+priv const MOVE_REACH: u64 = 6
+priv const EXTRACT_DEPTH: u64 = 3
+
+/// One drop target where a dragged piece of code may land.
+@derive(Eq, Show)
+pub struct CodeDrag {
+    pub label: str
+    pub kind: str
+    pub edits: Vec<TextEdit>
+    pub lands: u64
+}
+
+/// Converts a `CodeDrag` into the shared `RefactorPlan` edit list.
+pub fn CodeDrag.to_plan(d: CodeDrag) -> RefactorPlan {
+    RefactorPlan {
+        title: d.label.clone()
+        edits: d.edits.clone()
+    }
+}
+
+/// Drag targets for the code at a byte offset: grabbed byte span, short description,
+/// and the candidate drops whose edited source still parses and checks cleanly.
+@derive(Eq, Show)
+pub struct CodeDrags {
+    pub grab_start: u64
+    pub grab_end: u64
+    pub what: str
+    pub cands: Vec<CodeDrag>
+}
+
+priv fn checks_clean(src: str) -> bool {
+    let parsed = try lina.syntax.parse(src)
+    let .Ok(m) = parsed else { return false }
+    lina.check.check(m).diags.len() == 0
+}
+
+priv fn keep_valid_drags(src: str, move cands: Vec<CodeDrag>) -> Vec<CodeDrag> {
+    let out: Vec<CodeDrag> = []
+    for cand in move cands {
+        if checks_clean(apply_edits(src, cand.edits)) {
+            out.push(move cand)
+        }
+    }
+    out
+}
+
+priv fn covers_byte(sp: lina.syntax.Span, off: u64) -> bool {
+    sp.start.to_u64() <= off && off < sp.end.to_u64()
+}
+
+priv fn within_span(inner: lina.syntax.Span, outer: lina.syntax.Span) -> bool {
+    outer.start <= inner.start && inner.end <= outer.end
+}
+
+priv fn next_line_start(src: str, at: u64) -> u64 {
+    let i = if at <= src.len() { at } else { src.len() }
+    while i < src.len() {
+        if src.byte(i) == '\n' { return i + 1 }
+        i += 1
+    }
+    src.len()
+}
+
+priv fn line_number_at(src: str, at: u64) -> u64 {
+    let lim = if at <= src.len() { at } else { src.len() }
+    let line: u64 = 1
+    for i in 0..lim {
+        if src.byte(i) == '\n' { line += 1 }
+    }
+    line
+}
+
+priv fn first_line_preview(src: str, lo: u64, hi: u64) -> str {
+    let a = if lo <= src.len() { lo } else { src.len() }
+    let b = if hi <= src.len() { hi } else { src.len() }
+    let end_ln = a
+    while end_ln < b && src.byte(end_ln) != '\n' && src.byte(end_ln) != '\r' {
+        end_ln += 1
+    }
+    let trimmed = src[a..end_ln].trim()
+    let max_bytes: u64 = 40
+    if trimmed.len() <= max_bytes {
+        trimmed
+    } else {
+        let cut = trimmed.floor_char_boundary(max_bytes)
+        trimmed[0..cut].clone()
+    }
+}
+
+priv fn whole_lines_span(src: str, sp: lina.syntax.Span) -> Option<(u64, u64)> {
+    let s = sp.start.to_u64()
+    let e = if sp.end.to_u64() <= src.len() { sp.end.to_u64() } else { src.len() }
+    let ls = line_start(src, s)
+    if src[ls..s].trim().len() > 0 { return .None }
+    let le = next_line_start(src, e)
+    let tail = src[e..le].trim()
+    let ok = tail.len() == 0 || tail == ";" || tail.starts_with("//") || tail.starts_with("; //")
+    if !ok { return .None }
+    .Some((ls, le))
+}
+
+priv fn swap_edits(src: str, a: lina.syntax.Span, b: lina.syntax.Span) -> Vec<TextEdit> {
+    let alo = a.start.to_u64()
+    let ahi = a.end.to_u64()
+    let blo = b.start.to_u64()
+    let bhi = b.end.to_u64()
+    [
+        TextEdit { start: alo, end: ahi, text: src[blo..bhi].clone() }
+        TextEdit { start: blo, end: bhi, text: src[alo..ahi].clone() }
+    ]
+}
+
+priv fn is_extractable(kind: lina.syntax.ExprKind) -> bool {
+    match kind {
+        .Call { .. } | .GenericCall { .. } | .MethodCall { .. } | .GenericMethodCall { .. }
+        | .Binary { .. } | .Unary { .. } | .FStr(_) | .Range { .. }
+        | .If { .. } | .Index { .. } | .ChainCmp { .. } => true
+        _ => false
+    }
+}
+
+priv fn arg_drags(source: str, m: lina.syntax.Module, offset: u64) -> Option<CodeDrags> {
+    let best_len: u64 = std.u64.MAX
+    let best_args: Vec<lina.syntax.Span> = []
+    let best_named = false
+    for i in 0..m.exprs.len() {
+        let ex = m.exprs[i]
+        let arg_spans: Vec<lina.syntax.Span> = []
+        let has_named = false
+        let is_call = false
+        match ex.kind {
+            .Call { args, .. } | .GenericCall { args, .. } | .MethodCall { args, .. } | .GenericMethodCall { args, .. } => {
+                is_call = true
+                for a in args {
+                    if a.name is .Some(_) { has_named = true }
+                    arg_spans.push(m.expr(a.value).span)
+                }
+            }
+            _ => {}
+        }
+        if !is_call { continue }
+        let hit = false
+        for sp in arg_spans {
+            if covers_byte(sp, offset) { hit = true }
+        }
+        let len = (ex.span.end - ex.span.start).to_u64()
+        if hit && len < best_len {
+            best_len = len
+            best_args = move arg_spans
+            best_named = has_named
+        }
+    }
+    if best_len == std.u64.MAX || best_named || best_args.len() < 2 { return .None }
+    let grab_idx: Option<u64> = .None
+    for i in 0..best_args.len() {
+        if covers_byte(best_args[i], offset) { grab_idx = .Some(i) }
+    }
+    let .Some(idx) = grab_idx else { return .None }
+    let grab = best_args[idx]
+    let cands: Vec<CodeDrag> = []
+    for j in 0..best_args.len() {
+        if j == idx { continue }
+        cands.push(CodeDrag {
+            label: "swap with argument ${j + 1}"
+            kind: "arg"
+            edits: swap_edits(source, grab, best_args[j])
+            lands: best_args[j].start.to_u64()
+        })
+    }
+    .Some(CodeDrags {
+        grab_start: grab.start.to_u64()
+        grab_end: grab.end.to_u64()
+        what: first_line_preview(source, grab.start.to_u64(), grab.end.to_u64())
+        cands: keep_valid_drags(source, move cands)
+    })
+}
+
+priv fn param_full_span(src: str, m: lina.syntax.Module, p: lina.syntax.Param) -> lina.syntax.Span {
+    let start = p.span.start.to_u64()
+    if p.inout {
+        let i = start
+        while i > 0 && is_ascii_ws(src.byte(i - 1)) { i -= 1 }
+        if i >= 5 && src[i - 5..i] == "inout" {
+            start = i - 5
+        }
+    }
+    let end_off = if p.default is .Some(d) {
+        m.expr(d).span.end.to_u64()
+    } else if p.ty is .Some(t) {
+        m.type_expr(t).span.end.to_u64()
+    } else {
+        p.span.end.to_u64()
+    }
+    lina.syntax.Span { start: start.to_u32(), end: end_off.to_u32() }
+}
+
+priv fn param_drags(source: str, m: lina.syntax.Module, c: lina.check.Checked, offset: u64) -> Option<CodeDrags> {
+    let fn_items = collect_fn_items(m)
+    for fi in 0..fn_items.len() {
+        let .Fn(def) = m.items[fn_items[fi]] else { continue }
+        let pspans: Vec<lina.syntax.Span> = []
+        let hit_idx: Option<u64> = .None
+        for k in 0..def.params.len() {
+            let sp = param_full_span(source, m, def.params[k])
+            if covers_byte(sp, offset) { hit_idx = .Some(k) }
+            pspans.push(sp)
+        }
+        let .Some(idx) = hit_idx else { continue }
+        let is_self_param = def.params[idx].name == "self"
+        if is_self_param || def.params.len() < 2 { return .None }
+        let skip: u64 = if def.params[0].name == "self" { 1 } else { 0 }
+        let f_idx = fi.to_u32()
+        let call_args: Vec<Vec<lina.syntax.Span>> = []
+        for ei in 0..m.exprs.len() {
+            if !(c.target[ei] is .Fn(tf) && tf == f_idx) { continue }
+            match m.exprs[ei].kind {
+                .Call { args, .. } | .GenericCall { args, .. } | .MethodCall { args, .. } | .GenericMethodCall { args, .. } => {
+                    let row: Vec<lina.syntax.Span> = []
+                    for a in args { row.push(m.expr(a.value).span) }
+                    call_args.push(move row)
+                }
+                _ => {}
+            }
+        }
+        let cands: Vec<CodeDrag> = []
+        let grab = pspans[idx]
+        for j in 0..def.params.len() {
+            if j == idx || def.params[j].name == "self" { continue }
+            let edits = swap_edits(source, grab, pspans[j])
+            for row in call_args {
+                let ai = idx - skip
+                let aj = j - skip
+                if ai < row.len() && aj < row.len() {
+                    let more = swap_edits(source, row[ai], row[aj])
+                    for e in move more { edits.push(move e) }
+                }
+            }
+            let plural = if call_args.len() == 1 { "" } else { "s" }
+            cands.push(CodeDrag {
+                label: "swap with parameter ${j + 1 - skip} · ${call_args.len()} call$plural rewired"
+                kind: "param"
+                edits
+                lands: pspans[j].start.to_u64()
+            })
+        }
+        return .Some(CodeDrags {
+            grab_start: grab.start.to_u64()
+            grab_end: grab.end.to_u64()
+            what: first_line_preview(source, grab.start.to_u64(), grab.end.to_u64())
+            cands: keep_valid_drags(source, move cands)
+        })
+    }
+    .None
+}
+
+priv fn extract_name_for(source: str, text: str) -> str {
+    let i: u64 = 0
+    while i < text.len() && is_ascii_ident_char(text.byte(i)) {
+        i += 1
+    }
+    let is_call_head = i > 0 && i < text.len() && text.byte(i) == '(' && !(text.byte(0) >= '0' && text.byte(0) <= '9')
+    let base = if is_call_head {
+        let lower = std.text.ascii_lower_str(text[0..i].clone())
+        "${lower}_value"
+    } else {
+        "value"
+    }
+    let name = base.clone()
+    let k: u64 = 1
+    while source.contains("let $name ") || source.contains(" $name ") {
+        k += 1
+        name = "$base$k"
+    }
+    name
+}
+
+priv fn extract_drags(source: str, m: lina.syntax.Module, offset: u64) -> Option<CodeDrags> {
+    let stmt_len: u64 = std.u64.MAX
+    let stmt_sp = lina.syntax.Span { start: 0, end: 0 }
+    for st in m.stmts {
+        if covers_byte(st.span, offset) {
+            let len = (st.span.end - st.span.start).to_u64()
+            if len < stmt_len {
+                stmt_len = len
+                stmt_sp = st.span
+            }
+        }
+    }
+    if stmt_len == std.u64.MAX { return .None }
+    let grab_len: u64 = std.u64.MAX
+    let grab = lina.syntax.Span { start: 0, end: 0 }
+    for ex in m.exprs {
+        if !is_extractable(ex.kind) || !covers_byte(ex.span, offset) { continue }
+        let len = (ex.span.end - ex.span.start).to_u64()
+        if len <= 1 || ex.span == stmt_sp || len >= grab_len { continue }
+        let prefix = source[stmt_sp.start.to_u64()..ex.span.start.to_u64()].trim()
+        if prefix.starts_with("let ") && prefix.ends_with("=") { continue }
+        grab_len = len
+        grab = ex.span
+    }
+    if grab_len == std.u64.MAX { return .None }
+    let glo = grab.start.to_u64()
+    let ghi = grab.end.to_u64()
+    let text = source[glo..ghi]
+    let name = extract_name_for(source, text)
+
+    let chain: Vec<lina.syntax.Span> = []
+    for st in m.stmts {
+        if within_span(grab, st.span) {
+            chain.push(st.span)
+        }
+    }
+    chain.sort_by { a, b =>
+        let la = (a.end - a.start).to_u64()
+        let lb = (b.end - b.start).to_u64()
+        if la < lb { .Less } else if la > lb { .Greater } else { .Equal }
+    }
+    let count = if chain.len() < EXTRACT_DEPTH { chain.len() } else { EXTRACT_DEPTH }
+    let cands: Vec<CodeDrag> = []
+    for ci in 0..count {
+        let s = chain[ci]
+        let ss = s.start.to_u64()
+        let ls = line_start(source, ss)
+        let opens_line = source[ls..ss].trim().len() == 0
+        let at = if opens_line { ls } else { ss }
+        let indent = indent_of(source, ss)
+        let line_no = line_number_at(source, at)
+        let decl = if opens_line {
+            "let $name = $text\n$indent"
+        } else {
+            "let $name = $text; "
+        }
+        cands.push(CodeDrag {
+            label: "extract as `let $name` above line $line_no"
+            kind: "extract"
+            edits: [
+                TextEdit { start: at, end: at, text: decl }
+                TextEdit { start: glo, end: ghi, text: name.clone() }
+            ]
+            lands: at
+        })
+    }
+    .Some(CodeDrags {
+        grab_start: glo
+        grab_end: ghi
+        what: first_line_preview(source, glo, ghi)
+        cands: keep_valid_drags(source, move cands)
+    })
+}
+
+priv fn stmt_drags(source: str, m: lina.syntax.Module, offset: u64) -> Option<CodeDrags> {
+    // Deepest block holding `offset`, or top-level statements when outside any block.
+    let best_len: u64 = std.u64.MAX
+    let best_block: Option<u64> = .None
+    for i in 0..m.blocks.len() {
+        let sp = m.blocks[i].span
+        if covers_byte(sp, offset) {
+            let len = (sp.end - sp.start).to_u64()
+            if len < best_len {
+                best_len = len
+                best_block = .Some(i)
+            }
+        }
+    }
+    let sibs: Vec<lina.syntax.Span> = []
+    if best_block is .Some(bi) {
+        let has_hit = false
+        for sid in m.blocks[bi].stmts {
+            let sp = m.stmt(sid).span
+            if covers_byte(sp, offset) { has_hit = true }
+            sibs.push(sp)
+        }
+        if !has_hit {
+            // Fall back to top-level statements when cursor sits on a block tail or blank.
+            sibs.clear()
+        }
+    }
+    if sibs.len() == 0 {
+        for item in m.items {
+            if item is .Stmt(sid) {
+                sibs.push(m.stmt(sid).span)
+            }
+        }
+    }
+    let hit_idx: Option<u64> = .None
+    for i in 0..sibs.len() {
+        if covers_byte(sibs[i], offset) { hit_idx = .Some(i) }
+    }
+    let .Some(idx) = hit_idx else { return .None }
+    let grab = sibs[idx]
+    let .Some((lines_lo, lines_hi)) = whole_lines_span(source, grab) else { return .None }
+    let raw_text = source[lines_lo..lines_hi].clone()
+    if !raw_text.ends_with("\n") {
+        raw_text.push("\n")
+    }
+    let n = sibs.len()
+    let lo = if idx > MOVE_REACH { idx - MOVE_REACH } else { 0 }
+    let hi = if idx + 1 + MOVE_REACH < n { idx + 1 + MOVE_REACH } else { n }
+    let cands: Vec<CodeDrag> = []
+    for k in lo..=hi {
+        if k == idx || k == idx + 1 { continue }
+        let at: u64 = if k < n {
+            line_start(source, sibs[k].start.to_u64())
+        } else {
+            match whole_lines_span(source, sibs[n - 1]) {
+                .Some((_, le)) => le
+                .None => sibs[n - 1].end.to_u64()
+            }
+        }
+        let line_no = line_number_at(source, at)
+        let label = if k < n {
+            "move above line $line_no"
+        } else {
+            "move to the end of the block"
+        }
+        let lands = if at > lines_lo { at - (lines_hi - lines_lo) } else { at }
+        cands.push(CodeDrag {
+            label
+            kind: "move"
+            edits: [
+                TextEdit { start: lines_lo, end: lines_hi, text: "" }
+                TextEdit { start: at, end: at, text: raw_text.clone() }
+            ]
+            lands
+        })
+    }
+    .Some(CodeDrags {
+        grab_start: grab.start.to_u64()
+        grab_end: grab.end.to_u64()
+        what: first_line_preview(source, grab.start.to_u64(), grab.end.to_u64())
+        cands: keep_valid_drags(source, move cands)
+    })
+}
+
+/// Computes drag-and-drop refactoring targets for the code at byte `offset` in `source`.
+/// Every offered candidate is parsed and type-checked before being returned.
+/// Fails with `RefactorError` when `source` itself does not check cleanly.
+pub fn code_drags(source: str, offset: u64) -> Option<CodeDrags> fails { RefactorError } {
+    let (m, c) = load_checked(source)?
+    if arg_drags(source, m, offset) is .Some(d) { return .Some(d) }
+    if param_drags(source, m, c, offset) is .Some(d) { return .Some(d) }
+    if extract_drags(source, m, offset) is .Some(d) { return .Some(d) }
+    stmt_drags(source, m, offset)
+}
