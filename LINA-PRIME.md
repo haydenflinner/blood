@@ -285,7 +285,7 @@ Library:
 - The std kits are Lina′ source (`lina/std/*.lina`) over bound host functions
   (`lina/sys`, `lina/sysx`). A host handle (`Child`, a socket, a file lock)
   is a plain id; using a closed one returns an error value.
-- `fs::*_bytes` use `[int]`. `str.sed` returns `str`.
+- `str.sed` returns `str`. Raw bytes across `fs`, `bytes`, `crypto`, `http`, `net`, and `process` use `bytes::Bytes` (and `[int]` coerces to `bytes::Bytes` on std kit calls).
 - Killing a whole process group is not available: the granular host surface
   has no call for a negative pid, and this work does not widen it.
 - `pkg/tls` behind `std::http` is unaudited (Blood's own statement).
