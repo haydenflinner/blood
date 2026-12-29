@@ -1,0 +1,677 @@
+namespace lina.elab
+
+/// A request to emit one generated Blood formatting helper `lina_show_*`.
+priv struct ShowReq {
+    ty: lina.check.Ty
+    container: bool
+    raw_for: Option<lina.check.Ty>
+}
+
+/// Returns the `Show` target type when `fn_idx` is the `show` method of an `impl Show for T`.
+/// Inside that method, displaying `T` uses the built-in form (`lina.show.self`).
+priv fn show_self_raw_for_fn(c: lina.check.Checked, fn_idx: u32) -> Option<lina.check.Ty> {
+    if fn_idx.to_u64() >= c.fns.len() { return .None }
+    let .Some(pi_idx) = c.fns[fn_idx].pact_impl else { return .None }
+    let pi = c.pact_impls[pi_idx]
+    if c.pacts[pi.pact].name != "Show" { return .None }
+    .Some(lina.check.pact_target_ty(pi.target, pi.impl_params))
+}
+
+/// True when `ty` matches `raw_for` (so `impl Show` should be bypassed for `ty`).
+priv fn is_raw_for(ty: lina.check.Ty, raw_for: Option<lina.check.Ty>) -> bool {
+    match raw_for {
+        .Some(rf) => ty == rf
+        .None => false
+    }
+}
+
+/// True when `ty` (or something inside it) has a user `impl Show` that `raw_for` does not mask.
+priv fn ty_has_active_user_show(c: lina.check.Checked, ty: lina.check.Ty, raw_for: Option<lina.check.Ty>) -> bool {
+    if !is_raw_for(ty, raw_for) && lina.check.user_show_impl(c, ty) is .Some(_) {
+        return true
+    }
+    match ty {
+        .Nullable(inner) | .List(inner) | .Selectable(inner) => ty_has_active_user_show(c, inner, raw_for)
+        .Refined(r) => ty_has_active_user_show(c, c.refined[r].root, raw_for)
+        .Tuple(elems) => {
+            for el in elems {
+                if ty_has_active_user_show(c, el, raw_for) { return true }
+            }
+            false
+        }
+        .Dict(k, v) => ty_has_active_user_show(c, k, raw_for) || ty_has_active_user_show(c, v, raw_for)
+        _ => false
+    }
+}
+
+/// True when formatting `ty` uses a generated `lina_show_*` helper rather than an inline expression.
+/// Scalars, `null`, and plain `Option<scalar>` stay inline so existing output stays unchanged.
+priv fn needs_show_helper(c: lina.check.Checked, ty: lina.check.Ty, container: bool, raw_for: Option<lina.check.Ty>) -> bool {
+    if !is_raw_for(ty, raw_for) && lina.check.user_show_impl(c, ty) is .Some(_) {
+        return true
+    }
+    match ty {
+        .Struct(_) | .GenericStruct { .. } | .Enum(_) | .GenericEnum { .. } => true
+        .Tuple(_) | .List(_) | .Dict(_, _) | .Selectable(_) | .Draft(_) => true
+        .Nullable(inner) => {
+            if container && inner is .Str { return true }
+            needs_show_helper(c, inner, container, raw_for)
+        }
+        .Refined(r) => needs_show_helper(c, c.refined[r].root, container, raw_for)
+        _ => false
+    }
+}
+
+/// Sanitizes a unit string into a valid ASCII identifier segment for helper names.
+priv fn sanitize_unit_tag(unit: str) -> str {
+    let out = ""
+    for i in 0..unit.len() {
+        let b = unit.byte(i)
+        if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') {
+            out.push_byte(b)
+        } else if b == '/' {
+            out.push("_per_")
+        } else if b == '^' {
+            out.push("_pow_")
+        } else {
+            out.push("_u")
+            push_hex_u32(mut out, b.to_u32())
+            out.push("_")
+        }
+    }
+    out
+}
+
+/// Collision-free identifier suffix for a `Ty` used in generated `lina_show_*` function names.
+priv fn show_ty_key(c: lina.check.Checked, ty: lina.check.Ty) -> str {
+    match ty {
+        .Int => "i64"
+        .Float => "f64"
+        .Bool => "bool"
+        .Str => "str"
+        .Null => "null"
+        .Unit => "unit"
+        .Percent => "pct"
+        .Quantity(d) => {
+            let (u, _) = c.display_unit(d)
+            "q_${sanitize_unit_tag(u)}"
+        }
+        .IntQuantity(d) => {
+            let (u, _) = c.display_unit(d)
+            "iq_${sanitize_unit_tag(u)}"
+        }
+        .Num(n) => n.name()
+        .Id(_) => "id"
+        .Refined(r) => show_ty_key(c, c.refined[r].root)
+        .Nullable(inner) => "opt_${show_ty_key(c, inner)}"
+        .List(inner) => "list_${show_ty_key(c, inner)}"
+        .Dict(k, v) => "dict_${show_ty_key(c, k)}__${show_ty_key(c, v)}"
+        .Tuple(elems) => {
+            let s = "tup"
+            for el in elems {
+                s.push("_")
+                s.push(show_ty_key(c, el))
+            }
+            s
+        }
+        .Struct(i) => "s_${ident(c.structs[i].name)}"
+        .GenericStruct { idx, args } => {
+            let s = "gs_${ident(c.structs[idx].name)}"
+            for a in args {
+                s.push("_")
+                s.push(show_ty_key(c, a))
+            }
+            s
+        }
+        .Enum(i) => "e_${ident(c.enums[i].name)}"
+        .GenericEnum { idx, args } => {
+            let s = "ge_${ident(c.enums[idx].name)}"
+            for a in args {
+                s.push("_")
+                s.push(show_ty_key(c, a))
+            }
+            s
+        }
+        .Selectable(inner) => "sel_${show_ty_key(c, inner)}"
+        .Draft(i) => "draft_${ident(c.structs[i].name)}"
+        .Fn { .. } => "fn"
+        _ => "val"
+    }
+}
+
+/// Generated Blood helper function name for formatting `ty`.
+priv fn show_helper_name(c: lina.check.Checked, ty: lina.check.Ty, container: bool, raw_for: Option<lina.check.Ty>) -> str {
+    let base = "lina_show_${show_ty_key(c, ty)}"
+    let s = if container && ty is .Nullable(.Str) { "${base}_q" } else { base }
+    if raw_for is .Some(rf) {
+        if is_raw_for(ty, raw_for) {
+            s.push("_raw")
+            return s
+        }
+        // Only suffix `_raw_<rf>` when `rf` can actually appear inside `ty`.
+        if contains_ty(c, ty, rf, 0) {
+            s.push("_raw_${show_ty_key(c, rf)}")
+        }
+    }
+    s
+}
+
+/// True when `ty` equals or recursively contains `needle`.
+priv fn contains_ty(c: lina.check.Checked, ty: lina.check.Ty, needle: lina.check.Ty, depth: u64) -> bool {
+    if depth > 12 { return false }
+    if ty == needle { return true }
+    match ty {
+        .Nullable(inner) | .List(inner) | .Selectable(inner) => contains_ty(c, inner, needle, depth + 1)
+        .Refined(r) => contains_ty(c, c.refined[r].root, needle, depth + 1)
+        .Dict(k, v) => contains_ty(c, k, needle, depth + 1) || contains_ty(c, v, needle, depth + 1)
+        .Tuple(elems) => {
+            for el in elems {
+                if contains_ty(c, el, needle, depth + 1) { return true }
+            }
+            false
+        }
+        .Struct(i) => {
+            for f in c.structs[i].fields {
+                if contains_ty(c, f.ty, needle, depth + 1) { return true }
+            }
+            false
+        }
+        .GenericStruct { idx, args } => {
+            for f in c.structs[idx].fields {
+                if contains_ty(c, lina.check.subst_ty(f.ty, args), needle, depth + 1) { return true }
+            }
+            false
+        }
+        .Enum(i) => {
+            for v in c.enums[i].variants {
+                for p in v.payload {
+                    if contains_ty(c, p, needle, depth + 1) { return true }
+                }
+                for f in v.fields {
+                    if contains_ty(c, f.ty, needle, depth + 1) { return true }
+                }
+            }
+            false
+        }
+        .GenericEnum { idx, args } => {
+            for v in c.enums[idx].variants {
+                for p in v.payload {
+                    if contains_ty(c, lina.check.subst_ty(p, args), needle, depth + 1) { return true }
+                }
+                for f in v.fields {
+                    if contains_ty(c, lina.check.subst_ty(f.ty, args), needle, depth + 1) { return true }
+                }
+            }
+            false
+        }
+        _ => false
+    }
+}
+
+/// Formats an inline scalar (or delegates to a generated `lina_show_*` helper),
+/// optionally appending any needed helper request into `queue`.
+priv fn format_expr_inline(
+    c: lina.check.Checked,
+    ty: lina.check.Ty,
+    move text: str,
+    container: bool,
+    raw_for: Option<lina.check.Ty>,
+    mut next_id: u64,
+    mut queue: Vec<ShowReq>,
+) -> str {
+    if needs_show_helper(c, ty, container, raw_for) {
+        let name = show_helper_name(c, ty, container, raw_for)
+        queue.push(ShowReq { ty: ty.clone(), container, raw_for: raw_for.clone() })
+        return "$name($text)"
+    }
+    match ty {
+        .Str => if container { "lina.rt.str_quote($text)" } else { text }
+        .Int | .Id(_) => "lina.rt.int_show($text)"
+        .Float => "lina.rt.float_show($text)"
+        .Percent => "lina.rt.percent_show($text)"
+        .Quantity(d) => {
+            let (unit, scale) = c.display_unit(d)
+            "lina.rt.quantity_show($text, ${float_lit(scale)}, \"${escaped(unit)}\")"
+        }
+        .IntQuantity(d) => {
+            let (unit, _) = c.display_unit(d)
+            "lina.rt.int_quantity_show($text, \"${escaped(unit)}\")"
+        }
+        .Bool => "(if $text { \"true\" } else { \"false\" })"
+        .Null => "\"null\""
+        .Unit => "\"()\""
+        .Fn { .. } => "\"<fn>\""
+        .Nullable(inner) => {
+            next_id += 1
+            let name = "lina_${next_id}"
+            let body = format_expr_inline(c, inner, name.clone(), container, raw_for, mut next_id, mut queue)
+            "(if $text is .Some($name) { $body } else { \"null\" })"
+        }
+        .Refined(r) => format_expr_inline(c, c.refined[r].root, text, container, raw_for, mut next_id, mut queue)
+        .Num(n) => {
+            if n == .F32 {
+                "lina.rt.float_show($text.to_f64())"
+            } else if n == .U64 {
+                "std.text.show($text)"
+            } else {
+                "lina.rt.int_show($text.to_i64())"
+            }
+        }
+        _ => "\"<value>\""
+    }
+}
+
+/// Formats a value expression `text` of Lina′ type `ty` into Blood `str` text,
+/// using one generated helper per compound or user-`Show` type.
+priv fn format_ty_text(mut o: Out, c: lina.check.Checked, ty: lina.check.Ty, move text: str) -> str {
+    let dummy: Vec<ShowReq> = []
+    let next_id = o.next
+    let res = format_expr_inline(c, ty, text, false, o.show_self_raw, mut next_id, mut dummy)
+    o.next = next_id
+    res
+}
+
+/// Blood parameter type for a generated `lina_show_*` helper (`[T]` for lists so literals auto-borrow).
+priv fn show_param_ty_text(c: lina.check.Checked, ty: lina.check.Ty) -> str {
+    match ty {
+        .List(inner) => "[${ty_text(c, inner)}]"
+        .Refined(r) => show_param_ty_text(c, c.refined[r].root)
+        _ => ty_text(c, ty)
+    }
+}
+
+/// Generates the body of one `lina_show_*` helper function.
+priv fn emit_one_show_helper(c: lina.check.Checked, req: ShowReq, mut queue: Vec<ShowReq>) -> str {
+    let ty = req.ty
+    let raw_for = req.raw_for
+    let name = show_helper_name(c, ty, req.container, raw_for)
+    let param_ty = show_param_ty_text(c, ty)
+    let next_id: u64 = 0
+    if !is_raw_for(ty, raw_for) && lina.check.user_show_impl(c, ty) is .Some(_) {
+        return "priv fn $name(lina_x: $param_ty) -> str {\n    Show.show(lina_x)\n}\n\n"
+    }
+    let body = ""
+    match ty {
+        .Refined(r) => {
+            let inner = format_expr_inline(c, c.refined[r].root, "lina_x", req.container, raw_for, mut next_id, mut queue)
+            body.push("    $inner\n")
+        }
+        .Nullable(inner) => {
+            let inner_t = format_expr_inline(c, inner, "lina_v", req.container, raw_for, mut next_id, mut queue)
+            body.push("    if lina_x is .Some(lina_v) { $inner_t } else { \"null\" }\n")
+        }
+        .List(inner) => {
+            let elem_t = format_expr_inline(c, inner, "lina_x[lina_i]", true, raw_for, mut next_id, mut queue)
+            body.push("    let lina_s = \"[\"\n")
+            body.push("    for lina_i in 0..lina_x.len() {\n")
+            body.push("        if lina_i > 0 { lina_s.push(\", \") }\n")
+            body.push("        lina_s.push($elem_t)\n")
+            body.push("    }\n")
+            body.push("    lina_s.push(\"]\")\n")
+            body.push("    lina_s\n")
+        }
+        .Selectable(inner) => {
+            let elem_t = format_expr_inline(c, inner, "lina_x.items[lina_i]", true, raw_for, mut next_id, mut queue)
+            body.push("    let lina_s = \"Selectable([\"\n")
+            body.push("    for lina_i in 0..lina_x.items.len() {\n")
+            body.push("        if lina_i > 0 { lina_s.push(\", \") }\n")
+            body.push("        lina_s.push($elem_t)\n")
+            body.push("    }\n")
+            body.push("    lina_s.push(\"])\")\n")
+            body.push("    lina_s\n")
+        }
+        .Dict(k, v) => {
+            let kt = format_expr_inline(c, k, "lina_k", true, raw_for, mut next_id, mut queue)
+            let vt = format_expr_inline(c, v, "lina_v", true, raw_for, mut next_id, mut queue)
+            body.push("    let lina_s = \"{\"\n")
+            body.push("    let lina_first = true\n")
+            body.push("    lina_x.for_each { lina_k, lina_v =>\n")
+            body.push("        if !lina_first { lina_s.push(\", \") }\n")
+            body.push("        lina_first = false\n")
+            body.push("        lina_s.push($kt)\n")
+            body.push("        lina_s.push(\": \")\n")
+            body.push("        lina_s.push($vt)\n")
+            body.push("    }\n")
+            body.push("    lina_s.push(\"}\")\n")
+            body.push("    lina_s\n")
+        }
+        .Tuple(elems) => {
+            if elems.len() == 0 {
+                body.push("    \"()\"\n")
+            } else {
+                body.push("    let lina_s = \"(\"\n")
+                for i in 0..elems.len() {
+                    if i > 0 { body.push("    lina_s.push(\", \")\n") }
+                    let piece = format_expr_inline(c, elems[i], "lina_x.$i", true, raw_for, mut next_id, mut queue)
+                    body.push("    lina_s.push($piece)\n")
+                }
+                if elems.len() == 1 {
+                    body.push("    lina_s.push(\",\")\n")
+                }
+                body.push("    lina_s.push(\")\")\n")
+                body.push("    lina_s\n")
+            }
+        }
+        .Struct(idx) => {
+            let st = c.structs[idx]
+            if is_newtype(c, idx) {
+                let piece = format_expr_inline(c, st.fields[0].ty, "lina_x", true, raw_for, mut next_id, mut queue)
+                body.push("    let lina_s = \"${escaped(st.name)}(\"\n")
+                body.push("    lina_s.push($piece)\n")
+                body.push("    lina_s.push(\")\")\n")
+                body.push("    lina_s\n")
+            } else if st.fields.len() == 0 {
+                body.push("    \"${escaped(st.name)} {}\"\n")
+            } else {
+                body.push("    let lina_s = \"${escaped(st.name)} { \"\n")
+                for i in 0..st.fields.len() {
+                    if i > 0 { body.push("    lina_s.push(\", \")\n") }
+                    let fname = st.fields[i].name
+                    let bfield = ident(fname)
+                    let piece = format_expr_inline(c, st.fields[i].ty, "lina_x.$bfield", true, raw_for, mut next_id, mut queue)
+                    body.push("    lina_s.push(\"${escaped(fname)}: \")\n")
+                    body.push("    lina_s.push($piece)\n")
+                }
+                body.push("    lina_s.push(\" }\")\n")
+                body.push("    lina_s\n")
+            }
+        }
+        .GenericStruct { idx, args } => {
+            let st = c.structs[idx]
+            if st.fields.len() == 0 {
+                body.push("    \"${escaped(st.name)} {}\"\n")
+            } else {
+                body.push("    let lina_s = \"${escaped(st.name)} { \"\n")
+                for i in 0..st.fields.len() {
+                    if i > 0 { body.push("    lina_s.push(\", \")\n") }
+                    let fname = st.fields[i].name
+                    let bfield = ident(fname)
+                    let fty = lina.check.subst_ty(st.fields[i].ty, args)
+                    let piece = format_expr_inline(c, fty, "lina_x.$bfield", true, raw_for, mut next_id, mut queue)
+                    body.push("    lina_s.push(\"${escaped(fname)}: \")\n")
+                    body.push("    lina_s.push($piece)\n")
+                }
+                body.push("    lina_s.push(\" }\")\n")
+                body.push("    lina_s\n")
+            }
+        }
+        .Enum(idx) => {
+            let en = c.enums[idx]
+            body.push("    match lina_x {\n")
+            for v in en.variants {
+                body.push(emit_show_variant_arm(c, v, [], raw_for, mut next_id, mut queue))
+            }
+            body.push("    }\n")
+        }
+        .GenericEnum { idx, args } => {
+            let en = c.enums[idx]
+            body.push("    match lina_x {\n")
+            for v in en.variants {
+                body.push(emit_show_variant_arm(c, v, args, raw_for, mut next_id, mut queue))
+            }
+            body.push("    }\n")
+        }
+        .Draft(idx) => {
+            let st = c.structs[idx]
+            body.push("    let lina_s = \"${escaped(st.name)}Draft { \"\n")
+            for i in 0..st.fields.len() {
+                if i > 0 { body.push("    lina_s.push(\", \")\n") }
+                let fname = st.fields[i].name
+                let bfield = ident(fname)
+                let fty: lina.check.Ty = if st.fields[i].ty is .Nullable(_) {
+                    st.fields[i].ty.clone()
+                } else {
+                    .Nullable(st.fields[i].ty.clone())
+                }
+                let piece = format_expr_inline(c, fty, "lina_x.$bfield", true, raw_for, mut next_id, mut queue)
+                body.push("    lina_s.push(\"${escaped(fname)}: \")\n")
+                body.push("    lina_s.push($piece)\n")
+            }
+            body.push("    lina_s.push(\" }\")\n")
+            body.push("    lina_s\n")
+        }
+        _ => body.push("    \"<value>\"\n")
+    }
+    "priv fn $name(lina_x: $param_ty) -> str {\n$body}\n\n"
+}
+
+/// Emits one `match` arm for formatting an enum variant (`Dot`, `Box(1, 2)`, `V { a: 1 }`).
+priv fn emit_show_variant_arm(
+    c: lina.check.Checked,
+    v: lina.check.VariantInfo,
+    args: [lina.check.Ty],
+    raw_for: Option<lina.check.Ty>,
+    mut next_id: u64,
+    mut queue: Vec<ShowReq>,
+) -> str {
+    let vname = ident(v.name)
+    let shown_v = escaped(v.name)
+    if v.payload.len() == 0 && v.fields.len() == 0 {
+        return "        .$vname => \"$shown_v\"\n"
+    }
+    let out = ""
+    if v.payload.len() > 0 {
+        out.push("        .$vname(")
+        for k in 0..v.payload.len() {
+            if k > 0 { out.push(", ") }
+            out.push("lina_p$k")
+        }
+        out.push(") => {\n")
+        out.push("            let lina_s = \"$shown_v(\"\n")
+        for k in 0..v.payload.len() {
+            if k > 0 { out.push("            lina_s.push(\", \")\n") }
+            let pty = if args.len() > 0 { lina.check.subst_ty(v.payload[k], args) } else { v.payload[k].clone() }
+            let piece = format_expr_inline(c, pty, "lina_p$k", true, raw_for, mut next_id, mut queue)
+            out.push("            lina_s.push($piece)\n")
+        }
+        out.push("            lina_s.push(\")\")\n")
+        out.push("            lina_s\n")
+        out.push("        }\n")
+        return out
+    }
+    out.push("        .$vname { ")
+    for k in 0..v.fields.len() {
+        if k > 0 { out.push(", ") }
+        out.push("${ident(v.fields[k].name)}: lina_f$k")
+    }
+    out.push(" } => {\n")
+    out.push("            let lina_s = \"$shown_v { \"\n")
+    for k in 0..v.fields.len() {
+        if k > 0 { out.push("            lina_s.push(\", \")\n") }
+        let fname = v.fields[k].name
+        let fty = if args.len() > 0 { lina.check.subst_ty(v.fields[k].ty, args) } else { v.fields[k].ty.clone() }
+        let piece = format_expr_inline(c, fty, "lina_f$k", true, raw_for, mut next_id, mut queue)
+        out.push("            lina_s.push(\"${escaped(fname)}: \")\n")
+        out.push("            lina_s.push($piece)\n")
+    }
+    out.push("            lina_s.push(\" }\")\n")
+    out.push("            lina_s\n")
+    out.push("        }\n")
+    out
+}
+
+/// Scans an expression subtree for every formatting site (`f"{x}"`, `print(x)`, `sys::eprint(x)`, `x.to_str()`).
+priv fn scan_show_expr(m: lina.syntax.Module, c: lina.check.Checked, id: lina.syntax.ExprId, raw_for: Option<lina.check.Ty>, mut queue: Vec<ShowReq>) {
+    let e = m.expr(id)
+    match e.kind {
+        .FStr(parts) => {
+            for p in parts {
+                if p is .Hole(h) {
+                    let ty = c.expr_ty[h.raw]
+                    if needs_show_helper(c, ty, false, raw_for) {
+                        queue.push(ShowReq { ty: ty.clone(), container: false, raw_for: raw_for.clone() })
+                    }
+                    scan_show_expr(m, c, h, raw_for, mut queue)
+                }
+            }
+        }
+        .Call { callee, args } => {
+            scan_show_expr(m, c, callee, raw_for, mut queue)
+            let is_print = c.target[id.raw] is .Builtin(.Print) || c.target[id.raw] is .Builtin(.SysEprint)
+            if is_print && args.len() == 1 {
+                let ty = c.expr_ty[args[0].value.raw]
+                if needs_show_helper(c, ty, false, raw_for) {
+                    queue.push(ShowReq { ty: ty.clone(), container: false, raw_for: raw_for.clone() })
+                }
+            }
+            for a in args { scan_show_expr(m, c, a.value, raw_for, mut queue) }
+        }
+        .MethodCall { recv, args, .. } => {
+            if c.target[id.raw] is .Builtin(.ToStr) {
+                let ty = c.expr_ty[recv.raw]
+                if needs_show_helper(c, ty, false, raw_for) {
+                    queue.push(ShowReq { ty: ty.clone(), container: false, raw_for: raw_for.clone() })
+                }
+            }
+            scan_show_expr(m, c, recv, raw_for, mut queue)
+            for a in args { scan_show_expr(m, c, a.value, raw_for, mut queue) }
+        }
+        .Field { base, .. } | .OptionalField { base, .. } | .Unary { operand: base, .. }
+        | .Try(base) | .Raise(base) | .Unwrap(base) | .Collect(base) | .PostfixGlyph { operand: base, .. } => {
+            scan_show_expr(m, c, base, raw_for, mut queue)
+        }
+        .Index { base, index } | .OptionalIndex { base, index } | .Binary { lhs: base, rhs: index, .. } => {
+            scan_show_expr(m, c, base, raw_for, mut queue)
+            scan_show_expr(m, c, index, raw_for, mut queue)
+        }
+        .ChainCmp { first, steps } => {
+            scan_show_expr(m, c, first, raw_for, mut queue)
+            for st in steps { scan_show_expr(m, c, st.rhs, raw_for, mut queue) }
+        }
+        .If { cond, then, otherwise } => {
+            scan_show_expr(m, c, cond, raw_for, mut queue)
+            scan_show_block(m, c, then, raw_for, mut queue)
+            if otherwise is .Some(o) { scan_show_expr(m, c, o, raw_for, mut queue) }
+        }
+        .IfLet { value, then, otherwise, .. } => {
+            scan_show_expr(m, c, value, raw_for, mut queue)
+            scan_show_block(m, c, then, raw_for, mut queue)
+            if otherwise is .Some(o) { scan_show_expr(m, c, o, raw_for, mut queue) }
+        }
+        .Block(b) | .Loop(b) => scan_show_block(m, c, b, raw_for, mut queue)
+        .While { cond, body } => {
+            scan_show_expr(m, c, cond, raw_for, mut queue)
+            scan_show_block(m, c, body, raw_for, mut queue)
+        }
+        .WhileLet { value, body, .. } => {
+            scan_show_expr(m, c, value, raw_for, mut queue)
+            scan_show_block(m, c, body, raw_for, mut queue)
+        }
+        .For { iter, body, guard, .. } => {
+            scan_show_expr(m, c, iter, raw_for, mut queue)
+            if guard is .Some(g) { scan_show_expr(m, c, g, raw_for, mut queue) }
+            scan_show_expr(m, c, body, raw_for, mut queue)
+        }
+        .Match { scrutinee, arms, .. } => {
+            scan_show_expr(m, c, scrutinee, raw_for, mut queue)
+            for arm in arms {
+                if arm.guard is .Some(g) { scan_show_expr(m, c, g, raw_for, mut queue) }
+                scan_show_expr(m, c, arm.body, raw_for, mut queue)
+            }
+        }
+        .StructLit { fields, base, .. } => {
+            for f in fields { scan_show_expr(m, c, f.value, raw_for, mut queue) }
+            if base is .Some(b) { scan_show_expr(m, c, b, raw_for, mut queue) }
+        }
+        .PathStructLit { fields, .. } => {
+            for f in fields { scan_show_expr(m, c, f.value, raw_for, mut queue) }
+        }
+        .ListLit(items) | .Tuple(items) => {
+            for it in items { scan_show_expr(m, c, it, raw_for, mut queue) }
+        }
+        .MapLit(entries) => {
+            for en in entries {
+                scan_show_expr(m, c, en.key, raw_for, mut queue)
+                scan_show_expr(m, c, en.value, raw_for, mut queue)
+            }
+        }
+        .Lambda { body, .. } | .TypedLambda { body, .. } => scan_show_expr(m, c, body, raw_for, mut queue)
+        .Catch { body, handler, .. } | .Absolve { body, handler } => {
+            scan_show_expr(m, c, body, raw_for, mut queue)
+            scan_show_expr(m, c, handler, raw_for, mut queue)
+        }
+        .Return(v) | .Break(v) => if v is .Some(inner) { scan_show_expr(m, c, inner, raw_for, mut queue) }
+        .Range { start, end, .. } => {
+            if start is .Some(lo) { scan_show_expr(m, c, lo, raw_for, mut queue) }
+            if end is .Some(hi) { scan_show_expr(m, c, hi, raw_for, mut queue) }
+        }
+        .Is { value, .. } => scan_show_expr(m, c, value, raw_for, mut queue)
+        .GenericCall { args, .. } => {
+            for a in args { scan_show_expr(m, c, a.value, raw_for, mut queue) }
+        }
+        _ => {}
+    }
+}
+
+priv fn scan_show_stmt(m: lina.syntax.Module, c: lina.check.Checked, id: lina.syntax.StmtId, raw_for: Option<lina.check.Ty>, mut queue: Vec<ShowReq>) {
+    let s = m.stmt(id)
+    match s.kind {
+        .Let { value, otherwise, .. } | .LetPat { value, otherwise, .. } => {
+            scan_show_expr(m, c, value, raw_for, mut queue)
+            if otherwise is .Some(b) { scan_show_block(m, c, b, raw_for, mut queue) }
+        }
+        .Assign { target, value, .. } => {
+            scan_show_expr(m, c, target, raw_for, mut queue)
+            scan_show_expr(m, c, value, raw_for, mut queue)
+        }
+        .Expr(e) | .Check(e) | .Raise(e) | .Collect(e) => scan_show_expr(m, c, e, raw_for, mut queue)
+        .Return(v) | .Break(v) => if v is .Some(e) { scan_show_expr(m, c, e, raw_for, mut queue) }
+        .While { cond, body } => {
+            scan_show_expr(m, c, cond, raw_for, mut queue)
+            scan_show_block(m, c, body, raw_for, mut queue)
+        }
+        .WhileLet { value, body, .. } => {
+            scan_show_expr(m, c, value, raw_for, mut queue)
+            scan_show_block(m, c, body, raw_for, mut queue)
+        }
+        .Loop(b) => scan_show_block(m, c, b, raw_for, mut queue)
+        .For { iter, body, guard, .. } => {
+            scan_show_expr(m, c, iter, raw_for, mut queue)
+            if guard is .Some(g) { scan_show_expr(m, c, g, raw_for, mut queue) }
+            scan_show_block(m, c, body, raw_for, mut queue)
+        }
+        .ForCollect { iter, body, guard, .. } => {
+            scan_show_expr(m, c, iter, raw_for, mut queue)
+            if guard is .Some(g) { scan_show_expr(m, c, g, raw_for, mut queue) }
+            scan_show_expr(m, c, body, raw_for, mut queue)
+        }
+        _ => {}
+    }
+}
+
+priv fn scan_show_block(m: lina.syntax.Module, c: lina.check.Checked, id: lina.syntax.BlockId, raw_for: Option<lina.check.Ty>, mut queue: Vec<ShowReq>) {
+    let b = m.block(id)
+    for s in b.stmts { scan_show_stmt(m, c, s, raw_for, mut queue) }
+    if b.tail is .Some(t) { scan_show_expr(m, c, t, raw_for, mut queue) }
+}
+
+/// Emits one deduplicated `priv fn lina_show_*` function for every shown compound or
+/// user-`Show` type in `m` (and transitively for its fields, elements, keys, and variants).
+priv fn show_helpers_text(m: lina.syntax.Module, c: lina.check.Checked) -> str {
+    let queue: Vec<ShowReq> = []
+    let fn_idx: u32 = 0
+    for item in m.items {
+        match item {
+            .Fn(def) => {
+                let raw_for = show_self_raw_for_fn(c, fn_idx)
+                scan_show_block(m, c, def.body, raw_for, mut queue)
+                fn_idx += 1
+            }
+            .Const(def) => scan_show_expr(m, c, def.value, .None, mut queue)
+            .Stmt(s) => scan_show_stmt(m, c, s, .None, mut queue)
+            _ => {}
+        }
+    }
+    let out = ""
+    let emitted: Vec<str> = []
+    let cursor: u64 = 0
+    while cursor < queue.len() {
+        let req = queue[cursor].clone()
+        cursor += 1
+        let name = show_helper_name(c, req.ty, req.container, req.raw_for)
+        if emitted.contains(name) { continue }
+        emitted.push(name)
+        out.push(emit_one_show_helper(c, req, mut queue))
+    }
+    out
+}
