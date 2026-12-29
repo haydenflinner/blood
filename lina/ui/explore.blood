@@ -1,0 +1,348 @@
+/// Breadth-first model explorer over value-semantic `ui::Face` models with shortest-trace shrinking.
+///
+/// Explores reachable states from each scenario by applying every enabled control (text inputs
+/// drawn from `["", "hello", "42", "-999"]`, sliders from `[0.0, 0.5, 1.0]`, choices over every
+/// option index, canvas clicks at two sample points), deduplicating by `key_fn(model)` (structural
+/// value encoding, falling back to outline text when a model holds unsupported values). Judges
+/// every reached state with the frame invariants and any declared `ui::invariant` predicates.
+namespace lina.ui
+
+/// A named model predicate declared by `ui::invariant(name, |m| ...)`.
+pub struct ModelInvariant<T> {
+    pub name: str
+    pub check: fn(T) -> bool
+}
+
+/// Configuration for [[explore_model]].
+@derive(Copy)
+pub struct ExploreConfig {
+    pub max_depth: u64 = 6u64
+    pub max_states: u64 = 500u64
+    pub width: f32 = 768.0
+    pub height: f32 = 600.0
+    pub theme: ui.tokens.Theme = .Dark
+    pub invariants: InvariantConfig = InvariantConfig {}
+}
+
+/// One concrete UI interaction step recorded in an explorer trace.
+pub struct TraceStep {
+    pub description: str
+    pub path: Vec<u64>
+    pub event: Event
+}
+
+/// Outcome of exploring one scenario.
+pub struct ExploreOutcome<T> {
+    pub scenario: str
+    pub ok: bool
+    pub states_seen: u64
+    pub edges_explored: u64
+    pub max_depth_reached: u64
+    pub hit_budget: bool
+    pub trace: Vec<TraceStep>
+    pub trace_models: Vec<T>
+    pub findings: Vec<FrameFinding>
+}
+
+priv struct QueueNode<T> {
+    model: T
+    depth: u64
+    parent: Option<u64>
+    via: Option<TraceStep>
+}
+
+/// Small deterministic alphabet for text inputs: empty, a short word, a number, and out-of-range.
+pub fn text_input_alphabet() -> Vec<str> {
+    ["", "hello", "42", "-999"]
+}
+
+priv fn actions_for_control(c: ControlInfo) -> Vec<TraceStep> {
+    let out: Vec<TraceStep> = []
+    if !c.enabled || !c.visible { return out }
+    let label = if !c.label.is_empty() { c.label.clone() } else { format_path(c.path.view_of()) }
+    match c.kind {
+        .Button => {
+            out.push(TraceStep {
+                description: "click \"$label\""
+                path: c.path.clone()
+                event: Event { kind: .Click }
+            })
+        }
+        .Item => {
+            out.push(TraceStep {
+                description: "select \"$label\""
+                path: c.path.clone()
+                event: Event { kind: .Select }
+            })
+        }
+        .Checkbox => {
+            let next = !c.checked
+            out.push(TraceStep {
+                description: "toggle \"$label\" -> $next"
+                path: c.path.clone()
+                event: Event { kind: .Toggle, checked: next }
+            })
+        }
+        .Input => {
+            for sample in text_input_alphabet() {
+                if sample == c.text { continue }
+                out.push(TraceStep {
+                    description: "type \"$sample\" into \"$label\""
+                    path: c.path.clone()
+                    event: Event { kind: .Input, text: sample.clone() }
+                })
+            }
+        }
+        .Slider => {
+            let span = c.max - c.min
+            let positions: [f64; 3] = [0.0f64, 0.5f64, 1.0f64]
+            for pos in positions {
+                let v = c.min + span * pos
+                out.push(TraceStep {
+                    description: "drag \"$label\" to $pos"
+                    path: c.path.clone()
+                    event: Event { kind: .Slide, value: v }
+                })
+            }
+        }
+        .Choice => {
+            for ix in 0..c.options_count {
+                out.push(TraceStep {
+                    description: "choose #$ix on \"$label\""
+                    path: c.path.clone()
+                    event: Event { kind: .Select, index: ix }
+                })
+            }
+        }
+        .Canvas => {
+            let pts: [(f64, f64); 2] = [
+                (c.width * 0.5f64, c.height * 0.5f64),
+                (c.width * 0.25f64, c.height * 0.25f64),
+            ]
+            for pt in pts {
+                out.push(TraceStep {
+                    description: "click_at \"$label\" (${pt.0.to_i64()}, ${pt.1.to_i64()})"
+                    path: c.path.clone()
+                    event: Event { kind: .ClickAt, x: pt.0, y: pt.1 }
+                })
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+priv fn judge_state<T, H>(
+    model: T,
+    scenario: str,
+    view_fn: fn(T) -> View<H>,
+    invariants: [ModelInvariant<T>],
+    cfg: ExploreConfig,
+) -> Vec<FrameFinding> {
+    let frame = render_offscreen(view_fn(model), cfg.width, cfg.height, cfg.theme)
+    let findings = check_frame_invariants(frame, scenario, cfg.invariants)
+    let th = if cfg.theme is .Light { "light" } else { "dark" }
+    for inv in invariants {
+        let pred = inv.check
+        if !pred(model) {
+            findings.push(FrameFinding {
+                kind: .Custom
+                scenario: scenario.clone()
+                viewport_w: frame.width
+                viewport_h: frame.height
+                theme: th.clone()
+                control: inv.name.clone()
+                message: "invariant `${inv.name}` returned false"
+                rect: frame.viewport
+                measured: 0.0
+                limit: 1.0
+            })
+        }
+    }
+    findings
+}
+
+priv fn replay_steps<T: std.Storable + std.Clone, H: std.Storable>(
+    move start: T,
+    steps: [TraceStep],
+    view_fn: fn(T) -> View<H>,
+    apply_fn: fn(move T, move H, move Event) -> T,
+) -> (T, Vec<T>) {
+    let cur = move start
+    let models: Vec<T> = [cur.clone()]
+    for st in steps {
+        let next = step_model(move cur, st.path.view_of(), st.event.clone(), view_fn, apply_fn)
+        models.push(next.clone())
+        cur = move next
+    }
+    (cur, models)
+}
+
+priv fn has_same_failure(findings: [FrameFinding], lock_kind: InvariantKind, lock_control: str) -> bool {
+    for f in findings {
+        if f.kind == lock_kind && f.control == lock_control { return true }
+    }
+    false
+}
+
+/// Shrinks a failing step sequence greedily by deleting any single step or chunk that still
+/// reproduces the locked failure `(lock_kind, lock_control)`.
+pub fn shrink_trace<T: std.Storable + std.Clone, H: std.Storable>(
+    start: T,
+    scenario: str,
+    move steps: Vec<TraceStep>,
+    lock_kind: InvariantKind,
+    lock_control: str,
+    view_fn: fn(T) -> View<H>,
+    apply_fn: fn(move T, move H, move Event) -> T,
+    invariants: [ModelInvariant<T>],
+    config: ExploreConfig,
+) -> (Vec<TraceStep>, Vec<T>, Vec<FrameFinding>) {
+    let cur_steps = move steps
+    let improved = true
+    while improved && cur_steps.len() > 0u64 {
+        improved = false
+        let i: u64 = 0u64
+        while i < cur_steps.len() {
+            let cand: Vec<TraceStep> = []
+            for j in 0..cur_steps.len() {
+                if j != i { cand.push(cur_steps[j].clone()) }
+            }
+            let (end_model, _) = replay_steps(start.clone(), cand.view_of(), view_fn, apply_fn)
+            let fs = judge_state(end_model, scenario, view_fn, invariants, config)
+            if has_same_failure(fs.view_of(), lock_kind, lock_control) {
+                cur_steps = move cand
+                improved = true
+                break
+            }
+            i += 1u64
+        }
+    }
+    let (final_model, models) = replay_steps(start.clone(), cur_steps.view_of(), view_fn, apply_fn)
+    let final_findings = judge_state(final_model, scenario, view_fn, invariants, config)
+    (cur_steps, models, final_findings)
+}
+
+priv fn reconstruct_trace<T>(queue: [QueueNode<T>], leaf: u64) -> Vec<TraceStep> {
+    let rev: Vec<TraceStep> = []
+    let cur: Option<u64> = .Some(leaf)
+    while cur is .Some(ix) {
+        let node = queue[ix]
+        if node.via is .Some(step) {
+            rev.push(step.clone())
+        }
+        cur = node.parent
+    }
+    let out: Vec<TraceStep> = []
+    let k = rev.len()
+    while k > 0u64 {
+        k -= 1u64
+        out.push(rev[k].clone())
+    }
+    out
+}
+
+/// Explores the state space of `start` using BFS up to `cfg.max_depth` and `cfg.max_states`.
+/// On the first failing state, shrinks the trace and returns the shortest failing sequence.
+pub fn explore_model<T: std.Storable + std.Clone, H: std.Storable>(
+    scenario: str,
+    start: T,
+    view_fn: fn(T) -> View<H>,
+    apply_fn: fn(move T, move H, move Event) -> T,
+    key_fn: fn(T) -> str,
+    invariants: [ModelInvariant<T>],
+    config: ExploreConfig = ExploreConfig {},
+) -> ExploreOutcome<T> {
+    let seen: std.Set<str> = std.Set.new<str>()
+    let init_key = key_fn(start)
+    let _ = seen.insert(init_key)
+    let queue: Vec<QueueNode<T>> = [QueueNode { model: start.clone(), depth: 0u64, parent: .None, via: .None }]
+    let head: u64 = 0u64
+    let judged: u64 = 0u64
+    let edges: u64 = 0u64
+    let max_depth_seen: u64 = 0u64
+    let hit_budget = false
+    let init_findings = judge_state(start, scenario, view_fn, invariants, config)
+    judged += 1u64
+    if init_findings.len() > 0u64 {
+        return ExploreOutcome {
+            scenario: scenario.clone()
+            ok: false
+            states_seen: judged
+            edges_explored: 0u64
+            max_depth_reached: 0u64
+            hit_budget: false
+            trace: []
+            trace_models: [start.clone()]
+            findings: init_findings
+        }
+    }
+    while head < queue.len() {
+        let idx = head
+        head += 1u64
+        let cur_model = queue[idx].model.clone()
+        let cur_depth = queue[idx].depth
+        if cur_depth >= config.max_depth { continue }
+        let tree = view_fn(cur_model)
+        let ctrls = enumerate_controls(tree)
+        for ctrl in ctrls {
+            let steps = actions_for_control(ctrl)
+            for si in 0..steps.len() {
+                let st = steps[si].clone()
+                edges += 1u64
+                let next_model = step_model(cur_model.clone(), st.path.view_of(), st.event.clone(), view_fn, apply_fn)
+                let k = key_fn(next_model)
+                if seen.contains(k) { continue }
+                if judged >= config.max_states {
+                    hit_budget = true
+                    break
+                }
+                let _ = seen.insert(k)
+                let next_depth = cur_depth + 1u64
+                if next_depth > max_depth_seen { max_depth_seen = next_depth }
+                let next_idx = queue.len()
+                queue.push(QueueNode {
+                    model: next_model.clone()
+                    depth: next_depth
+                    parent: .Some(idx)
+                    via: .Some(st)
+                })
+                let findings = judge_state(next_model, scenario, view_fn, invariants, config)
+                judged += 1u64
+                if findings.len() > 0u64 {
+                    let raw_trace = reconstruct_trace(queue.view_of(), next_idx)
+                    let lock_kind = findings[0].kind
+                    let lock_control = findings[0].control.clone()
+                    let (shrunk_steps, models, final_findings) = shrink_trace(
+                        start.clone(), scenario, move raw_trace, lock_kind, lock_control,
+                        view_fn, apply_fn, invariants, config,
+                    )
+                    return ExploreOutcome {
+                        scenario: scenario.clone()
+                        ok: false
+                        states_seen: judged
+                        edges_explored: edges
+                        max_depth_reached: max_depth_seen
+                        hit_budget: false
+                        trace: shrunk_steps
+                        trace_models: models
+                        findings: final_findings
+                    }
+                }
+            }
+            if hit_budget { break }
+        }
+        if hit_budget { break }
+    }
+    ExploreOutcome {
+        scenario: scenario.clone()
+        ok: true
+        states_seen: judged
+        edges_explored: edges
+        max_depth_reached: max_depth_seen
+        hit_budget
+        trace: []
+        trace_models: []
+        findings: []
+    }
+}

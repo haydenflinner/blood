@@ -77,12 +77,14 @@ A program whose model implements `ui::Face` and ends with `ui::run(title, model)
 
 ```sh
 lina test app.lina                              # the checks click, type, choose, drag and hover without a window
+lina sheet app.lina -o sheet                    # renders every scenario x 390/768/1440 x light/dark into sheet/index.html
+lina explore app.lina --depth 6 --budget 500    # explores reachable states and shrinks any failure onto a trace sheet
 lina build app.lina -o app                      # native binary, about 1.5 MB
 lina build app.lina --target web -o site        # site/ holds surface.wasm, the host scripts and index.html
 lina build app.lina --target web -o site --watch  # rebuild on save (about 2 s); reloads and keeps model state when its type is unchanged
 ```
 
-Optional window arguments use the same named form as widgets: `ui::run(title, model, width = 640.0, height = 480.0, theme = "light")` (and `ui::run_ticking` takes the same options after `on_tick`; `theme` is `"dark"` or `"light"`). Widgets include `text`, `heading`, `button`, `item`, `input` (with optional `placeholder`, `disabled`, `invalid`), `checkbox`, `choice`, `slider`, `progress`, `canvas` + `circle`, `grid`, `row`, `vstack`, `spacer`, and `divider`. Serve `site/` with any static file server and open `index.html`. The first program with a window copies the UI toolkit (about 8 MB) into `~/.cache/lina/ws-ui`; set `LINA_OUT` to move both workspaces.
+Optional window arguments use the same named form as widgets: `ui::run(title, model, width = 640.0, height = 480.0, theme = ui::light)` (and `ui::run_ticking` takes the same options after `on_tick`; `theme` is a `ui::Theme`: `ui::dark` or `ui::light`). Declare named starting states for contact sheets and the explorer with top-level `ui::scenario("empty", model)` and model predicates with `ui::invariant("name", |m| ...)`; `check` lines can assert `ui::frame_ok(model)`, `ui::contrast_ok(model)`, `ui::layout_ok(model)`, `ui::overlays_ok(model)`, `ui::clicks_ok(model)`, and `ui::frame_issues(model)`. Widgets include `text` (with optional `color`, `bg`), `heading`, `button`, `item`, `input` (with optional `placeholder`, `disabled`, `invalid`), `checkbox`, `choice`, `slider`, `progress`, `canvas` + `circle`, `grid`, `popover`, `row`, `vstack`, `spacer`, and `divider`. Serve `site/` with any static file server and open `index.html`. The first program with a window copies the UI toolkit (about 8 MB) into `~/.cache/lina/ws-ui`; set `LINA_OUT` to move both workspaces.
 
 ## In an editor
 

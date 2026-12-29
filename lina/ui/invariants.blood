@@ -1,0 +1,434 @@
+/// Frame invariants computed from the pixels and layout boxes of an [[OffscreenFrame]].
+///
+/// Checks four defects:
+/// - `LowContrast`: WCAG 2.1 contrast ratio from rendered pixels under and around each text run
+///   (4.5 for normal text, 3.0 for large text >= 18pt or bold >= 14pt), using `color.contrast_ratio`.
+/// - `Clipped` / `Occluded`: controls extending past their clip or viewport (unless scrolling),
+///   or covered by a blocking overlay / later sibling control.
+/// - `OverlayDepth`: open popover/modal stack deeper than `InvariantConfig.max_overlay_depth` (default 2).
+/// - `DeadClick`: enabled interactive control whose center hits a different control or nothing.
+namespace lina.ui
+
+/// Category of frame invariant failure.
+@derive(Copy, Eq, Show)
+pub enum InvariantKind {
+    LowContrast
+    Occluded
+    Clipped
+    OverlayDepth
+    DeadClick
+    Custom
+}
+
+/// Stable slug for `InvariantKind` used in HTML badges, CLI output, and assertions.
+pub fn InvariantKind.slug(k: InvariantKind) -> str {
+    match k {
+        .LowContrast => "low_contrast"
+        .Occluded => "occluded"
+        .Clipped => "clipped"
+        .OverlayDepth => "overlay_depth"
+        .DeadClick => "dead_click"
+        .Custom => "custom"
+    }
+}
+
+/// RGB outline color drawn on contact sheets for each `InvariantKind`.
+pub fn InvariantKind.rgb(k: InvariantKind) -> (u8, u8, u8) {
+    match k {
+        .LowContrast => (245u8, 158u8, 11u8)   // amber
+        .Occluded => (239u8, 68u8, 68u8)       // red
+        .Clipped => (6u8, 182u8, 212u8)        // cyan
+        .OverlayDepth => (168u8, 85u8, 247u8)  // purple
+        .DeadClick => (220u8, 38u8, 38u8)      // deep red
+        .Custom => (236u8, 72u8, 153u8)        // pink
+    }
+}
+
+/// Thresholds for [[check_frame_invariants]].
+@derive(Copy)
+pub struct InvariantConfig {
+    pub max_overlay_depth: u64 = 2u64
+    pub min_normal_contrast: f32 = 4.5
+    pub min_large_contrast: f32 = 3.0
+    pub clip_tol_pt: f32 = 1.5
+    pub check_contrast: bool = true
+    pub check_layout: bool = true
+    pub check_overlays: bool = true
+    pub check_clicks: bool = true
+}
+
+/// One invariant failure with its scenario, viewport, theme, control, and offending bounds.
+pub struct FrameFinding {
+    pub kind: InvariantKind
+    pub scenario: str
+    pub viewport_w: u32
+    pub viewport_h: u32
+    pub theme: str
+    pub control: str
+    pub message: str
+    pub rect: ui.Rect
+    pub measured: f32
+    pub limit: f32
+}
+
+/// Short human-readable description of a [[FrameFinding]].
+pub fn format_finding(f: FrameFinding) -> str {
+    "[${f.kind.slug()}] ${f.scenario} @ ${f.viewport_w}x${f.viewport_h} (${f.theme}) `${f.control}`: ${f.message}"
+}
+
+priv fn theme_label(t: ui.tokens.Theme) -> str {
+    if t is .Light { "light" } else { "dark" }
+}
+
+priv fn point_in_rect(r: ui.Rect, x: f32, y: f32) -> bool {
+    r.w > 0.0 && r.h > 0.0 && x >= r.x && x <= r.right() && y >= r.y && y <= r.bottom()
+}
+
+priv fn rect_overlap_area(a: ui.Rect, b: ui.Rect) -> f32 {
+    let iv = ui.engine.clip_to(a, b)
+    if iv.w > 0.0 && iv.h > 0.0 { iv.w * iv.h } else { 0.0 }
+}
+
+priv fn control_name(c: ControlInfo) -> str {
+    if !c.label.is_empty() { c.label.clone() } else { format_path(c.path.view_of()) }
+}
+
+priv fn find_text_control_info(frame: OffscreenFrame, tb: TextBoxInfo) -> (str, bool) {
+    let cx = tb.clip.x + tb.clip.w * 0.5
+    let cy = tb.clip.y + tb.clip.h * 0.5
+    for c in frame.controls {
+        if c.visible && point_in_rect(c.rect, cx, cy) {
+            let label = if !c.label.is_empty() { c.label.clone() } else { "text" }
+            let is_disabled = !c.enabled && !(c.kind is .Popover) && !(c.kind is .List)
+            return (label, is_disabled)
+        }
+    }
+    ("text", false)
+}
+
+priv fn check_contrast_invariant(
+    frame: OffscreenFrame,
+    scenario: str,
+    cfg: InvariantConfig,
+    mut out: Vec<FrameFinding>,
+) {
+    let th = theme_label(frame.theme)
+    for tb in frame.texts {
+        if tb.fg_a < 16u8 { continue }
+        let (label, is_disabled) = find_text_control_info(frame, tb)
+        // WCAG 2.1 SC 1.4.3 exempts inactive/disabled UI controls (matches pkg/ui lint_contrast).
+        if is_disabled { continue }
+        let vis = tb.clip
+        if !(vis.w >= 1.0 && vis.h >= 1.0) { continue }
+        let worst = tb.min_contrast
+        let limit = if tb.is_large { cfg.min_large_contrast } else { cfg.min_normal_contrast }
+        if worst + 0.01 < limit {
+            let kind_txt = if tb.is_large { "large" } else { "normal" }
+            out.push(FrameFinding {
+                kind: .LowContrast
+                scenario: scenario.clone()
+                viewport_w: frame.width
+                viewport_h: frame.height
+                theme: th.clone()
+                control: label
+                message: "contrast ${worst} < ${limit} ($kind_txt text)"
+                rect: vis
+                measured: worst
+                limit
+            })
+        }
+    }
+}
+
+/// Reverse-paint-order hit test over visible controls and blocking overlays in `frame`.
+/// Returns the index into `frame.controls` that would receive a click at `(x, y)`, or `None`.
+pub fn hit_control_at(frame: OffscreenFrame, x: f32, y: f32) -> Option<u64> {
+    if !point_in_rect(frame.viewport, x, y) { return .None }
+    let n = frame.controls.len()
+    // Overlay pass (reverse order: topmost overlay wins).
+    let i = n
+    while i > 0u64 {
+        i -= 1u64
+        let c = frame.controls[i]
+        if !c.visible || !c.overlay { continue }
+        let eff = if ui.engine.is_no_clip(c.clip) { c.rect } else { ui.engine.clip_to(c.rect, c.clip) }
+        if !point_in_rect(eff, x, y) { continue }
+        if c.enabled || c.blocks_input {
+            return .Some(i)
+        }
+    }
+    // Base pass (reverse order: later sibling wins).
+    let j = n
+    while j > 0u64 {
+        j -= 1u64
+        let c = frame.controls[j]
+        if !c.visible || c.overlay { continue }
+        let eff = if ui.engine.is_no_clip(c.clip) { c.rect } else { ui.engine.clip_to(c.rect, c.clip) }
+        if !point_in_rect(eff, x, y) { continue }
+        if c.enabled {
+            return .Some(j)
+        }
+    }
+    .None
+}
+
+priv fn check_clipping_and_occlusion(
+    frame: OffscreenFrame,
+    scenario: str,
+    cfg: InvariantConfig,
+    mut out: Vec<FrameFinding>,
+) {
+    let th = theme_label(frame.theme)
+    let vp = frame.viewport
+    let tol = cfg.clip_tol_pt
+    let n = frame.controls.len()
+    for i in 0..n {
+        let c = frame.controls[i]
+        if !c.visible { continue }
+        if !c.enabled && !(c.kind is .Popover) { continue }
+        // Clipping check (skip items inside a scrolling container).
+        if !c.scrolls {
+            let lim = if !ui.engine.is_no_clip(c.clip) && c.clip.w > 0.0 && c.clip.h > 0.0 {
+                ui.engine.clip_to(vp, c.clip)
+            } else {
+                vp
+            }
+            let r = c.rect
+            let spills = r.x < lim.x - tol
+                || r.y < lim.y - tol
+                || r.right() > lim.right() + tol
+                || r.bottom() > lim.bottom() + tol
+            if spills {
+                out.push(FrameFinding {
+                    kind: .Clipped
+                    scenario: scenario.clone()
+                    viewport_w: frame.width
+                    viewport_h: frame.height
+                    theme: th.clone()
+                    control: control_name(c)
+                    message: "control clipped outside its parent or viewport"
+                    rect: r
+                    measured: r.right() - lim.right()
+                    limit: tol
+                })
+            }
+        }
+        // Occlusion check: enabled controls covered by a blocking overlay or a later sibling.
+        if !c.enabled { continue }
+        let area = c.rect.w * c.rect.h
+        if !(area > 1.0) { continue }
+        for j in 0..n {
+            if j == i { continue }
+            let other = frame.controls[j]
+            if !other.visible { continue }
+            let covers_by_layer = other.overlay && other.blocks_input && other.overlay_depth > c.overlay_depth
+            let covers_by_order = !covers_by_layer && other.overlay == c.overlay && other.enabled && j > i
+            if !covers_by_layer && !covers_by_order { continue }
+            let ov = rect_overlap_area(c.rect, other.rect)
+            if ov > 1.0 && (ov / area >= 0.15 || point_in_rect(other.rect, c.rect.x + c.rect.w * 0.5, c.rect.y + c.rect.h * 0.5)) {
+                out.push(FrameFinding {
+                    kind: .Occluded
+                    scenario: scenario.clone()
+                    viewport_w: frame.width
+                    viewport_h: frame.height
+                    theme: th.clone()
+                    control: control_name(c)
+                    message: "control occluded by `${control_name(other)}`"
+                    rect: ui.engine.clip_to(c.rect, other.rect)
+                    measured: ov / area
+                    limit: 0.15
+                })
+                break
+            }
+        }
+    }
+}
+
+priv fn check_overlay_depth(
+    frame: OffscreenFrame,
+    scenario: str,
+    cfg: InvariantConfig,
+    mut out: Vec<FrameFinding>,
+) {
+    if frame.max_overlay_depth <= cfg.max_overlay_depth { return }
+    let th = theme_label(frame.theme)
+    let offender = "popover"
+    let offender_rect = frame.viewport
+    for c in frame.controls {
+        if c.kind is .Popover && c.overlay_depth == frame.max_overlay_depth {
+            offender = control_name(c)
+            offender_rect = c.rect
+        }
+    }
+    out.push(FrameFinding {
+        kind: .OverlayDepth
+        scenario: scenario.clone()
+        viewport_w: frame.width
+        viewport_h: frame.height
+        theme: th
+        control: offender
+        message: "overlay stack depth ${frame.max_overlay_depth} exceeds bound ${cfg.max_overlay_depth}"
+        rect: offender_rect
+        measured: frame.max_overlay_depth.to_f32()
+        limit: cfg.max_overlay_depth.to_f32()
+    })
+}
+
+priv fn check_dead_clicks(
+    frame: OffscreenFrame,
+    scenario: str,
+    mut out: Vec<FrameFinding>,
+) {
+    let th = theme_label(frame.theme)
+    for i in 0..frame.controls.len() {
+        let c = frame.controls[i]
+        if !c.enabled || !c.visible || c.scrolls { continue }
+        let cx = c.rect.x + c.rect.w * 0.5
+        let cy = c.rect.y + c.rect.h * 0.5
+        let hit = hit_control_at(frame, cx, cy)
+        if hit is .Some(hi) && hi == i { continue }
+        let msg = match hit {
+            .None => "center click reaches nothing"
+            .Some(hi) => "center click hits `${control_name(frame.controls[hi])}` instead"
+        }
+        out.push(FrameFinding {
+            kind: .DeadClick
+            scenario: scenario.clone()
+            viewport_w: frame.width
+            viewport_h: frame.height
+            theme: th.clone()
+            control: control_name(c)
+            message: msg
+            rect: c.rect
+            measured: 0.0
+            limit: 1.0
+        })
+    }
+}
+
+/// Evaluates all enabled frame invariants on `frame` and returns every finding.
+pub fn check_frame_invariants(
+    frame: OffscreenFrame,
+    scenario: str,
+    config: InvariantConfig = InvariantConfig {},
+) -> Vec<FrameFinding> {
+    let out: Vec<FrameFinding> = []
+    if config.check_contrast { check_contrast_invariant(frame, scenario, config, mut out) }
+    if config.check_layout { check_clipping_and_occlusion(frame, scenario, config, mut out) }
+    if config.check_overlays { check_overlay_depth(frame, scenario, config, mut out) }
+    if config.check_clicks { check_dead_clicks(frame, scenario, mut out) }
+    out
+}
+
+/// Returns a copy of `frame.pixels` with colored outlines drawn around every failing control.
+pub fn annotate_frame_pixels(frame: OffscreenFrame, findings: [FrameFinding]) -> Vec<u8> {
+    let out = frame.pixels.clone()
+    for f in findings {
+        let (r, g, b) = f.kind.rgb()
+        draw_rect_outline(mut out, frame.width, frame.height, f.rect, r, g, b, 3u32)
+    }
+    out
+}
+
+priv fn run_frame_check<H>(
+    root: View<H>,
+    width: f64,
+    height: f64,
+    theme: ui.tokens.Theme,
+    cfg: InvariantConfig,
+) -> Vec<FrameFinding> {
+    let w = if width > 0.0f64 { width.to_f32() } else { 768.0 }
+    let h = if height > 0.0f64 { height.to_f32() } else { 600.0 }
+    let frame = render_offscreen(root, w, h, theme)
+    check_frame_invariants(frame, "check", cfg)
+}
+
+/// Driver for `check ui::frame_ok(model, ...)` — true when all four frame invariants pass.
+pub fn frame_ok<T: std.Storable, H: std.Storable>(
+    move model: T,
+    view_fn: fn(T) -> View<H>,
+    _apply_fn: fn(move T, move H, move Event) -> T,
+    width: f64 = 768.0f64,
+    height: f64 = 600.0f64,
+    theme: ui.tokens.Theme = .Dark,
+    max_depth: i64 = 2,
+) -> bool {
+    let cfg = InvariantConfig { max_overlay_depth: if max_depth >= 0 { max_depth.to_u64() } else { 0u64 } }
+    run_frame_check(view_fn(model), width, height, theme, cfg).len() == 0u64
+}
+
+/// Driver for `check ui::contrast_ok(model, ...)`.
+pub fn contrast_ok<T: std.Storable, H: std.Storable>(
+    move model: T,
+    view_fn: fn(T) -> View<H>,
+    _apply_fn: fn(move T, move H, move Event) -> T,
+    width: f64 = 768.0f64,
+    height: f64 = 600.0f64,
+    theme: ui.tokens.Theme = .Dark,
+) -> bool {
+    let cfg = InvariantConfig { check_contrast: true, check_layout: false, check_overlays: false, check_clicks: false }
+    run_frame_check(view_fn(model), width, height, theme, cfg).len() == 0u64
+}
+
+/// Driver for `check ui::layout_ok(model, ...)` (clipping + occlusion).
+pub fn layout_ok<T: std.Storable, H: std.Storable>(
+    move model: T,
+    view_fn: fn(T) -> View<H>,
+    _apply_fn: fn(move T, move H, move Event) -> T,
+    width: f64 = 768.0f64,
+    height: f64 = 600.0f64,
+    theme: ui.tokens.Theme = .Dark,
+) -> bool {
+    let cfg = InvariantConfig { check_contrast: false, check_layout: true, check_overlays: false, check_clicks: false }
+    run_frame_check(view_fn(model), width, height, theme, cfg).len() == 0u64
+}
+
+/// Driver for `check ui::overlays_ok(model, ...)` (popover/modal stack depth).
+pub fn overlays_ok<T: std.Storable, H: std.Storable>(
+    move model: T,
+    view_fn: fn(T) -> View<H>,
+    _apply_fn: fn(move T, move H, move Event) -> T,
+    max_depth: i64 = 2,
+    width: f64 = 768.0f64,
+    height: f64 = 600.0f64,
+    theme: ui.tokens.Theme = .Dark,
+) -> bool {
+    let cfg = InvariantConfig {
+        max_overlay_depth: if max_depth >= 0 { max_depth.to_u64() } else { 0u64 }
+        check_contrast: false
+        check_layout: false
+        check_overlays: true
+        check_clicks: false
+    }
+    run_frame_check(view_fn(model), width, height, theme, cfg).len() == 0u64
+}
+
+/// Driver for `check ui::clicks_ok(model, ...)` (no dead clicks).
+pub fn clicks_ok<T: std.Storable, H: std.Storable>(
+    move model: T,
+    view_fn: fn(T) -> View<H>,
+    _apply_fn: fn(move T, move H, move Event) -> T,
+    width: f64 = 768.0f64,
+    height: f64 = 600.0f64,
+    theme: ui.tokens.Theme = .Dark,
+) -> bool {
+    let cfg = InvariantConfig { check_contrast: false, check_layout: false, check_overlays: false, check_clicks: true }
+    run_frame_check(view_fn(model), width, height, theme, cfg).len() == 0u64
+}
+
+/// Driver returning formatted finding descriptions for `check` assertions.
+pub fn frame_issues<T: std.Storable, H: std.Storable>(
+    move model: T,
+    view_fn: fn(T) -> View<H>,
+    _apply_fn: fn(move T, move H, move Event) -> T,
+    width: f64 = 768.0f64,
+    height: f64 = 600.0f64,
+    theme: ui.tokens.Theme = .Dark,
+    max_depth: i64 = 2,
+) -> Vec<str> {
+    let cfg = InvariantConfig { max_overlay_depth: if max_depth >= 0 { max_depth.to_u64() } else { 0u64 } }
+    let found = run_frame_check(view_fn(model), width, height, theme, cfg)
+    let out: Vec<str> = []
+    for f in found { out.push(format_finding(f)) }
+    out
+}
