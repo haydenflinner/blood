@@ -114,7 +114,7 @@ State on 2026-12-28 (run `lina test lina/examples` for the live answer):
   Rust implementation itself marks as drift), 1 refused (a constant changed
   with `push` is caught when compiling instead of when running), 13 need
   Lina's own VM (`std::vm::run_source`). `lina.tools.check_corpus` checks
-  the 217-file Lina corpus: 92% parse, 16 files check cleanly; most of the
+  the 217-file Lina corpus: 92% parse, 31 files check cleanly; most of the
   rest name library types such as `Tensor` that Lina′ does not have. The
   language now has enums with methods, `match` with exhaustiveness and
   patterns, tuples, generics, pacts with bounds and operator pacts, `T!`
@@ -126,12 +126,35 @@ State on 2026-12-28 (run `lina test lina/examples` for the live answer):
   (`check.world`).
 - **Edit-to-verdict.** Generated tests are named `check N`, so editing a
   check line re-runs in 0.1 to 1.6 s instead of 10 s; `--watch` re-checks
-  in about 0.4 s warm; `lina test DIR` runs a folder (49 example files in
-  about 12 s warm).
+  in about 0.4 s warm; `lina test DIR` runs a folder (70 example and
+  benchmark files in about 30 s warm).
 - **M5 started.** `lina lsp` is a language server computed in-process from
   `lina.syntax` and `lina.check` (diagnostics in under 1 ms, hover with
   units, definition, symbols, completion). A run-time trap is reported at
   its `.lina` line and column through the emitter's line table.
+- **Cost of value semantics, measured.** `lina/bench` holds seven programs,
+  each beside a hand-written Blood twin; `blood run lina.tools.bench.main`
+  prints the table. With last-use moves (`lina/elab/liveness.blood`: a
+  value is moved instead of cloned at its last use on every path, and
+  Blood's checker refuses a wrong move) the to-do model went from 18.7x to
+  0.81x of the Blood twin, the enum-tree interpreter from 7.8x to 1.7x,
+  n-body, matrix multiply and word frequency are at 1.0x, string building
+  1.3x. Sorting and grouping is still 4.2x: each dict bucket is cloned on
+  read and written back.
+- **Machine level.** Fixed-width numbers (`u8` to `u64`, `i8` to `i32`,
+  `f32`), `span<T>` and `inout span<T>`, the eight 128-bit SIMD shapes,
+  `extern service` imports and `@export` with `lina build --emit
+  cdylib|staticlib`. `lina/examples/columns.lina` is a column kernel that
+  builds to a 4,223-byte WebAssembly module with one import, one export
+  and `f64x2` instructions.
+- **Programs that talk to the system.** `sys::args`, `sys::stdin`,
+  `sys::exit`, `fs::read`/`write`/`exists`, `int::random`; each becomes a
+  Blood capability on exactly the functions that reach it.
+  `lina run lina/examples/wordcount.lina -- FILE` prints what `wc` prints.
+- **A second engine.** `lina/vm` (built by a separate agent on this
+  frontend) checks a source and runs it on a register tape in 0.19 ms
+  natively and 12 ms cold in a browser, for the subset it supports; see
+  `lina/vm/DESIGN.md`.
 
 Decisions the lead made where the Lina spec was silent or value semantics
 forced a choice (each has tests beside the code that implements it):
@@ -154,6 +177,8 @@ forced a choice (each has tests beside the code that implements it):
   `f32`) never mix silently with `int` and `float`.
 - Value semantics stay exact; the emitter may move instead of clone only
   at a last use, which Blood's own checker verifies.
+- An `inout` argument is written `f(&place)` at the call site, for every
+  type including spans; `inout` is written only in the declaration.
 
 Where things live: `lina/syntax` (lexer, parser), `lina/check` (types,
 units, nullability, members, closures), `lina/elab` (Blood text),
