@@ -1,0 +1,221 @@
+namespace lina.elab
+
+/// Emits a callable argument for a `lina.rt.list_*` higher-order call.
+/// - An inline closure literal (`Target.InlineClosure`) emits directly as a Blood brace closure
+///   literal with zero enum allocation and zero capture clones.
+/// - A function value held in a variable, named function, or expression emits through its
+///   generated enum's `call` method.
+priv fn hof_fn_text(
+    mut o: Out,
+    m: lina.syntax.Module,
+    c: lina.check.Checked,
+    arg: lina.syntax.ExprId,
+    force_vec_tail: bool,
+    depth: u64,
+) -> str {
+    if c.target[arg.raw] is .InlineClosure(ic_idx) {
+        let ic = c.inline_closures[ic_idx]
+        let params_t = ""
+        let mut_copies = ""
+        let pad_in = pad(depth + 1)
+        for i in 0..ic.params.len() {
+            if i > 0 { params_t.push(", ") }
+            let slot = ic.params[i]
+            let pname = ident(c.locals[slot].name)
+            params_t.push(pname)
+            if c.locals[slot].mutated {
+                let rhs = if is_copy(c, c.locals[slot].ty, 0) { pname.clone() } else {
+                    note_clone_ty(mut o, c.locals[slot].ty)
+                    "$pname.clone()"
+                }
+                mut_copies.push("${pad_in}let $pname = $rhs\n")
+            }
+        }
+        let body = lina.syntax.ExprId { raw: ic.body }
+        let be = m.expr(body)
+        let saved_floor = o.floor
+        let saved_pre = std.mem.take(mut o.pre)
+        let saved_mm = std.mem.take(mut o.move_matches)
+        o.floor = ic.floor
+        o.move_matches = if be.kind is .Block(b) {
+            find_move_matches(m, c, b, ic.floor)
+        } else {
+            []
+        }
+        let tail: Tail = if ic.ret is .Unit { .Discard } else { .Exit }
+        let result = ""
+        if be.kind is .Block(b) {
+            let inner = block(mut o, m, c, b, tail, depth)
+            if mut_copies.len() > 0 {
+                let rest = inner[1..inner.len()].clone()
+                result = "{ $params_t =>\n$mut_copies$rest"
+            } else {
+                let rest = inner[1..inner.len()].clone()
+                result = "{ $params_t =>$rest"
+            }
+        } else {
+            let body_t = expr(mut o, m, c, body, !(ic.ret is .Unit), depth + 1)
+            if force_vec_tail && be.kind is .ListLit(_) {
+                body_t.push(".to_vec()")
+            }
+            if o.pre.len() > 0 || mut_copies.len() > 0 {
+                let pad_out = pad(depth)
+                result = "{ $params_t =>\n$mut_copies"
+                flush(mut o, mut result, body_t, depth + 1)
+                result.push("$pad_out}")
+            } else {
+                result = "{ $params_t => $body_t }"
+            }
+        }
+        o.floor = saved_floor
+        o.pre = saved_pre
+        o.move_matches = saved_mm
+        return result
+    }
+    // Function value (variable, named function, or call returning a function):
+    // bind once before the loop if not a plain local, then call through its generated enum.
+    let .Fn { params: p_tys, .. } = c.expr_ty[arg.raw] else { return "{ x => x }" }
+    let fn_t = ""
+    if c.target[arg.raw] is .Local(_) {
+        fn_t = expr(mut o, m, c, arg, false, depth)
+    } else if c.target[arg.raw] is .Closure(k) && c.closures[k].captures.len() == 0 {
+        fn_t = closure_value(c, k)
+    } else {
+        let val = expr(mut o, m, c, arg, true, depth)
+        o.next += 1
+        let tmp = "lina_${o.next}"
+        o.pre.push("let $tmp = $val")
+        fn_t = tmp
+    }
+    let enum_name = fn_type_name(c, c.expr_ty[arg.raw])
+    let params_t = ""
+    let call_args = "move $fn_t.clone()"
+    for i in 0..p_tys.len() {
+        if i > 0 { params_t.push(", ") }
+        let aname = "lina_a$i"
+        params_t.push(aname)
+        if is_copy(c, p_tys[i], 0) {
+            call_args.push(", move $aname")
+        } else {
+            note_clone_ty(mut o, p_tys[i])
+            call_args.push(", move $aname.clone()")
+        }
+    }
+    "{ $params_t => $enum_name.call($call_args) }"
+}
+
+/// Emits a higher-order or extra sequence method call (`Target.Hof`).
+priv fn hof_text(
+    mut o: Out,
+    m: lina.syntax.Module,
+    c: lina.check.Checked,
+    id: lina.syntax.ExprId,
+    recv: lina.syntax.ExprId,
+    name: str,
+    args: [lina.syntax.Arg],
+    depth: u64,
+) -> str {
+    let _ = id
+    let recv_ty = c.expr_ty[recv.raw].clone()
+    if recv_ty is .Dict(_, _) && name == "pairs" {
+        let r = expr(mut o, m, c, recv, false, depth)
+        return "lina.rt.dict_pairs($r)"
+    }
+    let is_sel = recv_ty is .Selectable(_)
+    let r = expr(mut o, m, c, recv, false, depth)
+    let r_items = if is_sel { "$r.items" } else { r }
+    let elem_ty: lina.check.Ty = match recv_ty {
+        .List(inner) => inner.clone()
+        .Selectable(inner) => inner.clone()
+        _ => .Error
+    }
+    match name {
+        "map" => {
+            if args.len() != 1 { return "()" }
+            let f = hof_fn_text(mut o, m, c, args[0].value, false, depth)
+            "lina.rt.list_map($r_items, $f)"
+        }
+        "filter" => {
+            if args.len() != 1 { return "()" }
+            note_clone_ty(mut o, elem_ty)
+            let f = hof_fn_text(mut o, m, c, args[0].value, false, depth)
+            "lina.rt.list_filter($r_items, $f)"
+        }
+        "fold" => {
+            if args.len() != 2 { return "()" }
+            let init = expr(mut o, m, c, args[0].value, true, depth)
+            let f = hof_fn_text(mut o, m, c, args[1].value, false, depth)
+            "lina.rt.list_fold($r_items, move $init, $f)"
+        }
+        "any" => {
+            if args.len() != 1 { return "()" }
+            let f = hof_fn_text(mut o, m, c, args[0].value, false, depth)
+            "lina.rt.list_any($r_items, $f)"
+        }
+        "all" => {
+            if args.len() != 1 { return "()" }
+            let f = hof_fn_text(mut o, m, c, args[0].value, false, depth)
+            "lina.rt.list_all($r_items, $f)"
+        }
+        "count" => {
+            if args.len() != 1 { return "()" }
+            let f = hof_fn_text(mut o, m, c, args[0].value, false, depth)
+            "lina.rt.list_count($r_items, $f)"
+        }
+        "find" => {
+            if args.len() != 1 { return "()" }
+            note_clone_ty(mut o, elem_ty)
+            let f = hof_fn_text(mut o, m, c, args[0].value, false, depth)
+            "lina.rt.list_find($r_items, $f)"
+        }
+        "flat_map" => {
+            if args.len() != 1 { return "()" }
+            let f = hof_fn_text(mut o, m, c, args[0].value, true, depth)
+            "lina.rt.list_flat_map($r_items, $f)"
+        }
+        "sorted_by" | "sort_by" => {
+            if args.len() != 1 { return "()" }
+            note_clone_ty(mut o, elem_ty)
+            let key_ty: lina.check.Ty = match c.expr_ty[args[0].value.raw] {
+                .Fn { ret, .. } => ret.clone()
+                _ => .Error
+            }
+            let is_flt = key_ty is .Float || key_ty is .Quantity(_)
+            let f = hof_fn_text(mut o, m, c, args[0].value, false, depth)
+            if name == "sort_by" {
+                let rt = if is_flt { "lina.rt.list_sort_by_float" } else { "lina.rt.list_sort_by" }
+                "$rt(mut $r_items, $f)"
+            } else {
+                let rt = if is_flt { "lina.rt.list_sorted_by_float" } else { "lina.rt.list_sorted_by" }
+                "$rt($r_items, $f)"
+            }
+        }
+        "zip" => {
+            if args.len() != 1 { return "()" }
+            note_clone_ty(mut o, elem_ty)
+            let other_ty = c.expr_ty[args[0].value.raw].clone()
+            let other_is_sel = other_ty is .Selectable(_)
+            let other_elem: lina.check.Ty = match other_ty {
+                .List(inner) => inner.clone()
+                .Selectable(inner) => inner.clone()
+                _ => .Error
+            }
+            note_clone_ty(mut o, other_elem)
+            let other_t = expr(mut o, m, c, args[0].value, false, depth)
+            let other_items = if other_is_sel { "$other_t.items" } else { other_t }
+            "lina.rt.list_zip($r_items, $other_items)"
+        }
+        "enumerate" => {
+            note_clone_ty(mut o, elem_ty)
+            "lina.rt.list_enumerate($r_items)"
+        }
+        "sum" => {
+            if elem_ty is .Float || elem_ty is .Quantity(_) {
+                "lina.rt.list_sum_float($r_items)"
+            } else {
+                "lina.rt.list_sum_int($r_items)"
+            }
+        }
+        _ => "()"
+    }
+}
