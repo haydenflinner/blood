@@ -59,9 +59,9 @@ features; write verbose forms (`update_at`/`set_at`, explicit loops, raw
 the Toolmaker greps for these.
 
 Landed: `lina/shared` — `id, num, literal, interner, location`
-(5c7b2e35c) + `fx, weights` (7d9fdcca8). **21 tests green.**
-In flight when written: `lina/shared/units.blood` (untracked, ~1.9k LOC
-dimensional tables — commit it when `check`+`test` pass).
+(5c7b2e35c) + `fx, weights` (7d9fdcca8) + `units` (e4a15a203).
+**32 tests green.** (An empty `lina/parse/package.blood` scaffold was
+deleted — it made `blood test lina/` refuse; re-add with real sources.)
 Next: finish the `shared` modules `parse` actually reaches (audit
 `use shared::` in `~/code/lina/crates/parse/src` — likely `ty`, `dec`,
 maybe `diag`), then `lina/parse` module by module (~21k LOC Rust;
@@ -86,9 +86,9 @@ the same commit, good diagnostics. One commit per delta (`feat(lina): ...`).
 Delta queue:
 
 1. **#1a transparent `type` aliases** — `type IdVec<I,T> = Arena<I,T>`
-   bidirectional sugar. IN FLIGHT when written: 11 files modified across
-   `syntax/parse/item`, `resolve/items*`, `check/sig/*`, `codec/*`,
-   `def`, `ir/sig` — uncommitted; finish + test + commit.
+   bidirectional sugar. IN FLIGHT: wip commit `0f3cb76db` on `deltas`,
+   12 files across `syntax/parse/item`, `resolve/items*`, `check/sig/*`,
+   `codec/*`, `def`, `ir/sig` — not gated; finish + test + real commit.
 2. **#1b nominal one-way alias** — user's design correction (decided
    2026-12-28): `newtype FileId = u64` — `FileId` coerces INTO `u64` for
    free; `u64` introduces ONLY via ceremony (`FileId(x)` or annotation).
