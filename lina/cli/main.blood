@@ -1,6 +1,6 @@
 namespace lina.cli
 
-priv const USAGE: str = "usage: lina <check | emit | test> FILE.lina"
+priv const MISSING_RT_MSG: str = "lina: runtime library not found; set LINA_HOME to the directory containing rt/"
 
 /// The Blood namespace for a source path: its file stem, kept to `[a-z0-9_]`.
 pub fn namespace_of(given: str) -> str {
@@ -35,6 +35,21 @@ pub fn place(path: str, src: str, at: u32) -> str {
     "$path:$line:$col"
 }
 
+/// True when elaborated Blood code defines `pub fn main(`.
+pub fn has_main(code: str) -> bool {
+    code.contains("\npub fn main(") || code.starts_with("pub fn main(")
+}
+
+/// Writes `text` to stderr without adding an extra blank line when `text` already ends with `\n`.
+priv fn write_err(text: str) needs { std.sys.Stdio } {
+    if text.len() == 0 { return }
+    if text.ends_with("\n") {
+        std.sys.Stdio.eprintln(text[0..text.len() - 1])
+    } else {
+        std.sys.Stdio.eprintln(text)
+    }
+}
+
 /// Parses, checks and elaborates `text`. Prints each refusal and answers `None` when the
 /// file does not pass.
 priv fn compile(path: str, text: str) -> Option<lina.elab.Emitted> needs { std.sys.Stdio } {
@@ -53,58 +68,176 @@ priv fn compile(path: str, text: str) -> Option<lina.elab.Emitted> needs { std.s
     }
 }
 
-/// Writes the Blood package for `out` and answers its directory.
-priv fn write_package(ns: str, out: lina.elab.Emitted) -> str needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
-    let root = std.sys.Env.var("LINA_OUT") ?? std.path.join(std.sys.Env.var("HOME") ?? ".", ".cache/lina")
-    let dir = std.path.join(root, ns)
-    std.sys.Fs.make_dir_all(dir)?
-    std.sys.write_text(std.path.join(dir, "package.blood"), "Package {\n    name: \"$ns\"\n    src: \".\"\n    caps: []\n}\n")?
-    std.sys.write_text(std.path.join(dir, "$ns.blood"), out.code)?
-    std.sys.write_text(std.path.join(dir, "${ns}_tests.blood"), out.tests)?
-    dir
+priv fn blood_binary() -> str needs { std.sys.Env } {
+    let v = std.sys.Env.var("LINA_BLOOD")
+    if v is .Some(b) && b.len() > 0 { b } else { "blood" }
 }
 
-priv fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process } fails { std.sys.IoError, std.Malformed } {
-    if args.len() != 2 {
-        std.sys.Stdio.eprintln(USAGE)
-        return 2
-    }
-    let verb = args[0].clone()
-    let path = args[1].clone()
-    if verb != "check" && verb != "emit" && verb != "test" {
-        std.sys.Stdio.eprintln(USAGE)
-        return 2
-    }
+priv fn test_one_file(path: str, root: str, rt_src: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    let t0 = std.sys.Clock.now()
     let text = std.sys.Fs.read_text(path)?
     let .Some(out) = compile(path, text) else { return 1 }
-    if verb == "check" {
+    let ns = namespace_of(path)
+    let checks = out.checks
+    let gen_dir = sync_workspace(root, rt_src, ns, out)?
+    let blood = blood_binary()
+    if checks == 0 {
+        let ran = run_command(blood, root, blood_args_check(ns))?
+        let elapsed = std.sys.Clock.now() - t0
+        if ran.exit_code != 0u8 {
+            let (code, stdout, stderr) = finish_build_or_run(ns, path, gen_dir, move ran)
+            if stdout.len() > 0 { std.sys.Stdio.write_out(stdout)? }
+            write_err(stderr)
+            return code
+        }
+        std.sys.Stdio.write_out(format_pass(0, path, elapsed))?
+        return 0
+    }
+    let ran = run_command(blood, root, blood_args_test(ns))?
+    let elapsed = std.sys.Clock.now() - t0
+    let (code, stdout, stderr) = finish_test(ns, path, gen_dir, elapsed, ran)
+    if stdout.len() > 0 { std.sys.Stdio.write_out(stdout)? }
+    write_err(stderr)
+    code
+}
+
+priv fn exec_check(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    if !is_dir_path(path) {
+        let text = std.sys.Fs.read_text(path)?
+        let .Some(_) = compile(path, text) else { return 1 }
         std.sys.Stdio.write_out("ok: $path\n")?
         return 0
     }
-    if verb == "emit" {
-        std.sys.Stdio.write_out(out.code)?
-        std.sys.Stdio.write_out(out.tests)?
-        return 0
+    let files = collect_lina_files(path)?
+    if files.len() == 0 {
+        std.sys.Stdio.eprintln("lina: no .lina files found in $path")
+        return 2
     }
-    let dir = write_package(namespace_of(path), out)?
-    let cmd = std.sys.command(std.sys.Env.var("LINA_BLOOD") ?? "blood")
-    std.sys.arg(mut cmd, "test")
-    std.sys.in_dir(mut cmd, dir)
-    let ran = std.sys.Process.run(cmd) catch {
-        std.sys.Nonzero { output } => output
-        _ => ?
+    let passed: u64 = 0
+    let failed: u64 = 0
+    for f in files {
+        let text = std.sys.Fs.read_text(f)?
+        if compile(f, text).is_some() {
+            std.sys.Stdio.write_out("ok: $f\n")?
+            passed += 1
+        } else {
+            std.sys.Stdio.write_out("fail: $f\n")?
+            failed += 1
+        }
     }
-    if !(ran.status is .Code { code: 0 }) {
-        std.sys.Stdio.write_out(ran.stdout)?
-        std.sys.Stdio.eprintln(ran.stderr)
-        return 1
+    let total = passed + failed
+    if failed > 0 {
+        std.sys.Stdio.write_out("failed: $failed of $total files failed\n")?
+        1
+    } else {
+        let noun = if total == 1 { "file" } else { "files" }
+        std.sys.Stdio.write_out("ok: $passed $noun checked\n")?
+        0
     }
-    std.sys.Stdio.write_out("ok: ${out.checks} check(s) hold in $path\n")?
-    0
+}
+
+priv fn exec_test(path: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    let .Some(rt_src) = find_runtime_dir() else {
+        std.sys.Stdio.eprintln(MISSING_RT_MSG)
+        return 2
+    }
+    let root = workspace_root(std.sys.Env.var("LINA_OUT"), std.sys.Env.var("HOME"))
+    if !is_dir_path(path) {
+        return test_one_file(path, root, rt_src)?
+    }
+    let files = collect_lina_files(path)?
+    if files.len() == 0 {
+        std.sys.Stdio.eprintln("lina: no .lina files found in $path")
+        return 2
+    }
+    let t0 = std.sys.Clock.now()
+    let passed: u64 = 0
+    let failed: u64 = 0
+    for f in files {
+        let code = test_one_file(f, root, rt_src)?
+        if code == 0u8 {
+            passed += 1
+        } else {
+            std.sys.Stdio.write_out("fail: $f\n")?
+            failed += 1
+        }
+    }
+    let elapsed = std.sys.Clock.now() - t0
+    let total = passed + failed
+    if failed > 0 {
+        std.sys.Stdio.write_out("failed: $failed of $total files failed (${format_duration(elapsed)})\n")?
+        1
+    } else {
+        let noun = if total == 1 { "file" } else { "files" }
+        std.sys.Stdio.write_out("ok: $passed $noun passed (${format_duration(elapsed)})\n")?
+        0
+    }
+}
+
+priv fn exec_run_or_build(path: str, is_build: bool, output: Option<str>, target: Option<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process } fails { std.sys.IoError, std.Malformed } {
+    let text = std.sys.Fs.read_text(path)?
+    let .Some(out) = compile(path, text) else { return 1 }
+    if !has_main(out.code) {
+        let verb = if is_build { "build" } else { "run" }
+        std.sys.Stdio.eprintln("lina: $path has no top-level statements to $verb")
+        return 2
+    }
+    let .Some(rt_src) = find_runtime_dir() else {
+        std.sys.Stdio.eprintln(MISSING_RT_MSG)
+        return 2
+    }
+    let resolved_out: Option<str> = if output is .Some(o) {
+        .Some(resolve_user_path(o)?)
+    } else {
+        .None
+    }
+    let root = workspace_root(std.sys.Env.var("LINA_OUT"), std.sys.Env.var("HOME"))
+    let ns = namespace_of(path)
+    let gen_dir = sync_workspace(root, rt_src, ns, out)?
+    let args = if is_build {
+        blood_args_build(ns, resolved_out, target)
+    } else {
+        blood_args_run(ns)
+    }
+    let ran = run_command(blood_binary(), root, args)?
+    let (code, stdout, stderr) = finish_build_or_run(ns, path, gen_dir, move ran)
+    if stdout.len() > 0 { std.sys.Stdio.write_out(stdout)? }
+    write_err(stderr)
+    code
+}
+
+priv fn dispatch(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    let parsed = try parse_args(args)
+    let .Ok(cmd) = parsed else {
+        if parsed is .Err(e) { std.sys.Stdio.eprintln("lina: $e") }
+        write_err(HELP_TEXT)
+        return 2
+    }
+    match cmd {
+        .Help => {
+            std.sys.Stdio.write_out("$HELP_TEXT\n")?
+            0
+        }
+        .Version => {
+            std.sys.Stdio.write_out("$VERSION\n")?
+            0
+        }
+        .Check { path } => exec_check(path)?
+        .Emit { path } => {
+            let text = std.sys.Fs.read_text(path)?
+            let .Some(out) = compile(path, text) else { return 1 }
+            std.sys.Stdio.write_out(out.code)?
+            std.sys.Stdio.write_out(out.tests)?
+            0
+        }
+        .Test { path } => exec_test(path)?
+        .Run { path } => exec_run_or_build(path, false, .None, .None)?
+        .Build { path, output, target } => exec_run_or_build(path, true, output, target)?
+    }
 }
 
 pub fn main() -> u8 fails { std.sys.IoError, std.Malformed } {
     provide { std.sys.Host } {
-        run(std.os.args())?
+        dispatch(std.os.args())?
     }
 }
