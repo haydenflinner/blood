@@ -1,10 +1,9 @@
-/// Breadth-first model explorer over value-semantic `ui::Face` models with shortest-trace shrinking.
+/// UI driver over [[lina.explore]]: explores value-semantic `ui::Face` models with BFS and
+/// seeded random walks, shrinks failing traces, and mints/replays deterministic `lx1` tokens.
 ///
-/// Explores reachable states from each scenario by applying every enabled control (text inputs
-/// drawn from `["", "hello", "42", "-999"]`, sliders from `[0.0, 0.5, 1.0]`, choices over every
-/// option index, canvas clicks at two sample points), deduplicating by `key_fn(model)` (structural
-/// value encoding, falling back to outline text when a model holds unsupported values). Judges
-/// every reached state with the frame invariants and any declared `ui::invariant` predicates.
+/// The search, shrinker, PRNG, and token codec live in the pure `lina.explore` package (zero
+/// dependency on `pkg/ui`). This file supplies the four UI callbacks (`list_steps`, `apply_step`,
+/// `key_fn`, `judge_fn`) plus the `TraceStep` encoding used inside replay tokens.
 namespace lina.ui
 
 /// A named model predicate declared by `ui::invariant(name, |m| ...)`.
@@ -14,10 +13,13 @@ pub struct ModelInvariant<T> {
 }
 
 /// Configuration for [[explore_model]].
-@derive(Copy)
 pub struct ExploreConfig {
     pub max_depth: u64 = 6u64
     pub max_states: u64 = 500u64
+    pub walks: u64 = 0u64
+    pub seed: u64 = 1u64
+    pub walk_len: u64 = 20u64
+    pub strict: bool = false
     pub width: f32 = 768.0
     pub height: f32 = 600.0
     pub theme: ui.tokens.Theme = .Dark
@@ -35,20 +37,18 @@ pub struct TraceStep {
 pub struct ExploreOutcome<T> {
     pub scenario: str
     pub ok: bool
+    pub failed_in: Option<lina.explore.Pass> = .None
     pub states_seen: u64
+    pub bfs_states: u64 = 0u64
+    pub walk_states: u64 = 0u64
+    pub walks_run: u64 = 0u64
     pub edges_explored: u64
     pub max_depth_reached: u64
     pub hit_budget: bool
     pub trace: Vec<TraceStep>
     pub trace_models: Vec<T>
     pub findings: Vec<FrameFinding>
-}
-
-priv struct QueueNode<T> {
-    model: T
-    depth: u64
-    parent: Option<u64>
-    via: Option<TraceStep>
+    pub token: str = ""
 }
 
 /// Small deterministic alphabet for text inputs: empty, a short word, a number, and out-of-range.
@@ -132,7 +132,261 @@ priv fn actions_for_control(c: ControlInfo) -> Vec<TraceStep> {
     out
 }
 
-priv fn judge_state<T, H>(
+/// Human-readable label for a decoded [[TraceStep]].
+pub fn describe_step(st: TraceStep) -> str {
+    let p = format_path(st.path.view_of())
+    match st.event.kind {
+        .Click => "click $p"
+        .Select => "select #${st.event.index} at $p"
+        .Toggle => "toggle $p -> ${st.event.checked}"
+        .Input => "type \"${st.event.text}\" into $p"
+        .Slide => "drag $p to ${st.event.value}"
+        .ClickAt => "click_at $p (${st.event.x.to_i64()}, ${st.event.y.to_i64()})"
+        .HoverAt => "hover_at $p (${st.event.x.to_i64()}, ${st.event.y.to_i64()})"
+    }
+}
+
+priv const HEX_DIGITS: str = "0123456789abcdef"
+
+priv fn u64_to_hex(v: u64) -> str {
+    if v == 0u64 { return "0" }
+    let rev = ""
+    let n = v
+    while n > 0u64 {
+        let d = n & 0xFu64
+        rev.push(HEX_DIGITS[d..d + 1u64])
+        n = n >> 4u64
+    }
+    let out = ""
+    let i = rev.len()
+    while i > 0u64 {
+        i -= 1u64
+        out.push(rev[i..i + 1u64])
+    }
+    out
+}
+
+priv fn hex_to_u64(s: str) -> Option<u64> {
+    if s.len() == 0u64 || s.len() > 16u64 { return .None }
+    let v: u64 = 0u64
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let d: u64 = if b >= '0' && b <= '9' {
+            (b - '0').to_u64()
+        } else if b >= 'a' && b <= 'f' {
+            (b - 'a').to_u64() + 10u64
+        } else {
+            return .None
+        }
+        v = (v << 4u64) | d
+    }
+    .Some(v)
+}
+
+priv fn encode_path(path: [u64]) -> str {
+    let out = ""
+    for i in 0..path.len() {
+        if i > 0u64 { out.push("_") }
+        std.text.push_u64(mut out, path[i])
+    }
+    out
+}
+
+priv fn decode_path(s: str) -> Option<Vec<u64>> {
+    let out: Vec<u64> = []
+    if s.len() == 0u64 { return .Some(out) }
+    let start: u64 = 0u64
+    for i in 0..s.len() {
+        if s.byte(i) == '_' {
+            let parsed: Option<u64> = try std.num.parse_u64(s[start..i])
+            let .Some(v) = parsed else { return .None }
+            out.push(v)
+            start = i + 1u64
+        }
+    }
+    let tail: Option<u64> = try std.num.parse_u64(s[start..])
+    let .Some(v) = tail else { return .None }
+    out.push(v)
+    .Some(out)
+}
+
+priv fn split_on(s: str, sep: u8) -> Vec<str> {
+    let out: Vec<str> = []
+    let start: u64 = 0u64
+    for i in 0..s.len() {
+        if s.byte(i) == sep {
+            out.push(s[start..i].clone())
+            start = i + 1u64
+        }
+    }
+    out.push(s[start..].clone())
+    out
+}
+
+/// Encodes one [[TraceStep]] into a deterministic string for [[lina.explore.encode_token]].
+pub fn encode_step(st: TraceStep) -> str {
+    let p = encode_path(st.path.view_of())
+    match st.event.kind {
+        .Click => if p.is_empty() { "c" } else { "c_$p" }
+        .Select => if p.is_empty() { "s${st.event.index}" } else { "s${st.event.index}_$p" }
+        .Toggle => {
+            let bit = if st.event.checked { "1" } else { "0" }
+            if p.is_empty() { "t$bit" } else { "t${bit}_$p" }
+        }
+        .Input => "i_$p:${st.event.text}"
+        .Slide => {
+            let bits = u64_to_hex(st.event.value.to_bits())
+            if p.is_empty() { "v$bits" } else { "v${bits}_$p" }
+        }
+        .ClickAt => {
+            let xb = u64_to_hex(st.event.x.to_bits())
+            let yb = u64_to_hex(st.event.y.to_bits())
+            "a:$xb:$yb:$p"
+        }
+        .HoverAt => {
+            let xb = u64_to_hex(st.event.x.to_bits())
+            let yb = u64_to_hex(st.event.y.to_bits())
+            "h:$xb:$yb:$p"
+        }
+    }
+}
+
+priv fn split_head_tail(s: str) -> (str, str) {
+    for i in 0..s.len() {
+        if s.byte(i) == '_' {
+            return (s[0..i].clone(), s[i + 1u64..].clone())
+        }
+    }
+    (s.clone(), "")
+}
+
+/// Decodes one step string produced by [[encode_step]] back into a [[TraceStep]].
+pub fn decode_step(raw: str) -> Option<TraceStep> {
+    if raw.len() == 0u64 { return .None }
+    let tag = raw.byte(0u64)
+    if tag == 'c' {
+        let (head, rest) = split_head_tail(raw)
+        if head != "c" { return .None }
+        let .Some(path) = decode_path(rest) else { return .None }
+        let st = TraceStep { description: "", path, event: Event { kind: .Click } }
+        return .Some(TraceStep { description: describe_step(st), path: st.path, event: st.event })
+    }
+    if tag == 's' {
+        let (head, rest) = split_head_tail(raw)
+        let parsed: Option<u64> = try std.num.parse_u64(head[1..])
+        let .Some(ix) = parsed else { return .None }
+        let .Some(path) = decode_path(rest) else { return .None }
+        let st = TraceStep { description: "", path, event: Event { kind: .Select, index: ix } }
+        return .Some(TraceStep { description: describe_step(st), path: st.path, event: st.event })
+    }
+    if tag == 't' {
+        let (head, rest) = split_head_tail(raw)
+        let checked = if head == "t1" { true } else if head == "t0" { false } else { return .None }
+        let .Some(path) = decode_path(rest) else { return .None }
+        let st = TraceStep { description: "", path, event: Event { kind: .Toggle, checked } }
+        return .Some(TraceStep { description: describe_step(st), path: st.path, event: st.event })
+    }
+    if tag == 'v' {
+        let (head, rest) = split_head_tail(raw)
+        let .Some(bits) = hex_to_u64(head[1..]) else { return .None }
+        let .Some(path) = decode_path(rest) else { return .None }
+        let st = TraceStep { description: "", path, event: Event { kind: .Slide, value: std.f64.from_bits(bits) } }
+        return .Some(TraceStep { description: describe_step(st), path: st.path, event: st.event })
+    }
+    if tag == 'i' {
+        if raw.len() < 2u64 || raw.byte(1u64) != '_' { return .None }
+        let colon: Option<u64> = .None
+        for i in 2u64..raw.len() {
+            if raw.byte(i) == ':' { colon = .Some(i); break }
+        }
+        let .Some(ci) = colon else { return .None }
+        let .Some(path) = decode_path(raw[2u64..ci]) else { return .None }
+        let text = raw[ci + 1u64..].clone()
+        let st = TraceStep { description: "", path, event: Event { kind: .Input, text } }
+        return .Some(TraceStep { description: describe_step(st), path: st.path, event: st.event })
+    }
+    if tag == 'a' || tag == 'h' {
+        let parts = split_on(raw, ':')
+        if parts.len() != 4u64 { return .None }
+        let .Some(xb) = hex_to_u64(parts[1u64]) else { return .None }
+        let .Some(yb) = hex_to_u64(parts[2u64]) else { return .None }
+        let .Some(path) = decode_path(parts[3u64]) else { return .None }
+        let kind: EventKind = if tag == 'a' { .ClickAt } else { .HoverAt }
+        let st = TraceStep {
+            description: ""
+            path
+            event: Event { kind, x: std.f64.from_bits(xb), y: std.f64.from_bits(yb) }
+        }
+        return .Some(TraceStep { description: describe_step(st), path: st.path, event: st.event })
+    }
+    .None
+}
+
+/// Encodes viewport dimensions and theme into token metadata (e.g. `390x600_dark`).
+pub fn explore_meta(width: f32, height: f32, theme: ui.tokens.Theme) -> str {
+    let th = if theme is .Light { "light" } else { "dark" }
+    "${width.to_u32()}x${height.to_u32()}_$th"
+}
+
+/// Parses viewport dimensions and theme from token metadata written by [[explore_meta]].
+pub fn parse_explore_meta(meta: str) -> Option<(f32, f32, ui.tokens.Theme)> {
+    let parts = split_on(meta, '_')
+    if parts.len() != 2u64 { return .None }
+    let th: ui.tokens.Theme = if parts[1u64] == "light" {
+        .Light
+    } else if parts[1u64] == "dark" {
+        .Dark
+    } else {
+        return .None
+    }
+    let dims = split_on(parts[0u64], 'x')
+    if dims.len() != 2u64 { return .None }
+    let pw: Option<u64> = try std.num.parse_u64(dims[0u64])
+    let ph: Option<u64> = try std.num.parse_u64(dims[1u64])
+    let (.Some(w), .Some(h)) = (pw, ph) else { return .None }
+    if w == 0u64 || h == 0u64 { return .None }
+    .Some((w.to_f32(), h.to_f32(), th))
+}
+
+/// Encodes a UI trace into a deterministic `lx1` replay token.
+pub fn encode_ui_token(
+    program_id: str,
+    scenario: str,
+    width: f32,
+    height: f32,
+    theme: ui.tokens.Theme,
+    steps: [TraceStep],
+) -> str {
+    let encoded: Vec<str> = []
+    for st in steps { encoded.push(encode_step(st)) }
+    lina.explore.encode_token(program_id, scenario, explore_meta(width, height, theme), encoded.view_of())
+}
+
+/// Error returned when a UI replay token cannot be decoded or does not match the program.
+@derive(Eq, Show)
+pub struct ReplayError {
+    pub message: str
+}
+
+/// Decodes and program-checks a UI replay token, returning `(scenario, meta, steps)`.
+pub fn decode_ui_token(raw: str, program_id: str) -> (str, str, Vec<TraceStep>) fails { ReplayError } {
+    let tok = lina.explore.decode_token(raw) catch {
+        err => fail ReplayError { message: err.message() }
+    }
+    lina.explore.check_token_program(tok, program_id) catch {
+        err => fail ReplayError { message: err.message() }
+    }
+    let steps: Vec<TraceStep> = []
+    for enc in tok.steps {
+        let .Some(st) = decode_step(enc) else {
+            fail ReplayError { message: "replay token contains an invalid UI step `$enc`" }
+        }
+        steps.push(st)
+    }
+    (tok.scenario, tok.meta, steps)
+}
+
+priv fn judge_ui_state<T, H>(
     model: T,
     scenario: str,
     view_fn: fn(T) -> View<H>,
@@ -162,88 +416,69 @@ priv fn judge_state<T, H>(
     findings
 }
 
-priv fn replay_steps<T: std.Storable + std.Clone, H: std.Storable>(
-    move start: T,
+priv fn to_core_finding(f: FrameFinding) -> lina.explore.Finding {
+    lina.explore.Finding {
+        kind: f.kind.slug()
+        subject: f.control.clone()
+        message: f.message.clone()
+        advice: f.advice
+    }
+}
+
+priv fn to_core_findings(findings: [FrameFinding]) -> Vec<lina.explore.Finding> {
+    let out: Vec<lina.explore.Finding> = []
+    for f in findings { out.push(to_core_finding(f)) }
+    out
+}
+
+/// Replays `steps` directly from `start` and returns `(models, final_findings, failed)`.
+pub fn replay_ui_steps<T: std.Storable + std.Clone, H: std.Storable>(
+    scenario: str,
+    start: T,
     steps: [TraceStep],
     view_fn: fn(T) -> View<H>,
     apply_fn: fn(move T, move H, move Event) -> T,
-) -> (T, Vec<T>) {
-    let cur = move start
+    invariants: [ModelInvariant<T>],
+    config: ExploreConfig = ExploreConfig {},
+) -> (Vec<T>, Vec<FrameFinding>, bool) {
+    let cur = start.clone()
     let models: Vec<T> = [cur.clone()]
     for st in steps {
         let next = step_model(move cur, st.path.view_of(), st.event.clone(), view_fn, apply_fn)
         models.push(next.clone())
         cur = move next
     }
-    (cur, models)
+    let findings = judge_ui_state(cur, scenario, view_fn, invariants, config)
+    let core = to_core_findings(findings.view_of())
+    let failed = lina.explore.has_failure(core.view_of(), config.strict)
+    (models, findings, failed)
 }
 
-priv fn has_same_failure(findings: [FrameFinding], lock_kind: InvariantKind, lock_control: str) -> bool {
-    for f in findings {
-        if f.kind == lock_kind && f.control == lock_control { return true }
-    }
-    false
-}
-
-/// Shrinks a failing step sequence greedily by deleting any single step or chunk that still
-/// reproduces the locked failure `(lock_kind, lock_control)`.
-pub fn shrink_trace<T: std.Storable + std.Clone, H: std.Storable>(
-    start: T,
+priv fn shrink_ui_trace<T: std.Storable + std.Clone, H: std.Storable>(
     scenario: str,
+    start: T,
     move steps: Vec<TraceStep>,
-    lock_kind: InvariantKind,
-    lock_control: str,
+    lock_kind: str,
+    lock_subject: str,
     view_fn: fn(T) -> View<H>,
     apply_fn: fn(move T, move H, move Event) -> T,
     invariants: [ModelInvariant<T>],
     config: ExploreConfig,
 ) -> (Vec<TraceStep>, Vec<T>, Vec<FrameFinding>) {
-    let cur_steps = move steps
-    let improved = true
-    while improved && cur_steps.len() > 0u64 {
-        improved = false
-        let i: u64 = 0u64
-        while i < cur_steps.len() {
-            let cand: Vec<TraceStep> = []
-            for j in 0..cur_steps.len() {
-                if j != i { cand.push(cur_steps[j].clone()) }
-            }
-            let (end_model, _) = replay_steps(start.clone(), cand.view_of(), view_fn, apply_fn)
-            let fs = judge_state(end_model, scenario, view_fn, invariants, config)
-            if has_same_failure(fs.view_of(), lock_kind, lock_control) {
-                cur_steps = move cand
-                improved = true
-                break
-            }
-            i += 1u64
-        }
+    let sh = lina.explore.Shrinker.open(move steps)
+    while sh.next() is .Some(cand) {
+        let (_, fs, _) = replay_ui_steps(scenario, start.clone(), cand.view_of(), view_fn, apply_fn, invariants, config)
+        let core = to_core_findings(fs.view_of())
+        sh.report(lina.explore.has_locked_finding(core.view_of(), lock_kind, lock_subject))
     }
-    let (final_model, models) = replay_steps(start.clone(), cur_steps.view_of(), view_fn, apply_fn)
-    let final_findings = judge_state(final_model, scenario, view_fn, invariants, config)
-    (cur_steps, models, final_findings)
+    let best = sh.finish()
+    let (models, findings, _) = replay_ui_steps(scenario, start.clone(), best.view_of(), view_fn, apply_fn, invariants, config)
+    (best, models, findings)
 }
 
-priv fn reconstruct_trace<T>(queue: [QueueNode<T>], leaf: u64) -> Vec<TraceStep> {
-    let rev: Vec<TraceStep> = []
-    let cur: Option<u64> = .Some(leaf)
-    while cur is .Some(ix) {
-        let node = queue[ix]
-        if node.via is .Some(step) {
-            rev.push(step.clone())
-        }
-        cur = node.parent
-    }
-    let out: Vec<TraceStep> = []
-    let k = rev.len()
-    while k > 0u64 {
-        k -= 1u64
-        out.push(rev[k].clone())
-    }
-    out
-}
-
-/// Explores the state space of `start` using BFS up to `cfg.max_depth` and `cfg.max_states`.
-/// On the first failing state, shrinks the trace and returns the shortest failing sequence.
+/// Explores the state space of `start` using [[lina.explore.Session]] and [[lina.explore.Shrinker]]
+/// (BFS followed by optional seeded random walks). On failure, shrinks the trace and attaches a
+/// deterministic replay token keyed by `program_id`.
 pub fn explore_model<T: std.Storable + std.Clone, H: std.Storable>(
     scenario: str,
     start: T,
@@ -252,97 +487,145 @@ pub fn explore_model<T: std.Storable + std.Clone, H: std.Storable>(
     key_fn: fn(T) -> str,
     invariants: [ModelInvariant<T>],
     config: ExploreConfig = ExploreConfig {},
+    program_id: str = "",
 ) -> ExploreOutcome<T> {
-    let seen: std.Set<str> = std.Set.new<str>()
-    let init_key = key_fn(start)
-    let _ = seen.insert(init_key)
-    let queue: Vec<QueueNode<T>> = [QueueNode { model: start.clone(), depth: 0u64, parent: .None, via: .None }]
-    let head: u64 = 0u64
-    let judged: u64 = 0u64
-    let edges: u64 = 0u64
-    let max_depth_seen: u64 = 0u64
-    let hit_budget = false
-    let init_findings = judge_state(start, scenario, view_fn, invariants, config)
-    judged += 1u64
-    if init_findings.len() > 0u64 {
+    let scfg = lina.explore.SearchConfig {
+        max_depth: config.max_depth
+        max_states: config.max_states
+        walks: config.walks
+        seed: config.seed
+        walk_len: config.walk_len
+        strict: config.strict
+    }
+    let sess: lina.explore.Session<T, TraceStep> = lina.explore.Session.open(scenario.clone(), start.clone(), key_fn(start), scfg)
+    let init_findings = judge_ui_state(start, scenario, view_fn, invariants, config)
+    let init_core = to_core_findings(init_findings.view_of())
+    if lina.explore.has_failure(init_core.view_of(), config.strict) {
+        let token = if !program_id.is_empty() {
+            encode_ui_token(program_id, scenario, config.width, config.height, config.theme, [])
+        } else { "" }
         return ExploreOutcome {
             scenario: scenario.clone()
             ok: false
-            states_seen: judged
+            failed_in: .Some(.Bfs)
+            states_seen: sess.bfs_states
+            bfs_states: sess.bfs_states
+            walk_states: 0u64
+            walks_run: 0u64
             edges_explored: 0u64
             max_depth_reached: 0u64
             hit_budget: false
             trace: []
             trace_models: [start.clone()]
             findings: init_findings
+            token
         }
     }
-    while head < queue.len() {
-        let idx = head
-        head += 1u64
-        let cur_model = queue[idx].model.clone()
-        let cur_depth = queue[idx].depth
-        if cur_depth >= config.max_depth { continue }
-        let tree = view_fn(cur_model)
-        let ctrls = enumerate_controls(tree)
+    while sess.next_bfs() is .Some((idx, cur_model)) {
+        let ctrls = enumerate_controls(view_fn(cur_model))
         for ctrl in ctrls {
             let steps = actions_for_control(ctrl)
             for si in 0..steps.len() {
                 let st = steps[si].clone()
-                edges += 1u64
                 let next_model = step_model(cur_model.clone(), st.path.view_of(), st.event.clone(), view_fn, apply_fn)
                 let k = key_fn(next_model)
-                if seen.contains(k) { continue }
-                if judged >= config.max_states {
-                    hit_budget = true
-                    break
+                if sess.push_bfs(idx, st, next_model.clone(), k) is .Some(next_idx) {
+                    let findings = judge_ui_state(next_model, scenario, view_fn, invariants, config)
+                    let core = to_core_findings(findings.view_of())
+                    if lina.explore.pick_lock(core.view_of(), config.strict) is .Some((lock_kind, lock_subject)) {
+                        let raw = sess.trace_to(next_idx)
+                        let (shrunk, models, final_findings) = shrink_ui_trace(
+                            scenario, start.clone(), move raw, lock_kind, lock_subject,
+                            view_fn, apply_fn, invariants, config,
+                        )
+                        let token = if !program_id.is_empty() {
+                            encode_ui_token(program_id, scenario, config.width, config.height, config.theme, shrunk.view_of())
+                        } else { "" }
+                        return ExploreOutcome {
+                            scenario: scenario.clone()
+                            ok: false
+                            failed_in: .Some(.Bfs)
+                            states_seen: sess.bfs_states + sess.walk_states
+                            bfs_states: sess.bfs_states
+                            walk_states: sess.walk_states
+                            walks_run: sess.walks_run
+                            edges_explored: sess.edges_explored
+                            max_depth_reached: sess.max_depth_reached
+                            hit_budget: false
+                            trace: shrunk
+                            trace_models: models
+                            findings: final_findings
+                            token
+                        }
+                    }
                 }
-                let _ = seen.insert(k)
-                let next_depth = cur_depth + 1u64
-                if next_depth > max_depth_seen { max_depth_seen = next_depth }
-                let next_idx = queue.len()
-                queue.push(QueueNode {
-                    model: next_model.clone()
-                    depth: next_depth
-                    parent: .Some(idx)
-                    via: .Some(st)
-                })
-                let findings = judge_state(next_model, scenario, view_fn, invariants, config)
-                judged += 1u64
-                if findings.len() > 0u64 {
-                    let raw_trace = reconstruct_trace(queue.view_of(), next_idx)
-                    let lock_kind = findings[0].kind
-                    let lock_control = findings[0].control.clone()
-                    let (shrunk_steps, models, final_findings) = shrink_trace(
-                        start.clone(), scenario, move raw_trace, lock_kind, lock_control,
+                if sess.hit_budget { break }
+            }
+            if sess.hit_budget { break }
+        }
+    }
+    for _wi in 0..config.walks {
+        sess.walks_run += 1u64
+        let cur_model = start.clone()
+        let path: Vec<TraceStep> = []
+        for step_i in 0..config.walk_len {
+            let ctrls = enumerate_controls(view_fn(cur_model))
+            let choices: Vec<TraceStep> = []
+            for ctrl in ctrls {
+                for s in actions_for_control(ctrl) { choices.push(s.clone()) }
+            }
+            if choices.len() == 0u64 { break }
+            let pick = sess.rng.next_bounded(choices.len())
+            let st = choices[pick].clone()
+            let next_model = step_model(cur_model.clone(), st.path.view_of(), st.event.clone(), view_fn, apply_fn)
+            path.push(st)
+            let k = key_fn(next_model)
+            if sess.visit_walk(k, step_i + 1u64) {
+                let findings = judge_ui_state(next_model, scenario, view_fn, invariants, config)
+                let core = to_core_findings(findings.view_of())
+                if lina.explore.pick_lock(core.view_of(), config.strict) is .Some((lock_kind, lock_subject)) {
+                    let (shrunk, models, final_findings) = shrink_ui_trace(
+                        scenario, start.clone(), move path, lock_kind, lock_subject,
                         view_fn, apply_fn, invariants, config,
                     )
+                    let token = if !program_id.is_empty() {
+                        encode_ui_token(program_id, scenario, config.width, config.height, config.theme, shrunk.view_of())
+                    } else { "" }
                     return ExploreOutcome {
                         scenario: scenario.clone()
                         ok: false
-                        states_seen: judged
-                        edges_explored: edges
-                        max_depth_reached: max_depth_seen
-                        hit_budget: false
-                        trace: shrunk_steps
+                        failed_in: .Some(.RandomWalk)
+                        states_seen: sess.bfs_states + sess.walk_states
+                        bfs_states: sess.bfs_states
+                        walk_states: sess.walk_states
+                        walks_run: sess.walks_run
+                        edges_explored: sess.edges_explored
+                        max_depth_reached: sess.max_depth_reached
+                        hit_budget: sess.hit_budget
+                        trace: shrunk
                         trace_models: models
                         findings: final_findings
+                        token
                     }
                 }
             }
-            if hit_budget { break }
+            cur_model = move next_model
         }
-        if hit_budget { break }
     }
     ExploreOutcome {
         scenario: scenario.clone()
         ok: true
-        states_seen: judged
-        edges_explored: edges
-        max_depth_reached: max_depth_seen
-        hit_budget
+        failed_in: .None
+        states_seen: sess.bfs_states + sess.walk_states
+        bfs_states: sess.bfs_states
+        walk_states: sess.walk_states
+        walks_run: sess.walks_run
+        edges_explored: sess.edges_explored
+        max_depth_reached: sess.max_depth_reached
+        hit_budget: sess.hit_budget
         trace: []
         trace_models: []
         findings: []
+        token: ""
     }
 }
