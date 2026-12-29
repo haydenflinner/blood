@@ -1,0 +1,821 @@
+namespace lina.syntax
+
+/// Maximum nesting depth for macro expansion (`r[lina.macro.recursion-limit]`).
+const MACRO_MAX_DEPTH: u32 = 64
+
+/// Maximum total macro expansions allowed in one source file.
+const MACRO_MAX_EXPANSIONS: u32 = 20_000
+
+/// Records which macro produced tokens covering `span`, for diagnostic attribution.
+pub struct MacroOrigin {
+    pub span: Span
+    pub name: str
+}
+
+/// One reflected struct or enum field.
+pub struct ReflectField {
+    pub name: str
+    pub ty: str
+}
+
+/// One reflected enum variant.
+pub struct ReflectVariant {
+    pub name: str
+    pub fields: Vec<ReflectField> = []
+    /// As written: `Num(float)`, `Won { t: Team }`, or `Nothing`.
+    pub text: str
+}
+
+/// One reflected `@mark(args...)` attribute on a function.
+pub struct ReflectMark {
+    pub name: str
+    pub args: Vec<str> = []
+}
+
+/// One reflected function or method signature.
+pub struct ReflectFn {
+    pub name: str
+    pub params: Vec<ReflectField> = []
+    pub ret: str
+    pub doc: str
+    pub marks: Vec<ReflectMark> = []
+}
+
+/// One reflected struct declaration.
+pub struct ReflectStruct {
+    pub name: str
+    pub fields: Vec<ReflectField> = []
+}
+
+/// One reflected enum declaration.
+pub struct ReflectEnum {
+    pub name: str
+    pub variants: Vec<ReflectVariant> = []
+}
+
+/// Declarations available to reflection macros (`fields!`, `variants!`, `fns!`, `sig!`).
+/// The multi-file loader can populate this from earlier files in the program.
+pub struct MacroDecls {
+    pub structs: Vec<ReflectStruct> = []
+    pub enums: Vec<ReflectEnum> = []
+    pub fns: Vec<ReflectFn> = []
+}
+
+/// Result of macro expansion over one source file's token stream.
+pub struct ExpandedSource {
+    pub toks: Vec<Tok>
+    pub synth_texts: Vec<str>
+    pub origins: Vec<MacroOrigin>
+}
+
+/// One token during macro expansion, carrying owned text and its expansion mark.
+priv struct MTok {
+    kind: TokKind
+    span: Span
+    text: str
+    glued: bool
+    newline_before: bool
+    /// `0` for original source tokens (and caller fragments); `>0` for tokens written
+    /// by expansion `#mark`.
+    mark: u32
+}
+
+@derive(Copy, Eq, Show)
+priv enum FragKind {
+    Expr
+    Ident
+    Ty
+    Pat
+    Block
+    Literal
+    Tt
+}
+
+priv fn frag_kind_from_name(name: str) -> Option<FragKind> {
+    match name {
+        "expr" => .Some(.Expr)
+        "ident" => .Some(.Ident)
+        "ty" => .Some(.Ty)
+        "pat" => .Some(.Pat)
+        "block" => .Some(.Block)
+        "literal" => .Some(.Literal)
+        "tt" => .Some(.Tt)
+        _ => .None
+    }
+}
+
+priv enum Matcher {
+    Tok { kind: TokKind, text: str }
+    Frag { name: str, kind: FragKind }
+}
+
+priv enum Trans {
+    Tok(MTok)
+    Var { name: str, glued: bool, newline_before: bool }
+}
+
+priv struct MacroArm {
+    pattern: Vec<Matcher>
+    template: Vec<Trans>
+}
+
+priv struct MacroDef {
+    name: str
+    arms: Vec<MacroArm>
+}
+
+priv struct Binding {
+    name: str
+    toks: Vec<MTok>
+    wrap_parens: bool
+}
+
+priv struct Expander {
+    macros: Vec<MacroDef> = []
+    expansions: u32 = 0
+    depths: Vec<u32> = []
+    origins: Vec<MacroOrigin> = []
+}
+
+priv fn slice_src(src: str, s: Span) -> str {
+    let a = s.start.to_u64()
+    let b = s.end.to_u64()
+    if a <= b && b <= src.len() { src[a..b].clone() } else { "" }
+}
+
+priv fn toks_to_mtoks(src: str, toks: [Tok]) -> Vec<MTok> {
+    let out: Vec<MTok> = Vec.with_capacity(toks.len())
+    for t in toks {
+        out.push(MTok {
+            kind: t.kind
+            span: t.span
+            text: slice_src(src, t.span)
+            glued: t.glued
+            newline_before: t.newline_before
+            mark: 0
+        })
+    }
+    out
+}
+
+priv fn mtoks_to_expanded(move mtoks: Vec<MTok>, move origins: Vec<MacroOrigin>) -> ExpandedSource {
+    let toks: Vec<Tok> = Vec.with_capacity(mtoks.len())
+    let synth_texts: Vec<str> = []
+    for mt in move mtoks {
+        let tid: u32 = 0
+        if mt.mark > 0 {
+            synth_texts.push(mt.text)
+            tid = synth_texts.len().to_u32()
+        }
+        toks.push(Tok {
+            kind: mt.kind
+            span: mt.span
+            glued: mt.glued
+            newline_before: mt.newline_before
+            text_id: tid
+        })
+    }
+    ExpandedSource { toks, synth_texts, origins }
+}
+
+priv fn is_macro_decl_at(toks: [MTok], i: u64) -> bool {
+    if i + 2 >= toks.len() { return false }
+    if toks[i].kind != .Ident || toks[i].text != "macro" { return false }
+    if toks[i + 1].kind != .Ident || toks[i + 1].newline_before { return false }
+    let k = toks[i + 2].kind
+    (k == .LParen || k == .LBrace) && !toks[i + 2].newline_before
+}
+
+priv fn needs_macro_pass(toks: [MTok]) -> bool {
+    for i in 0..toks.len() {
+        if is_macro_decl_at(toks, i) { return true }
+    }
+    false
+}
+
+priv fn closer_kind(open: TokKind) -> Option<TokKind> {
+    match open {
+        .LParen => .Some(.RParen)
+        .LBracket => .Some(.RBracket)
+        .LBrace => .Some(.RBrace)
+        _ => .None
+    }
+}
+
+priv fn is_open_delim(k: TokKind) -> bool {
+    k == .LParen || k == .LBracket || k == .LBrace
+}
+
+priv fn is_close_delim(k: TokKind) -> bool {
+    k == .RParen || k == .RBracket || k == .RBrace
+}
+
+/// Index of the matching closing bracket for `toks[open]`, or `None` if unbalanced.
+priv fn find_closer(toks: [MTok], open: u64) -> Option<u64> {
+    if open >= toks.len() { return .None }
+    let .Some(close_k) = closer_kind(toks[open].kind) else { return .None }
+    let depth: u64 = 0
+    let i = open
+    while i < toks.len() {
+        let k = toks[i].kind
+        if is_open_delim(k) {
+            depth += 1
+        } else if is_close_delim(k) {
+            if depth == 0 { return .None }
+            depth -= 1
+            if depth == 0 {
+                return if k == close_k { .Some(i) } else { .None }
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn next_non_doc_mt(toks: [MTok], from: u64) -> u64 {
+    let i = from
+    while i < toks.len() && toks[i].kind == .DocComment { i += 1 }
+    if i < toks.len() { i } else { toks.len() - 1 }
+}
+
+priv fn find_macro(ex: Expander, name: str) -> Option<u64> {
+    let i = ex.macros.len()
+    while i > 0 {
+        i -= 1
+        if ex.macros[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+priv fn has_pattern_var(pattern: [Matcher], name: str) -> bool {
+    for m in pattern {
+        if m is .Frag { name: n, .. } && n == name { return true }
+    }
+    false
+}
+
+priv fn parse_macro_pattern(toks: [MTok], from: u64, to: u64) -> Vec<Matcher> fails { Error } {
+    let out: Vec<Matcher> = []
+    let i = from
+    while i < to {
+        if toks[i].kind == .DocComment {
+            i += 1
+            continue
+        }
+        if toks[i].kind == .Dollar {
+            if i + 1 >= to || toks[i + 1].kind != .Ident {
+                fail Error { at: toks[i].span, message: "expected a fragment name after `$` in macro pattern" }
+            }
+            let fname = toks[i + 1].text.clone()
+            if i + 2 >= to || toks[i + 2].kind != .Colon {
+                fail Error { at: toks[i + 1].span, message: "expected `:kind` after `$$$fname` in macro pattern" }
+            }
+            if i + 3 >= to || toks[i + 3].kind != .Ident {
+                fail Error { at: toks[i + 2].span, message: "expected a fragment kind after `:` in macro pattern" }
+            }
+            let kname = toks[i + 3].text
+            let .Some(fk) = frag_kind_from_name(kname) else {
+                fail Error { at: toks[i + 3].span, message: "unknown macro fragment kind `$kname`" }
+            }
+            out.push(.Frag { name: fname, kind: fk })
+            i += 4
+            continue
+        }
+        out.push(.Tok { kind: toks[i].kind, text: toks[i].text.clone() })
+        i += 1
+    }
+    out
+}
+
+priv fn parse_macro_template(toks: [MTok], from: u64, to: u64, pattern: [Matcher]) -> Vec<Trans> fails { Error } {
+    let out: Vec<Trans> = []
+    let i = from
+    while i < to {
+        if toks[i].kind == .DocComment {
+            i += 1
+            continue
+        }
+        if toks[i].kind == .Dollar && i + 1 < to && toks[i + 1].kind == .Ident {
+            let vname = toks[i + 1].text.clone()
+            if !has_pattern_var(pattern, vname) {
+                fail Error { at: toks[i + 1].span, message: "macro template names `$$$vname`, which the pattern does not bind" }
+            }
+            out.push(.Var { name: vname, glued: toks[i].glued, newline_before: toks[i].newline_before })
+            i += 2
+            continue
+        }
+        out.push(.Tok(MTok {
+            kind: toks[i].kind
+            span: toks[i].span
+            text: toks[i].text.clone()
+            glued: toks[i].glued
+            newline_before: toks[i].newline_before
+            mark: 0
+        }))
+        i += 1
+    }
+    out
+}
+
+/// Parses a `macro name(pat) { tmpl }` or `macro name { (pat) => { tmpl } ... }`
+/// starting at `at`. Returns `(def, next_index)`.
+priv fn parse_macro_decl(toks: [MTok], at: u64) -> (MacroDef, u64) fails { Error } {
+    let name = toks[at + 1].text.clone()
+    let open = at + 2
+    let arms: Vec<MacroArm> = []
+    if toks[open].kind == .LParen {
+        let .Some(pat_close) = find_closer(toks, open) else {
+            fail Error { at: toks[open].span, message: "this `(` in `macro $name` has no closing `)`" }
+        }
+        let body_open = next_non_doc_mt(toks, pat_close + 1)
+        if body_open >= toks.len() || toks[body_open].kind != .LBrace {
+            fail Error { at: toks[pat_close].span, message: "expected `{` to open the template of `macro $name`" }
+        }
+        let .Some(body_close) = find_closer(toks, body_open) else {
+            fail Error { at: toks[body_open].span, message: "this `{` in `macro $name` has no closing `}`" }
+        }
+        let pattern = parse_macro_pattern(toks, open + 1, pat_close)?
+        let template = parse_macro_template(toks, body_open + 1, body_close, pattern)?
+        arms.push(MacroArm { pattern, template })
+        return (MacroDef { name, arms }, body_close + 1)
+    }
+    // Multi-arm form: `macro name { (pattern) => { template } ... }`
+    let .Some(brace_close) = find_closer(toks, open) else {
+        fail Error { at: toks[open].span, message: "this `{` in `macro $name` has no closing `}`" }
+    }
+    let i = open + 1
+    while i < brace_close {
+        if toks[i].kind == .DocComment || toks[i].kind == .Semi || toks[i].kind == .Comma {
+            i += 1
+            continue
+        }
+        if toks[i].kind != .LParen {
+            fail Error { at: toks[i].span, message: "expected `(` to start a rule in `macro $name`" }
+        }
+        let .Some(pat_close) = find_closer(toks, i) else {
+            fail Error { at: toks[i].span, message: "this `(` in `macro $name` has no closing `)`" }
+        }
+        let arrow = next_non_doc_mt(toks, pat_close + 1)
+        if arrow >= brace_close || toks[arrow].kind != .FatArrow {
+            fail Error { at: toks[pat_close].span, message: "expected `=>` after the pattern in `macro $name`" }
+        }
+        let body_open = next_non_doc_mt(toks, arrow + 1)
+        if body_open >= brace_close || toks[body_open].kind != .LBrace {
+            fail Error { at: toks[arrow].span, message: "expected `{` to open the template in `macro $name`" }
+        }
+        let .Some(body_close) = find_closer(toks, body_open) else {
+            fail Error { at: toks[body_open].span, message: "this `{` in `macro $name` has no closing `}`" }
+        }
+        let pattern = parse_macro_pattern(toks, i + 1, pat_close)?
+        let template = parse_macro_template(toks, body_open + 1, body_close, pattern)?
+        arms.push(MacroArm { pattern, template })
+        i = body_close + 1
+    }
+    (MacroDef { name, arms }, brace_close + 1)
+}
+
+priv fn is_literal_tok(k: TokKind) -> bool {
+    match k {
+        .Int | .Float | .Str | .FStr | .TStr | .KwTrue | .KwFalse | .KwNull => true
+        _ => false
+    }
+}
+
+priv fn needs_expr_parens(toks: [MTok]) -> bool {
+    if toks.len() <= 1 { return false }
+    if toks.len() == 2 && toks[0].kind == .Minus && (toks[1].kind == .Int || toks[1].kind == .Float) {
+        return true
+    }
+    // Single bracketed group `( ... )`, `[ ... ]`, `{ ... }` needs no extra parens.
+    if is_open_delim(toks[0].kind) {
+        if find_closer(toks, 0) is .Some(c) && c == toks.len() - 1 {
+            return false
+        }
+    }
+    // Field/index/call chain starting with ident or literal needs parens only if infix op appears.
+    for t in toks {
+        match t.kind {
+            .Plus | .Minus | .Star | .Slash | .Obelus | .TildeSlash | .Percent | .Caret
+            | .EqEq | .BangEq | .Approx | .Lt | .LtEq | .Gt | .GtEq
+            | .Amp | .AmpAmp | .Pipe | .PipePipe | .PipeGt | .Xor | .Nand | .Nor
+            | .Shl | .Shr | .QuestionQuestion | .DotDot | .DotDotEq | .KwIn | .KwNotIn => return true
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Scans one fragment of `kind` starting at `from`, ending at or before `end`.
+/// Returns the end index (exclusive) on success.
+priv fn scan_fragment(toks: [MTok], from: u64, end: u64, kind: FragKind) -> Option<u64> {
+    if from >= end { return .None }
+    match kind {
+        .Ident => {
+            if toks[from].kind == .Ident { .Some(from + 1) } else { .None }
+        }
+        .Tt => {
+            let k = toks[from].kind
+            if is_close_delim(k) || k == .Eof { return .None }
+            if is_open_delim(k) {
+                let .Some(c) = find_closer(toks, from) else { return .None }
+                if c < end { .Some(c + 1) } else { .None }
+            } else {
+                .Some(from + 1)
+            }
+        }
+        .Literal => {
+            let i = from
+            if toks[i].kind == .Minus && i + 1 < end && (toks[i + 1].kind == .Int || toks[i + 1].kind == .Float) {
+                return .Some(i + 2)
+            }
+            if is_literal_tok(toks[i].kind) { .Some(i + 1) } else { .None }
+        }
+        .Block => {
+            if toks[from].kind != .LBrace { return .None }
+            let .Some(c) = find_closer(toks, from) else { return .None }
+            if c < end { .Some(c + 1) } else { .None }
+        }
+        .Expr => {
+            let depth: u64 = 0
+            let i = from
+            while i < end {
+                let k = toks[i].kind
+                if is_open_delim(k) {
+                    depth += 1
+                } else if is_close_delim(k) {
+                    if depth == 0 { break }
+                    depth -= 1
+                } else if depth == 0 && (k == .Comma || k == .Semi) {
+                    break
+                }
+                i += 1
+            }
+            if i > from { .Some(i) } else { .None }
+        }
+        .Ty => {
+            let depth: u64 = 0
+            let angle: u64 = 0
+            let i = from
+            while i < end {
+                let k = toks[i].kind
+                if is_open_delim(k) {
+                    depth += 1
+                } else if is_close_delim(k) {
+                    if depth == 0 { break }
+                    depth -= 1
+                } else if depth == 0 && k == .Lt {
+                    angle += 1
+                } else if depth == 0 && k == .Gt && angle > 0 {
+                    angle -= 1
+                } else if depth == 0 && angle == 0 && (k == .Comma || k == .Semi || k == .Eq || k == .Colon) {
+                    break
+                }
+                i += 1
+            }
+            if i > from { .Some(i) } else { .None }
+        }
+        .Pat => {
+            let depth: u64 = 0
+            let i = from
+            while i < end {
+                let k = toks[i].kind
+                if is_open_delim(k) {
+                    depth += 1
+                } else if is_close_delim(k) {
+                    if depth == 0 { break }
+                    depth -= 1
+                } else if depth == 0 && (k == .Comma || k == .Semi || k == .Eq || k == .FatArrow) {
+                    break
+                }
+                i += 1
+            }
+            if i > from { .Some(i) } else { .None }
+        }
+    }
+}
+
+priv fn match_pattern(toks: [MTok], from: u64, end: u64, pattern: [Matcher]) -> Option<Vec<Binding>> {
+    let binds: Vec<Binding> = []
+    let i = from
+    for m in pattern {
+        while i < end && toks[i].kind == .DocComment { i += 1 }
+        match m {
+            .Tok { kind, text } => {
+                if i >= end || toks[i].kind != kind || toks[i].text != text { return .None }
+                i += 1
+            }
+            .Frag { name, kind } => {
+                let .Some(stop) = scan_fragment(toks, i, end, kind) else { return .None }
+                let captured: Vec<MTok> = []
+                for j in i..stop {
+                    captured.push(MTok {
+                        kind: toks[j].kind
+                        span: toks[j].span
+                        text: toks[j].text.clone()
+                        glued: toks[j].glued
+                        newline_before: toks[j].newline_before
+                        mark: toks[j].mark
+                    })
+                }
+                let wrap = kind == .Expr && needs_expr_parens(captured)
+                binds.push(Binding { name: name.clone(), toks: captured, wrap_parens: wrap })
+                i = stop
+            }
+        }
+    }
+    while i < end && toks[i].kind == .DocComment { i += 1 }
+    if i == end { .Some(binds) } else { .None }
+}
+
+priv fn find_binding(binds: [Binding], name: str) -> Option<u64> {
+    for i in 0..binds.len() {
+        if binds[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+priv fn transcribe(template: [Trans], binds: [Binding], call_span: Span, mark: u32, mut out: Vec<MTok>) {
+    for tr in template {
+        match tr {
+            .Tok(mt) => {
+                out.push(MTok {
+                    kind: mt.kind
+                    span: call_span
+                    text: mt.text.clone()
+                    glued: mt.glued
+                    newline_before: mt.newline_before
+                    mark
+                })
+            }
+            .Var { name, glued, newline_before } => {
+                let .Some(bi) = find_binding(binds, name) else { continue }
+                let b = binds[bi]
+                if b.wrap_parens {
+                    out.push(MTok { kind: .LParen, span: call_span, text: "(", glued, newline_before, mark })
+                }
+                for j in 0..b.toks.len() {
+                    let ft = b.toks[j]
+                    let g = if j == 0 && !b.wrap_parens { glued } else { ft.glued }
+                    let nl = if j == 0 && !b.wrap_parens { newline_before } else { ft.newline_before }
+                    out.push(MTok {
+                        kind: ft.kind
+                        span: ft.span
+                        text: ft.text.clone()
+                        glued: g
+                        newline_before: nl
+                        mark: ft.mark
+                    })
+                }
+                if b.wrap_parens {
+                    out.push(MTok { kind: .RParen, span: call_span, text: ")", glued: true, newline_before: false, mark })
+                }
+            }
+        }
+    }
+}
+
+priv fn is_in_list(names: [str], target: str) -> bool {
+    for n in names {
+        if n == target { return true }
+    }
+    false
+}
+
+priv fn push_unique(mut names: Vec<str>, name: str) {
+    if name != "_" && !is_in_list(names, name) {
+        names.push(name.clone())
+    }
+}
+
+priv fn is_ident_byte(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
+}
+
+/// Renames bound local identifiers inside `{...}` holes of a synthesized `f"..."` / `t"..."` token.
+priv fn rename_fstr_holes(text: str, locals: [str], mark: u32) -> str {
+    if locals.len() == 0 { return text.clone() }
+    let out = ""
+    let n = text.len()
+    let i: u64 = 0
+    let depth: u64 = 0
+    while i < n {
+        let c = text.byte(i)
+        if c == '\\' && i + 1 < n {
+            out.push(text[i..i + 2])
+            i += 2
+            continue
+        }
+        if depth == 0 {
+            if c == '{' && i + 1 < n && text.byte(i + 1) == '{' {
+                out.push("{{")
+                i += 2
+                continue
+            }
+            if c == '}' && i + 1 < n && text.byte(i + 1) == '}' {
+                out.push("}}")
+                i += 2
+                continue
+            }
+            if c == '{' {
+                depth = 1
+                out.push("{")
+                i += 1
+                continue
+            }
+            let d = std.text.decode_char(text, i)
+            out.push(text[i..i + d.len])
+            i += d.len
+            continue
+        }
+        if c == '{' {
+            depth += 1
+            out.push("{")
+            i += 1
+            continue
+        }
+        if c == '}' {
+            depth -= 1
+            out.push("}")
+            i += 1
+            continue
+        }
+        if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' {
+            let start = i
+            while i < n && is_ident_byte(text.byte(i)) { i += 1 }
+            let word = text[start..i].clone()
+            let prev_is_dot = start > 0 && text.byte(start - 1) == '.'
+            let prev_is_colon = start > 1 && text.byte(start - 1) == ':' && text.byte(start - 2) == ':'
+            if !prev_is_dot && !prev_is_colon && is_in_list(locals, word) {
+                out.push("${word}__m$mark")
+            } else {
+                out.push(word)
+            }
+            continue
+        }
+        let d = std.text.decode_char(text, i)
+        out.push(text[i..i + d.len])
+        i += d.len
+    }
+    out
+}
+
+/// Applies expansion-local hygiene (`r[lina.macro.hygiene]`): collects locals bound
+/// by tokens carrying `mark` (`let`, `for`, closure params) and renames matching
+/// non-field, non-path references carrying the same `mark` to `<name>__m<mark>`.
+priv fn apply_hygiene(mut toks: Vec<MTok>, mark: u32) {
+    let locals: Vec<str> = []
+    let n = toks.len()
+    for i in 0..n {
+        if toks[i].mark != mark { continue }
+        let k = toks[i].kind
+        if k == .KwLet && i + 1 < n && toks[i + 1].kind == .Ident && toks[i + 1].mark == mark {
+            push_unique(mut locals, toks[i + 1].text.clone())
+        } else if k == .KwFor && i + 1 < n {
+            if toks[i + 1].kind == .Ident && toks[i + 1].mark == mark {
+                push_unique(mut locals, toks[i + 1].text.clone())
+            } else if toks[i + 1].kind == .LParen {
+                let j = i + 2
+                while j < n && toks[j].kind != .RParen {
+                    if toks[j].kind == .Ident && toks[j].mark == mark {
+                        push_unique(mut locals, toks[j].text.clone())
+                    }
+                    j += 1
+                }
+            }
+        }
+    }
+    if locals.len() == 0 { return }
+    for i in 0..n {
+        if toks[i].mark != mark { continue }
+        if toks[i].kind == .Ident {
+            let prev_is_dot = i > 0 && toks[i - 1].kind == .Dot
+            let prev_is_colon = i > 0 && toks[i - 1].kind == .ColonColon
+            if !prev_is_dot && !prev_is_colon && is_in_list(locals, toks[i].text) {
+                let old = toks[i].text.clone()
+                toks[i].text = "${old}__m$mark"
+            }
+        } else if toks[i].kind == .FStr || toks[i].kind == .TStr {
+            let old = toks[i].text.clone()
+            toks[i].text = rename_fstr_holes(old, locals, mark)
+        }
+    }
+}
+
+priv fn is_stmt_position(toks: [MTok], at: u64, close: u64) -> bool {
+    let at_start = if at == 0 {
+        true
+    } else {
+        let pk = toks[at - 1].kind
+        toks[at].newline_before || pk == .Semi || pk == .LBrace || pk == .RBrace
+    }
+    if !at_start { return false }
+    if close + 1 >= toks.len() { return true }
+    let next = toks[close + 1]
+    next.newline_before || next.kind == .Semi || next.kind == .RBrace || next.kind == .Eof
+}
+
+priv fn expand_call(mut ex: Expander, toks: [MTok], at: u64) -> (Vec<MTok>, u64) fails { Error } {
+    let name = toks[at].text.clone()
+    let .Some(mi) = find_macro(ex, name) else {
+        fail Error { at: toks[at].span, message: "unknown macro `$name!`" }
+    }
+    let open = at + 2
+    let .Some(close) = find_closer(toks, open) else {
+        fail Error { at: toks[open].span, message: "this macro call has no closing bracket" }
+    }
+    let call_span = toks[at].span.join(toks[close].span)
+    let outer = toks[at].mark
+    let depth: u32 = if outer == 0 { 1 } else { ex.depths[outer.to_u64() - 1] + 1 }
+    if depth > MACRO_MAX_DEPTH || ex.expansions >= MACRO_MAX_EXPANSIONS {
+        fail Error { at: call_span, message: "`$name!` expands too deep (more than $MACRO_MAX_DEPTH levels)" }
+    }
+    let def = ex.macros[mi]
+    let matched_arm: Option<u64> = .None
+    let matched_binds: Vec<Binding> = []
+    for ai in 0..def.arms.len() {
+        if match_pattern(toks, open + 1, close, def.arms[ai].pattern) is .Some(b) {
+            matched_arm = .Some(ai)
+            matched_binds = b
+            break
+        }
+    }
+    let .Some(ai) = matched_arm else {
+        fail Error { at: call_span, message: "no rule of `$name!` matches this call" }
+    }
+    ex.expansions += 1
+    let mark = ex.expansions
+    ex.depths.push(depth)
+    ex.origins.push(MacroOrigin { span: call_span, name: name.clone() })
+    let stmt_pos = is_stmt_position(toks, at, close)
+    let out: Vec<MTok> = []
+    if !stmt_pos {
+        out.push(MTok { kind: .LBrace, span: call_span, text: "{", glued: toks[at].glued, newline_before: toks[at].newline_before, mark })
+    }
+    transcribe(def.arms[ai].template, matched_binds, call_span, mark, mut out)
+    if !stmt_pos {
+        out.push(MTok { kind: .RBrace, span: call_span, text: "}", glued: false, newline_before: false, mark })
+    }
+    if out.len() > 0 {
+        out[0].glued = toks[at].glued
+        out[0].newline_before = toks[at].newline_before
+    }
+    apply_hygiene(mut out, mark)
+    (out, close + 1)
+}
+
+/// Expands `macro` declarations and calls over `toks`, returning the resulting
+/// token stream with synthesized texts and call-site origin metadata.
+pub fn expand_source(src: str, toks: [Tok], extra_decls: MacroDecls) -> ExpandedSource fails { Error } {
+    let _ = extra_decls
+    let mtoks = toks_to_mtoks(src, toks)
+    if !needs_macro_pass(mtoks) {
+        return ExpandedSource { toks: toks.to_vec(), synth_texts: [], origins: [] }
+    }
+    let ex = Expander {}
+    let out: Vec<MTok> = []
+    let work: Vec<MTok> = mtoks
+    let i: u64 = 0
+    while i < work.len() {
+        if is_macro_decl_at(work, i) {
+            let (def, next_i) = parse_macro_decl(work, i)?
+            ex.macros.push(move def)
+            i = next_i
+            continue
+        }
+        if work[i].kind == .Ident
+            && i + 2 < work.len()
+            && work[i + 1].kind == .Bang
+            && work[i + 1].glued
+            && is_open_delim(work[i + 2].kind)
+            && work[i + 2].glued
+            && find_macro(ex, work[i].text) is .Some(_) {
+            let (expanded, next_i) = expand_call(mut ex, work, i)?
+            // Re-scan expanded tokens so nested macro calls expand in place.
+            let spliced: Vec<MTok> = []
+            for et in move expanded { spliced.push(move et) }
+            for j in next_i..work.len() {
+                spliced.push(MTok {
+                    kind: work[j].kind
+                    span: work[j].span
+                    text: work[j].text.clone()
+                    glued: work[j].glued
+                    newline_before: work[j].newline_before
+                    mark: work[j].mark
+                })
+            }
+            work = spliced
+            i = 0
+            continue
+        }
+        out.push(MTok {
+            kind: work[i].kind
+            span: work[i].span
+            text: work[i].text.clone()
+            glued: work[i].glued
+            newline_before: work[i].newline_before
+            mark: work[i].mark
+        })
+        i += 1
+    }
+    mtoks_to_expanded(move out, move ex.origins)
+}

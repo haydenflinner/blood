@@ -3,6 +3,8 @@ namespace lina.syntax
 priv struct Parser {
     src: str
     toks: Vec<Tok>
+    synth_texts: Vec<str> = []
+    macro_origins: Vec<MacroOrigin> = []
     pos: u64 = 0
     m: Module = Module {}
     pending_doc: Option<str> = .None
@@ -11,15 +13,38 @@ priv struct Parser {
     paren_depth: u64 = 0
 }
 
+priv fn annotate_macro_error(origins: [MacroOrigin], move err: Error) -> Error {
+    for o in origins {
+        if err.at.start >= o.span.start && err.at.end <= o.span.end {
+            return Error { at: o.span, message: "${err.message} (in expansion of macro `${o.name}!`)" }
+        }
+    }
+    err
+}
+
 /// The syntax tree of one Lina′ source text.
 pub fn parse(src: str) -> Module fails { Error } {
-    let p = Parser { src: src.clone(), toks: lex(src)? }
+    parse_with_decls(src, MacroDecls {})?
+}
+
+/// The syntax tree of one Lina′ source text, supplying additional declarations
+/// (from other files in a multi-file program) to reflection macros.
+pub fn parse_with_decls(src: str, extra_decls: MacroDecls) -> Module fails { Error } {
+    let raw_toks = lex(src)?
+    let expanded = expand_source(src, raw_toks, extra_decls)?
+    let origins = expanded.origins.clone()
+    let p = Parser { src: src.clone(), toks: expanded.toks, synth_texts: expanded.synth_texts, macro_origins: expanded.origins }
     while !p.at(.Eof) {
         if p.eat(.Semi) { continue }
         let before = p.pos
-        p.parse_item()?
+        let step = try p.parse_item()
+        match step {
+            .Ok(_) => {}
+            .Err(e) => fail annotate_macro_error(origins, move e)
+        }
         if p.pos == before {
-            fail Error { at: p.peek().span, message: "expected an item or statement" }
+            let err = Error { at: p.peek().span, message: "expected an item or statement" }
+            fail annotate_macro_error(origins, move err)
         }
     }
     p.m
@@ -135,6 +160,12 @@ priv fn Parser.expect(mut p: Parser, kind: TokKind, what: str) -> Tok fails { Er
 }
 
 priv fn Parser.text(p: Parser, t: Tok) -> str {
+    if t.text_id > 0 {
+        let idx = (t.text_id - 1).to_u64()
+        if idx < p.synth_texts.len() {
+            return p.synth_texts[idx].clone()
+        }
+    }
     let a = t.span.start.to_u64()
     let b = t.span.end.to_u64()
     if a <= b && b <= p.src.len() {
@@ -2499,22 +2530,23 @@ priv fn Parser.parse_quantity_unit(mut p: Parser, first: Tok) -> (str, Span) {
 /// Unescaped text of a `.Str` token, handling prefixed (`r"..."`, `b"..."`),
 /// triple-quoted (`"""..."""`), and plain (`"..."`) forms.
 priv fn Parser.string_tok_text(p: Parser, t: Tok) -> str {
-    let a = t.span.start.to_u64()
-    let b = t.span.end.to_u64()
-    while a < b && p.src.byte(a) != '"' { a += 1 }
+    let s = if t.text_id > 0 { p.text(t) } else { slice_src(p.src, t.span) }
+    let a: u64 = 0
+    let b = s.len()
+    while a < b && s.byte(a) != '"' { a += 1 }
     if b - a >= 6
-        && p.src.byte(a) == '"' && p.src.byte(a + 1) == '"' && p.src.byte(a + 2) == '"'
-        && p.src.byte(b - 1) == '"' && p.src.byte(b - 2) == '"' && p.src.byte(b - 3) == '"' {
-        return p.unescape(a + 3, b - 3)
+        && s.byte(a) == '"' && s.byte(a + 1) == '"' && s.byte(a + 2) == '"'
+        && s.byte(b - 1) == '"' && s.byte(b - 2) == '"' && s.byte(b - 3) == '"' {
+        return unescape_in(s, a + 3, b - 3, false)
     }
     a += 1
     let end = if b > a { b - 1 } else { a }
-    p.unescape(a, end)
+    unescape_in(s, a, end, false)
 }
 
 /// The text of a string literal's body `src[from..to]`, with escapes resolved.
 priv fn Parser.unescape(p: Parser, from: u64, to: u64) -> str {
-    p.unescape_in(from, to, false)
+    unescape_in(p.src, from, to, false)
 }
 
 priv fn hex_digit(b: u8) -> Option<u32> {
@@ -2525,16 +2557,16 @@ priv fn hex_digit(b: u8) -> Option<u32> {
 }
 
 /// Reads `u{H..H}` (one to six hex digits) starting at the `u`: the scalar and the bytes it took.
-priv fn Parser.braced_scalar(p: Parser, at: u64, to: u64) -> Option<(u32, u64)> {
-    if at + 2 >= to || p.src.byte(at + 1) != '{' { return .None }
+priv fn braced_scalar(src: str, at: u64, to: u64) -> Option<(u32, u64)> {
+    if at + 2 >= to || src.byte(at + 1) != '{' { return .None }
     let val: u32 = 0
     let i = at + 2
     while i < to && i - (at + 2) < 6 {
-        let .Some(d) = hex_digit(p.src.byte(i)) else { break }
+        let .Some(d) = hex_digit(src.byte(i)) else { break }
         val = val * 16 + d
         i += 1
     }
-    if i == at + 2 || i >= to || p.src.byte(i) != '}' { return .None }
+    if i == at + 2 || i >= to || src.byte(i) != '}' { return .None }
     if val >= 1114112 || (val >= 55296 && val <= 57343) { return .None }
     .Some((val, i + 1 - at))
 }
@@ -2542,13 +2574,13 @@ priv fn Parser.braced_scalar(p: Parser, at: u64, to: u64) -> Option<(u32, u64)> 
 /// Escapes as the Lina lexer resolves them (`crates/parse/src/lex/lexer.rs`: `unescape_str`):
 /// `\n` `\r` `\t` `\0` `\\` `\"`, `\xHH`, `\u{H..H}`, and inside an f-string `\{` `\}`.
 /// Any other escape stays as written, backslash included (so `"\d+"` is a usable regex).
-priv fn Parser.unescape_in(p: Parser, from: u64, to: u64, braces: bool) -> str {
+priv fn unescape_in(src: str, from: u64, to: u64, braces: bool) -> str {
     let out = ""
     let i = from
     while i < to {
-        let c = p.src.byte(i)
+        let c = src.byte(i)
         if c == '\\' && i + 1 < to {
-            let d = p.src.byte(i + 1)
+            let d = src.byte(i + 1)
             if d == 'n' {
                 out.push("\n")
                 i += 2
@@ -2568,26 +2600,26 @@ priv fn Parser.unescape_in(p: Parser, from: u64, to: u64, braces: bool) -> str {
                 out.push("\"")
                 i += 2
             } else if braces && (d == '{' || d == '}') {
-                out.push(p.src[i + 1..i + 2])
+                out.push(src[i + 1..i + 2])
                 i += 2
-            } else if d == 'x' && i + 3 < to && hex_digit(p.src.byte(i + 2)) is .Some(hi) && hex_digit(p.src.byte(i + 3)) is .Some(lo) {
+            } else if d == 'x' && i + 3 < to && hex_digit(src.byte(i + 2)) is .Some(hi) && hex_digit(src.byte(i + 3)) is .Some(lo) {
                 std.text.push_scalar(mut out, hi * 16 + lo)
                 i += 4
-            } else if d == 'u' && p.braced_scalar(i + 1, to) is .Some((val, used)) {
+            } else if d == 'u' && braced_scalar(src, i + 1, to) is .Some((val, used)) {
                 std.text.push_scalar(mut out, val)
                 i += 1 + used
             } else {
-                let dec = std.text.decode_char(p.src, i + 1)
-                out.push(p.src[i..i + 1 + dec.len])
+                let dec = std.text.decode_char(src, i + 1)
+                out.push(src[i..i + 1 + dec.len])
                 i += 1 + dec.len
             }
         } else {
             let run = i
-            while i < to && p.src.byte(i) != '\\' {
-                let dec = std.text.decode_char(p.src, i)
+            while i < to && src.byte(i) != '\\' {
+                let dec = std.text.decode_char(src, i)
                 i += dec.len
             }
-            out.push(p.src[run..i])
+            out.push(src[run..i])
         }
     }
     out
@@ -2667,13 +2699,21 @@ priv fn valid_fstring_spec(spec: str) -> bool {
     i == n
 }
 
-/// Parses the hole `src[from..to]` of an f-string as one expression.
-priv fn Parser.parse_hole(mut p: Parser, from: u64, to: u64) -> ExprId fails { Error } {
-    let sub = lex(p.src[from..to])?
+/// Parses the hole `hole_src[from..to]` of an f-string as one expression.
+priv fn Parser.parse_hole_in(mut p: Parser, hole_src: str, from: u64, to: u64, fallback: Span, synthetic: bool) -> ExprId fails { Error } {
+    let sub = lex(hole_src[from..to])?
+    let base_synth = p.synth_texts.len()
     for t in mut sub {
-        t.span.start += from.to_u32()
-        t.span.end += from.to_u32()
+        if synthetic {
+            p.synth_texts.push(hole_src[from + t.span.start.to_u64()..from + t.span.end.to_u64()].clone())
+            t.text_id = p.synth_texts.len().to_u32()
+            t.span = fallback
+        } else {
+            t.span.start += from.to_u32()
+            t.span.end += from.to_u32()
+        }
     }
+    let _ = base_synth
     let saved = std.mem.replace(mut p.toks, move sub)
     let saved_pos = p.pos
     p.pos = 0
@@ -2688,38 +2728,40 @@ priv fn Parser.parse_hole(mut p: Parser, from: u64, to: u64) -> ExprId fails { E
 
 priv fn Parser.parse_fstr(mut p: Parser) -> ExprId fails { Error } {
     let t = p.bump()
-    let from = t.span.start.to_u64() + 2
-    let raw_end = t.span.end.to_u64()
+    let synthetic = t.text_id > 0
+    let fsrc = if synthetic { p.text(t) } else { p.src.clone() }
+    let from = if synthetic { 2 } else { t.span.start.to_u64() + 2 }
+    let raw_end = if synthetic { fsrc.len() } else { t.span.end.to_u64() }
     let to = if raw_end > from { raw_end - 1 } else { from }
     let parts: Vec<FPart> = []
     let i = from
     let run = from
     while i < to {
-        let c = p.src.byte(i)
+        let c = fsrc.byte(i)
         if c == '\\' {
             if i + 1 < to {
-                let dec = std.text.decode_char(p.src, i + 1)
+                let dec = std.text.decode_char(fsrc, i + 1)
                 i += 1 + dec.len
             } else {
                 i += 1
             }
-        } else if c == '{' && i + 1 < to && p.src.byte(i + 1) == '{' {
-            if run < i { parts.push(.Text(p.unescape_in(run, i, true))) }
+        } else if c == '{' && i + 1 < to && fsrc.byte(i + 1) == '{' {
+            if run < i { parts.push(.Text(unescape_in(fsrc, run, i, true))) }
             parts.push(.Text("{"))
             i += 2
             run = i
-        } else if c == '}' && i + 1 < to && p.src.byte(i + 1) == '}' {
-            if run < i { parts.push(.Text(p.unescape_in(run, i, true))) }
+        } else if c == '}' && i + 1 < to && fsrc.byte(i + 1) == '}' {
+            if run < i { parts.push(.Text(unescape_in(fsrc, run, i, true))) }
             parts.push(.Text("}"))
             i += 2
             run = i
         } else if c == '{' {
-            if run < i { parts.push(.Text(p.unescape_in(run, i, true))) }
+            if run < i { parts.push(.Text(unescape_in(fsrc, run, i, true))) }
             let depth: u64 = 1
             let j = i + 1
             let in_str = false
             while j < to && depth > 0 {
-                let d = p.src.byte(j)
+                let d = fsrc.byte(j)
                 if in_str {
                     if d == '\\' {
                         j += 2
@@ -2736,7 +2778,7 @@ priv fn Parser.parse_fstr(mut p: Parser) -> ExprId fails { Error } {
                 } else if d == '}' {
                     depth -= 1
                 }
-                let dec = std.text.decode_char(p.src, j)
+                let dec = std.text.decode_char(fsrc, j)
                 j += dec.len
             }
             if depth > 0 {
@@ -2744,22 +2786,22 @@ priv fn Parser.parse_fstr(mut p: Parser) -> ExprId fails { Error } {
             }
             let hole_from = i + 1
             let hole_to = j - 1
-            let body = p.src[hole_from..hole_to]
+            let body = fsrc[hole_from..hole_to]
             if fstring_spec_colon(body) is .Some(colon) {
-                let expr = p.parse_hole(hole_from, hole_from + colon)?
-                let spec = p.src[hole_from + colon + 1..hole_to].clone()
+                let expr = p.parse_hole_in(fsrc, hole_from, hole_from + colon, t.span, synthetic)?
+                let spec = fsrc[hole_from + colon + 1..hole_to].clone()
                 parts.push(.HoleSpec { expr, spec })
             } else {
-                parts.push(.Hole(p.parse_hole(hole_from, hole_to)?))
+                parts.push(.Hole(p.parse_hole_in(fsrc, hole_from, hole_to, t.span, synthetic)?))
             }
             i = j
             run = j
         } else {
-            let dec = std.text.decode_char(p.src, i)
+            let dec = std.text.decode_char(fsrc, i)
             i += dec.len
         }
     }
-    if run < to { parts.push(.Text(p.unescape_in(run, to, true))) }
+    if run < to { parts.push(.Text(unescape_in(fsrc, run, to, true))) }
     p.add_expr(.FStr(parts), t.span)
 }
 
