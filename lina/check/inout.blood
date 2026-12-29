@@ -1,0 +1,198 @@
+namespace lina.check
+
+/// One step along a place path rooted at a local or global binding.
+@derive(Eq, Show)
+pub enum PlaceStep {
+    Field(str)
+    /// Any index step; treated as a wildcard because index values are dynamic.
+    Index
+}
+
+/// A rooted place path used to detect overlapping `inout` call arguments.
+pub struct PlacePath {
+    pub local: Option<u32>
+    pub global: Option<u32>
+    pub steps: Vec<PlaceStep>
+    pub text: str
+}
+
+/// Extracts the rooted place path of `id`, or `.None` when `id` is not a place.
+priv fn extract_place_path(c: Checked, m: lina.syntax.Module, id: lina.syntax.ExprId) -> Option<PlacePath> {
+    let rev: Vec<PlaceStep> = []
+    let rev_text: Vec<str> = []
+    let at = id
+    loop {
+        let e = m.expr(at)
+        match e.kind {
+            .Field { base, name } => {
+                rev.push(.Field(name.clone()))
+                rev_text.push(".$name")
+                at = base
+            }
+            .Index { base, .. } => {
+                if c.expr_ty[base.raw] is .Dict(_, _) { return .None }
+                rev.push(.Index)
+                rev_text.push("[..]")
+                at = base
+            }
+            _ => break
+        }
+    }
+    let local: Option<u32> = .None
+    let global: Option<u32> = .None
+    let root_name = ""
+    match c.target[at.raw] {
+        .Local(slot) => {
+            local = .Some(slot)
+            root_name = c.locals[slot].name.clone()
+        }
+        .Global(g) => {
+            global = .Some(g)
+            root_name = c.globals[g].name.clone()
+        }
+        _ => return .None
+    }
+    let steps: Vec<PlaceStep> = []
+    let text = root_name
+    let i = rev.len()
+    while i > 0 {
+        i -= 1
+        steps.push(rev[i].clone())
+        text.push(rev_text[i])
+    }
+    .Some(PlacePath { local, global, steps, text })
+}
+
+/// True when two place paths share the same root and do not diverge at a distinct field.
+priv fn places_overlap(a: PlacePath, b: PlacePath) -> bool {
+    let same_root = match (a.local, b.local) {
+        (.Some(la), .Some(lb)) => la == lb
+        (.None, .None) => match (a.global, b.global) {
+            (.Some(ga), .Some(gb)) => ga == gb
+            _ => false
+        }
+        _ => false
+    }
+    if !same_root { return false }
+    let n = if a.steps.len() < b.steps.len() { a.steps.len() } else { b.steps.len() }
+    for i in 0..n {
+        match (a.steps[i], b.steps[i]) {
+            (.Field(fa), .Field(fb)) => if fa != fb { return false }
+            _ => {}
+        }
+    }
+    true
+}
+
+/// Unwraps `&place` for an `inout` parameter, verifies it names a mutable place, and marks it mutated.
+/// Returns `(got_ty, place_expr_opt, borrowed_ok)`.
+priv fn check_inout_arg(mut c: Checker, m: lina.syntax.Module, param_name: str, arg: lina.syntax.ExprId, hint_ty: Ty) -> (Ty, Option<lina.syntax.ExprId>) {
+    let ae = m.expr(arg)
+    let at = ae.span
+    if ae.kind is .Unary { op: .Borrow, operand } {
+        let prev_assign = c.in_assign_target
+        c.in_assign_target = true
+        let got = infer(mut c, m, operand, .Some(hint_ty.clone()))
+        c.in_assign_target = prev_assign
+        c.out.expr_ty[arg.raw] = got.clone()
+        if !is_place(c, m, operand) {
+            if !c.in_fn && root_is_mutable_global(c, m, operand) {
+                c.out.has_top_mutation = true
+            } else if root_is_const(c, m, operand) {
+                report(mut c, at, "cannot pass a constant to `inout` parameter `$param_name`")
+            } else if c.in_fn && root_is_mutable_global(c, m, operand) {
+                report(mut c, at, "assigning to a top-level binding from inside a function is not supported yet")
+            } else if !(got is .Error) {
+                report(mut c, at, "parameter `$param_name` is `inout`, so pass a variable, field, or element of one with `&`")
+            }
+            return (got, .None)
+        }
+        if m.expr(operand).kind is .Index { base, .. } && c.out.expr_ty[base.raw] is .Dict(_, _) {
+            report(mut c, at, "dictionary entries cannot be passed to `inout` parameter `$param_name`")
+            return (got, .None)
+        }
+        mark_mutated(mut c, m, operand)
+        return (got, .Some(operand))
+    }
+    let got = infer(mut c, m, arg, .Some(hint_ty.clone()))
+    if !(got is .Error) {
+        if m.expr(arg).kind is .Name(vname) {
+            report(mut c, at, "parameter `$param_name` is `inout`, so pass it with `&` (write `&$vname`)")
+        } else {
+            report(mut c, at, "parameter `$param_name` is `inout`, so pass it with `&`")
+        }
+    }
+    (got, .None)
+}
+
+/// Validates and marks the receiver of a method taking `inout self`.
+priv fn check_inout_self_recv(mut c: Checker, m: lina.syntax.Module, at: lina.syntax.Span, fname: str, recv: lina.syntax.ExprId) {
+    if !is_place(c, m, recv) {
+        if !c.in_fn && root_is_mutable_global(c, m, recv) {
+            c.out.has_top_mutation = true
+        } else if root_is_const(c, m, recv) {
+            report(mut c, at, "cannot call `inout self` method `$fname` on a constant")
+        } else if c.in_fn && root_is_mutable_global(c, m, recv) {
+            report(mut c, at, "assigning to a top-level binding from inside a function is not supported yet")
+        } else {
+            report(mut c, at, "method `$fname` takes `inout self`, so the receiver must be a variable, field, or element of one")
+        }
+        return
+    }
+    if m.expr(recv).kind is .Index { base, .. } && c.out.expr_ty[base.raw] is .Dict(_, _) {
+        report(mut c, at, "cannot call `inout self` method `$fname` on a dictionary entry")
+        return
+    }
+    mark_mutated(mut c, m, recv)
+}
+
+/// Returns the inner operand of `&e`, or `e` unchanged.
+priv fn unwrap_borrow_expr(m: lina.syntax.Module, e: lina.syntax.ExprId) -> lina.syntax.ExprId {
+    if m.expr(e).kind is .Unary { op: .Borrow, operand } { operand } else { e }
+}
+
+/// Refuses calls where an `inout` argument (including `inout self`) overlaps another
+/// `inout` argument or a plain place argument.
+priv fn check_call_inout_overlaps(mut c: Checker, m: lina.syntax.Module, f: u32, recv: Option<lina.syntax.ExprId>, args: [lina.syntax.Arg], skip: u64) {
+    let inout_paths: Vec<(PlacePath, lina.syntax.Span)> = []
+    let plain_paths: Vec<(PlacePath, lina.syntax.Span)> = []
+    if skip == 1 && recv is .Some(r) && c.out.fns[f].params.len() > 0 {
+        if extract_place_path(c.out, m, r) is .Some(p) {
+            if c.out.fns[f].params[0].inout {
+                inout_paths.push((p, m.expr(r).span))
+            } else {
+                plain_paths.push((p, m.expr(r).span))
+            }
+        }
+    }
+    for i in 0..args.len() {
+        if i + skip >= c.out.fns[f].params.len() { continue }
+        let is_io = c.out.fns[f].params[i + skip].inout
+        let target_expr = if is_io { unwrap_borrow_expr(m, args[i].value) } else { args[i].value }
+        if extract_place_path(c.out, m, target_expr) is .Some(p) {
+            if is_io {
+                inout_paths.push((p, m.expr(args[i].value).span))
+            } else {
+                plain_paths.push((p, m.expr(args[i].value).span))
+            }
+        }
+    }
+    if inout_paths.len() == 0 { return }
+    for i in 0..inout_paths.len() {
+        for j in (i + 1)..inout_paths.len() {
+            if places_overlap(inout_paths[i].0, inout_paths[j].0) {
+                report(mut c, inout_paths[j].1, "cannot pass `${inout_paths[i].0.text}` and `${inout_paths[j].0.text}` to the same call because both are `inout` and refer to the same or overlapping place")
+            }
+        }
+        for pl in plain_paths {
+            if places_overlap(inout_paths[i].0, pl.0) {
+                report(mut c, pl.1, "cannot pass `${inout_paths[i].0.text}` as `inout` alongside overlapping argument `${pl.0.text}` in the same call")
+            }
+        }
+    }
+}
+
+/// True when `got` matches an `inout` parameter type exactly (no implicit conversion).
+priv fn inout_exact_fit(got: Ty, want: Ty) -> bool {
+    got is .Error || want is .Error || got == want
+}
