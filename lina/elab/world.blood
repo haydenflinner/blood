@@ -89,6 +89,36 @@ priv fn first_script_stmt(m: lina.syntax.Module, c: lina.check.Checked) -> Optio
     .None
 }
 
+/// True when `lina run` works out the file's checks inside the program: the file has a check
+/// and a program to run (a top-level statement, or a world to build) and opens no window.
+/// A file of checks alone has no program; `lina run` hands it to `lina test`.
+priv fn runs_checks_in_program(m: lina.syntax.Module, c: lina.check.Checked) -> bool {
+    if c.app is .Some(_) { return false }
+    let has_check = false
+    let has_step = c.world.has_world
+    for item in m.items {
+        let .Stmt(s) = item else { continue }
+        match m.stmt(s).kind {
+            .Check(_) => has_check = true
+            .Let { .. } | .LetPat { .. } => {}
+            .Expr(e) => if !lina.check.is_ui_decl_call(m, e) { has_step = true }
+            _ => has_step = true
+        }
+    }
+    has_check && has_step
+}
+
+/// A check worked out inside the program, in its place: a check that does not hold is counted
+/// and reported with `message`, and the program goes on.
+priv fn run_check_text(cond: str, message: str, depth: u64) -> str {
+    "if lina_run_checks && !($cond) {\n${pad(depth + 1)}lina_checks_failed += 1\n${pad(depth + 1)}std.sys.Stdio.eprintln(\"${escaped(message)}\")\n${pad(depth)}}"
+}
+
+/// What `lina run` prints for a check that does not hold: where it stands and its source.
+priv fn check_fail_text(file: str, line: u64, source: str) -> str {
+    "$file:$line: check failed\n  $source"
+}
+
 /// True when statement `s` is the top-level `ui::run` / `ui::run_ticking` call.
 priv fn is_top_app_call(m: lina.syntax.Module, c: lina.check.Checked, s: lina.syntax.StmtId) -> bool {
     match (m.stmt(s).kind, c.app) {
@@ -200,7 +230,7 @@ priv fn world_init_literal(c: lina.check.Checked) -> str {
 /// Emits the body of `lina_top()` (when `include_prints` is false) or `main()`
 /// (when `include_prints` is true). When `return_world` is true, finishes with the
 /// `LinaWorld` value.
-priv fn emit_world_top_body(m: lina.syntax.Module, c: lina.check.Checked, include_prints: bool, return_world: bool) -> str {
+priv fn emit_world_top_body(m: lina.syntax.Module, c: lina.check.Checked, include_prints: bool, return_world: bool, run_checks: bool, check_msgs: [str]) -> str {
     let has_calls = false
     let has_hub_calls = false
     let has_rx_calls = false
@@ -209,7 +239,7 @@ priv fn emit_world_top_body(m: lina.syntax.Module, c: lina.check.Checked, includ
     for item in m.items {
         if item is .Stmt(s) {
             let st = m.stmt(s)
-            if st.kind is .Check(_) || is_top_app_call(m, c, s) { continue }
+            if (st.kind is .Check(_) && !run_checks) || is_top_app_call(m, c, s) { continue }
             if !include_prints && is_top_print(m, c, s) { continue }
             if lina.check.stmt_uses_world_fn(c, m, s) { has_calls = true }
             if lina.check.stmt_uses_hub(c, m, s) { has_hub_calls = true }
@@ -233,12 +263,13 @@ priv fn emit_world_top_body(m: lina.syntax.Module, c: lina.check.Checked, includ
         body.push("    let lina_ws = lina.sysx.http.WsHub.new()\n    defer lina.sysx.http.WsHub.close(move lina_ws)\n")
     }
     let next_global: u64 = 0
+    let check_no: u64 = 0
     for item in m.items {
         match item {
             .Const(_) => next_global += 1
             .Stmt(s) => {
                 let st = m.stmt(s)
-                if mode == .Init && has_calls && !(st.kind is .Check(_)) && !is_top_app_call(m, c, s) && (include_prints || !is_top_print(m, c, s)) {
+                if mode == .Init && has_calls && (run_checks || !(st.kind is .Check(_))) && !is_top_app_call(m, c, s) && (include_prints || !is_top_print(m, c, s)) {
                     if lina.check.stmt_uses_world_fn(c, m, s) {
                         body.push("    let lina_world = ${world_init_literal(c)}\n")
                         mode = .Field
@@ -282,7 +313,15 @@ priv fn emit_world_top_body(m: lina.syntax.Module, c: lina.check.Checked, includ
                             next_global += count.to_u64()
                         }
                     }
-                    .Check(_) => {}
+                    .Check(e) => {
+                        if run_checks && check_no < check_msgs.len() {
+                            let o = Out { world_mode: mode }
+                            let held = expr(mut o, m, c, e, false, 1)
+                            let cond = if m.expr(e).kind is .Block(_) || held.starts_with("{") { "($held)" } else { held }
+                            flush_at(mut o, mut body, run_check_text(cond, check_msgs[check_no], 1), 1, st.span)
+                        }
+                        check_no += 1
+                    }
                     _ => {
                         if is_top_app_call(m, c, s) { continue }
                         if !include_prints && is_top_print(m, c, s) { continue }
@@ -323,7 +362,7 @@ priv fn lina_top_caps(m: lina.syntax.Module, c: lina.check.Checked, fn_caps: [u1
 priv fn lina_top_text(m: lina.syntax.Module, c: lina.check.Checked, fn_caps: [u16], global_caps: [u16]) -> str {
     if !c.world.has_world { return "" }
     let needs = cap_needs_text(lina_top_caps(m, c, fn_caps, global_caps))
-    let body = emit_world_top_body(m, c, false, true)
+    let body = emit_world_top_body(m, c, false, true, false, [])
     "pub fn lina_top() -> LinaWorld$needs {\n$body}\n\n"
 }
 
@@ -578,10 +617,11 @@ priv fn emit_sequential_tests(m: lina.syntax.Module, c: lina.check.Checked, fn_c
 }
 
 /// Emits the `main()` body for a module that has a world.
-/// When the top level has no `print` calls, `main()` simply calls `lina_top()`.
-priv fn world_main_body(m: lina.syntax.Module, c: lina.check.Checked, main_prints: bool) -> str {
-    if main_prints {
-        emit_world_top_body(m, c, true, false)
+/// When the top level has no `print` calls and no check to work out, `main()` simply calls
+/// `lina_top()`. `check_msgs` holds what each check prints when it does not hold.
+priv fn world_main_body(m: lina.syntax.Module, c: lina.check.Checked, main_prints: bool, run_checks: bool, check_msgs: [str]) -> str {
+    if main_prints || run_checks {
+        emit_world_top_body(m, c, true, false, run_checks, check_msgs)
     } else {
         "    let _ = lina_top()\n"
     }

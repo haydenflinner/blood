@@ -649,7 +649,11 @@ pub fn emit(m: lina.syntax.Module, c: lina.check.Checked, ns: str, file: str, sr
 
 /// Like `emit`, when `m` is a merged multi-file module whose root file `src` starts at
 /// virtual byte offset `src_base`.
-pub fn emit_at(m: lina.syntax.Module, c: lina.check.Checked, ns: str, file: str, src: str, src_base: u32) -> Emitted {
+///
+/// With `checks_in_main` (what `lina run` and `lina test` ask for) the program of a file that
+/// has checks beside its statements works out each check in its place and ends with status 1
+/// when one does not hold. `lina build` turns it off: a built program holds no checks.
+pub fn emit_at(m: lina.syntax.Module, c: lina.check.Checked, ns: str, file: str, src: str, src_base: u32, checks_in_main: bool = true) -> Emitted {
     let code = "namespace $ns\n\n"
     let tests = "namespace $ns\n\n"
     let main = ""
@@ -659,6 +663,15 @@ pub fn emit_at(m: lina.syntax.Module, c: lina.check.Checked, ns: str, file: str,
     let (fn_caps, global_caps) = compute_caps(m, c)
     let cap_pacts = compute_cap_pacts(c, fn_caps)
     let main_caps = main_caps_of(m, c, fn_caps, global_caps)
+    let run_in_program = checks_in_main && runs_checks_in_program(m, c)
+    let check_msgs: Vec<str> = []
+    if run_in_program {
+        main_caps |= CAP_STDIO | CAP_PROCESS
+        for item in m.items {
+            let .Stmt(s) = item else { continue }
+            if m.stmt(s).kind is .Check(_) { main_caps |= stmt_cap_scan(m, c, s, fn_caps, global_caps) }
+        }
+    }
     for g in 0..c.fns.len() {
         if c.multi_arms.lookup(g.to_u32()) is .Some(arms) {
             for arm in arms {
@@ -864,8 +877,19 @@ pub fn emit_at(m: lina.syntax.Module, c: lina.check.Checked, ns: str, file: str,
                         let end = local_end.to_u64()
                         let raw = if end >= start && end <= src.len() { src[start..end].clone() } else { "" }
                         let (line, col) = line_col_at(src_starts, src.len(), local_start)
+                        check_msgs.push(check_fail_text(file, line, raw))
                         check_sites.push(CheckSite { line, col, source: raw })
                         checks += 1
+                        if run_in_program && !c.world.has_world {
+                            let ro = Out {
+                                ascii_slots: if m.expr(e).kind is .Block(b) { find_ascii_slots(m, c, [], b) } else { [] }
+                                cap_pacts: copy_cap_pacts(cap_pacts)
+                                nonneg_slots: if m.expr(e).kind is .Block(b) { find_nonneg_slots(m, c, b) } else { Set.new() }
+                            }
+                            let rheld = expr(mut ro, m, c, e, false, 1)
+                            let rcond = if m.expr(e).kind is .Block(_) || rheld.starts_with("{") { "($rheld)" } else { rheld }
+                            flush_at(mut ro, mut main, run_check_text(rcond, check_msgs[check_msgs.len() - 1], 1), 1, span)
+                        }
                         if !c.world.is_sequential {
                             let check_ascii = if m.expr(e).kind is .Block(b) { find_ascii_slots(m, c, [], b) } else { [] }
                             let check_nonneg = if m.expr(e).kind is .Block(b) { find_nonneg_slots(m, c, b) } else { Set.new() }
@@ -964,7 +988,7 @@ pub fn emit_at(m: lina.syntax.Module, c: lina.check.Checked, ns: str, file: str,
     if c.world.has_world {
         code.push(world_struct_text(c))
         code.push(lina_top_text(m, c, fn_caps, global_caps))
-        let wmain = world_main_body(m, c, (main_caps & CAP_STDIO) != 0u16)
+        let wmain = world_main_body(m, c, (main_caps & CAP_STDIO) != 0u16, run_in_program, check_msgs)
         wmain.push(main)
         main = wmain
     }
@@ -982,7 +1006,7 @@ pub fn emit_at(m: lina.syntax.Module, c: lina.check.Checked, ns: str, file: str,
         for item in m.items {
             if item is .Stmt(s) {
                 let st = m.stmt(s)
-                if !(st.kind is .Check(_)) && (c.world.has_world || (!(st.kind is .Let { .. }) && c.letpat_globals.lookup(s.raw) is .None)) {
+                if (run_in_program || !(st.kind is .Check(_))) && (c.world.has_world || (!(st.kind is .Let { .. }) && c.letpat_globals.lookup(s.raw) is .None)) {
                     if lina.check.stmt_uses_hub(c, m, s) { main_hub = true }
                     if lina.check.stmt_uses_rx(c, m, s) { main_rx = true }
                     if lina.check.stmt_uses_db(c, m, s) { main_db = true }
@@ -1018,7 +1042,17 @@ pub fn emit_at(m: lina.syntax.Module, c: lina.check.Checked, ns: str, file: str,
         // The checks of a sequential file already run inside its top level. In any other
         // script the top level is its own test, which runs the program as `lina run` does.
         // Blood lets nothing call `main`, so the program is a function both can call.
-        if script_check > 0 && !c.world.is_sequential {
+        if run_in_program {
+            // `lina run` works out the checks inside the one run of the program. The top-level
+            // test runs the same program with the checks off: each check has its own test.
+            let total = check_msgs.len()
+            code.push("pub fn lina_program(lina_run_checks: bool, mut lina_checks_failed: u64)$needs {\n$main}\n\n")
+            code.push("pub fn main()$needs {\n    let lina_failed: u64 = 0\n    lina_program(true, mut lina_failed)\n    if lina_failed > 0 {\n        std.sys.Stdio.eprintln(\"$$lina_failed of $total checks failed\")\n        std.sys.Process.exit(1u8)\n    }\n}\n")
+            if script_check > 0 && !c.world.is_sequential {
+                let provided = cap_provide_list_text(main_caps)
+                tests.push("test \"check $script_check\" {\n    provide { $provided } {\n        let lina_failed: u64 = 0\n        lina_program(false, mut lina_failed)\n    }\n}\n\n")
+            }
+        } else if script_check > 0 && !c.world.is_sequential {
             code.push("pub fn lina_program()$needs {\n$main}\n\npub fn main()$needs {\n    lina_program()\n}\n")
             let provided = cap_provide_list_text(main_caps)
             let call = if provided.len() > 0 { "    provide { $provided } {\n        lina_program()\n    }\n" } else { "    lina_program()\n" }

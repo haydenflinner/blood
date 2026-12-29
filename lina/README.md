@@ -25,6 +25,12 @@ whose value prints or reaches the host (files, processes, the clock) is worked o
 its place; any other top-level `let` is worked out where it is read.
 See `lina/examples/script_top_level.lina`.
 
+`lina run` works out the checks of a program as well. Each `check` is worked out in its place
+during the one run of the program; one that does not hold is printed with its line, the
+program goes on, and the run ends with `N of M checks failed` and status 1. A file of checks
+alone has no program, so `lina run` tests it as `lina test` does. A program made by
+`lina build` holds no checks.
+
 ## The language in one file
 
 `lina/examples/tour.lina` walks through the language with 23 checks; the other files in `lina/examples/` each show one area. The short version:
