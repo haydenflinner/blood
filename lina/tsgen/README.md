@@ -22,7 +22,8 @@ Use `--check` for a read-only freshness comparison against this emitter.
 
 An unsupported form or syntax error reports the input and byte offset before
 publishing either output. Exit codes are 0 for success, 1 for stale or refused
-input and 2 for usage errors. Existing parent directories are required.
+input and 2 for usage errors. Emission creates missing output directories.
+Each check is registered with `node:test` so TAP reports individual results.
 
 ## Scope
 
