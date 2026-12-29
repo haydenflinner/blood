@@ -25,6 +25,7 @@ pub struct Hub {
     priv pending: Vec<(i64, i64, str, Option<i64>, Option<str>)>
     priv signal_watcher: Option<std.sys.SignalWatcher>
     priv watched_signals: Vec<std.sys.Signal>
+    priv locks: Vec<Option<std.os.Fd>>
 }
 
 /// Creates an empty host handle table.
@@ -42,6 +43,7 @@ pub fn Hub.new() -> Hub {
         pending: []
         signal_watcher: .None
         watched_signals: []
+        locks: Vec.new_linear<Option<std.os.Fd>>()
     }
 }
 
@@ -64,19 +66,85 @@ priv fn dispose_hub_child(move entry: HubChild) needs { std.sys.Process } {
 /// Releases all remaining handles owned by `hub`. Non-detached live children are aborted
 /// (killed and reaped, matching Rust Lina's `ProcessHubInner::drop`); detached children are
 /// detached so they keep running.
-pub fn Hub.close(move hub: Hub) needs { std.sys.Process, std.sys.Signals } {
-    let Hub { children, out_bufs: _, err_bufs: _, out_eof: _, err_eof: _, exited: _, pids: _, exit_codes: _, exit_signals: _, pending: _, signal_watcher, watched_signals: _ } = move hub
+pub fn Hub.close(move hub: Hub) needs { std.sys.Process, std.sys.Signals, std.sys.Fs } {
+    let Hub { children, out_bufs: _, err_bufs: _, out_eof: _, err_eof: _, exited: _, pids: _, exit_codes: _, exit_signals: _, pending: _, signal_watcher, watched_signals: _, locks } = move hub
     match move signal_watcher {
         .Some(w) => {
             let _ = try std.sys.SignalWatcher.close(move w)
         }
         .None => {}
     }
+    Vec.drain_with(move locks) { move slot =>
+        match move slot {
+            .Some(fd) => std.sys.Fs.close_quiet(move fd)
+            .None => {}
+        }
+    }
     Vec.drain_with(move children) { move slot =>
         match move slot {
             .Some(entry) => dispose_hub_child(move entry)
             .None => {}
         }
+    }
+}
+
+priv fn try_acquire_lock(mut hub: Hub, path: str, exclusive: bool) -> Result<Option<i64>, str> needs { std.sys.Fs } {
+    let fd = match (try std.sys.Fs.open(path, .ReadWriteCreate)) {
+        .Ok(f) => f
+        .Err(e) => return .Err("open lock file `$path`: $e")
+    }
+    let mode: std.os.FlockMode = if exclusive { .ExclusiveNonBlocking } else { .SharedNonBlocking }
+    match (try std.sys.Fs.lock(fd, mode)) {
+        .Ok(()) => {
+            let id = hub.locks.len_linear().to_i64()
+            Vec.push_linear(mut hub.locks, .Some(move fd))
+            .Ok(.Some(id))
+        }
+        .Err(std.sys.IoError { kind: .WouldBlock, .. }) => {
+            std.sys.Fs.close_quiet(move fd)
+            .Ok(.None)
+        }
+        .Err(e) => {
+            std.sys.Fs.close_quiet(move fd)
+            .Err("lock `$path`: $e")
+        }
+    }
+}
+
+/// Acquires a non-blocking exclusive advisory lock on `path`.
+/// Raises `"busy: ..."` if another holder already holds the lock.
+pub fn fs_lock_exclusive(mut hub: Hub, path: str) -> Result<i64, str> needs { std.sys.Fs } {
+    match try_acquire_lock(mut hub, path, true) {
+        .Ok(.Some(id)) => .Ok(id)
+        .Ok(.None) => .Err("busy: lock already held on `$path`")
+        .Err(e) => .Err(e.clone())
+    }
+}
+
+/// Non-blocking exclusive advisory lock on `path`. Returns `.Some(id)`, `.None` when busy, or `.Err` on failure.
+pub fn fs_try_lock_exclusive(mut hub: Hub, path: str) -> Result<Option<i64>, str> needs { std.sys.Fs } {
+    try_acquire_lock(mut hub, path, true)
+}
+
+/// Non-blocking shared advisory lock on `path`. Returns `.Some(id)`, `.None` when busy, or `.Err` on failure.
+pub fn fs_try_lock_shared(mut hub: Hub, path: str) -> Result<Option<i64>, str> needs { std.sys.Fs } {
+    try_acquire_lock(mut hub, path, false)
+}
+
+/// Releases advisory file lock `id` and closes its descriptor.
+pub fn fs_unlock(mut hub: Hub, id: i64) -> Result<(), str> needs { std.sys.Fs } {
+    if id < 0i64 || id.to_u64() >= hub.locks.len_linear() {
+        return .Err("unknown file lock handle $id")
+    }
+    let idx = id.to_u64()
+    let slot = std.mem.replace(mut hub.locks.items[idx], .None)
+    match move slot {
+        .Some(fd) => {
+            let _ = try std.sys.Fs.lock(fd, .Unlock)
+            std.sys.Fs.close_quiet(move fd)
+            .Ok(())
+        }
+        .None => .Err("file lock handle $id is already closed")
     }
 }
 
@@ -448,7 +516,7 @@ pub fn process_child_kill(mut hub: Hub, id: i64, sig: Option<str>) -> Result<(),
     }
     match process_kill_pid(hub.pids[idx], sname) {
         .Ok(_) => .Ok(())
-        .Err(e) => .Err(e)
+        .Err(e) => .Err(e.clone())
     }
 }
 
