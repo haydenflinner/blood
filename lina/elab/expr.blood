@@ -26,6 +26,8 @@ priv struct Out {
     world_mode: WorldMode = .None
     /// Index of the enclosing function when it has `ensures` postconditions to check on `return`.
     ensures_fn: Option<u32> = .None
+    /// True when the enclosing function returns `()!` so bare `return` yields `Result.Ok(())`.
+    ret_fallible_unit: bool = false
     /// Enclosing collecting `for` loop accumulator variable names, innermost last.
     collect_stack: Vec<str> = []
     /// Source span of the statement currently being emitted (used for line-table markers).
@@ -122,6 +124,12 @@ priv fn args_text(mut o: Out, m: lina.syntax.Module, c: lina.check.Checked, id: 
         if k < c.fns[f].params.len() { s.push(arg_text(mut o, m, c, f, k, a.value, depth)) }
         k += 1
     }
+    while k < c.fns[f].params.len() {
+        let .Some(d_raw) = c.fns[f].params[k].default else { break }
+        if k > 0 { s.push(", ") }
+        s.push(arg_text(mut o, m, c, f, k, lina.syntax.ExprId { raw: d_raw }, depth))
+        k += 1
+    }
     s.push(")")
     s
 }
@@ -187,7 +195,7 @@ priv fn member_text(mut o: Out, m: lina.syntax.Module, c: lina.check.Checked, re
 priv fn expr(mut o: Out, m: lina.syntax.Module, c: lina.check.Checked, id: lina.syntax.ExprId, owned: bool, depth: u64) -> str {
     let how = c.coerce[id.raw]
     // A value that gets wrapped is kept by its wrapper.
-    let text = bare(mut o, m, c, id, owned || how == .Wrap || how == .Select || how == .OkWrap, depth)
+    let text = bare(mut o, m, c, id, owned || how == .Wrap || how == .Select || how == .OkWrap || how == .WrapOkWrap, depth)
     match how {
         .None => text
         .IntToFloat => as_float(m, id, text)
@@ -196,6 +204,8 @@ priv fn expr(mut o: Out, m: lina.syntax.Module, c: lina.check.Checked, id: lina.
         .Select => "lina.rt.Selectable.from_list(move $text)"
         .OkWrap => "Result.Ok($text)"
         .IntToFloatOkWrap => "Result.Ok(${as_float(m, id, text)})"
+        .WrapOkWrap => "Result.Ok(Option.Some($text))"
+        .IntToFloatWrapOkWrap => "Result.Ok(Option.Some(${as_float(m, id, text)}))"
     }
 }
 
@@ -276,6 +286,12 @@ priv fn bare(mut o: Out, m: lina.syntax.Module, c: lina.check.Checked, id: lina.
                         } else {
                             kept_out(mut o, c, id, world_field(c, g), owned)
                         }
+                    } else if is_const_global(m, c, g) {
+                        if !owned || is_copy(c, c.globals[g].ty, 0) {
+                            ident(n)
+                        } else {
+                            "${ident(n)}.clone()"
+                        }
                     } else {
                         "${ident(n)}()"
                     }
@@ -323,6 +339,24 @@ priv fn bare(mut o: Out, m: lina.syntax.Module, c: lina.check.Checked, id: lina.
             if m.expr(index).kind is .Range { .. } && c.expr_ty[base.raw] is .Span(_) {
                 return span_slice_text(mut o, m, c, base, index, depth)
             }
+            if m.expr(index).kind is .Range { start, end, inclusive } && c.expr_ty[base.raw] is .Str {
+                let b = expr(mut o, m, c, base, false, depth)
+                return match (start, end) {
+                    (.Some(lo), .Some(hi)) => {
+                        let lo_t = expr(mut o, m, c, lo, false, depth)
+                        let hi_t = expr(mut o, m, c, hi, false, depth)
+                        let end_t = if inclusive { "($hi_t + 1i64)" } else { hi_t }
+                        "lina.rt.str_slice($b, $lo_t, $end_t)"
+                    }
+                    (.Some(lo), .None) => "lina.rt.str_slice_from($b, ${expr(mut o, m, c, lo, false, depth)})"
+                    (.None, .Some(hi)) => {
+                        let hi_t = expr(mut o, m, c, hi, false, depth)
+                        let end_t = if inclusive { "($hi_t + 1i64)" } else { hi_t }
+                        "lina.rt.str_slice($b, 0i64, $end_t)"
+                    }
+                    (.None, .None) => "lina.rt.str_slice_from($b, 0i64)"
+                }
+            }
             if m.expr(index).kind is .Range { start, end, inclusive } && c.expr_ty[base.raw] is .List(_) {
                 let b = expr(mut o, m, c, base, false, depth)
                 return match (start, end) {
@@ -367,6 +401,8 @@ priv fn bare(mut o: Out, m: lina.syntax.Module, c: lina.check.Checked, id: lina.
                 .Builtin(b) => {
                     if try_emit_sys_builtin(mut o, m, c, id, b, args, depth, false) is .Some(sys_text) {
                         sys_text
+                    } else if json_call_text(mut o, m, c, id, b, args, depth) is .Some(jt) {
+                        jt
                     } else if b == .Print && args.len() == 1 {
                         let h = args[0].value
                         let ty = c.expr_ty[h.raw].clone()
@@ -402,6 +438,34 @@ priv fn bare(mut o: Out, m: lina.syntax.Module, c: lina.check.Checked, id: lina.
                     if ce.kind is .Path { name, .. } { simd_call_text(mut o, m, c, id, name, args, depth) } else { "()" }
                 }
                 .CallValue => {
+                    if c.local_calls.lookup(id.raw) is .Some(k) {
+                        let cl_acc = c.world.closure_world(k)
+                        let s = "lina_closure_${k + 1}("
+                        let n: u64 = 0
+                        if cl_acc.needs_world() {
+                            s.push(world_pass_arg(cl_acc, false))
+                            n += 1
+                        }
+                        for slot in c.closures[k].captures {
+                            if n > 0 { s.push(", ") }
+                            let cap_name = ident(c.locals[slot].name)
+                            if c.closures[k].changes.contains(slot) {
+                                s.push("mut $cap_name")
+                            } else {
+                                s.push(cap_name)
+                            }
+                            n += 1
+                        }
+                        for i in 0..args.len() {
+                            if n > 0 { s.push(", ") }
+                            let is_mut = i < c.closures[k].params.len() && c.locals[c.closures[k].params[i]].mutated
+                            if is_mut { s.push("move ") }
+                            s.push(expr(mut o, m, c, args[i].value, is_mut, depth))
+                            n += 1
+                        }
+                        s.push(")")
+                        return s
+                    }
                     if c.target[callee.raw] is .Local(slot) && lina.check.is_callback_param(c, slot) {
                         let s = "${ident(c.locals[slot].name)}("
                         for i in 0..args.len() {
@@ -603,6 +667,7 @@ priv fn bare(mut o: Out, m: lina.syntax.Module, c: lina.check.Checked, id: lina.
                     let list = args_text(mut o, m, c, id, f, .None, args, depth)
                     "${fn_name(c, f)}${call_targs(c, id)}$list"
                 }
+                .Builtin(b) => json_call_text(mut o, m, c, id, b, args, depth) ?? "()"
                 _ => "()"
             }
         }
@@ -773,6 +838,10 @@ priv fn binary_text(mut o: Out, m: lina.syntax.Module, c: lina.check.Checked, op
         return if op == .In { has } else { "(!$has)" }
     }
     if op == .Add && c.expr_ty[lhs.raw] is .Str { return "lina.rt.str_concat($l, $r)" }
+    if op == .Add && c.expr_ty[lhs.raw] is .List(elem) {
+        note_clone_ty(mut o, elem)
+        return "lina.rt.list_concat($l, $r)"
+    }
     if op == .IntDiv || op == .FloorDiv { return "lina.rt.int_div($l, $r)" }
     if op == .Approx {
         return if c.expr_ty[lhs.raw] is .Int && c.expr_ty[rhs.raw] is .Int {

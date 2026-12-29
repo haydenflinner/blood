@@ -28,6 +28,8 @@ pub struct ParamInfo {
     pub slot: u32 = 0
     /// Whether this parameter is `inout`: the callee changes the caller's value in place.
     pub inout: bool = false
+    /// Default argument expression (`ExprId.raw`), if declared.
+    pub default: Option<u32> = .None
 }
 
 /// One local binding: a parameter or a `let`.
@@ -169,6 +171,12 @@ pub enum Builtin {
     FsListDir
     /// `sys::file()`: returns the path of the root script (`str`).
     SysFile
+    /// `json::quote(s)`: RFC 8259 JSON string literal.
+    JsonQuote
+    /// `json::encode(v)`: encodes a value into compact JSON (`str!`).
+    JsonEncode
+    /// `json::decode(raw)`: decodes JSON text into the expected target type (`T!`).
+    JsonDecode
 }
 
 /// What a name, call or method call refers to.
@@ -236,6 +244,8 @@ pub struct Checked {
     /// Every function type a value of the program can have, in order of first use.
     pub fn_types: Vec<Ty> = []
     pub closures: Vec<ClosureInfo> = []
+    /// Direct calls to local closures (`Call` `ExprId.raw` -> closure index).
+    pub local_calls: Map<u32, u32> = Map.new()
     /// Closures written directly at higher-order built-in calls (emitted as Blood closures).
     pub inline_closures: Vec<InlineClosureInfo> = []
     /// The structs that are the model of some view.
@@ -345,6 +355,10 @@ pub struct Checked {
     pub lib_mods: Vec<LibModInfo> = []
     /// First call site requiring the VM engine (cannot run ahead-of-time).
     pub vm_only: Option<VmOnlyUse> = .None
+    /// Target types for `json::encode` call sites (`ExprId.raw -> Ty`).
+    pub json_encode_tys: Map<u32, Ty> = Map.new()
+    /// Target types for `json::decode` call sites (`ExprId.raw -> Ty`).
+    pub json_decode_tys: Map<u32, Ty> = Map.new()
     pub diags: Vec<Diag> = []
 }
 
@@ -412,6 +426,18 @@ priv struct Checker {
     resolve_bounds: bool = false
     /// Current `PactImplInfo` index while registering `Item.Fn` members following `Item.PactImpl`.
     current_pact_impl: Option<u32> = .None
+    /// `let`-bound local slot -> closure index when initialized by a closure literal.
+    closure_of_local: Map<u32, u32> = Map.new()
+    /// Total reads of each `closure_of_local` slot.
+    closure_local_reads: Map<u32, u32> = Map.new()
+    /// Direct-call callee reads of each `closure_of_local` slot.
+    closure_local_calls: Map<u32, u32> = Map.new()
+    /// Direct call sites `(call ExprId.raw, callee local slot)`.
+    closure_call_sites: Vec<(u32, u32)> = []
+    /// Pairs `(read closure local slot, enclosing reader closure index)`.
+    closure_local_readers: Vec<(u32, u32)> = []
+    /// Closure local slots reassigned after their `let` binding.
+    reassigned_closure_locals: Vec<u32> = []
     /// True when the current `Item.PactImpl` header already reported a duplicate impl.
     current_pact_dup: bool = false
     /// Active effect handlers in lexical scope (`needs` parameters and enclosing `with` bindings).
@@ -485,8 +511,7 @@ priv fn mark_mutated(mut c: Checker, m: lina.syntax.Module, place: lina.syntax.E
     }
     if c.out.target[at.raw] is .Local(slot) {
         if is_captured(c, slot) {
-            let name = c.out.locals[slot].name.clone()
-            report(mut c, m.expr(place).span, "a closure holds its own copy of `$name`, so changing it here would not change the original: return the new value instead")
+            note_captured_change(mut c, slot, m.expr(place).span)
         }
         c.out.locals[slot].mutated = true
         invalidate_where_facts(mut c, slot)
@@ -655,6 +680,7 @@ pub fn check(m: lina.syntax.Module) -> Checked {
                 .None
             }
             let params: Vec<ParamInfo> = []
+            let saw_default = false
             for p in def.params {
                 let ty: Ty = .Error
                 if p.ty is .Some(t) {
@@ -675,7 +701,16 @@ pub fn check(m: lina.syntax.Module) -> Checked {
                 if p.inout && p.default is .Some(_) {
                     report(mut c, p.span, "an `inout` parameter cannot have a default value")
                 }
-                params.push(ParamInfo { name: p.name.clone(), ty, inout: p.inout })
+                if p.default is .Some(_) {
+                    saw_default = true
+                } else if saw_default {
+                    report(mut c, p.span, "default parameters must come last: give `${p.name}` a default or move it before the parameters that have one")
+                }
+                let def_raw: Option<u32> = match p.default {
+                    .Some(e) => .Some(e.raw)
+                    .None => .None
+                }
+                params.push(ParamInfo { name: p.name.clone(), ty, inout: p.inout, default: def_raw })
             }
             let ret: Ty = if def.ret is .Some(t) { resolve_type(mut c, m, t) } else { .Unit }
             if def.ret is .Some(rt) { check_no_span(mut c, m.type_expr(rt).span, ret, "returned from a function") }
@@ -767,6 +802,12 @@ pub fn check(m: lina.syntax.Module) -> Checked {
                 .None
             }
             for k in 0..c.out.fns[next_fn].params.len() {
+                if c.out.fns[next_fn].params[k].default is .Some(d_raw) {
+                    let p_ty = c.out.fns[next_fn].params[k].ty.clone()
+                    expect(mut c, m, lina.syntax.ExprId { raw: d_raw }, p_ty)
+                }
+            }
+            for k in 0..c.out.fns[next_fn].params.len() {
                 let name = c.out.fns[next_fn].params[k].name.clone()
                 let ty = c.out.fns[next_fn].params[k].ty.clone()
                 let slot = bind(mut c, name, ty.clone(), true)
@@ -812,6 +853,7 @@ pub fn check(m: lina.syntax.Module) -> Checked {
     for bc in checks {
         check_call_bounds(mut c, bc.at, bc.callee, bc.args)
     }
+    finalize_local_closures(mut c)
     finalize_effects(mut c)
     compute_world(mut c.out, m)
     compute_extern_needs(mut c, m)
