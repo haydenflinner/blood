@@ -95,11 +95,26 @@ arguments after the separator. JavaScript imports need a JS host.
 the environment, access the network and start processes. The builder emits
 an allowlist of Blood adapters from the checked `@blood` declarations in
 `lina/std`. A reachable bound function must match the registered target,
-parameter and result types, and the exact set of `@needs` capabilities.
+parameter and result types, `@hub` usage and exact set of `@needs` capabilities.
 These annotations describe the required host services. The native CLI
 grants them. Neither a child VM nor an embedded source call receives the
 native dispatch callback. The Wasm build excludes `lina.sys` entirely.
 The existing extern service ABI remains available for column and UI calls.
+
+Each native run creates one `lina.sys.Hub` and closes it on return.
+The process, file-lock and TCP kits exchange integer handles through that
+hub. Regex values carry the pattern string. The native adapters use
+`lina.sysx.regex` for matching and `lina.sysx.crypto` for the crypto kit.
+Adding a primitive requires a checked kit declaration and a supported
+argument and result representation in the builder. Rebuild the binary
+when the declarations change.
+
+The JSON instructions use Blood's JSON DOM and writer. The VM supports
+primitive values, optional values, tuples, lists, string-keyed dictionaries
+and plain records. The decoder selects fields by their checked names.
+Generic records, enum variants and path-specific error messages remain
+outside this subset. Encoding refuses nesting beyond 128 and output
+larger than 16 MiB.
 
 ## Execution
 
