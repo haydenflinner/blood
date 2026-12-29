@@ -323,6 +323,11 @@ Language:
   a variant written out whose own payload holds no float
   (`v == Value::Null`, `v != Value::Bool(true)`).
 - **An enum variant is a type** (`E::V`), as in Lina.
+- **A refined type written in place** (`id: int where it >= 0` on a parameter)
+  that the checker cannot prove at a call is tested when the call runs, and
+  a value that breaks it stops the program with the condition and the line.
+  A value the checker can show is wrong is refused; a named refined type
+  still needs the proof.
 - **`Path.remove` removes a directory and what is in it**, as in Lina; a
   symbolic link to a directory is removed as a link.
 - **Unknown backslash escapes keep the backslash**, so a regular expression
@@ -361,6 +366,10 @@ Running:
 - **`lina` finds its sources beside its own binary** when `LINA_HOME` is not
   set: a folder that holds `lina` next to `rt/`, `sys/`, `sysx/`, `std/` and
   `pkg/` is complete. `<cwd>/lina` is the last choice.
+- **`lina run` of a file that holds only checks runs the checks**, as
+  `lina test` does, so a runner that starts each suite with
+  `lina run x.test.lina` works. Runs that start side by side take turns
+  bringing a shared output folder up to date.
 - **`x.test.lina` and `x.lina` are separate generated packages.**
 - **`lina test` runs a file whose checks touch files, processes or the
   environment from the caller's folder**, as Lina does; other files run in
