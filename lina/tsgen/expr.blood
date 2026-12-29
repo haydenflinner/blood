@@ -1,5 +1,35 @@
 namespace lina.tsgen
 
+priv struct Source {
+    priv text: str
+    priv tree: lina.syntax.Module
+}
+
+priv fn parse(text: str) -> Source fails { lina.syntax.Error } {
+    Source { text: text.clone(), tree: lina.syntax.parse(text)? }
+}
+
+// Lina syntax keeps the decoded body of re"..." in a Str node. Recover
+// only its prefix from the span. Never splice the pattern into JS source.
+priv fn literal(m: Source, span: lina.syntax.Span, s: str) -> str fails { Unsupported } {
+    let raw = m.text[span.start..span.end]
+    let end = raw.find("\"") ?? return std.json.encode(s)
+    let prefix = raw[0..end].trim()
+    if prefix.ends_with("re") {
+        let slash = s.rfind("/") ?? 0
+        if s.starts_with("/") && slash > 0 {
+            let pattern = std.json.encode(s[1..slash].clone())
+            let flags = std.json.encode(s[slash + 1..s.len()].clone())
+            return "new RegExp($pattern, $flags)"
+        }
+        return "new RegExp(${std.json.encode(s)})"
+    }
+    if prefix.ends_with("b") || prefix.ends_with("pat") {
+        fail Unsupported { at: span.start, reason: "prefixed literal" }
+    }
+    std.json.encode(s)
+}
+
 priv struct Unsupported {
     priv at: u32
     priv reason: str
@@ -48,19 +78,19 @@ priv fn operator(op: lina.syntax.BinOp, at: u32) -> str fails { Unsupported } {
     }
 }
 
-priv fn arguments(m: lina.syntax.Module, args: [lina.syntax.Arg]) -> Vec<str> fails { Unsupported } {
+priv fn arguments(m: Source, args: [lina.syntax.Arg]) -> Vec<str> fails { Unsupported } {
     let out: Vec<str> = []
     for a in args {
-        if a.name.is_some() { fail Unsupported { at: m.expr(a.value).span.start, reason: "named argument" } }
+        if a.name.is_some() { fail Unsupported { at: m.tree.expr(a.value).span.start, reason: "named argument" } }
         out.push(expr(m, a.value)?)
     }
     out
 }
 
-priv fn call(m: lina.syntax.Module, callee: lina.syntax.ExprId, args: [lina.syntax.Arg]) -> str fails { Unsupported } {
+priv fn call(m: Source, callee: lina.syntax.ExprId, args: [lina.syntax.Arg]) -> str fails { Unsupported } {
     let parts = arguments(m, args)?
     let joined = std.text.join(parts, ", ")
-    let target = m.expr(callee)
+    let target = m.tree.expr(callee)
     if target.kind is .Path { owner, name } {
         if name == "new" {
             if owner == "dict" && args.is_empty() { return "({})" }
@@ -70,6 +100,31 @@ priv fn call(m: lina.syntax.Module, callee: lina.syntax.ExprId, args: [lina.synt
     if target.kind is .Name(name) {
         match name {
             "import_meta" if parts.is_empty() => return "import.meta"
+            "map_new" => return "new Map($joined)"
+            "set_new" => return "new Set($joined)"
+            "re_new" => return "new RegExp($joined)"
+            "js_new" if !parts.is_empty() => return "new (${parts[0]})(${std.text.join(parts.slice(1, parts.len()), ", ")})"
+            "js_new_typed" if parts.len() >= 2 => {
+                let .Str(ctor) = m.tree.expr(args[0].value).kind else { fail Unsupported { at: target.span.start, reason: "constructor name" } }
+                if ctor.is_empty() || !std.text.is_ascii_upper(ctor.byte(0)) || !(m.tree.expr(args[1].value).kind is .Str(_)) {
+                    fail Unsupported { at: target.span.start, reason: "typed constructor" }
+                }
+                for i in 1..ctor.len() {
+                    if !std.text.is_ascii_alnum(ctor.byte(i)) { fail Unsupported { at: target.span.start, reason: "constructor name" } }
+                }
+                return "new $ctor(${std.text.join(parts.slice(2, parts.len()), ", ")})"
+            }
+            "js_method_typed" if parts.len() >= 3 && m.tree.expr(args[2].value).kind is .Str(_) => return "(${parts[0]})[${parts[1]}](${std.text.join(parts.slice(3, parts.len()), ", ")})"
+            "js_exec" if parts.len() == 2 => return "(${parts[0]}).exec(${parts[1]})"
+            "js_in" if parts.len() == 2 => return "(${parts[0]} in ${parts[1]})"
+            "js_find_index" if parts.len() == 2 => return "(${parts[0]}).findIndex(${parts[1]})"
+            "js_not_nullish" if parts.len() == 1 => return "(${parts[0]} != null)"
+            "js_trim" if parts.len() == 1 => return "(${parts[0]}).trim()"
+            "js_method" if parts.len() >= 2 => return "(${parts[0]})[${parts[1]}](${std.text.join(parts.slice(2, parts.len()), ", ")})"
+            "js_match_all" if parts.len() == 2 => return "Array.from((${parts[0]}).matchAll(${parts[1]}))"
+            "js_pop" if parts.len() == 1 => return "(${parts[0]}).pop()"
+            "js_find" if parts.len() == 2 => return "(${parts[0]}).find(${parts[1]})"
+            "js_split" if parts.len() == 2 => return "(${parts[0]}).split(${parts[1]})"
             "js_at" if parts.len() == 2 => return "(${parts[0]}).at(${parts[1]})"
             "js_typeof" if parts.len() == 1 => return "(typeof ${parts[0]})"
             "sv_state" | "sv_state_raw" | "sv_derived" | "sv_effect" if parts.len() == 1 || parts.len() == 2 => {
@@ -79,13 +134,13 @@ priv fn call(m: lina.syntax.Module, callee: lina.syntax.ExprId, args: [lina.synt
                     "sv_derived" => "derived"
                     _ => "effect"
                 }
-                if parts.len() == 2 && !(m.expr(args[0].value).kind is .Str(_)) {
+                if parts.len() == 2 && !(m.tree.expr(args[0].value).kind is .Str(_)) {
                     fail Unsupported { at: target.span.start, reason: "rune type argument" }
                 }
                 return "$$${rune}(${parts[parts.len() - 1]})"
             }
             "js_as" if parts.len() == 2 => return parts[0].clone()
-            "js_get" if parts.len() == 2 => return "${parts[0]}[${parts[1]}]"
+            "js_get" if parts.len() == 2 => return "(${parts[0]}).get(${parts[1]})"
             "js_index_of" | "js_slice" if parts.len() >= 2 => {
                 let method = if name == "js_slice" { "slice" } else { "indexOf" }
                 return "${parts[0]}.$method(${std.text.join(parts.slice(1, parts.len()), ", ")})"
@@ -103,8 +158,8 @@ priv fn call(m: lina.syntax.Module, callee: lina.syntax.ExprId, args: [lina.synt
     "${expr(m, callee)?}($joined)"
 }
 
-priv fn expr(m: lina.syntax.Module, id: lina.syntax.ExprId) -> str fails { Unsupported } {
-    let e = m.expr(id)
+priv fn expr(m: Source, id: lina.syntax.ExprId) -> str fails { Unsupported } {
+    let e = m.tree.expr(id)
     let at = e.span.start
     match e.kind {
         .Name(n) => ident(n)
@@ -112,8 +167,13 @@ priv fn expr(m: lina.syntax.Module, id: lina.syntax.ExprId) -> str fails { Unsup
         .Float(n) => "$n"
         .Bool(b) => "$b"
         .Null => "null"
-        .Str(s) => std.json.encode(s)
-        .Field { base, name } => "${expr(m, base)?}.$name"
+        .Unwrap(x) => "((v) => { if (v == null) throw new Error('unwrapped null'); return v; })(${expr(m, x)?})"
+        .Str(s) => literal(m, e.span, s)?
+        .Field { base, name } => {
+            let obj = expr(m, base)?
+            let index: Option<u64> = try std.num.parse_u64(name)
+            if index.is_some() { "$obj[$name]" } else { "$obj.$name" }
+        }
         .OptionalField { base, name } => "${expr(m, base)?}?.$name"
         .Index { base, index } => "${expr(m, base)?}[${expr(m, index)?}]"
         .OptionalIndex { base, index } => "${expr(m, base)?}?.[${expr(m, index)?}]"
@@ -121,8 +181,42 @@ priv fn expr(m: lina.syntax.Module, id: lina.syntax.ExprId) -> str fails { Unsup
         .MethodCall { recv, name, args } => {
             let base = expr(m, recv)?
             let parts = arguments(m, args)?
+            if name == "chars" && parts.is_empty() { return "Array.from($base)" }
+            if name == "concat" && parts.len() == 1 && m.text[e.span.start..e.span.end].starts_with("[...") {
+                return "[...($base), ...(${parts[0]})]"
+            }
+            if name == "is_finite" && parts.is_empty() { return "Number.isFinite($base)" }
+            if parts.is_empty() {
+                match name {
+                    "abs" | "sqrt" | "round" | "floor" | "ceil" => return "Math.$name($base)"
+                    "to_int" => return "Math.trunc($base)"
+                    "to_float" => return "Number($base)"
+                    _ => ()
+                }
+            }
+            if parts.len() == 1 && (name == "pow" || name == "min" || name == "max") {
+                return "Math.$name($base, ${parts[0]})"
+            }
+            if name == "split_once" && parts.len() == 1 {
+                return "((s, sep) => { const i = s.indexOf(sep); return i < 0 ? null : [s.slice(0, i), s.slice(i + sep.length)]; })($base, ${parts[0]})"
+            }
+            if name == "strip_prefix" && parts.len() == 1 {
+                return "((s, pre) => s.startsWith(pre) ? s.slice(pre.length) : null)($base, ${parts[0]})"
+            }
+            if name == "find" && parts.len() == 1 { return "(($base).find(${parts[0]}) ?? null)" }
             if (name == "len" || name == "utf16_len") && parts.is_empty() { return "($base).length" }
             let method = match name {
+                "to_lower" => "toLowerCase"
+                "to_upper" => "toUpperCase"
+                "locale_compare" => "localeCompare"
+                "sort_in_place" => "sort"
+                "sorted" => "toSorted"
+                "any" => "some"
+                "all" => "every"
+                "flat_map" => "flatMap"
+                "char_at" => "charAt"
+                "match_all" => "matchAll"
+                "slice_from" => "slice"
                 "starts_with" => "startsWith"
                 "ends_with" => "endsWith"
                 "contains" => "includes"
@@ -163,7 +257,7 @@ priv fn expr(m: lina.syntax.Module, id: lina.syntax.ExprId) -> str fails { Unsup
         .MapLit(items) => {
             let parts: Vec<str> = []
             for item in items {
-                let key = if m.expr(item.key).kind is .Name(n) { std.json.encode(n) } else { expr(m, item.key)? }
+                let key = if m.tree.expr(item.key).kind is .Name(n) { std.json.encode(n) } else { expr(m, item.key)? }
                 parts.push("[$key]: ${expr(m, item.value)?}")
             }
             "({${std.text.join(parts, ", ")}})"
