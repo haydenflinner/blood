@@ -1,0 +1,1036 @@
+namespace lina.lsp
+
+/// One parameter of a `simplify_range` extraction, with its inferred type and per-clone args.
+@derive(Eq, Show)
+pub struct SimplifyParam {
+    pub name: str
+    pub ty: Option<str>
+    pub args: Vec<str>
+}
+
+/// Edit plan produced by `simplify_range`: extracted function definition, insertion byte offset,
+/// call-site replacements, parameter preview, function name, and one-line summary.
+@derive(Eq, Show)
+pub struct SimplifyPlan {
+    pub fn_text: str
+    pub insert_at: u64
+    pub calls: Vec<TextEdit>
+    pub params: Vec<SimplifyParam>
+    pub name: str
+    pub summary: str
+}
+
+/// Converts a `SimplifyPlan` into the shared `RefactorPlan` edit list.
+pub fn SimplifyPlan.to_plan(p: SimplifyPlan) -> RefactorPlan {
+    let edits: Vec<TextEdit> = []
+    let fn_insert = p.fn_text.clone()
+    fn_insert.push("\n\n")
+    edits.push(TextEdit { start: p.insert_at, end: p.insert_at, text: fn_insert })
+    for c in p.calls {
+        edits.push(TextEdit { start: c.start, end: c.end, text: c.text.clone() })
+    }
+    RefactorPlan {
+        title: "Extract `${p.name}` (${p.summary})"
+        edits
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv enum Slot {
+    Stmt(u32)
+    Tail(u32)
+}
+
+@derive(Copy, Eq, Show)
+priv struct DiffPair {
+    a_id: u32
+    a_start: u64
+    a_end: u64
+    b_start: u64
+    b_end: u64
+}
+
+priv fn slot_span(m: lina.syntax.Module, s: Slot) -> lina.syntax.Span {
+    match s {
+        .Stmt(id) => m.stmts[id].span
+        .Tail(id) => m.exprs[id].span
+    }
+}
+
+priv fn slot_expr_id(m: lina.syntax.Module, s: Slot) -> Option<u32> {
+    match s {
+        .Stmt(id) => {
+            if m.stmts[id].kind is .Expr(e) { .Some(e.raw) } else { .None }
+        }
+        .Tail(id) => .Some(id)
+    }
+}
+
+priv fn block_slots(m: lina.syntax.Module, bid: lina.syntax.BlockId) -> Vec<Slot> {
+    let out: Vec<Slot> = []
+    let b = m.block(bid)
+    for sid in b.stmts {
+        out.push(.Stmt(sid.raw))
+    }
+    if b.tail is .Some(t) {
+        out.push(.Tail(t.raw))
+    }
+    out
+}
+
+priv fn top_slots(m: lina.syntax.Module) -> Vec<Slot> {
+    let out: Vec<Slot> = []
+    for item in m.items {
+        if item is .Stmt(sid) {
+            out.push(.Stmt(sid.raw))
+        }
+    }
+    out
+}
+
+priv fn span_slice(src: str, sp: lina.syntax.Span) -> str {
+    let lo = if sp.start.to_u64() <= src.len() { sp.start.to_u64() } else { src.len() }
+    let hi = if sp.end.to_u64() <= src.len() { sp.end.to_u64() } else { src.len() }
+    if lo <= hi { src[lo..hi].clone() } else { "" }
+}
+
+priv fn leafable(m: lina.syntax.Module, id: u32) -> bool {
+    match m.exprs[id].kind {
+        .Int(_) | .Float(_) | .Str(_) | .Regex(_) | .Bool(_) | .Null | .Name(_) | .Path { .. }
+        | .IntSuffix { .. } | .FloatSuffix { .. } | .Atom(_) => true
+        .Quantity { number, .. } => leafable(m, number.raw)
+        .Field { base, .. } | .OptionalField { base, .. } => leafable(m, base.raw)
+        .Index { base, index } | .OptionalIndex { base, index } => {
+            leafable(m, base.raw) && leafable(m, index.raw)
+        }
+        .Call { callee, args } | .GenericCall { callee, args, .. } | .OptionalCall { callee, args } => {
+            if !leafable(m, callee.raw) { return false }
+            for a in args { if !leafable(m, a.value.raw) { return false } }
+            true
+        }
+        .MethodCall { recv, args, .. } | .GenericMethodCall { recv, args, .. } => {
+            if !leafable(m, recv.raw) { return false }
+            for a in args { if !leafable(m, a.value.raw) { return false } }
+            true
+        }
+        .Binary { lhs, rhs, .. } | .NamedOp { lhs, rhs, .. } => {
+            leafable(m, lhs.raw) && leafable(m, rhs.raw)
+        }
+        .Unary { operand, .. } | .Try(operand) | .Unwrap(operand) | .Raise(operand)
+        | .PostfixGlyph { operand, .. } | .PrefixGlyph { operand, .. } | .Norm(operand) => {
+            leafable(m, operand.raw)
+        }
+        .Range { start, end, .. } => {
+            let s_ok = match start { .Some(e) => leafable(m, e.raw), .None => true }
+            let e_ok = match end { .Some(e) => leafable(m, e.raw), .None => true }
+            s_ok && e_ok
+        }
+        .FStr(parts) => {
+            for p in parts {
+                match p {
+                    .Text(_) => {}
+                    .Hole(e) => if !leafable(m, e.raw) { return false }
+                    .HoleSpec { expr, .. } => if !leafable(m, expr.raw) { return false }
+                }
+            }
+            true
+        }
+        .ListLit(es) | .Tuple(es) | .SetLit(es) => {
+            for e in es { if !leafable(m, e.raw) { return false } }
+            true
+        }
+        .StructLit { fields, base, .. } | .PathStructLit { fields, base, .. } => {
+            for f in fields { if !leafable(m, f.value.raw) { return false } }
+            match base { .Some(b) => leafable(m, b.raw), .None => true }
+        }
+        .MapLit(entries) => {
+            for en in entries {
+                if !leafable(m, en.key.raw) || !leafable(m, en.value.raw) { return false }
+            }
+            true
+        }
+        _ => false
+    }
+}
+
+priv fn leaf_pair(m: lina.syntax.Module, a: u32, b: u32) -> Option<Vec<DiffPair>> {
+    if leafable(m, a) && leafable(m, b) {
+        let sa = m.exprs[a].span
+        let sb = m.exprs[b].span
+        .Some([DiffPair {
+            a_id: a
+            a_start: sa.start.to_u64()
+            a_end: sa.end.to_u64()
+            b_start: sb.start.to_u64()
+            b_end: sb.end.to_u64()
+        }])
+    } else {
+        .None
+    }
+}
+
+priv fn merge_diffs(move acc: Vec<DiffPair>, more: Vec<DiffPair>) -> Vec<DiffPair> {
+    for d in more {
+        acc.push(d)
+    }
+    acc
+}
+
+priv fn same_target(c: lina.check.Checked, a: u32, b: u32) -> bool {
+    match (c.target[a], c.target[b]) {
+        (.Local(x), .Local(y)) => x == y
+        (.Global(x), .Global(y)) => x == y
+        (.Fn(x), .Fn(y)) => x == y
+        (.Variant(e1, v1), .Variant(e2, v2)) => e1 == e2 && v1 == v2
+        _ => false
+    }
+}
+
+priv fn cmp_expr(src: str, m: lina.syntax.Module, c: lina.check.Checked, a: u32, b: u32) -> Option<Vec<DiffPair>> {
+    if span_slice(src, m.exprs[a].span) == span_slice(src, m.exprs[b].span) {
+        return .Some([])
+    }
+    match (m.exprs[a].kind, m.exprs[b].kind) {
+        (.Name(_), .Name(_)) => {
+            if same_target(c, a, b) { .Some([]) } else { leaf_pair(m, a, b) }
+        }
+        (.Call { callee: ca, args: aa }, .Call { callee: cb, args: ab }) => {
+            if span_slice(src, m.expr(ca).span) != span_slice(src, m.expr(cb).span) || aa.len() != ab.len() {
+                return leaf_pair(m, a, b)
+            }
+            let diffs: Vec<DiffPair> = []
+            for k in 0..aa.len() {
+                if aa[k].name != ab[k].name { return leaf_pair(m, a, b) }
+                let sub = cmp_expr(src, m, c, aa[k].value.raw, ab[k].value.raw)?
+                diffs = merge_diffs(move diffs, sub)
+            }
+            .Some(diffs)
+        }
+        (.MethodCall { recv: ra, name: na, args: aa }, .MethodCall { recv: rb, name: nb, args: ab }) => {
+            if na != nb || aa.len() != ab.len() { return leaf_pair(m, a, b) }
+            let diffs = cmp_expr(src, m, c, ra.raw, rb.raw)?
+            for k in 0..aa.len() {
+                if aa[k].name != ab[k].name { return leaf_pair(m, a, b) }
+                let sub = cmp_expr(src, m, c, aa[k].value.raw, ab[k].value.raw)?
+                diffs = merge_diffs(move diffs, sub)
+            }
+            .Some(diffs)
+        }
+        (.Binary { op: oa, lhs: la, rhs: ra }, .Binary { op: ob, lhs: lb, rhs: rb }) => {
+            if oa != ob { return leaf_pair(m, a, b) }
+            let dl = cmp_expr(src, m, c, la.raw, lb.raw)?
+            let dr = cmp_expr(src, m, c, ra.raw, rb.raw)?
+            .Some(merge_diffs(move dl, dr))
+        }
+        (.Unary { op: oa, operand: xa }, .Unary { op: ob, operand: xb }) => {
+            if oa != ob { return leaf_pair(m, a, b) }
+            cmp_expr(src, m, c, xa.raw, xb.raw)
+        }
+        (.Range { start: sa, end: ea, inclusive: ia }, .Range { start: sb, end: eb, inclusive: ib }) => {
+            if ia != ib { return leaf_pair(m, a, b) }
+            let diffs: Vec<DiffPair> = []
+            match (sa, sb) {
+                (.Some(x), .Some(y)) => { diffs = merge_diffs(move diffs, cmp_expr(src, m, c, x.raw, y.raw)?) }
+                (.None, .None) => {}
+                _ => return leaf_pair(m, a, b)
+            }
+            match (ea, eb) {
+                (.Some(x), .Some(y)) => { diffs = merge_diffs(move diffs, cmp_expr(src, m, c, x.raw, y.raw)?) }
+                (.None, .None) => {}
+                _ => return leaf_pair(m, a, b)
+            }
+            .Some(diffs)
+        }
+        (.If { cond: ca, then: ta, otherwise: oa }, .If { cond: cb, then: tb, otherwise: ob }) => {
+            let diffs = cmp_expr(src, m, c, ca.raw, cb.raw)?
+            let bt = cmp_block(src, m, c, ta, tb)?
+            diffs = merge_diffs(move diffs, bt)
+            match (oa, ob) {
+                (.None, .None) => .Some(diffs)
+                (.Some(x), .Some(y)) => {
+                    let eo = cmp_expr(src, m, c, x.raw, y.raw)?
+                    .Some(merge_diffs(move diffs, eo))
+                }
+                _ => .None
+            }
+        }
+        (.ListLit(xa), .ListLit(xb)) | (.Tuple(xa), .Tuple(xb)) => {
+            if xa.len() != xb.len() { return leaf_pair(m, a, b) }
+            let diffs: Vec<DiffPair> = []
+            for k in 0..xa.len() {
+                let sub = cmp_expr(src, m, c, xa[k].raw, xb[k].raw)?
+                diffs = merge_diffs(move diffs, sub)
+            }
+            .Some(diffs)
+        }
+        (.Block(ba), .Block(bb)) => cmp_block(src, m, c, ba, bb)
+        _ => leaf_pair(m, a, b)
+    }
+}
+
+priv fn cmp_block(src: str, m: lina.syntax.Module, c: lina.check.Checked, a: lina.syntax.BlockId, b: lina.syntax.BlockId) -> Option<Vec<DiffPair>> {
+    let sa = block_slots(m, a)
+    let sb = block_slots(m, b)
+    if sa.len() != sb.len() { return .None }
+    let diffs: Vec<DiffPair> = []
+    for k in 0..sa.len() {
+        let sub = cmp_slot(src, m, c, sa[k], sb[k])?
+        diffs = merge_diffs(move diffs, sub)
+    }
+    .Some(diffs)
+}
+
+priv fn cmp_stmt(src: str, m: lina.syntax.Module, c: lina.check.Checked, a: u32, b: u32) -> Option<Vec<DiffPair>> {
+    if span_slice(src, m.stmts[a].span) == span_slice(src, m.stmts[b].span) {
+        return .Some([])
+    }
+    match (m.stmts[a].kind, m.stmts[b].kind) {
+        (.Expr(xa), .Expr(xb)) => cmp_expr(src, m, c, xa.raw, xb.raw)
+        (.Assign { target: ta, op: oa, value: va }, .Assign { target: tb, op: ob, value: vb }) => {
+            if oa != ob || span_slice(src, m.expr(ta).span) != span_slice(src, m.expr(tb).span) {
+                return .None
+            }
+            cmp_expr(src, m, c, va.raw, vb.raw)
+        }
+        (.Let { name: na, value: va, otherwise: oa, .. }, .Let { name: nb, value: vb, otherwise: ob, .. }) => {
+            if na != nb || oa is .Some(_) || ob is .Some(_) { return .None }
+            cmp_expr(src, m, c, va.raw, vb.raw)
+        }
+        _ => .None
+    }
+}
+
+priv fn cmp_slot(src: str, m: lina.syntax.Module, c: lina.check.Checked, a: Slot, b: Slot) -> Option<Vec<DiffPair>> {
+    match (a, b) {
+        (.Stmt(x), .Stmt(y)) => cmp_stmt(src, m, c, x, y)
+        _ => {
+            let ea = slot_expr_id(m, a)?
+            let eb = slot_expr_id(m, b)?
+            cmp_expr(src, m, c, ea, eb)
+        }
+    }
+}
+
+priv enum Pick {
+    List(Vec<Slot>)
+    Pair { a: Vec<Slot>, b: Vec<Slot> }
+}
+
+priv fn expr_child_lists(m: lina.syntax.Module, id: u32, mut out: Vec<Vec<Slot>>) {
+    match m.exprs[id].kind {
+        .Block(b) => {
+            out.push(block_slots(m, b))
+            if m.block(b).tail is .Some(t) { expr_child_lists(m, t.raw, mut out) }
+        }
+        .If { cond, then, otherwise } => {
+            expr_child_lists(m, cond.raw, mut out)
+            out.push(block_slots(m, then))
+            if otherwise is .Some(el) { expr_child_lists(m, el.raw, mut out) }
+        }
+        .IfLet { value, then, otherwise, .. } => {
+            expr_child_lists(m, value.raw, mut out)
+            out.push(block_slots(m, then))
+            if otherwise is .Some(el) { expr_child_lists(m, el.raw, mut out) }
+        }
+        .While { cond, body } => {
+            expr_child_lists(m, cond.raw, mut out)
+            out.push(block_slots(m, body))
+        }
+        .WhileLet { value, body, .. } => {
+            expr_child_lists(m, value.raw, mut out)
+            out.push(block_slots(m, body))
+        }
+        .Loop(b) => out.push(block_slots(m, b))
+        .For { iter, body, .. } => {
+            expr_child_lists(m, iter.raw, mut out)
+            expr_child_lists(m, body.raw, mut out)
+        }
+        .Match { scrutinee, arms, .. } => {
+            expr_child_lists(m, scrutinee.raw, mut out)
+            for arm in arms {
+                if arm.guard is .Some(g) { expr_child_lists(m, g.raw, mut out) }
+                expr_child_lists(m, arm.body.raw, mut out)
+            }
+        }
+        .Call { callee, args } | .GenericCall { callee, args, .. } => {
+            expr_child_lists(m, callee.raw, mut out)
+            for a in args { expr_child_lists(m, a.value.raw, mut out) }
+        }
+        .MethodCall { recv, args, .. } | .GenericMethodCall { recv, args, .. } => {
+            expr_child_lists(m, recv.raw, mut out)
+            for a in args { expr_child_lists(m, a.value.raw, mut out) }
+        }
+        .Lambda { body, .. } | .TypedLambda { body, .. } => expr_child_lists(m, body.raw, mut out)
+        _ => {}
+    }
+}
+
+priv fn stmt_child_lists(m: lina.syntax.Module, sid: u32, mut out: Vec<Vec<Slot>>) {
+    match m.stmts[sid].kind {
+        .Let { value, otherwise, .. } | .LetPat { value, otherwise, .. } => {
+            expr_child_lists(m, value.raw, mut out)
+            if otherwise is .Some(b) { out.push(block_slots(m, b)) }
+        }
+        .Assign { target, value, .. } => {
+            expr_child_lists(m, target.raw, mut out)
+            expr_child_lists(m, value.raw, mut out)
+        }
+        .Expr(e) | .Check(e) | .Collect(e) | .Raise(e) | .Yield(e) => expr_child_lists(m, e.raw, mut out)
+        .Return(v) | .Break(v) => if v is .Some(e) { expr_child_lists(m, e.raw, mut out) }
+        .While { cond, body } => {
+            expr_child_lists(m, cond.raw, mut out)
+            out.push(block_slots(m, body))
+        }
+        .WhileLet { value, body, .. } => {
+            expr_child_lists(m, value.raw, mut out)
+            out.push(block_slots(m, body))
+        }
+        .For { iter, body, .. } => {
+            expr_child_lists(m, iter.raw, mut out)
+            out.push(block_slots(m, body))
+        }
+        .Loop(b) => out.push(block_slots(m, b))
+        _ => {}
+    }
+}
+
+priv fn slot_arm_pair(m: lina.syntax.Module, s: Slot) -> Option<(Vec<Slot>, Vec<Slot>)> {
+    let eid = slot_expr_id(m, s)?
+    let .If { then, otherwise: .Some(el), .. } = m.exprs[eid].kind else { return .None }
+    let .Block(eb) = m.exprs[el.raw].kind else { return .None }
+    .Some((block_slots(m, then), block_slots(m, eb)))
+}
+
+priv fn pick_slots(m: lina.syntax.Module, slots: [Slot], lo: u64, hi: u64) -> Option<Pick> {
+    let hits: Vec<Slot> = []
+    for s in slots {
+        let sp = slot_span(m, s)
+        if sp.start.to_u64() < hi && sp.end.to_u64() > lo {
+            hits.push(s)
+        }
+    }
+    if hits.len() == 0 { return .None }
+    if hits.len() > 1 { return .Some(.List(hits)) }
+    let s = hits[0]
+    let sp = slot_span(m, s)
+    if lo <= sp.start.to_u64() && hi >= sp.end.to_u64() {
+        if slot_arm_pair(m, s) is .Some((a, b)) {
+            return .Some(.Pair { a, b })
+        }
+        return .Some(.List([s]))
+    }
+    let lists: Vec<Vec<Slot>> = []
+    match s {
+        .Stmt(id) => stmt_child_lists(m, id, mut lists)
+        .Tail(id) => expr_child_lists(m, id, mut lists)
+    }
+    for l in lists {
+        if pick_slots(m, l, lo, hi) is .Some(p) {
+            return .Some(p)
+        }
+    }
+    .Some(.List([s]))
+}
+
+priv fn pick_in_module(m: lina.syntax.Module, lo: u64, hi: u64) -> Option<Pick> {
+    // Check function bodies first when selection lies inside a function.
+    for item in m.items {
+        if item is .Fn(def) && def.has_body {
+            let sp = def.span
+            if lo >= sp.start.to_u64() && hi <= sp.end.to_u64() {
+                if pick_slots(m, block_slots(m, def.body), lo, hi) is .Some(p) {
+                    return .Some(p)
+                }
+            }
+        }
+    }
+    pick_slots(m, top_slots(m), lo, hi)
+}
+
+priv struct Share {
+    body: Vec<Slot>
+    call_a: (u64, u64)
+    call_b: (u64, u64)
+    diffs: Vec<DiffPair>
+}
+
+priv fn shared_run(src: str, m: lina.syntax.Module, c: lina.check.Checked, a: [Slot], b: [Slot]) -> Option<Share> {
+    let best_len: u64 = 0
+    let best_i: u64 = 0
+    let best_j: u64 = 0
+    let best_diffs: Vec<DiffPair> = []
+    for i in 0..a.len() {
+        for j in 0..b.len() {
+            let diffs: Vec<DiffPair> = []
+            let len: u64 = 0
+            while i + len < a.len() && j + len < b.len() {
+                let Some(d) = cmp_slot(src, m, c, a[i + len], b[j + len]) else { break }
+                diffs = merge_diffs(move diffs, d)
+                len += 1
+            }
+            if len > best_len {
+                best_len = len
+                best_i = i
+                best_j = j
+                best_diffs = move diffs
+            }
+        }
+    }
+    if best_len > 0 {
+        let body: Vec<Slot> = []
+        for k in 0..best_len { body.push(a[best_i + k]) }
+        let ca_lo = slot_span(m, a[best_i]).start.to_u64()
+        let ca_hi = slot_span(m, a[best_i + best_len - 1]).end.to_u64()
+        let cb_lo = slot_span(m, b[best_j]).start.to_u64()
+        let cb_hi = slot_span(m, b[best_j + best_len - 1]).end.to_u64()
+        return .Some(Share { body, call_a: (ca_lo, ca_hi), call_b: (cb_lo, cb_hi), diffs: best_diffs })
+    }
+    if a.len() == 1 && b.len() == 1 {
+        if slot_expr_id(m, a[0]) is .Some(ea) && slot_expr_id(m, b[0]) is .Some(eb) {
+            if m.exprs[ea].kind is .If { then: ta, .. } && m.exprs[eb].kind is .If { then: tb, .. } {
+                return shared_run(src, m, c, block_slots(m, ta), block_slots(m, tb))
+            }
+        }
+    }
+    .None
+}
+
+priv fn write_root_expr(m: lina.syntax.Module, id: u32) -> Option<u32> {
+    match m.exprs[id].kind {
+        .Name(_) => .Some(id)
+        .Field { base, .. } | .Index { base, .. } => write_root_expr(m, base.raw)
+        _ => .None
+    }
+}
+
+priv fn in_diff(diffs: [DiffPair], sp: lina.syntax.Span) -> bool {
+    let lo = sp.start.to_u64()
+    let hi = sp.end.to_u64()
+    for d in diffs {
+        if d.a_start <= lo && hi <= d.a_end { return true }
+    }
+    false
+}
+
+priv struct ReadCap {
+    pos: u64
+    slot: u32
+    name: str
+    ty: str
+}
+
+priv struct WriteOut {
+    pos: u64
+    slot: u32
+    name: str
+    inner: bool
+    bare: bool
+    ty: str
+}
+
+priv struct SimplifyCaps {
+    reads: Vec<ReadCap>
+    outputs: Vec<WriteOut>
+    write_only: Set<u32>
+}
+
+priv fn has_read(reads: [ReadCap], slot: u32) -> bool {
+    for r in reads { if r.slot == slot { return true } }
+    false
+}
+
+priv fn has_write(writes: [WriteOut], slot: u32) -> bool {
+    for w in writes { if w.slot == slot { return true } }
+    false
+}
+
+priv fn collect_expr_local_refs(m: lina.syntax.Module, c: lina.check.Checked, id: u32, mut out: Vec<(u64, u32)>) {
+    if m.exprs[id].kind is .Name(_) && c.target[id] is .Local(slot) {
+        out.push((m.exprs[id].span.start.to_u64(), slot))
+        return
+    }
+    match m.exprs[id].kind {
+        .Quantity { number, .. } => collect_expr_local_refs(m, c, number.raw, mut out)
+        .Field { base, .. } | .OptionalField { base, .. } => collect_expr_local_refs(m, c, base.raw, mut out)
+        .Index { base, index } | .OptionalIndex { base, index } => {
+            collect_expr_local_refs(m, c, base.raw, mut out)
+            collect_expr_local_refs(m, c, index.raw, mut out)
+        }
+        .Call { callee, args } | .GenericCall { callee, args, .. } | .OptionalCall { callee, args } => {
+            collect_expr_local_refs(m, c, callee.raw, mut out)
+            for a in args { collect_expr_local_refs(m, c, a.value.raw, mut out) }
+        }
+        .MethodCall { recv, args, .. } | .GenericMethodCall { recv, args, .. } => {
+            collect_expr_local_refs(m, c, recv.raw, mut out)
+            for a in args { collect_expr_local_refs(m, c, a.value.raw, mut out) }
+        }
+        .Unary { operand, .. } | .Try(operand) | .Unwrap(operand) | .Raise(operand)
+        | .Collect(operand) | .Is { value: operand, .. } | .PostfixGlyph { operand, .. }
+        | .PrefixGlyph { operand, .. } | .Norm(operand) => {
+            collect_expr_local_refs(m, c, operand.raw, mut out)
+        }
+        .Binary { lhs, rhs, .. } | .NamedOp { lhs, rhs, .. } => {
+            collect_expr_local_refs(m, c, lhs.raw, mut out)
+            collect_expr_local_refs(m, c, rhs.raw, mut out)
+        }
+        .If { cond, then, otherwise } => {
+            collect_expr_local_refs(m, c, cond.raw, mut out)
+            collect_block_local_refs(m, c, then, mut out)
+            if otherwise is .Some(o) { collect_expr_local_refs(m, c, o.raw, mut out) }
+        }
+        .Block(b) | .Loop(b) => collect_block_local_refs(m, c, b, mut out)
+        .ListLit(es) | .Tuple(es) | .SetLit(es) => {
+            for e in es { collect_expr_local_refs(m, c, e.raw, mut out) }
+        }
+        .StructLit { fields, base, .. } | .PathStructLit { fields, base, .. } => {
+            for f in fields { collect_expr_local_refs(m, c, f.value.raw, mut out) }
+            if base is .Some(b) { collect_expr_local_refs(m, c, b.raw, mut out) }
+        }
+        .MapLit(entries) => {
+            for en in entries {
+                collect_expr_local_refs(m, c, en.key.raw, mut out)
+                collect_expr_local_refs(m, c, en.value.raw, mut out)
+            }
+        }
+        .Range { start, end, .. } => {
+            if start is .Some(x) { collect_expr_local_refs(m, c, x.raw, mut out) }
+            if end is .Some(y) { collect_expr_local_refs(m, c, y.raw, mut out) }
+        }
+        .FStr(parts) => {
+            for p in parts {
+                match p {
+                    .Hole(e) => collect_expr_local_refs(m, c, e.raw, mut out)
+                    .HoleSpec { expr, .. } => collect_expr_local_refs(m, c, expr.raw, mut out)
+                    .Text(_) => {}
+                }
+            }
+        }
+        .Return(v) | .Break(v) => if v is .Some(x) { collect_expr_local_refs(m, c, x.raw, mut out) }
+        .Match { scrutinee, arms, .. } => {
+            collect_expr_local_refs(m, c, scrutinee.raw, mut out)
+            for arm in arms {
+                if arm.guard is .Some(g) { collect_expr_local_refs(m, c, g.raw, mut out) }
+                collect_expr_local_refs(m, c, arm.body.raw, mut out)
+            }
+        }
+        .While { cond, body } => {
+            collect_expr_local_refs(m, c, cond.raw, mut out)
+            collect_block_local_refs(m, c, body, mut out)
+        }
+        .For { iter, guard, body, .. } => {
+            collect_expr_local_refs(m, c, iter.raw, mut out)
+            if guard is .Some(g) { collect_expr_local_refs(m, c, g.raw, mut out) }
+            collect_expr_local_refs(m, c, body.raw, mut out)
+        }
+        _ => {}
+    }
+}
+
+priv fn collect_stmt_local_refs(m: lina.syntax.Module, c: lina.check.Checked, sid: u32, mut out: Vec<(u64, u32)>) {
+    match m.stmts[sid].kind {
+        .Let { value, otherwise, .. } | .LetPat { value, otherwise, .. } => {
+            collect_expr_local_refs(m, c, value.raw, mut out)
+            if otherwise is .Some(b) { collect_block_local_refs(m, c, b, mut out) }
+        }
+        .Assign { target, value, .. } => {
+            collect_expr_local_refs(m, c, value.raw, mut out)
+            if target.raw.to_u64() < m.exprs.len() {
+                if m.exprs[target.raw].kind is .Field { base, .. } {
+                    collect_expr_local_refs(m, c, base.raw, mut out)
+                } else if m.exprs[target.raw].kind is .Index { base, index } {
+                    collect_expr_local_refs(m, c, base.raw, mut out)
+                    collect_expr_local_refs(m, c, index.raw, mut out)
+                }
+            }
+        }
+        .Expr(e) | .Check(e) | .Collect(e) | .Raise(e) | .Yield(e) => collect_expr_local_refs(m, c, e.raw, mut out)
+        .Return(v) | .Break(v) => if v is .Some(e) { collect_expr_local_refs(m, c, e.raw, mut out) }
+        .While { cond, body } => {
+            collect_expr_local_refs(m, c, cond.raw, mut out)
+            collect_block_local_refs(m, c, body, mut out)
+        }
+        .For { iter, guard, body, .. } => {
+            collect_expr_local_refs(m, c, iter.raw, mut out)
+            if guard is .Some(g) { collect_expr_local_refs(m, c, g.raw, mut out) }
+            collect_block_local_refs(m, c, body, mut out)
+        }
+        .Loop(b) => collect_block_local_refs(m, c, b, mut out)
+        _ => {}
+    }
+}
+
+priv fn collect_block_local_refs(m: lina.syntax.Module, c: lina.check.Checked, bid: lina.syntax.BlockId, mut out: Vec<(u64, u32)>) {
+    let b = m.block(bid)
+    for sid in b.stmts { collect_stmt_local_refs(m, c, sid.raw, mut out) }
+    if b.tail is .Some(t) { collect_expr_local_refs(m, c, t.raw, mut out) }
+}
+
+/// Renders a type in parseable Lina′ source syntax (using `d.name()` for quantities
+/// so units emit as `px` / `m/s` instead of diagnostic descriptions like `length (px)`).
+priv fn ty_syntax(c: lina.check.Checked, t: lina.check.Ty) -> str {
+    match t {
+        .Quantity(d) | .IntQuantity(d) => {
+            if d.user_id != 0 { c.describe_dim(d) } else { d.name() }
+        }
+        .Nullable(inner) => "${ty_syntax(c, inner)}?"
+        .List(inner) => "[${ty_syntax(c, inner)}]"
+        .Fallible(inner) => "${ty_syntax(c, inner)}!"
+        .Tuple(elems) => {
+            let s = "("
+            for i in 0..elems.len() {
+                if i > 0 { s.push(", ") }
+                s.push(ty_syntax(c, elems[i]))
+            }
+            s.push(")")
+            s
+        }
+        _ => c.show_ty(t)
+    }
+}
+
+priv fn analyze_captures(m: lina.syntax.Module, c: lina.check.Checked, run: [Slot], diffs: [DiffPair]) -> SimplifyCaps {
+    let run_lo = slot_span(m, run[0]).start.to_u64()
+    let run_hi = slot_span(m, run[run.len() - 1]).end.to_u64()
+    let bound_inside: Set<u32> = Set.new()
+    for i in 0..m.stmts.len() {
+        let sp = m.stmts[i].span
+        if sp.start.to_u64() >= run_lo && sp.end.to_u64() <= run_hi {
+            if c.let_slot[i] is .Some(slot) {
+                let _ = bound_inside.insert(slot)
+            }
+            if c.loop_binders.lookup(sp.start) is .Some(slots) {
+                for sl in slots { let _ = bound_inside.insert(sl) }
+            }
+        }
+    }
+    let reads: Vec<ReadCap> = []
+    let writes: Vec<WriteOut> = []
+    for s in run {
+        let refs: Vec<(u64, u32)> = []
+        match s {
+            .Tail(id) => collect_expr_local_refs(m, c, id, mut refs)
+            .Stmt(id) => {
+                collect_stmt_local_refs(m, c, id, mut refs)
+                if m.stmts[id].kind is .Assign { target, .. } {
+                    let bare = m.exprs[target.raw].kind is .Name(_)
+                    if write_root_expr(m, target.raw) is .Some(root) && c.target[root] is .Local(slot) {
+                        if !bound_inside.contains(slot) && !has_write(writes, slot) {
+                            let info = c.locals[slot]
+                            writes.push(WriteOut {
+                                pos: m.exprs[root].span.start.to_u64()
+                                slot
+                                name: info.name.clone()
+                                inner: false
+                                bare
+                                ty: ty_syntax(c, info.ty)
+                            })
+                        }
+                    }
+                }
+            }
+        }
+        for (pos, slot) in refs {
+            let ref_sp = lina.syntax.Span { start: pos.to_u32(), end: (pos + c.locals[slot].name.len()).to_u32() }
+            if in_diff(diffs, ref_sp) { continue }
+            if bound_inside.contains(slot) { continue }
+            if !has_read(reads, slot) {
+                let info = c.locals[slot]
+                reads.push(ReadCap { pos, slot, name: info.name.clone(), ty: ty_syntax(c, info.ty) })
+            }
+        }
+    }
+    // Check if any local bound inside `run` is read outside `run`.
+    for i in 0..m.exprs.len() {
+        let sp = m.exprs[i].span
+        if sp.start.to_u64() >= run_lo && sp.end.to_u64() <= run_hi { continue }
+        if c.target[i] is .Local(slot) && bound_inside.contains(slot) && !has_write(writes, slot) {
+            let info = c.locals[slot]
+            writes.push(WriteOut {
+                pos: sp.start.to_u64()
+                slot
+                name: info.name.clone()
+                inner: true
+                bare: true
+                ty: ty_syntax(c, info.ty)
+            })
+        }
+    }
+    reads.sort_by { a, b =>
+        if a.pos < b.pos { .Less } else if a.pos > b.pos { .Greater } else { .Equal }
+    }
+    writes.sort_by { a, b =>
+        if a.pos < b.pos { .Less } else if a.pos > b.pos { .Greater } else { .Equal }
+    }
+    let write_only: Set<u32> = Set.new()
+    for w in writes {
+        if w.bare && !w.inner && !has_read(reads, w.slot) {
+            let _ = write_only.insert(w.slot)
+        }
+    }
+    SimplifyCaps { reads, outputs: writes, write_only }
+}
+
+priv fn is_ascii_ident_char(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+priv fn trailing_lower_word(s: str) -> Option<str> {
+    let i = s.len()
+    while i > 0 {
+        while i > 0 && !is_ascii_ident_char(s.byte(i - 1)) { i -= 1 }
+        let hi = i
+        while i > 0 && is_ascii_ident_char(s.byte(i - 1)) { i -= 1 }
+        let lo = i
+        if lo < hi && s.byte(lo) >= 'a' && s.byte(lo) <= 'z' {
+            let end_w = hi
+            while end_w > lo && ((s.byte(end_w - 1) >= '0' && s.byte(end_w - 1) <= '9') || s.byte(end_w - 1) == '_') {
+                end_w -= 1
+            }
+            if end_w > lo { return .Some(s[lo..end_w].clone()) }
+        }
+    }
+    .None
+}
+
+priv fn diff_param_name(src: str, m: lina.syntax.Module, c: lina.check.Checked, d: DiffPair, n: u64) -> str {
+    // Borrow callee parameter name when `d.a_id` is an argument of a resolved call.
+    for i in 0..m.exprs.len() {
+        match m.exprs[i].kind {
+            .Call { args, .. } | .GenericCall { args, .. } => {
+                if c.target[i] is .Fn(f) && f.to_u64() < c.fns.len() {
+                    for k in 0..args.len() {
+                        if args[k].value.raw == d.a_id {
+                            if args[k].name is .Some(an) { return an.clone() }
+                            if k < c.fns[f].params.len() { return c.fns[f].params[k].name.clone() }
+                        }
+                    }
+                }
+            }
+            .MethodCall { args, .. } | .GenericMethodCall { args, .. } => {
+                if c.target[i] is .Fn(f) && f.to_u64() < c.fns.len() {
+                    for k in 0..args.len() {
+                        if args[k].value.raw == d.a_id {
+                            if args[k].name is .Some(an) { return an.clone() }
+                            if k + 1 < c.fns[f].params.len() { return c.fns[f].params[k + 1].name.clone() }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let ta = src[d.a_start..d.a_end]
+    let tb = src[d.b_start..d.b_end]
+    let shorter = if ta.len() <= tb.len() { ta } else { tb }
+    if trailing_lower_word(shorter) is .Some(w) { return w }
+    "p$n"
+}
+
+priv fn emit_slot_text(src: str, sp: lina.syntax.Span, subs: [(u64, u64, str)], indent: str) -> str {
+    let slo = sp.start.to_u64()
+    let shi = sp.end.to_u64()
+    let text = src[slo..shi].clone()
+    let local_subs: Vec<TextEdit> = []
+    for (a, b, repl) in subs {
+        if a >= slo && b <= shi {
+            local_subs.push(TextEdit { start: a - slo, end: b - slo, text: repl.clone() })
+        }
+    }
+    text = apply_edits(text, local_subs)
+    let base = indent_of(src, slo)
+    let lines = text.lines()
+    let out = ""
+    for i in 0..lines.len() {
+        if i > 0 { out.push("\n") }
+        let line = lines[i]
+        let stripped: str = if base.len() > 0 && line.starts_with(base) {
+            line[base.len()..line.len()].clone()
+        } else {
+            line.trim()
+        }
+        if stripped.len() > 0 {
+            out.push(indent)
+            out.push(stripped)
+        }
+    }
+    out
+}
+
+/// Finds two near-identical statement runs inside byte range `[start, end)` of `source` and
+/// builds a plan to extract their shared logic into a new function named `name`.
+/// Returns `.None` when the range holds no repeated structure.
+pub fn simplify_range(
+    source: str,
+    start: u64,
+    end: u64,
+    name: str,
+) -> Option<SimplifyPlan> fails { RefactorError } {
+    let (m, c) = load_checked(source)?
+    let .Some(picked) = pick_in_module(m, start, end) else { return .None }
+    let pair_opt: Option<(Vec<Slot>, Vec<Slot>)> = match picked {
+        .Pair { a, b } => .Some((a, b))
+        .List(sel) => {
+            let found: Option<(Vec<Slot>, Vec<Slot>)> = .None
+            if sel.len() >= 2 {
+                let half = sel.len() / 2
+                for g in 1..=half {
+                    if sel.len() % g != 0 { continue }
+                    let a: Vec<Slot> = []
+                    let b: Vec<Slot> = []
+                    for i in 0..g { a.push(sel[i]) }
+                    for i in g..(2 * g) { b.push(sel[i]) }
+                    found = .Some((a, b))
+                    break
+                }
+            }
+            found
+        }
+    }
+    let .Some((a_slots, b_slots)) = pair_opt else { return .None }
+    let .Some(share) = shared_run(source, m, c, a_slots, b_slots) else { return .None }
+    let caps = analyze_captures(m, c, share.body, share.diffs)
+
+    let params: Vec<SimplifyParam> = []
+    let used: Set<str> = Set.new()
+    for r in caps.reads {
+        params.push(SimplifyParam { name: r.name.clone(), ty: .Some(r.ty.clone()), args: [r.name.clone(), r.name.clone()] })
+        let _ = used.insert(r.name.clone())
+    }
+    let subs: Vec<(u64, u64, str)> = []
+    for n in 0..share.diffs.len() {
+        let d = share.diffs[n]
+        let pname = diff_param_name(source, m, c, d, n + 1)
+        if pname.len() == 0 || used.contains(pname) {
+            pname = "p${n + 1}"
+        }
+        while used.contains(pname) {
+            pname.push("_")
+        }
+        let _ = used.insert(pname.clone())
+        let ty_val = c.expr_ty[d.a_id]
+        let ty_opt: Option<str> = if ty_val is .Error { .None } else { .Some(ty_syntax(c, ty_val)) }
+        params.push(SimplifyParam {
+            name: pname.clone()
+            ty: ty_opt
+            args: [source[d.a_start..d.a_end].clone(), source[d.b_start..d.b_end].clone()]
+        })
+        subs.push((d.a_start, d.a_end, pname))
+    }
+
+    let fn_text = "fn $name("
+    for i in 0..params.len() {
+        if i > 0 { fn_text.push(", ") }
+        fn_text.push(params[i].name)
+        if params[i].ty is .Some(t) {
+            fn_text.push(": ")
+            fn_text.push(t)
+        }
+    }
+    fn_text.push(")")
+    if caps.outputs.len() == 1 {
+        fn_text.push(" -> ")
+        fn_text.push(caps.outputs[0].ty)
+    } else if caps.outputs.len() > 1 {
+        fn_text.push(" -> (")
+        for i in 0..caps.outputs.len() {
+            if i > 0 { fn_text.push(", ") }
+            fn_text.push(caps.outputs[i].ty)
+        }
+        fn_text.push(")")
+    }
+    fn_text.push(" {\n")
+    for s in share.body {
+        let sp = slot_span(m, s)
+        let txt = emit_slot_text(source, sp, subs, "    ")
+        if s is .Stmt(sid) && m.stmts[sid].kind is .Assign { target, .. } {
+            if write_root_expr(m, target.raw) is .Some(root) && c.target[root] is .Local(slot) {
+                if caps.write_only.contains(slot) && txt.starts_with("    ") {
+                    let rest = txt[4..txt.len()].clone()
+                    txt = "    let $rest"
+                }
+            }
+        }
+        fn_text.push(txt)
+        fn_text.push("\n")
+    }
+    if caps.outputs.len() == 1 {
+        fn_text.push("    ")
+        fn_text.push(caps.outputs[0].name)
+        fn_text.push("\n")
+    } else if caps.outputs.len() > 1 {
+        fn_text.push("    (")
+        for i in 0..caps.outputs.len() {
+            if i > 0 { fn_text.push(", ") }
+            fn_text.push(caps.outputs[i].name)
+        }
+        fn_text.push(")\n")
+    }
+    fn_text.push("}")
+
+    let calls: Vec<TextEdit> = []
+    let call_spans = [share.call_a, share.call_b]
+    for ci in 0..2 {
+        let (clo, chi) = call_spans[ci]
+        let indent = indent_of(source, clo)
+        let call = "$name("
+        for pi in 0..params.len() {
+            if pi > 0 { call.push(", ") }
+            call.push(params[pi].args[ci])
+        }
+        call.push(")")
+        let text = if caps.outputs.len() == 0 {
+            call
+        } else if caps.outputs.len() == 1 {
+            let o = caps.outputs[0]
+            if o.inner { "let ${o.name} = $call" } else { "${o.name} = $call" }
+        } else {
+            let t = "let ("
+            for oi in 0..caps.outputs.len() {
+                if oi > 0 { t.push(", ") }
+                t.push("n${caps.outputs[oi].name}")
+            }
+            t.push(") = $call")
+            for o in caps.outputs {
+                t.push("\n$indent")
+                if o.inner { t.push("let ") }
+                t.push("${o.name} = n${o.name}")
+            }
+            t
+        }
+        calls.push(TextEdit { start: clo, end: chi, text })
+    }
+
+    let insert_at = line_start(source, share.call_a.0)
+    for item in m.items {
+        let sp_opt: Option<lina.syntax.Span> = match item {
+            .Fn(def) => .Some(def.span)
+            .Stmt(sid) => .Some(m.stmt(sid).span)
+            _ => .None
+        }
+        if sp_opt is .Some(sp) && sp.start.to_u64() <= share.call_a.0 && share.call_a.0 < sp.end.to_u64() {
+            insert_at = line_start(source, sp.start.to_u64())
+            break
+        }
+    }
+
+    let p_plural = if params.len() == 1 { "" } else { "s" }
+    let ret_summary = if caps.outputs.len() == 0 {
+        "no returns"
+    } else {
+        let rs = "returns ("
+        for i in 0..caps.outputs.len() {
+            if i > 0 { rs.push(", ") }
+            rs.push(caps.outputs[i].name)
+        }
+        rs.push(")")
+        rs
+    }
+    .Some(SimplifyPlan {
+        fn_text
+        insert_at
+        calls
+        params
+        name: name.clone()
+        summary: "2 copies · ${params.len()} param$p_plural · $ret_summary"
+    })
+}
