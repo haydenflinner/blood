@@ -321,8 +321,15 @@ Language:
   lesson files) is not a comment. Rewritten automatically by `lina migrate`
   (auto, before loading).
 - **A closure that can outlive its call holds its own copy of what it
-  captures**, so it may not change a captured variable or capture an `inout`
-  parameter. A closure that cannot outlive the call may do both: a lambda
+  captures.** It may change that copy when it is the only owner: no other
+  closure that outlives the call changes the same local, and the function
+  does not read or write the local after it makes the closure. The state is
+  then part of the closure value: copying the closure copies the state
+  (`let fork = next` gives two independent counters), and a call that
+  changes state needs a place it can change (a local, or an `inout`
+  parameter called as `run(&next)`; a call through a by-value parameter is
+  refused as a lost change). It may not capture an `inout` parameter. A
+  closure that cannot outlive the call may share and change freely: a lambda
   written in the call of a higher-order method, a lambda passed to a function
   parameter that is only ever called (or passed on to another such
   parameter), and a local closure that is only called by name. Lina captures
