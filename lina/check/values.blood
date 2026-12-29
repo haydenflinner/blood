@@ -67,3 +67,180 @@ priv fn try_to_str(
     }
     .Some(.Str)
 }
+
+/// Tracks visited nominal types during recursive ordering walks.
+priv struct OrdSeen {
+    priv structs: Vec<u32>
+    priv enums: Vec<u32>
+    priv applied: Vec<Ty>
+    priv param_ok: bool
+}
+
+priv fn join_path(prefix: str, seg: str) -> str {
+    if prefix.len() == 0 { return seg.clone() }
+    if seg.starts_with("[") { return "$prefix$seg" }
+    "$prefix.$seg"
+}
+
+priv fn unord_reason(c: Checked, t: Ty, path: str, mut seen: OrdSeen) -> Option<str> {
+    match t {
+        .Int | .IntQuantity(_) | .Float | .Quantity(_) | .Percent | .Bool | .Str | .Null | .Unit | .Id(_) | .Num(_) | .Error | .Never => .None
+        .Refined(r) => unord_reason(c, c.refined[r].root, path, mut seen)
+        .Param { name, .. } => if seen.param_ok { .None } else { .Some("unbounded type parameter `$name`") }
+        .Dict(_, _) => {
+            let shown = c.show_ty(t)
+            if path.len() > 0 {
+                .Some("field `$path` is a dict (`$shown`), which cannot be ordered")
+            } else {
+                .Some("dict values (`$shown`) cannot be ordered")
+            }
+        }
+        .Fn { .. } => {
+            let shown = c.show_ty(t)
+            if path.len() > 0 {
+                .Some("field `$path` is a function value (`$shown`), which cannot be ordered")
+            } else {
+                .Some("function values (`$shown`) cannot be ordered")
+            }
+        }
+        .Selectable(_) | .Draft(_) | .View(_) | .Span(_) | .Simd(_) | .Fallible(_) => {
+            let shown = c.show_ty(t)
+            if path.len() > 0 {
+                .Some("field `$path` has type `$shown`, which cannot be ordered")
+            } else {
+                .Some("values of type `$shown` cannot be ordered")
+            }
+        }
+        .Nullable(inner) => unord_reason(c, inner, path, mut seen)
+        .List(inner) => unord_reason(c, inner, join_path(path, "[]"), mut seen)
+        .Tuple(elems) => {
+            if elems.len() > 4 {
+                return .Some("tuples with more than 4 elements cannot be ordered yet")
+            }
+            for i in 0..elems.len() {
+                if unord_reason(c, elems[i], join_path(path, "$i"), mut seen) is .Some(msg) {
+                    return .Some(msg)
+                }
+            }
+            .None
+        }
+        .Struct(i) => {
+            for prev in seen.structs {
+                if prev == i { return .None }
+            }
+            seen.structs.push(i)
+            let res: Option<str> = .None
+            for f in c.structs[i].fields {
+                if res is .None {
+                    res = unord_reason(c, f.ty, join_path(path, f.name), mut seen)
+                }
+            }
+            seen.structs.truncate(seen.structs.len() - 1)
+            res
+        }
+        .GenericStruct { idx, args } => {
+            for prev in seen.applied {
+                if prev == t { return .None }
+            }
+            seen.applied.push(t.clone())
+            let res: Option<str> = .None
+            for f in c.structs[idx].fields {
+                if res is .None {
+                    res = unord_reason(c, subst_ty(f.ty, args), join_path(path, f.name), mut seen)
+                }
+            }
+            seen.applied.truncate(seen.applied.len() - 1)
+            res
+        }
+        .Enum(i) => {
+            for prev in seen.enums {
+                if prev == i { return .None }
+            }
+            seen.enums.push(i)
+            let res: Option<str> = .None
+            for v in c.enums[i].variants {
+                for p in v.payload {
+                    if res is .None {
+                        res = unord_reason(c, p, join_path(path, v.name), mut seen)
+                    }
+                }
+                for f in v.fields {
+                    if res is .None {
+                        let vp = join_path(path, "${v.name}.${f.name}")
+                        res = unord_reason(c, f.ty, vp, mut seen)
+                    }
+                }
+            }
+            seen.enums.truncate(seen.enums.len() - 1)
+            res
+        }
+        .GenericEnum { idx, args } => {
+            for prev in seen.applied {
+                if prev == t { return .None }
+            }
+            seen.applied.push(t.clone())
+            let res: Option<str> = .None
+            for v in c.enums[idx].variants {
+                for p in v.payload {
+                    if res is .None {
+                        res = unord_reason(c, subst_ty(p, args), join_path(path, v.name), mut seen)
+                    }
+                }
+                for f in v.fields {
+                    if res is .None {
+                        let vp = join_path(path, "${v.name}.${f.name}")
+                        res = unord_reason(c, subst_ty(f.ty, args), vp, mut seen)
+                    }
+                }
+            }
+            seen.applied.truncate(seen.applied.len() - 1)
+            res
+        }
+    }
+}
+
+/// Returns a refusal message explaining which field or element makes `t` unordered, or `None`.
+pub fn ord_refusal(c: Checked, t: Ty) -> Option<str> {
+    let seen = OrdSeen { structs: [], enums: [], applied: [], param_ok: false }
+    unord_reason(c, t, "", mut seen)
+}
+
+/// True when `t` can be ordered by value (`<`, `<=`, `>`, `>=`, `.sorted()`, `.min()`, `.max()`).
+pub fn can_derive_ord(c: Checked, t: Ty) -> bool {
+    ord_refusal(c, t) is .None
+}
+
+/// True when emitted Blood can place `@derive(Ord)` on a struct or enum declaration
+/// (generic type parameters become conditional `T: std.Ord` bounds in Blood).
+pub fn can_derive_ord_decl(c: Checked, t: Ty) -> bool {
+    let seen = OrdSeen { structs: [], enums: [], applied: [], param_ok: true }
+    unord_reason(c, t, "", mut seen) is .None
+}
+
+/// Validates ordering operands `l` and `r`, reporting which field or element is unordered.
+priv fn check_ord_operands(mut c: Checker, at: lina.syntax.Span, l: Ty, r: Ty) {
+    if ord_refusal(c.out, l) is .Some(msg) {
+        let shown = c.out.show_ty(l)
+        report(mut c, at, "`$shown` cannot be ordered: $msg")
+        return
+    }
+    if ord_refusal(c.out, r) is .Some(msg) {
+        let shown = c.out.show_ty(r)
+        report(mut c, at, "`$shown` cannot be ordered: $msg")
+    }
+}
+
+/// Validates list ordering methods (`.sorted()`, `.min()`, `.max()`) against element type.
+priv fn check_ord_member(mut c: Checker, at: lina.syntax.Span, recv: Ty, name: str) {
+    let .List(elem) = recv else { return }
+    match name {
+        "sorted" | "min" | "max" => {
+            if has_param(elem) { return }
+            if ord_refusal(c.out, elem) is .Some(msg) {
+                let shown = c.out.show_ty(elem)
+                report(mut c, at, "`$shown` cannot be ordered for `$name`: $msg")
+            }
+        }
+        _ => {}
+    }
+}
