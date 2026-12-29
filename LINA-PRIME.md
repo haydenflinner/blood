@@ -363,6 +363,14 @@ Language:
   grammar is Lina's (`[[fill]align][+][0][width][,][.precision][kind]`,
   kinds `x X b o e f %`); a part that means nothing for the type (a sign on a
   string, hex on a float) is refused at check time where Lina ignores it.
+  Floating-point quantities (`Quantity`) accept the float specs (radix kinds
+  are refused) and integer quantities (`IntQuantity`) accept all integer
+  specs: the numeric spec formats the value in its written unit, the unit
+  suffix is kept (`f"{3.44s:.1}"` is `"3.4 s"`), and fill/alignment/width
+  apply to the whole text including the unit (`f"{3.44s:>8.1}"` is
+  `"   3.4 s"`). `lina/vm` currently refuses format specs on quantities.
+  Directional unit axes are not on this base (`4396151ea`) yet; they will
+  inherit the same `Quantity` / `display_unit` path when merged.
 - **`==` and `!=` on an enum that holds a float are refused**, except against
   a variant written out whose own payload holds no float
   (`v == Value::Null`, `v != Value::Bool(true)`).
