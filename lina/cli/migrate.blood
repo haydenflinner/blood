@@ -450,6 +450,354 @@ priv fn try_hoist_temp_arg(
     true
 }
 
+priv fn build_inout_fn_map(m: lina.syntax.Module, rep: lina.check.SharingReport) -> Map<str, Vec<bool>> {
+    let out: Map<str, Vec<bool>> = Map.new()
+    for item in m.items {
+        if item is .Fn(def) && def.owner is .None && def.pact is .None {
+            let ios: Vec<bool> = []
+            for p in def.params { ios.push(p.inout) }
+            out.insert(def.name.clone(), ios)
+        }
+    }
+    for p in rep.params_to_inout {
+        if p.owner is .Some(_) || p.has_default { continue }
+        if out.get_cloned(p.fn_name) is .Some(ios) {
+            let pi = p.param_idx.to_u64()
+            if pi < ios.len() {
+                ios[pi] = true
+                out.insert(p.fn_name.clone(), ios)
+            }
+        }
+    }
+    out
+}
+
+priv fn has_any_true(xs: [bool]) -> bool {
+    for x in xs {
+        if x { return true }
+    }
+    false
+}
+
+priv fn format_inout_closure_wrapper(callee_text: str, ios: [bool]) -> str {
+    let params = ""
+    let lets = ""
+    let args = ""
+    for i in 0..ios.len() {
+        if i > 0 {
+            params.push(", ")
+            args.push(", ")
+        }
+        let pname = "lina_p$i"
+        params.push(pname)
+        if ios[i] {
+            let lname = "lina_io$i"
+            lets.push("let $lname = $pname; ")
+            args.push("&$lname")
+        } else {
+            args.push(pname)
+        }
+    }
+    "|$params| { $lets$callee_text($args) }"
+}
+
+priv fn bind_pat_names(pat: lina.syntax.Pat, mut bound: Set<str>) {
+    match pat {
+        .Bind { name, .. } => { let _ = bound.insert(name.clone()) }
+        .Variant { args, .. } | .Tuple { elems: args, .. } => {
+            for a in args { bind_pat_names(a, mut bound) }
+        }
+        .List { elems, rest, .. } => {
+            for el in elems { bind_pat_names(el, mut bound) }
+            if rest is .Some(r) { let _ = bound.insert(r.clone()) }
+        }
+        .Struct { fields, .. } => {
+            for f in fields {
+                if f.pat is .Some(fp) {
+                    bind_pat_names(fp, mut bound)
+                } else {
+                    let _ = bound.insert(f.name.clone())
+                }
+            }
+        }
+        .Or { alts, .. } => {
+            if alts.len() > 0 { bind_pat_names(alts[0], mut bound) }
+        }
+        _ => {}
+    }
+}
+
+priv fn wrap_fn_val_block(
+    m: lina.syntax.Module,
+    sm: lina.load.SourceMap,
+    skip_dir: Option<str>,
+    fn_ios: Map<str, Vec<bool>>,
+    id: lina.syntax.BlockId,
+    bound: Set<str>,
+    mut buckets: Vec<FileEditBucket>,
+    mut idx_map: Map<str, u64>,
+) {
+    let local_bound = bound.clone()
+    let b = m.block(id)
+    for sid in b.stmts {
+        wrap_fn_val_stmt(m, sm, skip_dir, fn_ios, sid, mut local_bound, mut buckets, mut idx_map)
+    }
+    if b.tail is .Some(t) {
+        wrap_fn_val_expr(m, sm, skip_dir, fn_ios, t, local_bound, false, mut buckets, mut idx_map)
+    }
+}
+
+priv fn wrap_fn_val_stmt(
+    m: lina.syntax.Module,
+    sm: lina.load.SourceMap,
+    skip_dir: Option<str>,
+    fn_ios: Map<str, Vec<bool>>,
+    id: lina.syntax.StmtId,
+    mut bound: Set<str>,
+    mut buckets: Vec<FileEditBucket>,
+    mut idx_map: Map<str, u64>,
+) {
+    let st = m.stmt(id)
+    match st.kind {
+        .Let { name, value, otherwise, .. } => {
+            wrap_fn_val_expr(m, sm, skip_dir, fn_ios, value, bound, false, mut buckets, mut idx_map)
+            if otherwise is .Some(ob) {
+                wrap_fn_val_block(m, sm, skip_dir, fn_ios, ob, bound, mut buckets, mut idx_map)
+            }
+            let _ = bound.insert(name.clone())
+        }
+        .LetPat { pat, value, otherwise, .. } => {
+            wrap_fn_val_expr(m, sm, skip_dir, fn_ios, value, bound, false, mut buckets, mut idx_map)
+            if otherwise is .Some(ob) {
+                wrap_fn_val_block(m, sm, skip_dir, fn_ios, ob, bound, mut buckets, mut idx_map)
+            }
+            bind_pat_names(pat, mut bound)
+        }
+        .Assign { target, value, .. } => {
+            wrap_fn_val_expr(m, sm, skip_dir, fn_ios, target, bound, false, mut buckets, mut idx_map)
+            wrap_fn_val_expr(m, sm, skip_dir, fn_ios, value, bound, false, mut buckets, mut idx_map)
+        }
+        .Expr(e) | .Check(e) | .Collect(e) | .Raise(e) | .Yield(e) => {
+            wrap_fn_val_expr(m, sm, skip_dir, fn_ios, e, bound, false, mut buckets, mut idx_map)
+        }
+        .Return(v) | .Break(v) => {
+            if v is .Some(e) { wrap_fn_val_expr(m, sm, skip_dir, fn_ios, e, bound, false, mut buckets, mut idx_map) }
+        }
+        .While { cond, body } => {
+            wrap_fn_val_expr(m, sm, skip_dir, fn_ios, cond, bound, false, mut buckets, mut idx_map)
+            wrap_fn_val_block(m, sm, skip_dir, fn_ios, body, bound, mut buckets, mut idx_map)
+        }
+        .WhileLet { pat, value, body } => {
+            wrap_fn_val_expr(m, sm, skip_dir, fn_ios, value, bound, false, mut buckets, mut idx_map)
+            let lb = bound.clone()
+            bind_pat_names(pat, mut lb)
+            wrap_fn_val_block(m, sm, skip_dir, fn_ios, body, lb, mut buckets, mut idx_map)
+        }
+        .Loop(body) => wrap_fn_val_block(m, sm, skip_dir, fn_ios, body, bound, mut buckets, mut idx_map)
+        .For { binders, iter, body, guard, .. } => {
+            wrap_fn_val_expr(m, sm, skip_dir, fn_ios, iter, bound, false, mut buckets, mut idx_map)
+            let lb = bound.clone()
+            for bn in binders { let _ = lb.insert(bn.clone()) }
+            if guard is .Some(g) { wrap_fn_val_expr(m, sm, skip_dir, fn_ios, g, lb, false, mut buckets, mut idx_map) }
+            wrap_fn_val_block(m, sm, skip_dir, fn_ios, body, lb, mut buckets, mut idx_map)
+        }
+        .ForCollect { binders, iter, body, guard, .. } => {
+            wrap_fn_val_expr(m, sm, skip_dir, fn_ios, iter, bound, false, mut buckets, mut idx_map)
+            let lb = bound.clone()
+            for bn in binders { let _ = lb.insert(bn.clone()) }
+            if guard is .Some(g) { wrap_fn_val_expr(m, sm, skip_dir, fn_ios, g, lb, false, mut buckets, mut idx_map) }
+            wrap_fn_val_expr(m, sm, skip_dir, fn_ios, body, lb, false, mut buckets, mut idx_map)
+        }
+        _ => {}
+    }
+}
+
+priv fn wrap_fn_val_expr(
+    m: lina.syntax.Module,
+    sm: lina.load.SourceMap,
+    skip_dir: Option<str>,
+    fn_ios: Map<str, Vec<bool>>,
+    id: lina.syntax.ExprId,
+    bound: Set<str>,
+    is_callee: bool,
+    mut buckets: Vec<FileEditBucket>,
+    mut idx_map: Map<str, u64>,
+) {
+    let e = m.expr(id)
+    match e.kind {
+        .Name(nm) if !is_callee && !bound.contains(nm) => {
+            let .Some(ios) = fn_ios.lookup(nm) else { return }
+            if !has_any_true(ios) { return }
+            let loc = sm.locate(e.span)
+            if should_skip_file(loc.file, skip_dir) { return }
+            let s = loc.span.start.to_u64()
+            let en = loc.span.end.to_u64()
+            if s >= en || en > loc.text.len() { return }
+            let bi = ensure_bucket(mut buckets, mut idx_map, loc.file, loc.text)
+            for ed in buckets[bi].edits {
+                if ed.start == loc.span.start && ed.end == loc.span.end { return }
+            }
+            let callee_text = loc.text[s..en].clone()
+            let wrapped = format_inout_closure_wrapper(callee_text, ios)
+            buckets[bi].edits.push(TextEdit { start: loc.span.start, end: loc.span.end, replacement: wrapped })
+            buckets[bi].calls_rewritten += 1
+        }
+        .Call { callee, args } | .GenericCall { callee, args, .. } | .OptionalCall { callee, args } => {
+            wrap_fn_val_expr(m, sm, skip_dir, fn_ios, callee, bound, true, mut buckets, mut idx_map)
+            for a in args {
+                wrap_fn_val_expr(m, sm, skip_dir, fn_ios, a.value, bound, false, mut buckets, mut idx_map)
+            }
+        }
+        .MethodCall { recv, args, .. } | .GenericMethodCall { recv, args, .. } => {
+            wrap_fn_val_expr(m, sm, skip_dir, fn_ios, recv, bound, false, mut buckets, mut idx_map)
+            for a in args {
+                wrap_fn_val_expr(m, sm, skip_dir, fn_ios, a.value, bound, false, mut buckets, mut idx_map)
+            }
+        }
+        .Field { base, .. } | .OptionalField { base, .. } | .Quantity { number: base, .. }
+        | .Unary { operand: base, .. } | .Try(base) | .Unwrap(base) | .Raise(base)
+        | .Collect(base) | .Is { value: base, .. } | .PrefixGlyph { operand: base, .. }
+        | .PostfixGlyph { operand: base, .. } | .Norm(base) => {
+            wrap_fn_val_expr(m, sm, skip_dir, fn_ios, base, bound, false, mut buckets, mut idx_map)
+        }
+        .Index { base, index } | .OptionalIndex { base, index } => {
+            wrap_fn_val_expr(m, sm, skip_dir, fn_ios, base, bound, false, mut buckets, mut idx_map)
+            wrap_fn_val_expr(m, sm, skip_dir, fn_ios, index, bound, false, mut buckets, mut idx_map)
+        }
+        .Binary { lhs, rhs, .. } | .NamedOp { lhs, rhs, .. } => {
+            wrap_fn_val_expr(m, sm, skip_dir, fn_ios, lhs, bound, false, mut buckets, mut idx_map)
+            wrap_fn_val_expr(m, sm, skip_dir, fn_ios, rhs, bound, false, mut buckets, mut idx_map)
+        }
+        .ChainCmp { first, steps } => {
+            wrap_fn_val_expr(m, sm, skip_dir, fn_ios, first, bound, false, mut buckets, mut idx_map)
+            for st in steps { wrap_fn_val_expr(m, sm, skip_dir, fn_ios, st.rhs, bound, false, mut buckets, mut idx_map) }
+        }
+        .If { cond, then, otherwise } => {
+            wrap_fn_val_expr(m, sm, skip_dir, fn_ios, cond, bound, false, mut buckets, mut idx_map)
+            wrap_fn_val_block(m, sm, skip_dir, fn_ios, then, bound, mut buckets, mut idx_map)
+            if otherwise is .Some(o) { wrap_fn_val_expr(m, sm, skip_dir, fn_ios, o, bound, false, mut buckets, mut idx_map) }
+        }
+        .IfLet { pat, value, then, otherwise, .. } => {
+            wrap_fn_val_expr(m, sm, skip_dir, fn_ios, value, bound, false, mut buckets, mut idx_map)
+            let lb = bound.clone()
+            bind_pat_names(pat, mut lb)
+            wrap_fn_val_block(m, sm, skip_dir, fn_ios, then, lb, mut buckets, mut idx_map)
+            if otherwise is .Some(o) { wrap_fn_val_expr(m, sm, skip_dir, fn_ios, o, bound, false, mut buckets, mut idx_map) }
+        }
+        .Block(b) | .Loop(b) => wrap_fn_val_block(m, sm, skip_dir, fn_ios, b, bound, mut buckets, mut idx_map)
+        .While { cond, body } => {
+            wrap_fn_val_expr(m, sm, skip_dir, fn_ios, cond, bound, false, mut buckets, mut idx_map)
+            wrap_fn_val_block(m, sm, skip_dir, fn_ios, body, bound, mut buckets, mut idx_map)
+        }
+        .WhileLet { pat, value, body } => {
+            wrap_fn_val_expr(m, sm, skip_dir, fn_ios, value, bound, false, mut buckets, mut idx_map)
+            let lb = bound.clone()
+            bind_pat_names(pat, mut lb)
+            wrap_fn_val_block(m, sm, skip_dir, fn_ios, body, lb, mut buckets, mut idx_map)
+        }
+        .For { binders, iter, body, guard, .. } => {
+            wrap_fn_val_expr(m, sm, skip_dir, fn_ios, iter, bound, false, mut buckets, mut idx_map)
+            let lb = bound.clone()
+            for bn in binders { let _ = lb.insert(bn.clone()) }
+            if guard is .Some(g) { wrap_fn_val_expr(m, sm, skip_dir, fn_ios, g, lb, false, mut buckets, mut idx_map) }
+            wrap_fn_val_expr(m, sm, skip_dir, fn_ios, body, lb, false, mut buckets, mut idx_map)
+        }
+        .StructLit { fields, base, .. } | .PathStructLit { fields, base, .. } => {
+            for f in fields { wrap_fn_val_expr(m, sm, skip_dir, fn_ios, f.value, bound, false, mut buckets, mut idx_map) }
+            if base is .Some(b) { wrap_fn_val_expr(m, sm, skip_dir, fn_ios, b, bound, false, mut buckets, mut idx_map) }
+        }
+        .ListLit(items) | .Tuple(items) | .SetLit(items) => {
+            for item in items { wrap_fn_val_expr(m, sm, skip_dir, fn_ios, item, bound, false, mut buckets, mut idx_map) }
+        }
+        .MapLit(entries) => {
+            for en in entries {
+                wrap_fn_val_expr(m, sm, skip_dir, fn_ios, en.key, bound, false, mut buckets, mut idx_map)
+                wrap_fn_val_expr(m, sm, skip_dir, fn_ios, en.value, bound, false, mut buckets, mut idx_map)
+            }
+        }
+        .Lambda { params, body, .. } => {
+            let lb = bound.clone()
+            for p in params { let _ = lb.insert(p.clone()) }
+            wrap_fn_val_expr(m, sm, skip_dir, fn_ios, body, lb, false, mut buckets, mut idx_map)
+        }
+        .TypedLambda { params, body, .. } => {
+            let lb = bound.clone()
+            for p in params { let _ = lb.insert(p.name.clone()) }
+            wrap_fn_val_expr(m, sm, skip_dir, fn_ios, body, lb, false, mut buckets, mut idx_map)
+        }
+        .Match { scrutinee, arms, .. } => {
+            wrap_fn_val_expr(m, sm, skip_dir, fn_ios, scrutinee, bound, false, mut buckets, mut idx_map)
+            for arm in arms {
+                let lb = bound.clone()
+                bind_pat_names(arm.pat, mut lb)
+                if arm.guard is .Some(g) { wrap_fn_val_expr(m, sm, skip_dir, fn_ios, g, lb, false, mut buckets, mut idx_map) }
+                wrap_fn_val_expr(m, sm, skip_dir, fn_ios, arm.body, lb, false, mut buckets, mut idx_map)
+            }
+        }
+        .With { bindings, body } => {
+            for b in bindings { wrap_fn_val_expr(m, sm, skip_dir, fn_ios, b.value, bound, false, mut buckets, mut idx_map) }
+            wrap_fn_val_block(m, sm, skip_dir, fn_ios, body, bound, mut buckets, mut idx_map)
+        }
+        .FStr(parts) => {
+            for p in parts {
+                match p {
+                    .Hole(h) => wrap_fn_val_expr(m, sm, skip_dir, fn_ios, h, bound, false, mut buckets, mut idx_map)
+                    .HoleSpec { expr: h, .. } => wrap_fn_val_expr(m, sm, skip_dir, fn_ios, h, bound, false, mut buckets, mut idx_map)
+                    _ => {}
+                }
+            }
+        }
+        .Return(v) | .Break(v) => {
+            if v is .Some(inner) { wrap_fn_val_expr(m, sm, skip_dir, fn_ios, inner, bound, false, mut buckets, mut idx_map) }
+        }
+        .Catch { body, binder, handler, .. } => {
+            wrap_fn_val_expr(m, sm, skip_dir, fn_ios, body, bound, false, mut buckets, mut idx_map)
+            let lb = bound.clone()
+            if binder is .Some(bn) { let _ = lb.insert(bn.clone()) }
+            wrap_fn_val_expr(m, sm, skip_dir, fn_ios, handler, lb, false, mut buckets, mut idx_map)
+        }
+        .Absolve { body, handler } => {
+            wrap_fn_val_expr(m, sm, skip_dir, fn_ios, body, bound, false, mut buckets, mut idx_map)
+            wrap_fn_val_expr(m, sm, skip_dir, fn_ios, handler, bound, false, mut buckets, mut idx_map)
+        }
+        .Range { start, end, .. } => {
+            if start is .Some(lo) { wrap_fn_val_expr(m, sm, skip_dir, fn_ios, lo, bound, false, mut buckets, mut idx_map) }
+            if end is .Some(hi) { wrap_fn_val_expr(m, sm, skip_dir, fn_ios, hi, bound, false, mut buckets, mut idx_map) }
+        }
+        _ => {}
+    }
+}
+
+priv fn collect_fn_value_wraps(
+    m: lina.syntax.Module,
+    rep: lina.check.SharingReport,
+    sm: lina.load.SourceMap,
+    skip_dir: Option<str>,
+    mut buckets: Vec<FileEditBucket>,
+    mut idx_map: Map<str, u64>,
+) {
+    let fn_ios = build_inout_fn_map(m, rep)
+    let has_any = for k in fn_ios.keys_view() {
+        if fn_ios.lookup(k) is .Some(ios) && has_any_true(ios) { break true }
+    } else {
+        false
+    }
+    if !has_any { return }
+    let top_bound: Set<str> = Set.new()
+    for item in m.items {
+        match item {
+            .Fn(def) if def.has_body => {
+                let lb: Set<str> = Set.new()
+                for p in def.params { let _ = lb.insert(p.name.clone()) }
+                wrap_fn_val_block(m, sm, skip_dir, fn_ios, def.body, lb, mut buckets, mut idx_map)
+            }
+            .Stmt(sid) => wrap_fn_val_stmt(m, sm, skip_dir, fn_ios, sid, mut top_bound, mut buckets, mut idx_map)
+            .Const(def) => wrap_fn_val_expr(m, sm, skip_dir, fn_ios, def.value, top_bound, false, mut buckets, mut idx_map)
+            _ => {}
+        }
+    }
+}
+
 /// Computes span-based `inout` migrations across every file of a loaded multi-file program.
 /// Files inside `skip_dir` (such as `lina/std`) are never rewritten.
 pub fn migrate_program(prog: lina.load.LoadedProgram, skip_dir: Option<str> = .None) -> ProgramMigrateResult {
@@ -505,6 +853,8 @@ pub fn migrate_program(prog: lina.load.LoadedProgram, skip_dir: Option<str> = .N
             buckets[bi].calls_rewritten += 1
         }
     }
+
+    collect_fn_value_wraps(prog.module, rep, sm, skip_dir, mut buckets, mut idx_map)
 
     for al in rep.alias_sites {
         let loc = sm.locate(al.at)
