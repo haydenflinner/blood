@@ -47,15 +47,16 @@ priv fn print_refusals(refusals: [Refusal], src: str, compact: bool) needs { std
     }
 }
 
-/// Parses, checks and elaborates `text`. Prints each refusal and answers `None` when the
-/// file does not pass.
-priv fn compile(path: str, text: str, compact: bool) -> Option<lina.elab.Emitted> needs { std.sys.Env, std.sys.Stdio } {
+/// Result of parsing, checking, and elaborating one source text.
+priv enum CompileOutcome {
+    Ok { emitted: lina.elab.Emitted, declared: Vec<(u64, str)> }
+    Refused { refusals: Vec<Refusal> }
+}
+
+priv fn compile_collect(path: str, text: str) -> CompileOutcome {
     let parsed = try lina.syntax.parse(text)
     match parsed {
-        .Err(e) => {
-            print_refusals([make_refusal(path, text, e.at, e.message, .None)], text, compact)
-            .None
-        }
+        .Err(e) => .Refused { refusals: [make_refusal(path, text, e.at, e.message, .None)] }
         .Ok(m) => {
             let c = lina.check.check(m)
             if c.diags.len() > 0 {
@@ -63,10 +64,23 @@ priv fn compile(path: str, text: str, compact: bool) -> Option<lina.elab.Emitted
                 for d in c.diags {
                     refusals.push(make_refusal(path, text, d.at, d.message.clone(), d.help))
                 }
-                print_refusals(refusals, text, compact)
-                return .None
+                return .Refused { refusals }
             }
-            .Some(lina.elab.emit(m, c, namespace_of(path), path, text))
+            let declared = extract_checks(text, m)
+            let emitted = lina.elab.emit(m, c, namespace_of(path), path, text)
+            .Ok { emitted, declared }
+        }
+    }
+}
+
+/// Parses, checks and elaborates `text`. Prints each refusal and answers `None` when the
+/// file does not pass.
+priv fn compile(path: str, text: str, compact: bool) -> Option<lina.elab.Emitted> needs { std.sys.Env, std.sys.Stdio } {
+    match compile_collect(path, text) {
+        .Ok { emitted, .. } => .Some(emitted)
+        .Refused { refusals } => {
+            print_refusals(refusals, text, compact)
+            .None
         }
     }
 }
@@ -76,10 +90,24 @@ priv fn blood_binary() -> str needs { std.sys.Env } {
     if v is .Some(b) && b.len() > 0 { b } else { "blood" }
 }
 
-priv fn test_one_file(path: str, root: str, rt_src: str, compact: bool) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+priv struct FileTestOutcome {
+    code: u8
+    refusals: Vec<Refusal>
+    checks: Vec<CheckRecord>
+    passed: u64
+    failed: u64
+}
+
+priv fn test_one_file(path: str, root: str, rt_src: str, opts: RunOptions) -> FileTestOutcome needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
     let t0 = std.sys.Clock.now()
     let text = std.sys.Fs.read_text(path)?
-    let .Some(out) = compile(path, text, compact) else { return 1 }
+    let (out, declared) = match compile_collect(path, text) {
+        .Ok { emitted, declared } => (emitted, declared)
+        .Refused { refusals } => {
+            if !opts.json { print_refusals(refusals, text, opts.compact) }
+            return FileTestOutcome { code: 1, refusals, checks: [], passed: 0, failed: 0 }
+        }
+    }
     let ns = namespace_of(path)
     let checks = out.checks
     let place = place_of(ns, out.uses_ui, root, rt_src)
@@ -90,90 +118,189 @@ priv fn test_one_file(path: str, root: str, rt_src: str, compact: bool) -> u8 ne
         let elapsed = std.sys.Clock.now() - t0
         if ran.exit_code != 0u8 {
             let (code, stdout, stderr) = finish_build_or_run(ns, path, gen_dir, move ran)
-            if stdout.len() > 0 { std.sys.Stdio.write_out(stdout)? }
-            write_err(stderr)
-            return code
+            if !opts.json {
+                if stdout.len() > 0 { std.sys.Stdio.write_out(stdout)? }
+                write_err(stderr)
+            }
+            let refusals: Vec<Refusal> = [Refusal { file: path.clone(), span: SpanRange { line: 1, col: 1, end_line: 1, end_col: 1 }, message: stderr.trim(), help: .None }]
+            return FileTestOutcome { code, refusals, checks: [], passed: 0, failed: 0 }
         }
-        std.sys.Stdio.write_out(format_pass(0, path, elapsed))?
-        return 0
+        if !opts.json { std.sys.Stdio.write_out(format_pass(0, path, elapsed))? }
+        return FileTestOutcome { code: 0, refusals: [], checks: [], passed: 0, failed: 0 }
     }
     let ran = run_command(blood, place.root, blood_args_test(place.target))?
     let elapsed = std.sys.Clock.now() - t0
+    let parsed_rep = parse_blood_test(ns, ran.exit_code, ran.stdout, ran.stderr)
+    let records = build_check_records(path, declared, parsed_rep, elapsed)
+    let passed: u64 = 0
+    let failed: u64 = 0
+    for rec in records {
+        if rec.passed { passed += 1 } else { failed += 1 }
+    }
     let (code, stdout, stderr) = finish_test(ns, path, gen_dir, elapsed, ran)
-    if stdout.len() > 0 { std.sys.Stdio.write_out(stdout)? }
-    write_err(stderr)
-    code
+    if !opts.json {
+        if stdout.len() > 0 { std.sys.Stdio.write_out(stdout)? }
+        write_err(stderr)
+    }
+    let refusals: Vec<Refusal> = []
+    if code == 3u8 {
+        refusals.push(Refusal { file: path.clone(), span: SpanRange { line: 1, col: 1, end_line: 1, end_col: 1 }, message: stderr.trim(), help: .None })
+    }
+    FileTestOutcome { code, refusals, checks: records, passed, failed }
 }
 
-priv fn exec_check(path: str, compact: bool) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
-    if !is_dir_path(path) {
-        let text = std.sys.Fs.read_text(path)?
-        let .Some(_) = compile(path, text, compact) else { return 1 }
-        std.sys.Stdio.write_out("ok: $path\n")?
-        return 0
+priv fn exec_check(path: str, opts: RunOptions) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    let t0 = std.sys.Clock.now()
+    let files: Vec<str> = if is_dir_path(path) {
+        collect_lina_files(path)?
+    } else {
+        [path.clone()]
     }
-    let files = collect_lina_files(path)?
     if files.len() == 0 {
-        std.sys.Stdio.eprintln("lina: no .lina files found in $path")
+        if opts.json {
+            let empty = JsonReport {
+                command: "check"
+                ok: false
+                files: []
+                refusals: []
+                checks: []
+                summary: RunSummary { files: 0, files_failed: 0, refusals: 0, checks: 0, passed: 0, failed: 0, time_ms: 0 }
+            }
+            std.sys.Stdio.write_out(format_json_report(empty))?
+        } else {
+            std.sys.Stdio.eprintln("lina: no .lina files found in $path")
+        }
         return 2
     }
+    let all_refusals: Vec<Refusal> = []
     let passed: u64 = 0
     let failed: u64 = 0
     for f in files {
         let text = std.sys.Fs.read_text(f)?
-        if compile(f, text, compact).is_some() {
-            std.sys.Stdio.write_out("ok: $f\n")?
-            passed += 1
-        } else {
-            std.sys.Stdio.write_out("fail: $f\n")?
-            failed += 1
+        match compile_collect(f, text) {
+            .Ok { .. } => {
+                if !opts.json { std.sys.Stdio.write_out("ok: $f\n")? }
+                passed += 1
+            }
+            .Refused { refusals } => {
+                if !opts.json {
+                    print_refusals(refusals, text, opts.compact)
+                    if files.len() > 1 { std.sys.Stdio.write_out("fail: $f\n")? }
+                }
+                for r in move refusals { all_refusals.push(move r) }
+                failed += 1
+            }
         }
     }
+    let elapsed_ms = (std.sys.Clock.now() - t0) / 1_000_000
+    if opts.json {
+        let report = JsonReport {
+            command: "check"
+            ok: failed == 0
+            files
+            refusals: all_refusals
+            checks: []
+            summary: RunSummary {
+                files: passed + failed
+                files_failed: failed
+                refusals: all_refusals.len()
+                checks: 0
+                passed: 0
+                failed: 0
+                time_ms: elapsed_ms
+            }
+        }
+        std.sys.Stdio.write_out(format_json_report(report))?
+        return if failed > 0 { 1 } else { 0 }
+    }
     let total = passed + failed
+    if total == 1 { return if failed > 0 { 1 } else { 0 } }
     if failed > 0 {
         std.sys.Stdio.write_out("failed: $failed of $total files failed\n")?
         1
     } else {
-        let noun = if total == 1 { "file" } else { "files" }
-        std.sys.Stdio.write_out("ok: $passed $noun checked\n")?
+        std.sys.Stdio.write_out("ok: $passed files checked\n")?
         0
     }
 }
 
-priv fn exec_test(path: str, compact: bool) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+priv fn exec_test(path: str, opts: RunOptions) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
     let .Some(rt_src) = find_runtime_dir() else {
         std.sys.Stdio.eprintln(MISSING_RT_MSG)
         return 2
     }
     let root = workspace_root(std.sys.Env.var("LINA_OUT"), std.sys.Env.var("HOME"))
-    if !is_dir_path(path) {
-        return test_one_file(path, root, rt_src, compact)?
+    let files: Vec<str> = if is_dir_path(path) {
+        collect_lina_files(path)?
+    } else {
+        [path.clone()]
     }
-    let files = collect_lina_files(path)?
     if files.len() == 0 {
-        std.sys.Stdio.eprintln("lina: no .lina files found in $path")
+        if opts.json {
+            let empty = JsonReport {
+                command: "test"
+                ok: false
+                files: []
+                refusals: []
+                checks: []
+                summary: RunSummary { files: 0, files_failed: 0, refusals: 0, checks: 0, passed: 0, failed: 0, time_ms: 0 }
+            }
+            std.sys.Stdio.write_out(format_json_report(empty))?
+        } else {
+            std.sys.Stdio.eprintln("lina: no .lina files found in $path")
+        }
         return 2
     }
     let t0 = std.sys.Clock.now()
-    let passed: u64 = 0
-    let failed: u64 = 0
+    let files_passed: u64 = 0
+    let files_failed: u64 = 0
+    let checks_passed: u64 = 0
+    let checks_failed: u64 = 0
+    let all_refusals: Vec<Refusal> = []
+    let all_checks: Vec<CheckRecord> = []
+    let last_code: u8 = 0
     for f in files {
-        let code = test_one_file(f, root, rt_src, compact)?
-        if code == 0u8 {
-            passed += 1
+        let out = test_one_file(f, root, rt_src, opts)?
+        checks_passed += out.passed
+        checks_failed += out.failed
+        for r in move out.refusals { all_refusals.push(move r) }
+        for ch in move out.checks { all_checks.push(move ch) }
+        if out.code == 0u8 {
+            files_passed += 1
         } else {
-            std.sys.Stdio.write_out("fail: $f\n")?
-            failed += 1
+            last_code = out.code
+            if !opts.json && files.len() > 1 { std.sys.Stdio.write_out("fail: $f\n")? }
+            files_failed += 1
         }
     }
     let elapsed = std.sys.Clock.now() - t0
-    let total = passed + failed
-    if failed > 0 {
-        std.sys.Stdio.write_out("failed: $failed of $total files failed (${format_duration(elapsed)})\n")?
+    if opts.json {
+        let report = JsonReport {
+            command: "test"
+            ok: files_failed == 0
+            files
+            refusals: all_refusals
+            checks: all_checks
+            summary: RunSummary {
+                files: files_passed + files_failed
+                files_failed
+                refusals: all_refusals.len()
+                checks: checks_passed + checks_failed
+                passed: checks_passed
+                failed: checks_failed
+                time_ms: elapsed / 1_000_000
+            }
+        }
+        std.sys.Stdio.write_out(format_json_report(report))?
+        return if files_failed > 0 { if last_code == 3u8 { 3 } else { 1 } } else { 0 }
+    }
+    let total = files_passed + files_failed
+    if total == 1 { return last_code }
+    if files_failed > 0 {
+        std.sys.Stdio.write_out("failed: $files_failed of $total files failed (${format_duration(elapsed)})\n")?
         1
     } else {
-        let noun = if total == 1 { "file" } else { "files" }
-        std.sys.Stdio.write_out("ok: $passed $noun passed (${format_duration(elapsed)})\n")?
+        std.sys.Stdio.write_out("ok: $files_passed files passed (${format_duration(elapsed)})\n")?
         0
     }
 }
@@ -248,7 +375,7 @@ priv fn dispatch(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Std
             std.sys.Stdio.write_out("$VERSION\n")?
             0
         }
-        .Check { path, compact } => exec_check(path, compact)?
+        .Check { path, options } => exec_check(path, options)?
         .Emit { path } => {
             let text = std.sys.Fs.read_text(path)?
             let .Some(out) = compile(path, text, false) else { return 1 }
@@ -256,7 +383,7 @@ priv fn dispatch(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Std
             std.sys.Stdio.write_out(out.tests)?
             0
         }
-        .Test { path, compact } => exec_test(path, compact)?
+        .Test { path, options } => exec_test(path, options)?
         .Run { path } => exec_run_or_build(path, false, .None, .None)?
         .Build { path, output, target } => exec_run_or_build(path, true, output, target)?
     }
