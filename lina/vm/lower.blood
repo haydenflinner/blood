@@ -275,14 +275,113 @@ priv fn function(mut b: Builder, f: u32, captures: [Place]) -> Place fails { Ref
     pack_values(mut b, captures, 2, f.to_i64())?
 }
 
+priv fn sqlite_cell(mut b: Builder, c: lina.check.Checked, ty: lina.check.Ty, v: Place, at: lina.syntax.Span) -> Place fails { Refusal } {
+    match c.unwrap_refined(ty) {
+        .Null => pack_values(mut b, [], 3, 0)?
+        .Int => pack_values(mut b, [v], 3, 1)?
+        .Float => pack_values(mut b, [v], 3, 2)?
+        .Str => pack_values(mut b, [v], 3, 3)?
+        .Bool => {
+            let n = literal(mut b, 0)?
+            let skip = branch(mut b, .Unless, v.start)
+            let one = literal(mut b, 1)?
+            copy_into(mut b, n, one)?
+            patch(mut b, skip)
+            pack_values(mut b, [n], 3, 1)?
+        }
+        .Struct(s) => {
+            let b64 = cli_invoke(mut b, c, .Some(s), "to_base64", [v], at)?
+            pack_values(mut b, [b64], 3, 4)?
+        }
+        .Enum(_) => snapshot(mut b, v)?
+        .Nullable(inner) => {
+            let out = pack_values(mut b, [], 3, 0)?
+            let present = unary(mut b, .Present, v)?
+            let skip = branch(mut b, .Unless, present.start)
+            let cell = sqlite_cell(mut b, c, inner, v, at)?
+            copy_into(mut b, out, cell)?
+            patch(mut b, skip)
+            out
+        }
+        _ => fail unsupported(at, "SQLite parameter")
+    }
+}
+
+priv fn sqlite_arg(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, id: lina.syntax.ExprId, at: lina.syntax.Span) -> Place fails { Refusal } {
+    let got = c.unwrap_refined(c.expr_ty[id.raw])
+    if got is .Unit {
+        let _ = expression(mut b, m, c, id)?
+        return pack_values(mut b, [])?
+    }
+    match m.expr(id).kind {
+        .Tuple(elems) | .ListLit(elems) => {
+            let items: Vec<Place> = []
+            for el in elems {
+                let v = expression(mut b, m, c, el)?
+                let cell = sqlite_cell(mut b, c, c.expr_ty[el.raw], v, at)?
+                items.push(snapshot(mut b, cell)?)
+            }
+            return pack_values(mut b, items)?
+        }
+        _ => {}
+    }
+    match got {
+        .Tuple(elem_tys) => {
+            let src = expression(mut b, m, c, id)?
+            let tup = snapshot(mut b, src)?
+            let items: Vec<Place> = []
+            for k in 0..elem_tys.len() {
+                let idx = literal(mut b, k.to_i64())?
+                let elem = project(mut b, tup, idx)?
+                let cell = sqlite_cell(mut b, c, elem_tys[k], elem, at)?
+                items.push(snapshot(mut b, cell)?)
+            }
+            pack_values(mut b, items)?
+        }
+        .List(elem_ty) => {
+            let src = expression(mut b, m, c, id)?
+            let list = snapshot(mut b, src)?
+            let out = pack_values(mut b, [])?
+            let i = literal(mut b, 0)?
+            let limit = unary(mut b, .Length, list)?
+            let one = literal(mut b, 1)?
+            let cond = reserve(mut b)?
+            let top = b.tape.len().to_i64()
+            put(mut b, .Less, cond.start, i.start, limit.start)
+            let done = branch(mut b, .Unless, cond.start)
+            let elem = reserve(mut b)?
+            put(mut b, .Index, elem.start, list.start, i.start)
+            let cell = sqlite_cell(mut b, c, elem_ty, elem, at)?
+            put(mut b, .Append, out.start, cell.start)
+            put(mut b, .Add, i.start, i.start, one.start)
+            put(mut b, .Jump, top)
+            patch(mut b, done)
+            out
+        }
+        _ => fail unsupported(at, "SQLite argument")
+    }
+}
+
 priv fn call(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, target: lina.check.Target, recv: Option<(Place, lina.check.Ty)>, args: [lina.syntax.Arg], at: lina.syntax.Span) -> Place fails { Refusal } {
     let inputs: Vec<Place> = []
     let callee: Place = Place { start: 0 }
+    let skip: u64 = if recv.is_some() && !(target is .CallValue) { 1 } else { 0 }
     if recv is .Some((p, _)) {
         if target is .CallValue { callee = snapshot(mut b, p)? } else { inputs.push(p) }
     }
-    for arg in args {
-        if m.expr(arg.value).kind is .Unary { op: .Borrow, operand } {
+    for i in 0..args.len() {
+        let arg = args[i]
+        let coerced_sql = if target is .Fn(f) {
+            let pos = if arg.name is .Some(name) {
+                lina.check.find_param_slot(c.fns[f].params, skip, name) ?? c.fns[f].params.len()
+            } else { i + skip }
+            pos < c.fns[f].params.len()
+                && lina.check.is_sqlite_coerced_arg(c, f, c.expr_ty[arg.value.raw], c.fns[f].params[pos].ty).is_some()
+        } else { false }
+        if coerced_sql {
+            let p = sqlite_arg(mut b, m, c, arg.value, at)?
+            inputs.push(snapshot(mut b, p)?)
+        } else if m.expr(arg.value).kind is .Unary { op: .Borrow, operand } {
             inputs.push(expression(mut b, m, c, operand)?)
         } else {
             let p = expression(mut b, m, c, arg.value)?
