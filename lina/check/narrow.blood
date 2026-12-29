@@ -1,0 +1,191 @@
+namespace lina.check
+
+/// One active narrowing binding shadowing a nullable local for the rest of a region.
+priv struct NarrowInfo {
+    shadow_slot: u32
+    orig_slot: u32
+    name: str
+    reason: str
+}
+
+/// A positive null-check narrowing discovered while checking a condition.
+priv struct NullNarrow {
+    orig_slot: u32
+    name: str
+    inner: Ty
+    positive: bool
+    reason: str
+    atom_id: u32
+}
+
+/// Inspects `cond` to see if it tests a local nullable binding against `null`.
+/// Returns `positive == true` for `x != null` / `null != x` / `!(x == null)`,
+/// and `positive == false` for `x == null` / `null == x` / `!(x != null)`.
+priv fn match_null_test(c: Checker, m: lina.syntax.Module, id: lina.syntax.ExprId) -> Option<NullNarrow> {
+    let e = m.expr(id)
+    match e.kind {
+        .Unary { op: .Not, operand } => {
+            if match_null_test(c, m, operand) is .Some(inner) {
+                let reason = if inner.positive { "${inner.name} == null" } else { "${inner.name} != null" }
+                return .Some(NullNarrow {
+                    orig_slot: inner.orig_slot,
+                    name: inner.name,
+                    inner: inner.inner,
+                    positive: !inner.positive,
+                    reason,
+                    atom_id: id.raw,
+                })
+            }
+            .None
+        }
+        .Binary { op, lhs, rhs } if op == .Eq || op == .Ne => {
+            let le = m.expr(lhs)
+            let re = m.expr(rhs)
+            let probe: Option<lina.syntax.ExprId> = if re.kind is .Null {
+                .Some(lhs)
+            } else if le.kind is .Null {
+                .Some(rhs)
+            } else {
+                .None
+            }
+            let .Some(target) = probe else { return .None }
+            if m.expr(target).kind is .Name(name) {
+                if find_local(c, name) is .Some(slot) {
+                    let ty = c.out.locals[slot].ty.clone()
+                    if ty is .Nullable(inner) {
+                        let positive = op == .Ne
+                        let reason = if positive { "$name != null" } else { "$name == null" }
+                        return .Some(NullNarrow {
+                            orig_slot: slot,
+                            name: name.clone(),
+                            inner: inner.clone(),
+                            positive,
+                            reason,
+                            atom_id: id.raw,
+                        })
+                    }
+                }
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+/// Pushes a narrowing shadow binding for `n` onto `c.locals` and `c.narrowed`.
+priv fn push_narrow(mut c: Checker, n: NullNarrow) {
+    let shadow_slot = bind(mut c, n.name.clone(), n.inner.clone(), false)
+    c.narrowed.push(NarrowInfo {
+        shadow_slot,
+        orig_slot: n.orig_slot,
+        name: n.name.clone(),
+        reason: n.reason.clone(),
+    })
+}
+
+/// Refuses assigning to a binding inside a region where a null test narrowed it.
+priv fn check_narrowed_assign(mut c: Checker, m: lina.syntax.Module, place: lina.syntax.ExprId) {
+    let at = place
+    loop {
+        match m.expr(at).kind {
+            .Field { base, .. } => at = base
+            .Index { base, .. } => at = base
+            _ => break
+        }
+    }
+    if c.out.target[at.raw] is .Local(slot) {
+        for info in c.narrowed {
+            if info.shadow_slot == slot {
+                report(mut c, m.expr(place).span, "cannot assign to `${info.name}` while it is narrowed by `${info.reason}`; bind a new variable name instead")
+                return
+            }
+        }
+    }
+}
+
+/// Checks a boolean condition, collecting positive null-narrowings across `&&` so the
+/// right-hand side of `x != null && x > 0` already sees `x` as its inner type.
+/// Leaves the collected positive narrowings pushed on `c.locals` and `c.narrowed`.
+priv fn check_cond_narrowing(mut c: Checker, m: lina.syntax.Module, id: lina.syntax.ExprId) {
+    let e = m.expr(id)
+    if e.kind is .Binary { op: .And, lhs, rhs } {
+        check_cond_narrowing(mut c, m, lhs)
+        check_cond_narrowing(mut c, m, rhs)
+        return
+    }
+    if match_null_test(c, m, id) is .Some(n) && n.positive {
+        expect(mut c, m, id, .Bool)
+        c.out.narrow_conds.insert(n.atom_id, n.name.clone())
+        push_narrow(mut c, n)
+        return
+    }
+    expect(mut c, m, id, .Bool)
+}
+
+/// Checks an `if` expression with null-narrowing for `then`, `else`, and early exits
+/// (`if x == null { return }`). When `allow_exit_narrow` is true and an early-exit
+/// narrows the rest of the enclosing block, the narrowed binding stays pushed on
+/// `c.locals` / `c.narrowed` until the enclosing block finishes.
+priv fn infer_if_with_narrow(
+    mut c: Checker,
+    m: lina.syntax.Module,
+    id: lina.syntax.ExprId,
+    cond: lina.syntax.ExprId,
+    then: lina.syntax.BlockId,
+    otherwise: Option<lina.syntax.ExprId>,
+    hint: Option<Ty>,
+    allow_exit_narrow: bool,
+) -> Ty {
+    let neg_narrow: Option<NullNarrow> = match match_null_test(c, m, cond) {
+        .Some(n) if !n.positive => .Some(n)
+        _ => .None
+    }
+    let lmark = c.locals.len()
+    let nmark = c.narrowed.len()
+    check_cond_narrowing(mut c, m, cond)
+    if otherwise is .Some(other) {
+        let t = infer_block(mut c, m, then, hint)
+        c.locals.truncate(lmark)
+        c.narrowed.truncate(nmark)
+        let el_lmark = c.locals.len()
+        let el_nmark = c.narrowed.len()
+        if neg_narrow is .Some(nn) {
+            c.out.narrow_flips.insert(id.raw, nn.name.clone())
+            push_narrow(mut c, nn)
+        }
+        let res: Ty = if t is .Never {
+            if hint is .Some(want) {
+                let o = infer(mut c, m, other, .Some(want.clone()))
+                if o is .Never {
+                    .Never
+                } else if fits(o, want) is .Some(co) {
+                    c.out.coerce[other.raw] = co
+                    want.clone()
+                } else {
+                    let w = c.out.show_ty(want)
+                    let g = c.out.show_ty(o)
+                    report(mut c, m.expr(other).span, "expected `$w`, found `$g`")
+                    want.clone()
+                }
+            } else {
+                infer(mut c, m, other, .None)
+            }
+        } else {
+            expect(mut c, m, other, t)
+            t
+        }
+        c.locals.truncate(el_lmark)
+        c.narrowed.truncate(el_nmark)
+        return res
+    }
+    let then_ty = infer_block(mut c, m, then, .None)
+    c.locals.truncate(lmark)
+    c.narrowed.truncate(nmark)
+    if allow_exit_narrow && then_ty is .Never {
+        if neg_narrow is .Some(nn) {
+            c.out.narrow_exits.insert(id.raw, nn.name.clone())
+            push_narrow(mut c, nn)
+        }
+    }
+    .Unit
+}
