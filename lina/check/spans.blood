@@ -1,0 +1,135 @@
+namespace lina.check
+
+/// True when `t` is or recursively contains a `span<T>`.
+pub fn contains_span(t: Ty) -> bool {
+    match t {
+        .Span(_) => true
+        .Nullable(inner) | .List(inner) | .Selectable(inner) | .Fallible(inner) | .Id(inner) | .View(inner) => contains_span(inner)
+        .Dict(k, v) => contains_span(k) || contains_span(v)
+        .Tuple(elems) => {
+            for el in elems {
+                if contains_span(el) { return true }
+            }
+            false
+        }
+        .GenericStruct { args, .. } | .GenericEnum { args, .. } => {
+            for a in args {
+                if contains_span(a) { return true }
+            }
+            false
+        }
+        .Fn { params, ret } => {
+            for p in params {
+                if contains_span(p) { return true }
+            }
+            contains_span(ret)
+        }
+        _ => false
+    }
+}
+
+/// Refuses storing, returning, or capturing a `span<T>`, telling the user to call `.to_list()`.
+priv fn check_no_span(mut c: Checker, at: lina.syntax.Span, t: Ty, place: str) {
+    if contains_span(t) {
+        report(mut c, at, "a `span` cannot be $place: call `.to_list()` to keep a copy")
+    }
+}
+
+/// Resolves the root local slot of a place expression (walking through `.field` and `[idx]`).
+priv fn span_root_local(c: Checker, m: lina.syntax.Module, id: lina.syntax.ExprId) -> Option<u32> {
+    let at = id
+    loop {
+        match m.expr(at).kind {
+            .Field { base, .. } => at = base
+            .Index { base, .. } => at = base
+            _ => break
+        }
+    }
+    if c.out.target[at.raw] is .Local(slot) { .Some(slot) } else { .None }
+}
+
+/// True when `id` is rooted at a local that allows mutating span elements (`inout` span or owned `[T]`).
+priv fn is_writable_span_place(c: Checker, m: lina.syntax.Module, id: lina.syntax.ExprId) -> bool {
+    let .Some(slot) = span_root_local(c, m, id) else { return false }
+    let info = c.out.locals[slot]
+    if info.ty is .Span(_) { return info.inout }
+    if info.ty is .List(_) { return true }
+    false
+}
+
+/// Checks `s.len()`, `s.is_empty()`, and `s.to_list()` on a `span<T>`, and refuses list-growing methods.
+priv fn try_span_member(mut c: Checker, m: lina.syntax.Module, at: lina.syntax.Span, id: lina.syntax.ExprId, recv: Ty, name: str, args: [lina.syntax.Arg]) -> Option<Ty> {
+    let .Span(inner) = recv else { return .None }
+    match name {
+        "len" => {
+            c.out.target[id.raw] = .SpanOp
+            if args.len() != 0 {
+                report(mut c, at, "`len` takes 0 arguments, found ${args.len()}")
+                for a in args { let _ = infer(mut c, m, a.value, .None) }
+            }
+            .Some(.Int)
+        }
+        "is_empty" => {
+            c.out.target[id.raw] = .SpanOp
+            if args.len() != 0 {
+                report(mut c, at, "`is_empty` takes 0 arguments, found ${args.len()}")
+                for a in args { let _ = infer(mut c, m, a.value, .None) }
+            }
+            .Some(.Bool)
+        }
+        "to_list" => {
+            c.out.target[id.raw] = .SpanOp
+            if args.len() != 0 {
+                report(mut c, at, "`to_list` takes 0 arguments, found ${args.len()}")
+                for a in args { let _ = infer(mut c, m, a.value, .None) }
+            }
+            .Some(.List(inner.clone()))
+        }
+        "add" | "push" | "remove" | "remove_at" | "insert_at" | "extend" => {
+            for a in args { let _ = infer(mut c, m, a.value, .None) }
+            report(mut c, at, "a `span` cannot grow or shrink, so `$name` is not available: call `.to_list()` to make a resizable list")
+            .Some(.Error)
+        }
+        _ => .None
+    }
+}
+
+/// Checks an argument passed to an `inout span<T>` parameter: the base must be an
+/// `inout span<T>` or a mutable local `[T]` (possibly sliced with `a..b`).
+priv fn check_inout_span_arg(mut c: Checker, m: lina.syntax.Module, arg: lina.syntax.Arg, want: Ty) {
+    let at = m.expr(arg.value).span
+    let got = infer(mut c, m, arg.value, .Some(want.clone()))
+    if fits_out(c.out, got, want) is .None {
+        report_mismatch(mut c, at, got, want)
+        return
+    }
+    let root_expr = arg.value
+    if m.expr(root_expr).kind is .Index { base, index } && m.expr(index).kind is .Range { .. } {
+        if c.out.expr_ty[base.raw] is .List(_) {
+            report(mut c, at, "cannot pass a list slice as `inout span`: slicing a list makes a copy; pass the list itself or slice a `span`")
+            return
+        }
+        root_expr = base
+    }
+    let .Some(slot) = span_root_local(c, m, root_expr) else {
+        report(mut c, at, "an `inout span` argument must be a variable or a slice of one")
+        return
+    }
+    if c.out.locals[slot].ty is .Span(_) && !c.out.locals[slot].inout {
+        let name = c.out.locals[slot].name.clone()
+        report(mut c, at, "`$name` is a read-only `span`: declare it `inout span` to allow modifying its elements")
+        return
+    }
+    mark_mutated(mut c, m, root_expr)
+}
+
+/// Checks that a non-inline closure does not capture any `span<T>` local.
+priv fn check_closure_no_span_captures(mut c: Checker, at: lina.syntax.Span, closure_idx: u32) {
+    let caps = c.out.closures[closure_idx].captures.clone()
+    for slot in caps {
+        if contains_span(c.out.locals[slot].ty) {
+            let name = c.out.locals[slot].name.clone()
+            report(mut c, at, "a stored closure cannot capture `span` `$name`: call `.to_list()` to keep a copy")
+        }
+    }
+}
