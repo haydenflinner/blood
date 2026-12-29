@@ -1,0 +1,112 @@
+namespace lina.check
+
+/// Type-checks every `ensures` clause of function `f` with `result` bound to its return type.
+/// `result` is scoped only to the `ensures` predicates and never leaks into the body.
+priv fn check_fn_ensures(mut c: Checker, m: lina.syntax.Module, f: u32) {
+    if f.to_u64() >= c.out.fn_ensures.len() || c.out.fn_ensures[f].len() == 0 { return }
+    let mark = c.locals.len()
+    let ret = c.out.fns[f].ret.clone()
+    let result_slot = bind(mut c, "result", ret, false)
+    c.out.ensures_result_slots[f] = .Some(result_slot)
+    let clauses = c.out.fn_ensures[f].clone()
+    for ec in clauses {
+        expect(mut c, m, ec, .Bool)
+    }
+    c.locals.truncate(mark)
+}
+
+/// Extracts `WhereFact`s from callee `callee`'s `ensures` clauses, mapping `result`
+/// to `target_slot`. Works even before `callee`'s own body has been checked.
+priv fn extract_callee_ensures_facts(out_tbl: Checked, m: lina.syntax.Module, callee: u32, target_slot: u32, mut out: Vec<WhereFact>) {
+    if callee.to_u64() >= out_tbl.fn_ensures.len() { return }
+    for ec in out_tbl.fn_ensures[callee] {
+        extract_where_facts_for_name(out_tbl, m, ec, "result", target_slot, mut out)
+    }
+}
+
+/// Records `ensures` facts on `slot` when `value` is a call to a function with `ensures`.
+priv fn record_let_ensures_facts(mut c: Checker, m: lina.syntax.Module, value: lina.syntax.ExprId, slot: u32) {
+    let k = m.expr(value).kind
+    if !(k is .Call { .. }) && !(k is .MethodCall { .. }) && !(k is .GenericCall { .. }) { return }
+    let .Fn(callee) = c.out.target[value.raw] else { return }
+    extract_callee_ensures_facts(c.out, m, callee, slot, mut c.where_facts)
+}
+
+/// Like `extract_where_facts_for_it`, mapping an arbitrary identifier `var_name` (such as
+/// `"it"` or `"result"`) to `target_slot`.
+priv fn extract_where_facts_for_name(out_tbl: Checked, m: lina.syntax.Module, id: lina.syntax.ExprId, var_name: str, target_slot: u32, mut out: Vec<WhereFact>) {
+    let e = m.expr(id)
+    match e.kind {
+        .Binary { op: .And, lhs, rhs } => {
+            extract_where_facts_for_name(out_tbl, m, lhs, var_name, target_slot, mut out)
+            extract_where_facts_for_name(out_tbl, m, rhs, var_name, target_slot, mut out)
+        }
+        .ChainCmp { first, steps } => {
+            let prev = first
+            for st in steps {
+                extract_cmp_fact_for_name(out_tbl, m, st.op, prev, st.rhs, var_name, target_slot, mut out)
+                prev = st.rhs
+            }
+        }
+        .Binary { op, lhs, rhs } if is_cmp_op(op) => extract_cmp_fact_for_name(out_tbl, m, op, lhs, rhs, var_name, target_slot, mut out)
+        .Unary { op: .Not, operand } => {
+            if is_named_expr(m, operand, var_name) {
+                out.push(.BoolVar { slot: target_slot, want: false })
+            } else if m.expr(operand).kind is .Binary { op, lhs, rhs } {
+                if negate_cmp(op) is .Some(nop) {
+                    if is_named_expr(m, lhs, var_name) && const_expr_val(out_tbl, m, rhs) is .Some(rv) {
+                        out.push(.Cmp { slot: target_slot, op: nop, rhs: rv })
+                    } else if is_named_expr(m, rhs, var_name) && const_expr_val(out_tbl, m, lhs) is .Some(lv) {
+                        out.push(.Cmp { slot: target_slot, op: flip_cmp(nop), rhs: lv })
+                    }
+                }
+            }
+        }
+        _ => {
+            if is_named_expr(m, id, var_name) {
+                out.push(.BoolVar { slot: target_slot, want: true })
+            }
+        }
+    }
+}
+
+priv fn is_named_expr(m: lina.syntax.Module, id: lina.syntax.ExprId, var_name: str) -> bool {
+    if m.expr(id).kind is .Name(n) && n == var_name { return true }
+    false
+}
+
+priv fn extract_cmp_fact_for_name(out_tbl: Checked, m: lina.syntax.Module, op: lina.syntax.BinOp, lhs: lina.syntax.ExprId, rhs: lina.syntax.ExprId, var_name: str, target_slot: u32, mut out: Vec<WhereFact>) {
+    if is_named_expr(m, lhs, var_name) && const_expr_val(out_tbl, m, rhs) is .Some(rv) {
+        out.push(.Cmp { slot: target_slot, op, rhs: rv })
+        return
+    }
+    if is_named_expr(m, rhs, var_name) && const_expr_val(out_tbl, m, lhs) is .Some(lv) {
+        out.push(.Cmp { slot: target_slot, op: flip_cmp(op), rhs: lv })
+        return
+    }
+    if m.expr(lhs).kind is .MethodCall { recv, name, args } && name == "len" && args.len() == 0 && is_named_expr(m, recv, var_name) {
+        if const_expr_val(out_tbl, m, rhs) is .Some(.Int(rv)) {
+            out.push(.LenCmp { slot: target_slot, op, rhs: rv })
+            return
+        }
+    }
+    if m.expr(rhs).kind is .MethodCall { recv, name, args } && name == "len" && args.len() == 0 && is_named_expr(m, recv, var_name) {
+        if const_expr_val(out_tbl, m, lhs) is .Some(.Int(lv)) {
+            out.push(.LenCmp { slot: target_slot, op: flip_cmp(op), rhs: lv })
+        }
+    }
+}
+
+/// Checks if `id` is a call whose callee has `ensures` clauses; if so, returns a
+/// synthetic slot and extracted facts for checking against a refined-type target.
+priv fn call_ensures_facts(out_tbl: Checked, m: lina.syntax.Module, id: lina.syntax.ExprId) -> Option<(u32, Vec<WhereFact>)> {
+    let k = m.expr(id).kind
+    if !(k is .Call { .. }) && !(k is .MethodCall { .. }) && !(k is .GenericCall { .. }) { return .None }
+    let .Fn(callee) = out_tbl.target[id.raw] else { return .None }
+    if callee.to_u64() >= out_tbl.fn_ensures.len() || out_tbl.fn_ensures[callee].len() == 0 { return .None }
+    let synth_slot: u32 = std.u32.MAX - 1
+    let facts: Vec<WhereFact> = []
+    extract_callee_ensures_facts(out_tbl, m, callee, synth_slot, mut facts)
+    if facts.len() == 0 { return .None }
+    .Some((synth_slot, facts))
+}
