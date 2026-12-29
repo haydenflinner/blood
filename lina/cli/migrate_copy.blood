@@ -947,6 +947,251 @@ priv fn try_rewrite_dict_get_match(
     }
 }
 
+priv fn expr_has_continue(m: lina.syntax.Module, id: lina.syntax.ExprId) -> bool {
+    match m.expr(id).kind {
+        .Block(b) => block_has_continue(m, b)
+        .If { then, otherwise, .. } | .IfLet { then, otherwise, .. } => {
+            block_has_continue(m, then) || (otherwise is .Some(o) && expr_has_continue(m, o))
+        }
+        .Match { arms, .. } => {
+            for arm in arms {
+                if expr_has_continue(m, arm.body) { return true }
+            }
+            false
+        }
+        _ => false
+    }
+}
+
+priv fn block_has_continue(m: lina.syntax.Module, bid: lina.syntax.BlockId) -> bool {
+    let b = m.block(bid)
+    for sid in b.stmts {
+        if stmt_has_continue(m, sid) { return true }
+    }
+    b.tail is .Some(t) && expr_has_continue(m, t)
+}
+
+priv fn stmt_has_continue(m: lina.syntax.Module, sid: lina.syntax.StmtId) -> bool {
+    match m.stmt(sid).kind {
+        .Continue => true
+        .Expr(e) => expr_has_continue(m, e)
+        _ => false
+    }
+}
+
+priv fn collect_continue_writebacks_block(
+    m: lina.syntax.Module,
+    bid: lina.syntax.BlockId,
+    lp: str,
+    target_path: str,
+    roots: Set<str>,
+    mutates_so_far: bool,
+    mut out: Vec<lina.syntax.Span>,
+) -> (bool, bool) {
+    let b = m.block(bid)
+    let cur_mut = mutates_so_far
+    let bad = false
+    for sid in b.stmts {
+        let st = m.stmt(sid)
+        if stmt_rebinds_name(m, sid, lp) { return (cur_mut, true) }
+        if st.kind is .Continue {
+            if cur_mut { out.push(st.span) }
+            continue
+        }
+        if st.kind is .Break(_) || stmt_has_early_return(m, sid) {
+            if cur_mut { return (cur_mut, true) }
+            continue
+        }
+        if st.kind is .Expr(e) {
+            let ek = m.expr(e).kind
+            if ek is .If { cond, then, otherwise } {
+                let cscan = ElemUseScan {}
+                scan_elem_expr(m, cond, lp, false, false, mut cscan)
+                if cscan.bad_use { return (cur_mut, true) }
+                if stmt_mutates_path(m, sid, target_path, roots) {
+                    // Only allow mutations inside the condition/branches if we don't touch target_path directly.
+                }
+                let (tm, tb) = collect_continue_writebacks_block(m, then, lp, target_path, roots, cur_mut || cscan.has_member_write, mut out)
+                if tb { return (cur_mut, true) }
+                let em = cur_mut || cscan.has_member_write
+                if otherwise is .Some(oe) {
+                    if m.expr(oe).kind is .Block(ob) {
+                        let (em2, eb) = collect_continue_writebacks_block(m, ob, lp, target_path, roots, cur_mut || cscan.has_member_write, mut out)
+                        if eb { return (cur_mut, true) }
+                        em = em2
+                    }
+                }
+                if tm || em { cur_mut = true }
+                continue
+            }
+        }
+        let sscan = ElemUseScan {}
+        scan_elem_stmt(m, sid, lp, false, mut sscan)
+        if sscan.bad_use { return (cur_mut, true) }
+        if stmt_mutates_path(m, sid, target_path, roots) { return (cur_mut, true) }
+        if sscan.has_member_write { cur_mut = true }
+    }
+    if b.tail is .Some(t) {
+        let tscan = ElemUseScan {}
+        scan_elem_expr(m, t, lp, false, false, mut tscan)
+        if tscan.bad_use { return (cur_mut, true) }
+        if tscan.has_member_write { cur_mut = true }
+    }
+    (cur_mut, bad)
+}
+
+priv fn insert_stmt_writeback(
+    sm: lina.load.SourceMap,
+    file: str,
+    span: lina.syntax.Span,
+    wb_stmt: str,
+    after: bool,
+    mut buckets: Vec<FileEditBucket>,
+    mut idx_map: Map<str, u64>,
+) {
+    let lloc = sm.locate(span)
+    if lloc.file != file { return }
+    let ls = lloc.span.start.to_u64()
+    while ls > 0 && lloc.text.byte(ls - 1) != '\n' { ls -= 1 }
+    let indent = lloc.text[ls..lloc.span.start.to_u64()].clone()
+    let nl = detect_newline(lloc.text)
+    let bi = ensure_bucket(mut buckets, mut idx_map, lloc.file, lloc.text)
+    if after {
+        let end_p = lloc.span.end.to_u64()
+        while end_p < lloc.text.len() && (lloc.text.byte(end_p) == ' ' || lloc.text.byte(end_p) == '\t') { end_p += 1 }
+        if end_p < lloc.text.len() && lloc.text.byte(end_p) == ';' { end_p += 1 }
+        let ins_p = end_p.to_u32()
+        if !has_span_overlap(buckets[bi].edits, ins_p, ins_p) {
+            buckets[bi].edits.push(TextEdit { start: ins_p, end: ins_p, replacement: "$nl$indent$wb_stmt" })
+            buckets[bi].calls_rewritten += 1
+        }
+    } else {
+        let ins_p = lloc.span.start
+        if !has_span_overlap(buckets[bi].edits, ins_p, ins_p) {
+            let before = lloc.text[ls..lloc.span.start.to_u64()]
+            let rep = if before.contains("{") || before.contains("}") {
+                "$wb_stmt "
+            } else {
+                "$wb_stmt$nl$indent"
+            }
+            buckets[bi].edits.push(TextEdit { start: ins_p, end: ins_p, replacement: rep })
+            buckets[bi].calls_rewritten += 1
+        }
+    }
+}
+
+priv fn try_writeback_unwrap_nullable_place(
+    m: lina.syntax.Module,
+    checked: lina.check.Checked,
+    sm: lina.load.SourceMap,
+    file: str,
+    b: lina.syntax.Block,
+    idx: u64,
+    lp: str,
+    inner: lina.syntax.ExprId,
+    mut buckets: Vec<FileEditBucket>,
+    mut idx_map: Map<str, u64>,
+) {
+    if !is_place_path(m, inner) { return }
+    let inner_ty = checked.expr_ty[inner.raw]
+    let is_null_struct = match inner_ty {
+        .Nullable(.Struct(_)) | .Nullable(.GenericStruct { .. }) => true
+        _ => false
+    }
+    if !is_null_struct { return }
+    let .Some(place_text) = expr_span_text(sm, m.expr(inner).span, file) else { return }
+    let .Some(target_path) = place_path_key(m, inner) else { return }
+    let roots: Set<str> = Set.new()
+    let wb_stmt = "$place_text = $lp;"
+
+    // Fast path: straight-line or branch-free last-use write-back (handles online.lina:607).
+    let wb_scan = ElemUseScan {}
+    let wb_rebinds = false
+    let wb_blocked = false
+    let saw_blocker = false
+    let has_continue = false
+    let last_use_j: Option<u64> = .None
+    for j in (idx + 1)..b.stmts.len() {
+        let later = b.stmts[j]
+        if stmt_rebinds_name(m, later, lp) { wb_rebinds = true; break }
+        let prev_uses = wb_scan.uses.len()
+        let prev_write = wb_scan.has_member_write
+        scan_elem_stmt(m, later, lp, false, mut wb_scan)
+        let used_here = wb_scan.uses.len() > prev_uses || (wb_scan.has_member_write && !prev_write)
+        let mutates_here = stmt_mutates_path(m, later, target_path, roots)
+        let exits_here = stmt_has_early_return(m, later) || m.stmt(later).kind is .Continue || m.stmt(later).kind is .Break(_)
+        if stmt_has_continue(m, later) {
+            has_continue = true
+            wb_blocked = true
+        }
+        if used_here {
+            if saw_blocker || mutates_here || exits_here { wb_blocked = true }
+            last_use_j = .Some(j)
+        }
+        if mutates_here || exits_here { saw_blocker = true }
+    }
+    if !wb_rebinds && b.tail is .Some(t) {
+        let prev_uses = wb_scan.uses.len()
+        scan_elem_expr(m, t, lp, false, false, mut wb_scan)
+        if wb_scan.uses.len() > prev_uses { wb_blocked = true }
+    }
+    if wb_scan.has_member_write && !wb_scan.bad_use && !wb_rebinds && !wb_blocked {
+        if last_use_j is .Some(lj) {
+            insert_stmt_writeback(sm, file, m.stmt(b.stmts[lj]).span, wb_stmt, true, mut buckets, mut idx_map)
+        }
+        return
+    }
+    // Branch-with-continue path (handles release-core.lina:294).
+    if wb_scan.has_member_write && !wb_scan.bad_use && !wb_rebinds && has_continue {
+        let cont_spans: Vec<lina.syntax.Span> = []
+        let cur_mut = false
+        let bad = false
+        let last_j: Option<u64> = .None
+        for j in (idx + 1)..b.stmts.len() {
+            let sid = b.stmts[j]
+            let st = m.stmt(sid)
+            if stmt_rebinds_name(m, sid, lp) { bad = true; break }
+            if st.kind is .Continue {
+                if cur_mut { cont_spans.push(st.span) }
+                continue
+            }
+            if st.kind is .Break(_) || stmt_has_early_return(m, sid) {
+                if cur_mut { bad = true; break }
+                continue
+            }
+            if st.kind is .Expr(e) && m.expr(e).kind is .If { cond, then, otherwise } {
+                let cscan = ElemUseScan {}
+                scan_elem_expr(m, cond, lp, false, false, mut cscan)
+                if cscan.bad_use { bad = true; break }
+                let (tm, tb) = collect_continue_writebacks_block(m, then, lp, target_path, roots, cur_mut || cscan.has_member_write, mut cont_spans)
+                if tb { bad = true; break }
+                let em = cur_mut || cscan.has_member_write
+                if otherwise is .Some(oe) && m.expr(oe).kind is .Block(ob) {
+                    let (em2, eb) = collect_continue_writebacks_block(m, ob, lp, target_path, roots, cur_mut || cscan.has_member_write, mut cont_spans)
+                    if eb { bad = true; break }
+                    em = em2
+                }
+                if cscan.uses.len() > 0 || cscan.has_member_write || tm || em { last_j = .Some(j) }
+                if tm || em { cur_mut = true }
+                continue
+            }
+            let sscan = ElemUseScan {}
+            scan_elem_stmt(m, sid, lp, false, mut sscan)
+            if sscan.bad_use || stmt_mutates_path(m, sid, target_path, roots) { bad = true; break }
+            if sscan.uses.len() > 0 || sscan.has_member_write { last_j = .Some(j) }
+            if sscan.has_member_write { cur_mut = true }
+        }
+        if !bad && cur_mut && cont_spans.len() > 0 {
+            for csp in cont_spans {
+                insert_stmt_writeback(sm, file, csp, wb_stmt, false, mut buckets, mut idx_map)
+            }
+            if last_j is .Some(lj) {
+                insert_stmt_writeback(sm, file, m.stmt(b.stmts[lj]).span, wb_stmt, true, mut buckets, mut idx_map)
+            }
+        }
+    }
+}
+
 priv fn collect_elem_block(
     m: lina.syntax.Module,
     checked: lina.check.Checked,
@@ -1049,7 +1294,9 @@ priv fn collect_elem_block(
                                 _ => {}
                             }
                         }
-                        _ => {}
+                        _ => {
+                            try_writeback_unwrap_nullable_place(m, checked, sm, loc.file, b, idx, lp, inner, mut buckets, mut idx_map)
+                        }
                     }
                     .Field { .. } if is_place_path(m, value) => {
                         path_text_opt = expr_span_text(sm, m.expr(value).span, loc.file)
@@ -1223,7 +1470,7 @@ priv fn is_index_alias_value(m: lina.syntax.Module, value: lina.syntax.ExprId) -
                 args.len() == 1 && is_place_path(m, recv) && is_pure_index_expr(m, args[0].value)
             }
             .Index { base, index } => is_place_path(m, base) && is_pure_index_expr(m, index)
-            _ => false
+            _ => is_place_path(m, inner)
         }
         _ => false
     }
