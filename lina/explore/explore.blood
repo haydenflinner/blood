@@ -1,15 +1,12 @@
 /// Generic state-space explorer for any value-semantic model.
 ///
-/// This package has no knowledge of views or `pkg/ui`. A caller supplies a model type `M`,
-/// a step type `S`, and four functions:
-/// - `list_steps(model) -> Vec<S>` (steps enabled in `model`)
-/// - `apply_step(move model, step) -> M` (next model after `step`)
-/// - `key_fn(model) -> str` (canonical snapshot key for deduplication)
-/// - `judge_fn(model) -> Vec<Finding>` (findings on `model`; advice items only fail under `strict`)
-///
-/// It runs a breadth-first pass up to `max_depth` and `max_states`, followed by `walks` seeded
-/// random walks of up to `walk_len` steps using a pure Blood xorshift64* generator (no host
-/// randomness). Any failure is greedily shrunk to a minimal reproducing sequence.
+/// This package has no knowledge of views or `pkg/ui`. It provides:
+/// - [[explore]] / [[shrink]] / [[replay]]: the high-level API taking four plain functions
+///   (`list_steps`, `apply_step`, `key_fn`, `judge_fn`).
+/// - [[Session]] / [[Shrinker]]: zero-closure state machines backing [[explore]] and [[shrink]],
+///   for drivers (such as `lina.ui`) that pass higher-order functions on the stack.
+/// - [[Rng]]: a pure Blood xorshift64* generator (no host randomness).
+/// - [[encode_token]] / [[decode_token]]: deterministic `lx1` replay tokens.
 namespace lina.explore
 
 /// Small deterministic xorshift64* PRNG (no host randomness, identical across machines).
@@ -56,7 +53,7 @@ pub enum Pass {
     RandomWalk
 }
 
-/// Search parameters for [[explore]].
+/// Search parameters for [[explore]] and [[Session]].
 @derive(Copy, Eq)
 pub struct SearchConfig {
     pub max_depth: u64 = 6u64
@@ -67,7 +64,7 @@ pub struct SearchConfig {
     pub strict: bool = false
 }
 
-/// Outcome of running [[explore]] on one scenario.
+/// Outcome of exploring one scenario.
 pub struct Outcome<M, S> {
     pub scenario: str
     pub ok: bool
@@ -99,7 +96,9 @@ pub fn has_failure(findings: [Finding], strict: bool) -> bool {
     false
 }
 
-priv fn pick_lock(findings: [Finding], strict: bool) -> Option<(str, str)> {
+/// Returns the first failing `(kind, subject)` to lock onto while shrinking, preferring
+/// non-advice findings when present.
+pub fn pick_lock(findings: [Finding], strict: bool) -> Option<(str, str)> {
     for f in findings {
         if !f.advice {
             return .Some((f.kind.clone(), f.subject.clone()))
@@ -111,11 +110,271 @@ priv fn pick_lock(findings: [Finding], strict: bool) -> Option<(str, str)> {
     .None
 }
 
-priv fn has_locked_finding(findings: [Finding], lock_kind: str, lock_subject: str) -> bool {
+/// True when `findings` reproduces the locked `(lock_kind, lock_subject)`.
+pub fn has_locked_finding(findings: [Finding], lock_kind: str, lock_subject: str) -> bool {
     for f in findings {
         if f.kind == lock_kind && f.subject == lock_subject { return true }
     }
     false
+}
+
+priv fn without_range<S: std.Storable + std.Clone>(steps: [S], from: u64, to: u64) -> Vec<S> {
+    let out: Vec<S> = []
+    for i in 0..steps.len() {
+        if i < from || i >= to { out.push(steps[i].clone()) }
+    }
+    out
+}
+
+/// Zero-closure trace shrinker: coarse chunk deletion followed by exact 1-minimal removal.
+pub struct Shrinker<S> {
+    current: Vec<S>
+    pending: Vec<S>
+    chunk: u64
+    pos: u64
+    removed_in_round: bool
+    single_pass: bool
+    done: bool
+}
+
+/// Creates a [[Shrinker]] starting from `steps`.
+pub fn Shrinker.open<S>(move steps: Vec<S>) -> Shrinker<S> {
+    let n = steps.len()
+    let chunk = n / 2u64
+    let single = chunk <= 1u64 || n <= 2u64
+    Shrinker {
+        current: move steps
+        pending: []
+        chunk: if single { 1u64 } else { chunk }
+        pos: 0u64
+        removed_in_round: false
+        single_pass: single
+        done: n == 0u64
+    }
+}
+
+/// Returns the next candidate trace to test, or `None` when shrinking has reached a 1-minimal trace.
+pub fn Shrinker.next<S: std.Storable + std.Clone>(mut sh: Shrinker<S>) -> Option<Vec<S>> {
+    while !sh.done {
+        let n = sh.current.len()
+        if n == 0u64 {
+            sh.done = true
+            return .None
+        }
+        if !sh.single_pass {
+            if sh.pos >= n {
+                if !sh.removed_in_round {
+                    let next_chunk = sh.chunk / 2u64
+                    if next_chunk <= 1u64 || n <= 2u64 {
+                        sh.single_pass = true
+                        sh.chunk = 1u64
+                    } else {
+                        sh.chunk = next_chunk
+                    }
+                }
+                sh.pos = 0u64
+                sh.removed_in_round = false
+                continue
+            }
+            let end = if sh.pos + sh.chunk <= n { sh.pos + sh.chunk } else { n }
+            let cand = without_range(sh.current.view_of(), sh.pos, end)
+            sh.pending = cand.clone()
+            return .Some(cand)
+        } else {
+            if sh.pos >= n {
+                if !sh.removed_in_round {
+                    sh.done = true
+                    return .None
+                }
+                sh.pos = 0u64
+                sh.removed_in_round = false
+                continue
+            }
+            let cand = without_range(sh.current.view_of(), sh.pos, sh.pos + 1u64)
+            sh.pending = cand.clone()
+            return .Some(cand)
+        }
+    }
+    .None
+}
+
+/// Reports whether the candidate returned by the previous [[Shrinker.next]] still failed.
+pub fn Shrinker.report<S: std.Storable + std.Clone>(mut sh: Shrinker<S>, reproduced: bool) {
+    if reproduced {
+        sh.current = sh.pending.clone()
+        sh.removed_in_round = true
+        if sh.single_pass {
+            // Restart single-step removal from the start after shrinking.
+            sh.pos = 0u64
+        }
+    } else if sh.single_pass {
+        sh.pos += 1u64
+    } else {
+        sh.pos += sh.chunk
+    }
+}
+
+/// Consumes `sh` and returns the minimized step sequence.
+pub fn Shrinker.finish<S>(move sh: Shrinker<S>) -> Vec<S> {
+    sh.current
+}
+
+/// Zero-closure BFS + seeded-random-walk state tracker shared by [[explore]] and UI drivers.
+pub struct Session<M, S> {
+    pub scenario: str
+    pub config: SearchConfig
+    pub rng: Rng
+    seen: std.Set<str>
+    queue: Vec<QueueNode<M, S>>
+    head: u64
+    pub bfs_states: u64
+    pub walk_states: u64
+    pub walks_run: u64
+    pub edges_explored: u64
+    pub max_depth_reached: u64
+    pub hit_budget: bool
+}
+
+/// Creates a [[Session]] initialized with `start` and its deduplication key `start_key`.
+pub fn Session.open<M: std.Storable + std.Clone, S>(
+    scenario: str,
+    start: M,
+    start_key: str,
+    config: SearchConfig,
+) -> Session<M, S> {
+    let seen: std.Set<str> = std.Set.new<str>()
+    let _ = seen.insert(start_key.clone())
+    let queue: Vec<QueueNode<M, S>> = [QueueNode { model: start.clone(), depth: 0u64, parent: .None, via: .None }]
+    Session {
+        scenario: scenario.clone()
+        config
+        rng: Rng.seeded(config.seed)
+        seen
+        queue
+        head: 0u64
+        bfs_states: 1u64
+        walk_states: 0u64
+        walks_run: 0u64
+        edges_explored: 0u64
+        max_depth_reached: 0u64
+        hit_budget: false
+    }
+}
+
+/// Dequeues the next BFS node `(queue_index, model)` whose depth is below `config.max_depth`.
+pub fn Session.next_bfs<M: std.Storable + std.Clone, S>(mut s: Session<M, S>) -> Option<(u64, M)> {
+    while !s.hit_budget && s.head < s.queue.len() {
+        let idx = s.head
+        s.head += 1u64
+        let depth = s.queue[idx].depth
+        if depth >= s.config.max_depth { continue }
+        return .Some((idx, s.queue[idx].model.clone()))
+    }
+    .None
+}
+
+/// Records a BFS transition to `model` with key `key`. Returns `Some(queue_index)` if the state
+/// is new and within `config.max_states` (so the caller should judge it).
+pub fn Session.push_bfs<M: std.Storable + std.Clone, S: std.Storable + std.Clone>(
+    mut s: Session<M, S>,
+    parent: u64,
+    step: S,
+    model: M,
+    key: str,
+) -> Option<u64> {
+    s.edges_explored += 1u64
+    if s.seen.contains(key) { return .None }
+    if s.bfs_states >= s.config.max_states {
+        s.hit_budget = true
+        return .None
+    }
+    let _ = s.seen.insert(key.clone())
+    let depth = s.queue[parent].depth + 1u64
+    if depth > s.max_depth_reached { s.max_depth_reached = depth }
+    let ix = s.queue.len()
+    s.queue.push(QueueNode {
+        model: model.clone()
+        depth
+        parent: .Some(parent)
+        via: .Some(step.clone())
+    })
+    s.bfs_states += 1u64
+    .Some(ix)
+}
+
+/// Reconstructs the trace from the start state to queue index `leaf`.
+pub fn Session.trace_to<M, S: std.Storable + std.Clone>(s: Session<M, S>, leaf: u64) -> Vec<S> {
+    let rev: Vec<S> = []
+    let cur: Option<u64> = .Some(leaf)
+    while cur is .Some(ix) {
+        let node = s.queue[ix]
+        if node.via is .Some(step) {
+            rev.push(step.clone())
+        }
+        cur = node.parent
+    }
+    let out: Vec<S> = []
+    let k = rev.len()
+    while k > 0u64 {
+        k -= 1u64
+        out.push(rev[k].clone())
+    }
+    out
+}
+
+/// Records one random-walk step transition to `key` at `depth`; returns `true` when the state
+/// is new and should be judged.
+pub fn Session.visit_walk<M, S>(mut s: Session<M, S>, key: str, depth: u64) -> bool {
+    s.edges_explored += 1u64
+    if depth > s.max_depth_reached { s.max_depth_reached = depth }
+    if s.seen.contains(key) { return false }
+    let _ = s.seen.insert(key.clone())
+    s.walk_states += 1u64
+    true
+}
+
+/// Builds a failing [[Outcome]] with the minimized trace and statistics from `s`.
+pub fn Session.fail_outcome<M, S>(
+    s: Session<M, S>,
+    pass: Pass,
+    move steps: Vec<S>,
+    move models: Vec<M>,
+    move findings: Vec<Finding>,
+) -> Outcome<M, S> {
+    Outcome {
+        scenario: s.scenario.clone()
+        ok: false
+        failed_in: .Some(pass)
+        states_seen: s.bfs_states + s.walk_states
+        bfs_states: s.bfs_states
+        walk_states: s.walk_states
+        walks_run: s.walks_run
+        edges_explored: s.edges_explored
+        max_depth_reached: s.max_depth_reached
+        hit_budget: if pass is .Bfs { false } else { s.hit_budget }
+        steps
+        models
+        findings
+    }
+}
+
+/// Builds a passing [[Outcome]] with the statistics from `s`.
+pub fn Session.pass_outcome<M, S>(s: Session<M, S>) -> Outcome<M, S> {
+    Outcome {
+        scenario: s.scenario.clone()
+        ok: true
+        failed_in: .None
+        states_seen: s.bfs_states + s.walk_states
+        bfs_states: s.bfs_states
+        walk_states: s.walk_states
+        walks_run: s.walks_run
+        edges_explored: s.edges_explored
+        max_depth_reached: s.max_depth_reached
+        hit_budget: s.hit_budget
+        steps: []
+        models: []
+        findings: []
+    }
 }
 
 /// Applies `steps` sequentially starting from `start`, returning the final model and every
@@ -135,17 +394,8 @@ pub fn replay<M: std.Storable + std.Clone, S: std.Storable + std.Clone>(
     (cur, models)
 }
 
-priv fn without_range<S: std.Storable + std.Clone>(steps: [S], from: u64, to: u64) -> Vec<S> {
-    let out: Vec<S> = []
-    for i in 0..steps.len() {
-        if i < from || i >= to { out.push(steps[i].clone()) }
-    }
-    out
-}
-
 /// Shrinks a failing step sequence to a 1-minimal trace that still reproduces
-/// `(lock_kind, lock_subject)`. Uses a coarse chunk-removal pass for long traces before the
-/// exact single-step deletion pass.
+/// `(lock_kind, lock_subject)`.
 pub fn shrink<M: std.Storable + std.Clone, S: std.Storable + std.Clone>(
     start: M,
     move steps: Vec<S>,
@@ -154,65 +404,16 @@ pub fn shrink<M: std.Storable + std.Clone, S: std.Storable + std.Clone>(
     apply_step: fn(move M, S) -> M,
     judge_fn: fn(M) -> Vec<Finding>,
 ) -> (Vec<S>, Vec<M>, Vec<Finding>) {
-    let cur_steps = move steps
-    // Coarse chunk deletion keeps shrinking fast on long random walks.
-    let chunk = cur_steps.len() / 2u64
-    while chunk > 1u64 && cur_steps.len() > 2u64 {
-        let removed_any = false
-        let pos: u64 = 0u64
-        while pos < cur_steps.len() {
-            let end = if pos + chunk <= cur_steps.len() { pos + chunk } else { cur_steps.len() }
-            let cand = without_range(cur_steps.view_of(), pos, end)
-            let (end_model, _) = replay(start.clone(), cand.view_of(), apply_step)
-            let fs = judge_fn(end_model)
-            if has_locked_finding(fs.view_of(), lock_kind, lock_subject) {
-                cur_steps = move cand
-                removed_any = true
-            } else {
-                pos += chunk
-            }
-        }
-        if !removed_any { chunk = chunk / 2u64 }
+    let sh = Shrinker.open(move steps)
+    while sh.next() is .Some(cand) {
+        let (end_model, _) = replay(start.clone(), cand.view_of(), apply_step)
+        let fs = judge_fn(end_model)
+        sh.report(has_locked_finding(fs.view_of(), lock_kind, lock_subject))
     }
-    // Exact 1-minimal deletion pass.
-    let improved = true
-    while improved && cur_steps.len() > 0u64 {
-        improved = false
-        let i: u64 = 0u64
-        while i < cur_steps.len() {
-            let cand = without_range(cur_steps.view_of(), i, i + 1u64)
-            let (end_model, _) = replay(start.clone(), cand.view_of(), apply_step)
-            let fs = judge_fn(end_model)
-            if has_locked_finding(fs.view_of(), lock_kind, lock_subject) {
-                cur_steps = move cand
-                improved = true
-                break
-            }
-            i += 1u64
-        }
-    }
-    let (final_model, models) = replay(start.clone(), cur_steps.view_of(), apply_step)
+    let best = sh.finish()
+    let (final_model, models) = replay(start.clone(), best.view_of(), apply_step)
     let final_findings = judge_fn(final_model)
-    (cur_steps, models, final_findings)
-}
-
-priv fn reconstruct_trace<M, S: std.Storable + std.Clone>(queue: [QueueNode<M, S>], leaf: u64) -> Vec<S> {
-    let rev: Vec<S> = []
-    let cur: Option<u64> = .Some(leaf)
-    while cur is .Some(ix) {
-        let node = queue[ix]
-        if node.via is .Some(step) {
-            rev.push(step.clone())
-        }
-        cur = node.parent
-    }
-    let out: Vec<S> = []
-    let k = rev.len()
-    while k > 0u64 {
-        k -= 1u64
-        out.push(rev[k].clone())
-    }
-    out
+    (best, models, final_findings)
 }
 
 /// Explores `start` using BFS (up to `config.max_depth` and `config.max_states`) followed by
@@ -227,147 +428,53 @@ pub fn explore<M: std.Storable + std.Clone, S: std.Storable + std.Clone>(
     judge_fn: fn(M) -> Vec<Finding>,
     config: SearchConfig = SearchConfig {},
 ) -> Outcome<M, S> {
-    let seen: std.Set<str> = std.Set.new<str>()
-    let init_key = key_fn(start)
-    let _ = seen.insert(init_key)
-    let queue: Vec<QueueNode<M, S>> = [QueueNode { model: start.clone(), depth: 0u64, parent: .None, via: .None }]
-    let head: u64 = 0u64
-    let bfs_states: u64 = 1u64
-    let walk_states: u64 = 0u64
-    let walks_run: u64 = 0u64
-    let edges: u64 = 0u64
-    let max_depth_seen: u64 = 0u64
-    let hit_budget = false
+    let sess: Session<M, S> = Session.open(scenario, start.clone(), key_fn(start), config)
     let init_findings = judge_fn(start)
     if has_failure(init_findings.view_of(), config.strict) {
-        return Outcome {
-            scenario: scenario.clone()
-            ok: false
-            failed_in: .Some(.Bfs)
-            states_seen: bfs_states
-            bfs_states
-            walk_states: 0u64
-            walks_run: 0u64
-            edges_explored: 0u64
-            max_depth_reached: 0u64
-            hit_budget: false
-            steps: []
-            models: [start.clone()]
-            findings: init_findings
-        }
+        return sess.fail_outcome(.Bfs, [], [start.clone()], move init_findings)
     }
-    // Pass 1: breadth-first search.
-    while head < queue.len() {
-        let idx = head
-        head += 1u64
-        let cur_model = queue[idx].model.clone()
-        let cur_depth = queue[idx].depth
-        if cur_depth >= config.max_depth { continue }
+    while sess.next_bfs() is .Some((idx, cur_model)) {
         let choices = list_steps(cur_model)
         for si in 0..choices.len() {
             let st = choices[si].clone()
-            edges += 1u64
             let next_model = apply_step(cur_model.clone(), st.clone())
             let k = key_fn(next_model)
-            if seen.contains(k) { continue }
-            if bfs_states >= config.max_states {
-                hit_budget = true
-                break
-            }
-            let _ = seen.insert(k)
-            let next_depth = cur_depth + 1u64
-            if next_depth > max_depth_seen { max_depth_seen = next_depth }
-            let next_idx = queue.len()
-            queue.push(QueueNode {
-                model: next_model.clone()
-                depth: next_depth
-                parent: .Some(idx)
-                via: .Some(st)
-            })
-            bfs_states += 1u64
-            let findings = judge_fn(next_model)
-            if pick_lock(findings.view_of(), config.strict) is .Some((lock_kind, lock_subject)) {
-                let raw = reconstruct_trace(queue.view_of(), next_idx)
-                let (shrunk, models, final_findings) = shrink(
-                    start.clone(), move raw, lock_kind, lock_subject, apply_step, judge_fn,
-                )
-                return Outcome {
-                    scenario: scenario.clone()
-                    ok: false
-                    failed_in: .Some(.Bfs)
-                    states_seen: bfs_states
-                    bfs_states
-                    walk_states: 0u64
-                    walks_run: 0u64
-                    edges_explored: edges
-                    max_depth_reached: max_depth_seen
-                    hit_budget: false
-                    steps: shrunk
-                    models
-                    findings: final_findings
+            if sess.push_bfs(idx, st, next_model.clone(), k) is .Some(next_idx) {
+                let findings = judge_fn(next_model)
+                if pick_lock(findings.view_of(), config.strict) is .Some((lock_kind, lock_subject)) {
+                    let raw = sess.trace_to(next_idx)
+                    let (shrunk, models, final_findings) = shrink(
+                        start.clone(), move raw, lock_kind, lock_subject, apply_step, judge_fn,
+                    )
+                    return sess.fail_outcome(.Bfs, move shrunk, move models, move final_findings)
                 }
             }
+            if sess.hit_budget { break }
         }
-        if hit_budget { break }
     }
-    // Pass 2: seeded random walks (reaches beyond `max_depth` while reusing `seen`).
-    let rng = Rng.seeded(config.seed)
     for _wi in 0..config.walks {
-        walks_run += 1u64
+        sess.walks_run += 1u64
         let cur_model = start.clone()
         let path: Vec<S> = []
         for step_i in 0..config.walk_len {
             let choices = list_steps(cur_model)
             if choices.len() == 0u64 { break }
-            let pick = rng.next_bounded(choices.len())
+            let pick = sess.rng.next_bounded(choices.len())
             let st = choices[pick].clone()
-            edges += 1u64
             let next_model = apply_step(cur_model.clone(), st.clone())
             path.push(st)
-            let depth = step_i + 1u64
-            if depth > max_depth_seen { max_depth_seen = depth }
             let k = key_fn(next_model)
-            if !seen.contains(k) {
-                let _ = seen.insert(k)
-                walk_states += 1u64
+            if sess.visit_walk(k, step_i + 1u64) {
                 let findings = judge_fn(next_model)
                 if pick_lock(findings.view_of(), config.strict) is .Some((lock_kind, lock_subject)) {
                     let (shrunk, models, final_findings) = shrink(
                         start.clone(), move path, lock_kind, lock_subject, apply_step, judge_fn,
                     )
-                    return Outcome {
-                        scenario: scenario.clone()
-                        ok: false
-                        failed_in: .Some(.RandomWalk)
-                        states_seen: bfs_states + walk_states
-                        bfs_states
-                        walk_states
-                        walks_run
-                        edges_explored: edges
-                        max_depth_reached: max_depth_seen
-                        hit_budget
-                        steps: shrunk
-                        models
-                        findings: final_findings
-                    }
+                    return sess.fail_outcome(.RandomWalk, move shrunk, move models, move final_findings)
                 }
             }
             cur_model = move next_model
         }
     }
-    Outcome {
-        scenario: scenario.clone()
-        ok: true
-        failed_in: .None
-        states_seen: bfs_states + walk_states
-        bfs_states
-        walk_states
-        walks_run
-        edges_explored: edges
-        max_depth_reached: max_depth_seen
-        hit_budget
-        steps: []
-        models: []
-        findings: []
-    }
+    sess.pass_outcome()
 }
