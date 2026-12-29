@@ -304,7 +304,16 @@ Language:
   written in the call of a higher-order method, a lambda passed to a function
   parameter that is only ever called (or passed on to another such
   parameter), and a local closure that is only called by name. Lina captures
-  by reference everywhere.
+  by reference everywhere. One limit: a function that itself reaches a
+  process, a socket, a database or a websocket takes its callback as a
+  closure that holds copies, because Blood refuses the host handle being
+  used by the function and by its callback in one call.
+- **A dict read `d[k]` is optional** unless a test in scope shows the key is
+  there: `k in d`, an early exit on `!(k in d)`, or an early exit on an `||`
+  chain of such tests. Lina raises at run time on a missing key.
+- **A catch-all `match` arm after every case is accepted**, as in Lina, and
+  left out of the emitted code. Any other arm that can never match is
+  refused; Lina accepts those too.
 - **An f-string format spec is checked against the value's type.** The
   grammar is Lina's (`[[fill]align][+][0][width][,][.precision][kind]`,
   kinds `x X b o f %`); a part that means nothing for the type (a sign on a
