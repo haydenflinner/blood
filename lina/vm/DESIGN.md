@@ -132,14 +132,15 @@ Explicit method implementations on concrete structs can dispatch through
 a pact bound.
 
 `vm.lina` owns execution. A register carries a scalar or a handle into
-the evaluation's row arena. Appends grow a private row in place until
+the evaluation's row arena. List appends and dictionary updates can mutate private rows in place until
 a copy, call or store publishes its handle. Subsequent writes allocate
 new rows along the modified path. This preserves nested value semantics
 and iteration snapshots. After a scalar return, a function with no world writes or `inout`
 parameters releases its temporary rows. Top-level checks also reclaim
-their temporary rows after world restoration. Other rows live until
-evaluation ends. Repeatedly
-publishing a list between appends can still take quadratic space.
+their temporary rows after world restoration. At the next allocation
+threshold the VM traces rows reachable from registers, compacts them in
+allocation order and remaps handles, frame marks and the world boundary.
+Retaining a snapshot between every append can still take quadratic space.
 The limits of 256 active calls, 1,048,576 registers,
 1,048,576 rows and the instruction budget do not bound total allocation or
 frontend work. Use trusted inputs.

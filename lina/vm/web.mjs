@@ -99,9 +99,22 @@ assert.equal(source(borrowed).ok, false)
 assert.equal(hosted(`use std::vm; let result = vm::run_source(${JSON.stringify(borrowed)})\ncheck !result.ok`).ok, true)
 assert.equal(visits, 1)
 
+// The native closures example also calls the regex host. The web sandbox
+// should reject that call and still run pure escaping closures.
+assert.deepEqual(source(example("closures")), {
+    ok: false, message: "refused at byte 0: native host binding denied\n"
+})
+assert.deepEqual(source(`
+fn adder(n: int) -> (int) -> int { |x| x + n }
+let four = adder(4)
+check four(2) == 6
+check adder(3)(5) == 8
+check four(9) == 13
+`), {ok: true, message: "ok: 3 checks\n"})
+
 // Vary the actual editor text. Include parsing, checking, lowering, model
 // updates, view construction and the host's UTF-8 decode in every sample.
-for (const [name, checks] of [["escapes",7], ["bitwise_and_floor_div",7], ["str_members",36], ["roster",10], ["collect",22], ["iteration",17], ["enum_methods",15], ["tuples",21], ["dict_members",26], ["expr_eval",8], ["closures",8], ["dicts",25], ["fallible",22], ["ui-counter",7], ["ui-timer",6], ["ui-crud",17], ["ui-todo",16], ["ui-temperature",15], ["ui-flight",24], ["ui-circles",23], ["ui-cells",23]]) {
+for (const [name, checks] of [["escapes",7], ["bitwise_and_floor_div",7], ["str_members",36], ["roster",10], ["collect",22], ["iteration",17], ["enum_methods",15], ["tuples",21], ["dict_members",26], ["expr_eval",8],  ["dicts",25], ["fallible",26], ["ui-counter",7], ["ui-timer",6], ["ui-crud",17], ["ui-todo",16], ["ui-temperature",15], ["ui-flight",24], ["ui-circles",23], ["ui-cells",23]]) {
     const text = example(name)
     let frame = ""
     let delivered = 0
