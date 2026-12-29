@@ -277,6 +277,8 @@ priv struct LostCtx {
     found: Vec<LostChange> = []
     /// `at.start` keys already recorded to avoid duplicate reports on the same span.
     seen_spans: Vec<u32> = []
+    /// Expressions whose value nothing reads (`xs.pop()` on its own line, `let _ = ..`).
+    discarded: Vec<u32> = []
 }
 
 priv fn has_seen_span(seen: [u32], start: u32) -> bool {
@@ -284,6 +286,37 @@ priv fn has_seen_span(seen: [u32], start: u32) -> bool {
         if x == start { return true }
     }
     false
+}
+
+/// True when a call that changes its receiver is there for the value it takes out
+/// (`let last = ys.pop()`), so the changed receiver need not be read again.
+priv fn takes_value_out(ctx: LostCtx, call: lina.syntax.ExprId, method_name: str) -> bool {
+    if set_has(ctx.discarded, call.raw) { return false }
+    method_name == "pop" || method_name == "remove" || method_name == "remove_at" || method_name == "remove_selected" || method_name == "insert"
+}
+
+/// Notes that nothing reads the value of `id`, nor of the branch ends that produce it.
+priv fn mark_discarded(mut ctx: LostCtx, m: lina.syntax.Module, id: lina.syntax.ExprId) {
+    ctx.discarded.push(id.raw)
+    match m.expr(id).kind {
+        .Block(b) => mark_discarded_tail(mut ctx, m, b)
+        .If { then, otherwise, .. } => {
+            mark_discarded_tail(mut ctx, m, then)
+            if otherwise is .Some(o) { mark_discarded(mut ctx, m, o) }
+        }
+        .IfLet { then, otherwise, .. } => {
+            mark_discarded_tail(mut ctx, m, then)
+            if otherwise is .Some(o) { mark_discarded(mut ctx, m, o) }
+        }
+        .Match { arms, .. } => {
+            for arm in arms { mark_discarded(mut ctx, m, arm.body) }
+        }
+        _ => {}
+    }
+}
+
+priv fn mark_discarded_tail(mut ctx: LostCtx, m: lina.syntax.Module, id: lina.syntax.BlockId) {
+    if m.block(id).tail is .Some(t) { mark_discarded(mut ctx, m, t) }
 }
 
 /// Records a lost change if `id` is a non-`inout`, non-skipped local that is not in `obs_after`.
@@ -668,7 +701,7 @@ priv fn obs_expr(
             // Check receiver mutation against `obs` AFTER this call (arguments run before
             // the receiver changes, so reads of the receiver in arguments do not observe
             // the mutation itself).
-            if record && is_mut is .Some((mname, from_io)) {
+            if record && is_mut is .Some((mname, from_io)) && !takes_value_out(ctx, id, mname) {
                 let root = place_root_expr(m, recv)
                 if ctx.facts.expr_local.lookup(root.raw) is .Some(lid) {
                     check_mutation(mut ctx, e.span, lid, cur, true, mname, from_io)
@@ -880,6 +913,7 @@ priv fn obs_stmt(
     let st = m.stmt(id)
     match st.kind {
         .Let { value, otherwise, .. } | .LetPat { value, otherwise, .. } => {
+            if st.kind is .Let { name, .. } && name == "_" { mark_discarded(mut ctx, m, value) }
             if ctx.facts.let_local.lookup(id.raw) is .Some(lid) {
                 set_remove(mut obs, lid)
             }
@@ -910,7 +944,10 @@ priv fn obs_stmt(
             }
             obs_expr(mut ctx, m, value, move cur, record)
         }
-        .Expr(e) | .Check(e) | .Collect(e) | .Yield(e) => obs_expr(mut ctx, m, e, move obs, record)
+        .Expr(e) | .Check(e) | .Collect(e) | .Yield(e) => {
+            if st.kind is .Expr(_) { mark_discarded(mut ctx, m, e) }
+            obs_expr(mut ctx, m, e, move obs, record)
+        }
         .Raise(e) => obs_expr(mut ctx, m, e, [], record)
         .Return(v) => {
             if v is .Some(e) { obs_expr(mut ctx, m, e, [], record) } else { [] }
@@ -972,8 +1009,9 @@ priv fn sort_lost_changes(mut found: Vec<LostChange>) {
     }
 }
 
-priv fn analyze_fn(m: lina.syntax.Module, move facts: FnFacts, body: lina.syntax.BlockId) -> Vec<LostChange> {
+priv fn analyze_fn(m: lina.syntax.Module, move facts: FnFacts, body: lina.syntax.BlockId, returns_value: bool) -> Vec<LostChange> {
     let ctx = LostCtx { facts }
+    if !returns_value { mark_discarded_tail(mut ctx, m, body) }
     let _ = obs_block(mut ctx, m, body, [], true)
     sort_lost_changes(mut ctx.found)
     ctx.found
@@ -1261,7 +1299,7 @@ pub fn find_lost_changes_checked(m: lina.syntax.Module, c: Checked) -> Vec<LostC
                     })
                 }
                 build_facts_checked_block(m, c, def.body, mut facts)
-                let found = analyze_fn(m, move facts, def.body)
+                let found = analyze_fn(m, move facts, def.body, def.ret is .Some(_))
                 for lc in move found { all_found.push(move lc) }
             }
             fn_idx += 1
@@ -1705,7 +1743,7 @@ pub fn find_lost_changes_parsed(m: lina.syntax.Module) -> Vec<LostChange> {
                     let _ = scope_push_local(mut scopes, mut facts, p.name.clone(), true, pi.to_u32(), p.inout, ty_text, is_list)
                 }
                 build_facts_parsed_block(m, sigs, def.body, mut scopes, mut facts)
-                let found = analyze_fn(m, move facts, def.body)
+                let found = analyze_fn(m, move facts, def.body, def.ret is .Some(_))
                 for lc in move found { all_found.push(move lc) }
             }
             fn_idx += 1
