@@ -67,6 +67,7 @@ priv struct Builder {
     priv pending: Vec<u32> = []
     priv strings: Vec<str> = []
     priv json: JsonDefs = JsonDefs {}
+    priv json_entries: Map<str, u32> = Map.new()
     priv json_sites: Vec<JsonSite> = []
     priv host_sites: Vec<HostSite> = []
     priv handle_structs: Map<u32, u16> = Map.new()
@@ -801,7 +802,7 @@ priv fn local_argument(m: lina.syntax.Module, c: lina.check.Checked, id: lina.sy
     }
 }
 
-priv fn call(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, target: lina.check.Target, recv: Option<(Place, lina.check.Ty)>, args: [lina.syntax.Arg], at: lina.syntax.Span, call_ret_ty: Option<lina.check.Ty> = .None) -> Place fails { Refusal } {
+priv fn call(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, target: lina.check.Target, recv: Option<(Place, lina.check.Ty)>, args: [lina.syntax.Arg], at: lina.syntax.Span, call_ret_ty: Option<lina.check.Ty> = .None, entry: Option<u32> = .None) -> Place fails { Refusal } {
     let inputs: Vec<Place> = []
     let cb_syncs: Vec<(u64, Vec<(u64, Place)>)> = []
     let callee: Place = Place { start: 0 }
@@ -923,7 +924,7 @@ priv fn call(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, targe
             patch(mut b, skip)
             return d
         }
-        callee = function(mut b, f, [])?
+        callee = function(mut b, entry ?? f, [])?
     } else if !(target is .CallValue) { fail unsupported(at, "call target") }
     let mut_callee = if target is .CallValue && recv is .Some((_, callee_ty)) {
         lina.check.fn_type_is_mut(c, callee_ty)
@@ -2241,7 +2242,9 @@ priv fn raw_expr(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, i
                 b.globals.get(g.to_u64()) ?? fail unsupported(at, "name or forward global")
             }
             .Local(slot) => b.locals[slot] ?? fail unsupported(at, "unbound local")
-            .Unit(scale) => literal(mut b, 0, scale, true)?
+            .Unit(scale) => if c.expr_ty[id.raw].is_int_like() {
+                literal(mut b, scale.to_i64())?
+            } else { literal(mut b, 0, scale, true)? }
             _ => fail unsupported(at, "name or forward global")
         }
         .Unary { op, operand } => {
@@ -2464,7 +2467,10 @@ priv fn raw_expr(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, i
                 return lower_bitstring_expr(mut b, m, c, id, args, at)?
             }
             match target {
-            .Fn(_) | .PactMethod(_, _) => call(mut b, m, c, target, .None, args, at, .Some(c.expr_ty[id.raw].clone()))?
+            .Fn(_) | .PactMethod(_, _) => {
+                let entry: Option<u32> = if c.mono_json_calls.lookup(id.raw) is .Some(name) { b.json_entries.lookup(name) } else { .None }
+                call(mut b, m, c, target, .None, args, at, .Some(c.expr_ty[id.raw].clone()), entry)?
+            }
             .LibCall(mi, fi) => {
                 let module_info = c.lib_mods[mi]
                 let name = module_info.fns[fi].name
@@ -3333,7 +3339,8 @@ priv fn lower(m: lina.syntax.Module, c: lina.check.Checked, session_mode: bool =
             if c.letpat_globals.lookup(s.raw) is .Some((_, count)) { next_global += count }
         }
     }
-    let total_entries = callable_count + const_defs.len()
+    let json_start = callable_count + const_defs.len()
+    let total_entries = json_start + c.mono_json_fns.len()
     let b = Builder {
         cells: c.globals.len().to_i64()
         subscript_start: subscript_start.to_u32()
@@ -3344,6 +3351,9 @@ priv fn lower(m: lina.syntax.Module, c: lina.check.Checked, session_mode: bool =
         fixed_entries: total_entries
         locals: Vec.filled(c.locals.len(), .None)
         json: JsonDefs { structs: c.structs.clone(), enums: c.enums.clone() }
+    }
+    for i in 0..c.mono_json_fns.len() {
+        b.json_entries.insert(c.mono_json_fns[i].name.clone(), (json_start + i).to_u32())
     }
     for i in 0..const_defs.len() {
         b.const_entries.insert(const_defs[i].0, (callable_count + i).to_u32())
@@ -3430,7 +3440,7 @@ priv fn lower(m: lina.syntax.Module, c: lina.check.Checked, session_mode: bool =
         b.parents = Map.new()
         b.locals = Vec.filled(c.locals.len(), .None)
         b.cells = c.globals.len().to_i64()
-        b.const_body = f.to_u64() >= callable_count && f.to_u64() < total_entries
+        b.const_body = f.to_u64() >= callable_count && f.to_u64() < json_start
         b.owner = if b.const_body {
             let (g, _) = const_defs[f.to_u64() - callable_count]
             c.globals[g].name.clone()
@@ -3460,17 +3470,22 @@ priv fn lower(m: lina.syntax.Module, c: lina.check.Checked, session_mode: bool =
             b.entry_spans[f] = m.expr(id).span
             b.cur_span = b.entry_spans[f]
             expression(mut b, m, c, id)?
-        } else if f.to_u64() < c.fns.len() {
-            local_rows = !c.world.fn_access[f].is_write()
-            let .Fn(def) = m.items[b.functions[f]] else { fail Refusal { at: 0, reason: "function definition" } }
-            b.entry_spans[f] = def.span
+        } else if f.to_u64() < c.fns.len() || f.to_u64() >= json_start {
+            let spec: Option<lina.check.MonoJsonFn> = if f.to_u64() >= json_start {
+                c.mono_json_fns.get_cloned(f.to_u64() - json_start)
+            } else { .None }
+            let entry = f
+            let fi = if spec is .Some(j) { j.orig_fn } else { f }
+            local_rows = !c.world.fn_access[fi].is_write()
+            let .Fn(def) = m.items[b.functions[fi]] else { fail Refusal { at: 0, reason: "function definition" } }
+            b.entry_spans[entry] = def.span
             b.cur_span = def.span
             // Imported TS functions may have dummy bodies for static checking.
             // Running those bodies would fabricate host results.
             if has_ts_import_attr(def.attrs) {
                 fail unsupported(def.span, "host import ${def.name} needs a plugin binding")
             }
-            for param in c.fns[f].params {
+            for param in c.fns[fi].params {
                 if param.inout || lina.check.is_callback_param(c, param.slot) { local_rows = false }
                 let slot = reserve(mut b)?
                 b.locals[param.slot] = .Some(slot)
@@ -3478,7 +3493,7 @@ priv fn lower(m: lina.syntax.Module, c: lina.check.Checked, session_mode: bool =
                     put(mut b, .Copy, slot.start, slot.start)
                 }
             }
-            for clause in c.fn_wheres[f] {
+            for clause in c.fn_wheres[fi] {
                 b.cur_span = m.expr(clause.expr).span
                 let cond = expression(mut b, m, c, clause.expr)?
                 let rejected = unary(mut b, .Not, cond)?
@@ -3493,19 +3508,25 @@ priv fn lower(m: lina.syntax.Module, c: lina.check.Checked, session_mode: bool =
             if parse_host_attr(def.attrs) is .Some((mod_id, fn_id)) {
                 local_rows = false
                 let param_tys: Vec<lina.check.Ty> = []
-                for p in c.fns[f].params { param_tys.push(p.ty.clone()) }
+                for p in c.fns[fi].params { param_tys.push(p.ty.clone()) }
                 let site_idx = b.host_sites.len().to_i64()
-                b.host_sites.push(HostSite { mod_id, fn_id, param_tys, ret_ty: c.fns[f].ret.clone() })
-                let params = Place { start: c.globals.len().to_i64(), size: c.fns[f].params.len().to_i64() }
+                b.host_sites.push(HostSite { mod_id, fn_id, param_tys, ret_ty: c.fns[fi].ret.clone() })
+                let params = Place { start: c.globals.len().to_i64(), size: c.fns[fi].params.len().to_i64() }
                 let d = reserve(mut b)?
-                put(mut b, .HostCall, d.start, params.start, site_idx, c.fns[f].ret is .Fallible(_), params.size)
+                put(mut b, .HostCall, d.start, params.start, site_idx, c.fns[fi].ret is .Fallible(_), params.size)
                 d
-            } else if c.fns[f].blood_bind is .Some(binding) {
-                if !valid_binding(binding, c.fns[f]) {
+            } else if c.fns[fi].blood_bind is .Some(binding) {
+                if !valid_binding(binding, c.fns[fi]) {
                     fail unsupported(def.span, "unregistered host signature or capabilities for ${binding.path}")
                 }
-                let params = Place { start: c.globals.len().to_i64(), size: c.fns[f].params.len().to_i64() }
+                let params = Place { start: c.globals.len().to_i64(), size: c.fns[fi].params.len().to_i64() }
                 host_call(mut b, binding.path, params)?
+            } else if spec is .Some(j) {
+                let checked = c.clone()
+                j.encode_tys.for_each { id, ty => checked.json_encode_tys.insert(id, ty.clone()) }
+                j.decode_tys.for_each { id, ty => checked.json_decode_tys.insert(id, ty.clone()) }
+                j.calls.for_each { id, name => checked.mono_json_calls.insert(id, name.clone()) }
+                block(mut b, m, checked, def.body)? ?? literal(mut b, 0)?
             } else { block(mut b, m, c, def.body)? ?? literal(mut b, 0)? }
         } else if f.to_u64() >= subscript_start {
             let offset = f.to_u64() - subscript_start
