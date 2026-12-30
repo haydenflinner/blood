@@ -115,6 +115,22 @@ int32_t lina_host_call(
             // `col`, `lit_float`, `PlExpr.lt` -> `PlExpr` handle (tag 2, slot 201)
             return write_tlv_handle(resp_tlv_out, resp_tlv_cap, resp_tlv_len_out, 2u, 201u);
         }
+        if (fn_id == 15u) {
+            // Polars string literal "open" is a distinct handle from the source column.
+            if (!req_tlv_ptr || req_tlv_len != 13u || read_u32_le(req_tlv_ptr) != 1u
+                || req_tlv_ptr[4] != 0x04u || read_u32_le(req_tlv_ptr + 5) != 4u
+                || memcmp(req_tlv_ptr + 9, "open", 4u) != 0) return -3;
+            return write_tlv_handle(resp_tlv_out, resp_tlv_cap, resp_tlv_len_out, 2u, 202u);
+        }
+        if (fn_id == 34u || fn_id == 35u) {
+            // Verify that comparison receives two PlExpr handles in source order.
+            uint32_t first = fn_id == 34u ? 201u : 202u;
+            uint32_t second = fn_id == 34u ? 202u : 201u;
+            if (!req_tlv_ptr || req_tlv_len != 18u || read_u32_le(req_tlv_ptr) != 2u
+                || req_tlv_ptr[4] != 0x06u || read_u16_le(req_tlv_ptr + 5) != 2u || read_u32_le(req_tlv_ptr + 7) != first
+                || req_tlv_ptr[11] != 0x06u || read_u16_le(req_tlv_ptr + 12) != 2u || read_u32_le(req_tlv_ptr + 14) != second) return -3;
+            return write_tlv_handle(resp_tlv_out, resp_tlv_cap, resp_tlv_len_out, 2u, 200u + fn_id);
+        }
         if (fn_id == 48u) {
             // `DataFrame.filter(self, pred)` -> verify two Handle args (tag 1 slot 101, tag 2 slot 201)
             if (!req_tlv_ptr || req_tlv_len < 4u + 7u + 7u) return -3;
