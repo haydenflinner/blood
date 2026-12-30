@@ -99,6 +99,10 @@ int32_t lina_host_call(
         if (fn_id == 1u) {
             return write_tlv_handle(resp_tlv_out, resp_tlv_cap, resp_tlv_len_out, 1u, 103u);
         }
+        if (fn_id == 121u) {
+            if (!req_tlv_ptr || req_tlv_len < 24u || read_u32_le(req_tlv_ptr) != 1u) return -3;
+            return write_tlv_handle(resp_tlv_out, resp_tlv_cap, resp_tlv_len_out, 1u, 121u);
+        }
         if (fn_id == 112u) {
             // One DataFrame handle and one UTF-8 column name.
             if (!req_tlv_ptr || req_tlv_len != 17u || read_u32_le(req_tlv_ptr) != 2u) return -3;
