@@ -412,6 +412,7 @@ priv fn write_back(mut b: Builder, p: Place) {
 
 priv fn field(mut b: Builder, c: lina.check.Checked, ty: lina.check.Ty, base: Place, name: str, at: lina.syntax.Span) -> Place fails { Refusal } {
     if ty is .Regex && name == "pattern" { return base }
+    if ty is .Id(_) && name == "id" { return base }
     if lina.check.interval_of(c.unwrap_refined(ty)) is .Some(_) {
         if name == "lo" { return interval_bound(mut b, base, 0)? }
         if name == "hi" { return interval_bound(mut b, base, 1)? }
@@ -427,6 +428,15 @@ priv fn field(mut b: Builder, c: lina.check.Checked, ty: lina.check.Ty, base: Pl
             index = if name == "selected" { 1 } else { 0 }
         }
         .Tuple(elems) => index = if lina.check.tuple_slot(name, elems.len()) is .Some(i) { i.to_i64() } else { -1 }
+        .EnumVariant(owner, variant) => {
+            let info = c.enums[owner].variants[variant]
+            for i in 0..info.fields.len() {
+                if info.fields[i].name == name { index = i.to_i64() }
+            }
+            if info.fields.is_empty() && lina.check.tuple_slot(name, info.payload.len()) is .Some(i) {
+                index = i.to_i64()
+            }
+        }
         _ => {}
     }
     if index < 0 { fail unsupported(at, "field $name") }
@@ -1092,6 +1102,12 @@ priv fn enum_names(mut b: Builder, c: lina.check.Checked, e: u32) -> i64 {
 priv fn method(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, result: lina.check.Ty, target: lina.check.Target, recv: lina.syntax.ExprId, input: Place, ty: lina.check.Ty, name: str, args: [lina.syntax.Arg], at: lina.syntax.Span) -> Place fails { Refusal } {
     let real = ty.dim().is_some() || c.coerce[recv.raw] is .IntToFloat
     if target is .Fn(_) || target is .PactMethod(_, _) { return call(mut b, m, c, target, .Some((input, ty.clone())), args, at, .Some(result.clone()))? }
+    if lina.check.is_template_ty(c, ty) {
+        if name == "render" || name == "join_with" || name == "exprs" || name == "values" {
+            return template_method(mut b, m, c, ty, input, name, args, at)?
+        }
+        if name == "strings" || name == "holes" { return field(mut b, c, ty, input, name, at)? }
+    }
     let p = input
     if lina.check.interval_of(c.unwrap_refined(ty)) is .Some(_) && name == "contains" && args.len() == 1 {
         let v = expression(mut b, m, c, args[0].value)?
@@ -1491,6 +1507,39 @@ priv fn method(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, res
     d
 }
 
+priv fn template_method(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, ty: lina.check.Ty, input: Place, name: str, args: [lina.syntax.Arg], at: lina.syntax.Span) -> Place fails { Refusal } {
+    let holes = field(mut b, c, ty, input, "holes", at)?
+    let length = unary(mut b, .Length, holes)?
+    let render = name == "render" || name == "join_with"
+    let strings = if render { field(mut b, c, ty, input, "strings", at)? } else { holes }
+    let acc = if render { text_value(mut b, "")? } else { pack_values(mut b, [])? }
+    let index = literal(mut b, 0)?
+    let one = literal(mut b, 1)?
+    let slot = literal(mut b, if name == "exprs" { 0 } else { 1 })?
+    let (callback, syncs) = if name == "join_with" { callable_arg(mut b, m, c, args[0].value, at)? } else { (acc, []) }
+    let top = b.tape.len().to_i64()
+    let part = reserve(mut b)?
+    if render {
+        put(mut b, .Index, part.start, strings.start, index.start)
+        put(mut b, .Add, acc.start, acc.start, part.start)
+    }
+    let more = binary(mut b, .Lt, index, length, false, at)?
+    let done = branch(mut b, .Unless, more.start)
+    let hole = reserve(mut b)?
+    put(mut b, .Index, hole.start, holes.start, index.start)
+    if name == "join_with" {
+        let formatted = invoke(mut b, c, .CallValue, callback, [hole])?
+        sync_closure_captures(mut b, callback, syncs)?
+        copy_into(mut b, part, formatted)?
+    } else { put(mut b, .Index, part.start, hole.start, slot.start) }
+    if render { put(mut b, .Add, acc.start, acc.start, part.start) }
+    else { put(mut b, .Append, acc.start, part.start) }
+    put(mut b, .Add, index.start, index.start, one.start)
+    put(mut b, .Jump, top)
+    patch(mut b, done)
+    acc
+}
+
 priv fn search_sorted(mut b: Builder, list: Place, needle: Place, real: bool, at: lina.syntax.Span) -> Place fails { Refusal } {
     let lo = literal(mut b, 0)?
     let hi = unary(mut b, .Length, list)?
@@ -1719,6 +1768,22 @@ priv fn raw_expr(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, i
         .IntSuffix { value, .. } => literal(mut b, value.to_i64())?
         .Int(n) => literal(mut b, n)?
         .Float(n) => literal(mut b, 0, n, true)?
+        .TStr { strings, holes } => {
+            let .Struct(owner) = c.expr_ty[id.raw] else { fail unsupported(at, "template type") }
+            let .List(.Struct(hole_owner)) = c.structs[owner].fields[1].ty else { fail unsupported(at, "template hole type") }
+            let parts: Vec<Place> = []
+            for part in strings { parts.push(text_value(mut b, part.clone())?) }
+            let fields: Vec<Place> = []
+            for hole in holes {
+                let source = text_value(mut b, hole.expr_src.clone())?
+                let item = expression(mut b, m, c, hole.expr)?
+                let rendered = shown(mut b, c, c.expr_ty[hole.expr.raw], item, at)?
+                fields.push(pack_values(mut b, [source, rendered], 0, hole_owner.to_i64() + 1)?)
+            }
+            let text = pack_values(mut b, parts)?
+            let data = pack_values(mut b, fields)?
+            pack_values(mut b, [text, data], 0, owner.to_i64() + 1)?
+        }
         .Bool(v) => literal(mut b, if v { 1 } else { 0 }, 0.0, false, 2)?
         .Null => literal(mut b, 0, 0.0, false, 0)?
         .Str(t) => text_value(mut b, t.clone())?
