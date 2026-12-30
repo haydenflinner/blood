@@ -799,6 +799,7 @@ priv fn invoke_numeric_operator(mut b: Builder, name: str, whole: bool, inputs: 
         "Mul" => .Mul
         "Div" => .Div
         "Rem" => .Rem
+        "Pow" => .Pow
         _ => fail unsupported(at, "numeric pact operator")
     }
     if whole && op == .Div {
@@ -1665,7 +1666,8 @@ priv fn method(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, res
     } else if ty is .List(elem) && name == "sum" {
         let number = if elem is .List(row) { row.clone() } else { elem.clone() }
         put(mut b, .ListSum, d.start, p.start, 0, number.dim().is_some(), if elem is .List(_) { 1 } else { 0 })
-    } else if ty is .List(_) && (name == "product" || ((name == "min" || name == "max") && args.is_empty())) {
+    } else if ty is .List(elem) && (name == "product" || ((name == "min" || name == "max") && args.is_empty())) {
+        if name != "product" { structural_order(c, elem, at)? }
         let mode = match name {
             "product" => Transform.Product
             "min" => Transform.Min
@@ -1716,10 +1718,15 @@ priv fn method(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, res
         put(mut b, .Enumerate, d.start, p.start)
     } else if (name == "sorted" || name == "sort") && ty is .List(elem) {
         let uelem = c.unwrap_refined(elem)
-        if lina.check.user_pact_impl(c, "Ord", uelem) is .Some(_) {
-            fail unsupported(at, "custom Ord implementation")
-        }
         let dst = if name == "sort" { p } else { d }
+        if lina.check.user_pact_impl(c, "Ord", uelem) is .Some(order) {
+            let items = snapshot(mut b, p)?
+            let sorted = sort_by_impl(mut b, c, order, items, items, at)?
+            copy_into(mut b, dst, sorted)?
+            if name == "sort" { write_back(mut b, p) }
+            return d
+        }
+        structural_order(c, uelem, at)?
         if uelem is .Int || uelem is .IntQuantity(_) {
             put(mut b, .SortInts, dst.start, p.start)
         } else if uelem is .Str {
@@ -1729,16 +1736,19 @@ priv fn method(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, res
         }
         if name == "sort" { write_back(mut b, p) }
     } else if (name == "sorted_by" || name == "sort_by") && ty is .List(_) {
+        let key_order: Option<u32> = .None
         if args.len() == 1 && c.expr_ty[args[0].value.raw] is .Fn { ret, .. } {
-            if lina.check.user_pact_impl(c, "Ord", c.unwrap_refined(ret)) is .Some(_) {
-                fail unsupported(at, "custom Ord implementation")
-            }
+            key_order = lina.check.user_pact_impl(c, "Ord", c.unwrap_refined(ret))
+            if key_order is .None { structural_order(c, ret, at)? }
         }
         let (fn_value, syncs) = callable_arg(mut b, m, c, args[0].value, at)?
         let items = snapshot(mut b, p)?
         let keys = for_loop(mut b, m, c, recv, .Apply(items, fn_value, .Map), .None, false, at, syncs)?
         let dst = if name == "sort_by" { p } else { d }
-        put(mut b, .SortRows, dst.start, items.start, keys.start)
+        if key_order is .Some(order) {
+            let sorted = sort_by_impl(mut b, c, order, items, keys, at)?
+            copy_into(mut b, dst, sorted)?
+        } else { put(mut b, .SortRows, dst.start, items.start, keys.start) }
         if name == "sort_by" { write_back(mut b, p) }
     } else if (name == "unique" || name == "key") && ty is .List(_) {
         put(mut b, if name == "unique" { Code.Unique } else { Code.GroupKey }, d.start, p.start)
@@ -1750,9 +1760,7 @@ priv fn method(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, res
         put(mut b, .FindIndex, d.start, p.start, needle.start)
     } else if name == "searchsorted" && ty is .List(elem) && args.len() == 1 {
         let base = c.unwrap_refined(elem)
-        if lina.check.user_pact_impl(c, "Ord", base).is_some() {
-            fail unsupported(at, "custom Ord implementation")
-        }
+        structural_order(c, base, at)?
         let list = snapshot(mut b, p)?
         let needle = expression(mut b, m, c, args[0].value)?
         return search_sorted(mut b, list, needle, base.dim().is_some(), at)?
@@ -2100,6 +2108,55 @@ priv fn template_method(mut b: Builder, c: lina.check.Checked, ty: lina.check.Ty
     put(mut b, .Jump, top)
     patch(mut b, done)
     acc
+}
+
+/// Refuses an order the VM reads from the stored value when part of `ty` has its own `impl Ord`.
+priv fn structural_order(c: lina.check.Checked, ty: lina.check.Ty, at: lina.syntax.Span) fails { Refusal } {
+    if lina.check.orders_by_impl(c, ty) { fail unsupported(at, "custom Ord implementation") }
+}
+
+/// A copy of list `items` in ascending order of the list `keys`, which `impl Ord` number `order`
+/// compares. Each item goes after the ones placed before it that are not greater, so equal keys
+/// keep their order.
+priv fn sort_by_impl(mut b: Builder, c: lina.check.Checked, order: u32, items: Place, keys: Place, at: lina.syntax.Span) -> Place fails { Refusal } {
+    let out = pack_values(mut b, [])?
+    let placed = pack_values(mut b, [])?
+    let index = literal(mut b, 0)?
+    let zero = literal(mut b, 0)?
+    let one = literal(mut b, 1)?
+    let two = literal(mut b, 2)?
+    let size = unary(mut b, .Length, keys)?
+    let top = b.tape.len().to_i64()
+    let more = binary(mut b, .Lt, index, size, false, at)?
+    let done = branch(mut b, .Unless, more.start)
+    let key = reserve(mut b)?
+    put(mut b, .Index, key.start, keys.start, index.start)
+    let lo = literal(mut b, 0)?
+    let hi = snapshot(mut b, index)?
+    let search = b.tape.len().to_i64()
+    let open = binary(mut b, .Lt, lo, hi, false, at)?
+    let found = branch(mut b, .Unless, open.start)
+    let sum = binary(mut b, .Add, lo, hi, false, at)?
+    let mid = binary(mut b, .IntDiv, sum, two, false, at)?
+    let other = reserve(mut b)?
+    put(mut b, .Index, other.start, placed.start, mid.start)
+    let answer = invoke_pact(mut b, c, order, 0, [key, other], at)?
+    let before = binary(mut b, .Lt, answer, zero, false, at)?
+    let after = branch(mut b, .Unless, before.start)
+    copy_into(mut b, hi, mid)?
+    put(mut b, .Jump, search)
+    patch(mut b, after)
+    put(mut b, .Add, lo.start, mid.start, one.start)
+    put(mut b, .Jump, search)
+    patch(mut b, found)
+    let item = reserve(mut b)?
+    put(mut b, .Index, item.start, items.start, index.start)
+    put(mut b, .InsertAt, placed.start, lo.start, key.start)
+    put(mut b, .InsertAt, out.start, lo.start, item.start)
+    put(mut b, .Add, index.start, index.start, one.start)
+    put(mut b, .Jump, top)
+    patch(mut b, done)
+    out
 }
 
 priv fn search_sorted(mut b: Builder, list: Place, needle: Place, real: bool, at: lina.syntax.Span) -> Place fails { Refusal } {
@@ -2552,6 +2609,7 @@ priv fn raw_expr(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, i
                 let left = if (flags[i] & lina.check.CHAIN_WIDEN_LHS) != 0 { unary(mut b, .Widen, x)? } else { x }
                 let right = if (flags[i] & lina.check.CHAIN_WIDEN_RHS) != 0 { unary(mut b, .Widen, next)? } else { next }
                 let span = m.expr(lhs).span.join(m.expr(rhs).span)
+                if !(steps[i].op is .Eq) && !(steps[i].op is .Ne) { structural_order(c, c.expr_ty[lhs.raw], span)? }
                 probe_compare(mut b, id, steps[i].op, left, right, span)
                 let pair = binary(mut b, steps[i].op, left, right, flags[i] != 0 || floating(c, lhs), at)?
                 copy_into(mut b, d, pair)?
@@ -2655,6 +2713,7 @@ priv fn raw_expr(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, i
                 if op is .NotIn { put(mut b, .Not, d.start, d.start) }
                 return d
             }
+            if op is .Lt || op is .Le || op is .Gt || op is .Ge { structural_order(c, c.expr_ty[lhs.raw], at)? }
             combine(mut b, c, op, lhs, rhs, x, y, at)?
         }
         .Match { scrutinee, arms, .. } => {
@@ -2915,6 +2974,7 @@ priv fn raw_expr(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, i
                 let left = expression(mut b, m, c, args[0].value)?
                 let right = expression(mut b, m, c, args[1].value)?
                 let d = reserve(mut b)?
+                structural_order(c, c.expr_ty[args[0].value.raw], at)?
                 put(mut b, if target is .Builtin(.Min) { Code.Min } else { Code.Max }, d.start, left.start, right.start, floating(c, id))
                 d
             }

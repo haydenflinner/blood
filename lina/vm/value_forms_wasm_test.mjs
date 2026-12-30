@@ -4,7 +4,8 @@ import { readFileSync } from "node:fs";
 import { load } from "./runner.mjs";
 
 const evaluate = load(readFileSync(process.argv[2]));
-for (const [name, count] of [["float_equality", 8], ["pact_values", 7], ["free_subscript", 4], ["pitch_class", 8], ["signed_lists", 5]]) {
+for (const [name, count] of [["float_equality", 8], ["pact_values", 7], ["free_subscript", 4], ["pitch_class", 8], ["signed_lists", 5],
+    ["custom_order", 6], ["arbitrary", 6], ["member_subscript", 6], ["closure_later_change", 7], ["pow_pact", 3], ["pact_self_type", 3]]) {
     const result = evaluate.report(readFileSync(new URL(`../examples/${name}.lina`, import.meta.url), "utf8"));
     assert.equal(result.ok, true, `${name}: ${JSON.stringify(result)}`);
     assert.equal(result.checks_passed, count, name);
@@ -12,6 +13,7 @@ for (const [name, count] of [["float_equality", 8], ["pact_values", 7], ["free_s
 const refused = [
     ["let g = [[1], [2]]\nlet d = g[0]\nd[0] = 5\ncheck d[0] == 5\ncheck g[0][0] == 1\n", "is its own copy of"],
     ["fn py(v: float) -> px↕ { v * 1.0px }\ncheck (py(100.0) + 14.0px↑).to(1px) == 86.0\n", "a size with no end"],
+    ["struct H { f: () -> int }\nfn a() -> int { let n = 1; let h = H { f = || n }; n = 2; h.f() + n }\ncheck a() == 4\n", "has its own copy of"],
 ];
 for (const [source, why] of refused) {
     const result = evaluate.report(source);

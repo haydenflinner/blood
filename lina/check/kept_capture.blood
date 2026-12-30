@@ -1,0 +1,148 @@
+namespace lina.check
+
+// A closure called only by its name reads the enclosing function's locals where they are
+// (`ClosureInfo.local`). Any other closure is a value that holds its own copy of each capture,
+// so a later change to the local cannot reach it. The older language shared every capture, so
+// such code compiled and quietly answered wrong: the change is refused.
+
+/// Where each local changes, by slot, and the loops of the program.
+priv struct CaptureChanges {
+    priv by_slot: Map<u32, Vec<lina.syntax.Span>> = Map.new()
+    priv loops: Vec<lina.syntax.Span> = []
+    /// Closures that only live as long as the call they are an argument of, by expression.
+    priv only_during: Set<u32> = Set.new()
+    /// Local closure calls already added, by call expression.
+    priv added: Set<u32> = Set.new()
+}
+
+priv fn capture_changes(c: Checker, m: lina.syntax.Module) -> CaptureChanges {
+    let out = CaptureChanges {}
+    if c.out.closures.len() == 0 { return out }
+    for (slot, at) in c.local_changes { out.add(slot, at) }
+    for st in m.stmts {
+        match st.kind {
+            .While { .. } | .WhileLet { .. } | .Loop(_) | .For { .. } | .ForCollect { .. } => out.loops.push(st.span)
+            _ => {}
+        }
+    }
+    for e in m.exprs {
+        match e.kind {
+            .While { .. } | .WhileLet { .. } | .Loop(_) | .For { .. } => out.loops.push(e.span)
+            _ => {}
+        }
+    }
+    out
+}
+
+priv fn CaptureChanges.add(mut h: CaptureChanges, slot: u32, at: lina.syntax.Span) {
+    let spans = h.by_slot.remove(slot) ?? []
+    spans.push(at)
+    h.by_slot.insert(slot, spans)
+}
+
+/// Adds the changes that calls of local closures make, whether by name or as a callback.
+priv fn add_local_call_changes(mut h: CaptureChanges, c: Checker, m: lina.syntax.Module) {
+    let sites = c.closure_call_sites.clone()
+    for site in c.closure_cb_arg_sites { sites.push(site) }
+    for (at, slot) in sites {
+        if h.added.contains(at) { continue }
+        let .Some(k) = c.closure_of_local.lookup(slot) else { continue }
+        if !c.out.closures[k].local || c.out.closures[k].changes.len() == 0 { continue }
+        let _ = h.added.insert(at)
+        let sp = m.expr(lina.syntax.ExprId { raw: at }).span
+        for changed in c.out.closures[k].changes { h.add(changed, sp) }
+    }
+}
+
+/// The first change made outside closure `k` to one of its captures that can run after the
+/// closure is made: one written later, or one in a loop that goes round past both.
+priv fn first_change_after(h: CaptureChanges, c: Checker, m: lina.syntax.Module, k: u64) -> Option<(u32, lina.syntax.Span)> {
+    let cl = c.out.closures[k]
+    if cl.named is .Some(_) { return .None }
+    let made = m.expr(lina.syntax.ExprId { raw: cl.expr }).span
+    let first: Option<(u32, lina.syntax.Span)> = .None
+    for slot in cl.captures {
+        let .Some(spans) = h.by_slot.get_view(slot) else { continue }
+        for at in spans {
+            if span_within(at, made) { continue }
+            if at.start < made.end && !h.loops_past(c, slot, made, at) { continue }
+            if first is .None || first is .Some(f) && at.start < f.1.start { first = .Some((slot, at)) }
+        }
+    }
+    first
+}
+
+/// True when one loop holds both the closure and the change, and the local outlives a round.
+priv fn CaptureChanges.loops_past(h: CaptureChanges, c: Checker, slot: u32, made: lina.syntax.Span, at: lina.syntax.Span) -> bool {
+    for l in h.loops {
+        if !span_within(made, l) || !span_within(at, l) { continue }
+        if c.def_tables.locals.get_cloned(slot) is .Some(def) && span_within(def, l) { continue }
+        return true
+    }
+    false
+}
+
+/// Fills `CaptureChanges.only_during`: closures written as an argument of a call that is over,
+/// closure and all, before the next statement runs.
+priv fn note_passing_closures(mut h: CaptureChanges, c: Checker, m: lina.syntax.Module) {
+    for g in c.out.globals {
+        if !g.is_const && ty_holds_fn(c.out, g.ty) { return }
+    }
+    for i in 0..m.exprs.len() {
+        let (recv, args) = match m.exprs[i].kind {
+            .Await(_) => return
+            .Call { args, .. } => (Option<lina.syntax.ExprId>.None, args.clone())
+            .MethodCall { recv, args, .. } => (Option<lina.syntax.ExprId>.Some(recv), args.clone())
+            _ => continue
+        }
+        let target = c.out.target[i]
+        if target is .Hof || target is .Variant(_, _) || target is .CallValue || target is .InlineClosure(_) { continue }
+        let takes_fn = for a in args { if c.out.expr_ty[a.value.raw] is .Fn { .. } { break true } } else { false }
+        if !takes_fn { continue }
+        // Anything else that takes a closure can be the host's: it may call it later.
+        let .Fn(f) = target else {
+            h.only_during = Set.new()
+            return
+        }
+        let info = c.out.fns[f]
+        if info.blood_bind.is_some() || info.host {
+            h.only_during = Set.new()
+            return
+        }
+        if ty_holds_fn(c.out, c.out.expr_ty[i]) { continue }
+        let skip: u64 = if recv is .Some(r) {
+            if info.params.len() > 0 && info.params[0].inout && ty_holds_fn(c.out, c.out.expr_ty[r.raw]) { continue }
+            1
+        } else { 0 }
+        let kept = c.out.fn_effect_needs[f.to_u64()].len() > 0
+        for k in skip..info.params.len() {
+            if info.params[k].inout && ty_holds_fn(c.out, info.params[k].ty) { kept = true }
+        }
+        if kept { continue }
+        for a in args { let _ = h.only_during.insert(a.value.raw) }
+    }
+}
+
+/// Refuses a change to a local that a closure already copied and would never see.
+priv fn check_kept_captures(mut c: Checker, m: lina.syntax.Module) {
+    let changes = capture_changes(c, m)
+    if changes.by_slot.len() == 0 { return }
+    add_local_call_changes(mut changes, c, m)
+    note_passing_closures(mut changes, c, m)
+    for k in 0..c.out.closures.len() {
+        let cl = c.out.closures[k]
+        if cl.local || cl.mono_args.len() > 0 || changes.only_during.contains(cl.expr) { continue }
+        let .Some((slot, at)) = first_change_after(changes, c, m, k) else { continue }
+        // A closure that changes its own copy already has rules of its own.
+        if cl.changes.contains(slot) { continue }
+        let told = false
+        for d in c.out.diags {
+            if d.at.start == at.start { told = true }
+        }
+        if told { continue }
+        let name = c.out.locals[slot].name.clone()
+        let label = closure_user_label(c, k.to_u32())
+        let who = if label.starts_with("closure #") { "a closure made earlier" } else { label }
+        report(mut c, at, "$who has its own copy of `$name` from when it was made, so this change does not reach it: make the closure after the change, pass `$name` to it as a parameter, or copy `$name` into a second local for the closure to keep")
+    }
+}

@@ -64,12 +64,16 @@ check (parse_port("http") catch 8080) == 8080
 
 Also in the language: enums with `match` that must cover every case, tuples, generics, pacts (`pact Priced { fn price(self) -> usd }`, `impl Priced for Book`, `fn total<T: Priced>(xs: [T])`), dicts, closures, `for .. collect`, f-strings, `where` and `ensures` on functions, top-level state, and fixed-width numbers, `span<T>` and SIMD for code at the machine boundary.
 
-Four rules worth knowing:
+Rules worth knowing:
 
 - `==` works on any plain data, floats included, by IEEE rules (`nan != nan`). Only dict keys and `unique` refuse floats.
 - `let d = g.debts[0]` copies the element. Changing `d` and then reading `g` again is refused unless you store `d` back or write `.copy()`.
 - A pact stored in a field or list (`l: Shape`) holds any implementer, and a bare `l: Shape` parameter then takes one too.
-- `subscript steps(n: int) -> int { .. yield i .. }` is a function that returns the list of what it yields, so its body must end.
+- `subscript steps(n: int) -> int { .. yield i .. }` is a function that returns the list of what it yields, so its body must end. In an `impl`, `subscript live() -> T` is read as `s.live`, and `subscript nth(i: int) -> T` as `s.nth[i]`. These only read.
+- A closure called by its name reads the locals around it as they are at the call. A closure kept as a value (stored, returned, or put in a list) holds its own copy of them, so `lina check` refuses a later change to one of them.
+- `impl Ord for T` decides `<`, `sorted()` and `sorted_by(..)`. The VM refuses `min`, `max` and orders of a tuple or record that holds such a type.
+- `impl Arbitrary for T` brings in the pact from `std::arb` with `int::gen(size)` and `float::gen(size)`.
+- `lina test` goes on after a check that does not hold, and shows what the program printed.
 
 Unit types and glued literal suffixes can group factors, as in `m^3/(kg*s^2)`
 and `16.0(m/s)^2`. A dimensional quantity raised with `.pow(k)` or `^ k`
