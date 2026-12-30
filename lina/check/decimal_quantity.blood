@@ -1,0 +1,175 @@
+namespace lina.check
+
+priv fn unit_type_scale(c: Checked, m: lina.syntax.Module, id: lina.syntax.TypeId) -> Option<ExactScale> {
+    match m.type_expr(id).kind {
+        .Name(name) => {
+            let .Some(unit) = c.parse_unit_expr_in(name) else { return .None }
+            unit.exact_scale()
+        }
+        .UnitProduct { lhs, rhs } | .UnitQuotient { num: lhs, den: rhs } => {
+            let .Some(left) = unit_type_scale(c, m, lhs) else { return .None }
+            let .Some(right) = unit_type_scale(c, m, rhs) else { return .None }
+            if m.type_expr(id).kind is .UnitProduct { ExactScale.mul(left, right) } else { ExactScale.div(left, right) }
+        }
+        .UnitPow { base, exp } => {
+            let .Some(scale) = unit_type_scale(c, m, base) else { return .None }
+            if exp < -127 || exp > 127 { return .None }
+            ExactScale.powi(scale, exp.to_i32())
+        }
+        _ => .None
+    }
+}
+
+priv fn measured_decimal(owner: u32, dim: Dim, scale: ExactScale) -> Ty {
+    if dim.is_none() && scale == ExactScale.one() { .Struct(owner) }
+    else { .DecimalQuantity { owner, dim, scale } }
+}
+
+priv fn resolve_decimal_quantity(mut c: Checker, m: lina.syntax.Module, at: lina.syntax.Span, args: [lina.syntax.TypeId]) -> Ty {
+    if args.len() != 1 {
+        report(mut c, at, "`dec<U>` takes one unit")
+        return .Error
+    }
+    let .Some(owner) = find_struct(c, "Decimal::Decimal") else {
+        report(mut c, at, "`dec<U>` requires the standard Decimal kit")
+        return .Error
+    }
+    let ty = resolve_type(mut c, m, args[0])
+    if ty is .Error { return .Error }
+    if number_dim(ty) is .Some(dim) && unit_type_scale(c.out, m, args[0]) is .Some(scale) {
+        return measured_decimal(owner, dim.unstep(), scale)
+    }
+    report(mut c, at, "`dec<U>` requires a unit with an exact scale")
+    .Error
+}
+
+// The coefficient stays in its written unit. In particular, usd/lb never
+// rounds through a nonterminating decimal in coherent base units.
+priv fn decimal_quantity_literal(c: Checked, m: lina.syntax.Module, id: lina.syntax.ExprId) -> Option<(str, Dim, ExactScale)> {
+    match m.expr(id).kind {
+        .Quantity { number, unit } => {
+            let .Some(text) = decimal_literal_text(m, number) else { return .None }
+            let .Some(u) = c.parse_unit_expr_in(unit) else { return .None }
+            let .Some(scale) = u.exact_scale() else { return .None }
+            .Some((text, u.dim.unstep(), scale))
+        }
+        .Unary { op: .Neg, operand } => {
+            if decimal_quantity_literal(c, m, operand) is .Some((text, dim, scale)) {
+                if text.starts_with("-") { return .Some((text[1..text.len()].clone(), dim, scale)) }
+                return .Some(("-$text", dim, scale))
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+priv fn contextual_decimal_literal(mut c: Checker, m: lina.syntax.Module, id: lina.syntax.ExprId, hint: Ty) -> Option<Ty> {
+    let .Some(owner) = c.out.decimal_struct(hint) else { return .None }
+    let text: Option<str> = if hint is .DecimalQuantity { dim, scale, .. } {
+        if decimal_quantity_literal(c.out, m, id) is .Some((raw, got_dim, got_scale)) && got_dim == dim {
+            if got_scale == scale { .Some(raw) }
+            else if ExactScale.div(got_scale, scale) is .Some(ratio)
+                && ExactDec.parse(raw) is .Some(value) && value.scale_exact(ratio) is .Some(exact) {
+                .Some(exact.format(.Bare))
+            } else { .None }
+        } else { .None }
+    } else {
+        decimal_literal_text(m, id)
+    }
+    let .Some(raw) = text else { return .None }
+    match lina.rt.decimal_parse(raw) {
+        .Ok(canonical) => {
+            c.out.decimal_literals.insert(id.raw, move canonical)
+            .Some(if hint is .DecimalQuantity { .. } { hint.clone() } else { .Struct(owner) })
+        }
+        .Err(message) => {
+            report(mut c, m.expr(id).span, move message)
+            .Some(.Error)
+        }
+    }
+}
+
+priv fn decimal_operand(mut c: Checker, m: lina.syntax.Module, id: lina.syntax.ExprId, ty: Ty, other: Ty, owner: u32, same_unit: bool) -> Option<Ty> {
+    if c.out.decimal_struct(ty).is_some() { return .Some(ty.clone()) }
+    let expected: Ty = if same_unit && other is .DecimalQuantity { .. } {
+        other.clone()
+    } else if decimal_quantity_literal(c.out, m, id) is .Some((_, dim, scale)) {
+        measured_decimal(owner, dim, scale)
+    } else { .Struct(owner) }
+    let .Some(converted) = contextual_decimal_literal(mut c, m, id, expected) else { return .None }
+    c.out.expr_ty[id.raw] = converted.clone()
+    .Some(converted)
+}
+
+priv fn decimal_measure(ty: Ty) -> (Dim, ExactScale) {
+    if ty is .DecimalQuantity { dim, scale, .. } { (dim, scale) }
+    else { (NO_DIM, ExactScale.one()) }
+}
+
+priv fn decimal_left_hint(c: Checked, m: lina.syntax.Module, hint: Option<Ty>, lhs: lina.syntax.ExprId, op: lina.syntax.BinOp) -> Option<Ty> {
+    if hint is .Some(.DecimalQuantity { owner, .. }) && (op is .Mul || op is .Div) {
+        if decimal_quantity_literal(c, m, lhs) is .Some((_, dim, scale)) {
+            return .Some(measured_decimal(owner, dim, scale))
+        }
+        if decimal_literal_text(m, lhs).is_some() { return .Some(.Struct(owner)) }
+    }
+    hint.clone()
+}
+
+priv fn check_decimal_quantity_binary(
+    mut c: Checker, m: lina.syntax.Module, id: lina.syntax.ExprId, op: lina.syntax.BinOp,
+    lhs: lina.syntax.ExprId, l: Ty, rhs: lina.syntax.ExprId, r: Ty,
+) -> Ty {
+    let at = m.expr(id).span
+    let owner = c.out.decimal_struct(l) ?? c.out.decimal_struct(r) ?? 0
+    let product = op is .Mul || op is .Div
+    let left = decimal_operand(mut c, m, lhs, l, r, owner, !product)
+    let right = decimal_operand(mut c, m, rhs, r, l, owner, !product)
+    if left is .Some(lt) && right is .Some(rt) {
+        let (ld, ls) = decimal_measure(lt)
+        let (rd, rs) = decimal_measure(rt)
+        if product || (ld == rd && ls == rs) {
+            let dim = if op is .Mul { ld.times(rd) } else if op is .Div { ld.per(rd) } else { ld }
+            let combined: Option<ExactScale> = if op is .Mul { ExactScale.mul(ls, rs) } else if op is .Div { ExactScale.div(ls, rs) } else { .Some(ls) }
+            if combined is .Some(scale) {
+                let repr: Ty = .Struct(owner)
+                if try_pact_binary_op(mut c, m, at, id, op, lhs, repr, rhs, repr) is .Some(_) {
+                    return if is_comparison(op) { .Bool } else { measured_decimal(owner, dim, scale) }
+                }
+                if op is .Lt || op is .Le || op is .Gt || op is .Ge {
+                    let name = match op { .Lt => "lt", .Le => "le", .Gt => "gt", _ => "ge" }
+                    if find_inherent_fn(c, name, .Some(owner)) is .Some(f) {
+                        c.out.target[id.raw] = .Fn(f)
+                        c.out.op_methods.insert(id.raw, OpMethodInfo { fn_idx: f, swapped: false })
+                        record_def_fn(mut c, id, f)
+                        return .Bool
+                    }
+                }
+            }
+        }
+    }
+    report(mut c, at, "decimal operator requires exact operands with compatible units, found `${c.out.show_ty(l)}` and `${c.out.show_ty(r)}`")
+    .Error
+}
+
+priv fn check_measured_decimal_method(
+    mut c: Checker, m: lina.syntax.Module, at: lina.syntax.Span, id: lina.syntax.ExprId,
+    ty: Ty, owner: u32, name: str, args: [lina.syntax.Arg], explicit: [Ty],
+) -> Ty {
+    let method = if name == "to_str" { "decimal_text" } else { name }
+    if method == "abs" || method == "round" || method == "decimal_text" || method == "fixed" {
+        if find_inherent_fn(c, method, .Some(owner)) is .Some(f) {
+            if !explicit.is_empty() { report(mut c, at, "`$name` takes no type arguments") }
+            check_args(mut c, m, at, args, f, 1)
+            c.out.target[id.raw] = .Fn(f)
+            record_def_fn(mut c, id, f)
+            check_call_effects(mut c, at, id, f)
+            let ret = c.out.fns[f].ret
+            return if ret == .Struct(owner) { ty.clone() } else { ret.clone() }
+        }
+    }
+    for arg in args { let _ = infer(mut c, m, arg.value, .None) }
+    report(mut c, at, "`${c.out.show_ty(ty)}` has no method `$name`")
+    .Error
+}
