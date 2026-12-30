@@ -82,6 +82,15 @@ int32_t lina_host_call(
         if (fn_id == 3u) {
             return write_tlv_utf8(resp_tlv_out, resp_tlv_cap, resp_tlv_len_out, "boom", 1);
         }
+        if (fn_id == 4u) {
+            if (resp_tlv_cap < 9u) return -3;
+            resp_tlv_out[0] = 0x02u;
+            memset(resp_tlv_out + 1, 0, 8u);
+            resp_tlv_out[1] = 0x80u;
+            resp_tlv_out[2] = 0x02u; // 640
+            *resp_tlv_len_out = 9u;
+            return 0;
+        }
         return -3;
     }
 

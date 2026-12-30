@@ -235,15 +235,9 @@ priv fn parse_use_modules(raw: str) -> Vec<str> {
     [mod_name]
 }
 
-/// True when `msg` only says that the page names something a host module or the `ui` module
-/// supplies. The manifest checks the page alone, without `lina/std/ui.lina` or the host's
-/// modules, so those names are unknown here and are no fault of the page.
+/// True when `msg` only says that the page names something an unregistered host module supplies.
+/// Bundled pure `std` modules (such as `std::ui`) and registered host kits load for real.
 priv fn is_unembedded_host_diag(msg: str, host_mods: Set<str>) -> bool {
-    if msg == "no pact is named `ui::Face` here"
-        || msg == "the generic type `View` is not supported yet"
-        || (msg.starts_with("`ui::") && msg.ends_with("` is not supported yet")) {
-        return true
-    }
     if msg == "no pact is named `Game` here"
         || msg == "no pact is named `game::Game` here"
         || msg == "no pact is named `Draw` here"
@@ -318,7 +312,17 @@ priv fn collect_span_deps(
                         let _ = deps.types.insert(owner.clone())
                         let _ = deps.calls.insert("$owner::${finfo.name}")
                     } else if finfo.name != "__host_marks" {
-                        let _ = deps.calls.insert(finfo.name.clone())
+                        if (try finfo.name.find("::")) is .Ok(colon) {
+                            let mod_prefix = finfo.name[0..colon]
+                            if !declared_types.contains(mod_prefix) && (known_mods.contains(mod_prefix) || is_known_host_module(mod_prefix)) {
+                                note_native_fx(finfo.name, mut deps.fx)
+                                let _ = deps.natives.insert(finfo.name.clone())
+                            } else {
+                                let _ = deps.calls.insert(finfo.name.clone())
+                            }
+                        } else {
+                            let _ = deps.calls.insert(finfo.name.clone())
+                        }
                     }
                 }
                 .LibCall(mi, lfi) if mi.to_u64() < c.lib_mods.len() && lfi.to_u64() < c.lib_mods[mi].fns.len() => {
@@ -504,16 +508,24 @@ priv fn infer_let_model(
     }
 }
 
+priv fn in_root_span(sp: lina.syntax.Span, root_base: u32, root_end: u32) -> Option<u32> {
+    if sp.start >= root_base && sp.end <= root_end {
+        .Some(sp.start - root_base)
+    } else {
+        .None
+    }
+}
+
 priv fn build_manifest(source: str) -> Result<Manifest, str> {
-    let m = lina.syntax.parse(source) catch {
+    let raw_m = lina.syntax.parse(source) catch {
         lina.syntax.Error { at, message } => return .Err("parse at byte ${at.start}: $message")
     }
     let page_marks = scan_page_marks(source)
     let uses_set: Set<str> = Set.new()
     let all_use_mods: Set<str> = Set.new()
-    for idx in 0..m.items.len() {
-        if m.items[idx] is .Use(raw) {
-            let span = m.use_spans.lookup(idx.to_u32()) ?? lina.syntax.Span { start: 0, end: 0 }
+    for idx in 0..raw_m.items.len() {
+        if raw_m.items[idx] is .Use(raw) {
+            let span = raw_m.use_spans.lookup(idx.to_u32()) ?? lina.syntax.Span { start: 0, end: 0 }
             let mods = parse_use_modules(raw)
             let is_own = region_of_offset(page_marks, span.start).is_empty()
             for k in 0..mods.len() {
@@ -524,10 +536,30 @@ priv fn build_manifest(source: str) -> Result<Manifest, str> {
             }
         }
     }
+
+    let loaded = load_virtual_program("<page>", source, false, true)
+    if !loaded.diags.is_empty() {
+        let d = loaded.diags[0]
+        return .Err("parse at byte ${d.at.start}: ${d.message}")
+    }
+    let root_base: u32 = 0u32
+    let root_end: u32 = source.len().to_u32()
+    for f in loaded.source_map.files {
+        if f.path == "<page>" {
+            root_base = f.base
+            root_end = f.base + f.len
+        }
+    }
+    let m = loaded.module
     let c = lina.check.check(m)
     for d in c.diags {
         if !is_unembedded_host_diag(d.message, all_use_mods) {
-            return .Err("check at byte ${d.at.start}: ${d.message}")
+            let off = if d.at.start >= root_base && d.at.start <= root_end {
+                d.at.start - root_base
+            } else {
+                d.at.start
+            }
+            return .Err("check at byte $off: ${d.message}")
         }
     }
 
@@ -544,6 +576,7 @@ priv fn build_manifest(source: str) -> Result<Manifest, str> {
     for item in m.items {
         match item {
             .Struct(s) => {
+                if in_root_span(s.span, root_base, root_end).is_none() { continue }
                 let _ = declared_types.insert(s.name.clone())
                 for mf in s.methods {
                     let full = "${s.name}::${mf.name}"
@@ -553,9 +586,11 @@ priv fn build_manifest(source: str) -> Result<Manifest, str> {
                 }
             }
             .Enum(e) => {
+                if in_root_span(e.span, root_base, root_end).is_none() { continue }
                 let _ = declared_types.insert(e.name.clone())
             }
             .PactImpl(imp) => {
+                if in_root_span(imp.span, root_base, root_end).is_none() { continue }
                 let _ = declared_types.insert(imp.target.clone())
                 if imp.pact == "Game" || imp.pact == "game::Game" {
                     game_impl = true
@@ -569,6 +604,7 @@ priv fn build_manifest(source: str) -> Result<Manifest, str> {
             }
             .Fn(f) => {
                 if f.name == "__host_marks" || f.from_std { continue }
+                let .Some(rel_fn_start) = in_root_span(f.span, root_base, root_end) else { continue }
                 if f.pact is .Some(pname) {
                     if pname == "Game" || pname == "game::Game" { game_impl = true }
                     if f.owner is .Some(target) {
@@ -585,7 +621,7 @@ priv fn build_manifest(source: str) -> Result<Manifest, str> {
                     key
                 } else {
                     let _ = fns.insert(f.name.clone())
-                    if region_of_offset(page_marks, f.span.start).is_empty() {
+                    if region_of_offset(page_marks, rel_fn_start).is_empty() {
                         let _ = own_fns.insert(f.name.clone())
                     }
                     if f.ret is .Some(rt) && m.type_expr(rt).kind is .Name(rname) {
@@ -596,8 +632,9 @@ priv fn build_manifest(source: str) -> Result<Manifest, str> {
                 if !f.attrs.is_empty() {
                     let attr_names: Vec<str> = Vec.with_capacity(f.attrs.len())
                     let attr_args: Vec<Vec<str>> = Vec.with_capacity(f.attrs.len())
-                    let mark_start = f.attrs[0].span.start
-                    let head_offset = std.num.min(mark_start, f.span.start)
+                    let raw_mark_start = f.attrs[0].span.start
+                    let rel_mark_start = if raw_mark_start >= root_base { raw_mark_start - root_base } else { rel_fn_start }
+                    let head_offset = std.num.min(rel_mark_start, rel_fn_start)
                     for a in f.attrs {
                         attr_names.push(a.name.clone())
                         let cleaned: Vec<str> = Vec.with_capacity(a.args.len())
@@ -608,9 +645,9 @@ priv fn build_manifest(source: str) -> Result<Manifest, str> {
                         name: full_name
                         marks: move attr_names
                         doc: doc_above_offset(source, f.doc, head_offset)
-                        r#region: region_of_offset(page_marks, f.span.start)
+                        r#region: region_of_offset(page_marks, rel_fn_start)
                         args: move attr_args
-                        line: line_1based(source, f.span.start)
+                        line: line_1based(source, rel_fn_start)
                     })
                 }
             }
@@ -625,8 +662,9 @@ priv fn build_manifest(source: str) -> Result<Manifest, str> {
             match item {
                 .Stmt(sid) => {
                     let st = m.stmt(sid)
+                    let .Some(rel_st_start) = in_root_span(st.span, root_base, root_end) else { continue }
                     if st.kind is .Let { name, ty, value, unwrap: false, .. } && name != "_"
-                        && region_of_offset(page_marks, st.span.start).is_empty() {
+                        && region_of_offset(page_marks, rel_st_start).is_empty() {
                         if infer_let_model(m, c, ty, value, fn_ret_models) is .Some(model) && models.contains(model) {
                             let canvas = canvases.contains(model)
                             let writes = has_type_method(methods, model, "page_writes")
@@ -644,6 +682,7 @@ priv fn build_manifest(source: str) -> Result<Manifest, str> {
                     }
                 }
                 .Struct(s) => {
+                    if in_root_span(s.span, root_base, root_end).is_none() { continue }
                     for a in s.attrs {
                         if a.name == "card" && models.contains(s.name) && seen_card_models.insert(s.name.clone()) {
                             let kind = if !a.args.is_empty() {
@@ -667,7 +706,8 @@ priv fn build_manifest(source: str) -> Result<Manifest, str> {
                     }
                 }
                 .PactImpl(imp) => {
-                    if models.contains(imp.target) && card_attr_above(source, imp.span.start) is .Some(cargs)
+                    let .Some(rel_imp_start) = in_root_span(imp.span, root_base, root_end) else { continue }
+                    if models.contains(imp.target) && card_attr_above(source, rel_imp_start) is .Some(cargs)
                         && seen_card_models.insert(imp.target.clone()) {
                         let kind = if !cargs.is_empty() {
                             cargs[0].clone()
@@ -699,6 +739,7 @@ priv fn build_manifest(source: str) -> Result<Manifest, str> {
         match item {
             .Fn(f) => {
                 if f.name == "__host_marks" || f.from_std { continue }
+                if in_root_span(f.span, root_base, root_end).is_none() { continue }
                 let key = if f.owner is .Some(owner) { "fn:$owner::${f.name}" } else { "fn:${f.name}" }
                 let deps = graph.remove(key) ?? SiteDeps {}
                 for need in f.needs {
@@ -713,9 +754,11 @@ priv fn build_manifest(source: str) -> Result<Manifest, str> {
                 graph.insert(move key, move deps)
             }
             .Stmt(sid) => {
+                if in_root_span(m.stmt(sid).span, root_base, root_end).is_none() { continue }
                 collect_span_deps(m, c, m.stmt(sid).span, fns, methods, declared_types, all_use_mods, mut script_deps)
             }
             .Const(cd) => {
+                if in_root_span(cd.span, root_base, root_end).is_none() { continue }
                 collect_span_deps(m, c, cd.span, fns, methods, declared_types, all_use_mods, mut script_deps)
             }
             _ => {}

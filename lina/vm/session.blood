@@ -112,6 +112,156 @@ priv struct SnapshotBox {
     priv slots: Vec<VmSnapshot>
 }
 
+priv struct KitRegistry {
+    priv kits: Map<str, str> = Map.new()
+}
+
+priv const KIT_REGISTRY_KEY: std.hot.BoxKey<KitRegistry> = std.hot.box_key<KitRegistry>()
+priv const HOT_IMG_PREFIX_MASK: u64 = 0xFFF_FFFFu64 << 36u64
+
+priv fn hot_image_prefix() -> Option<(u64, bool)> {
+    let .Ok(probe) = std.hot.try_box_new_shared<u64>(0u64) else { return .None }
+    let prefix = probe & HOT_IMG_PREFIX_MASK
+    let first_ever = (probe & 0xFFFFu64) == 1u64 && ((probe >> 16u64) & 0xF_FFFFu64) == 1u64
+    let _ = std.hot.try_box_drop<u64>(probe)
+    .Some((prefix, first_ever))
+}
+
+priv fn claim_existing_kit_registry(prefix: u64) -> Option<(std.hot.BoxLease<KitRegistry>, KitRegistry)> {
+    let limit: u64 = if std.os.target() is .Wasm { 1024u64 } else { 65536u64 }
+    let gen1: u64 = 1u64 << 16u64
+    for slot in 1u64..limit {
+        let candidate = prefix | gen1 | slot
+        match std.hot.try_box_ticket<KitRegistry>(candidate, KIT_REGISTRY_KEY) {
+            .Claimed(ticket) => return .Some(std.hot.box_open(move ticket))
+            .Busy | .Invalid => {}
+        }
+    }
+    .None
+}
+
+priv fn normalize_kit_virtual_path(raw: str) -> Option<str> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return .None }
+    let prefixed = if trimmed.starts_with("/") { trimmed.clone() } else { "/$trimmed" }
+    let norm = lina.load.normalize_path(prefixed)
+    if norm.is_empty() || norm == "/" || norm.starts_with("/..") { return .None }
+    let slash: u64 = 0u64
+    for i in 0..norm.len() {
+        if norm.byte(i) == '/' { slash = i }
+    }
+    let base = norm[slash + 1u64..norm.len()]
+    if base.is_empty() { return .None }
+    let has_ext = for i in 0..base.len() {
+        if base.byte(i) == '.' { break true }
+    } else { false }
+    if has_ext { .Some(norm) } else { .Some("$norm.lina") }
+}
+
+priv fn register_kit_impl(raw_path: str, src_text: str) -> i32 {
+    let .Some(vpath) = normalize_kit_virtual_path(raw_path) else { return -1 }
+    let .Some((prefix, first_ever)) = hot_image_prefix() else { return -2 }
+    if !first_ever {
+        if claim_existing_kit_registry(prefix) is .Some((lease, reg)) {
+            reg.kits.insert(move vpath, src_text)
+            std.hot.box_restore(move lease, move reg)
+            return 0
+        }
+    }
+    let parked: Vec<u64> = []
+    let created = false
+    let initial = KitRegistry {}
+    initial.kits.insert(move vpath, src_text)
+    let pending: Option<KitRegistry> = .Some(move initial)
+    while pending is .Some(next_reg) {
+        pending = .None
+        match std.hot.try_box_new_shared_with_key<KitRegistry>(move next_reg, KIT_REGISTRY_KEY) {
+            .Ok(h) => {
+                if ((h >> 16u64) & 0xF_FFFFu64) == 1u64 {
+                    created = true
+                    break
+                }
+                let .Some(taken) = std.hot.try_box_take<KitRegistry>(h) else {
+                    parked.push(h)
+                    break
+                }
+                let stub = KitRegistry {}
+                let _ = std.hot.try_box_put<KitRegistry>(h, move stub)
+                parked.push(h)
+                pending = .Some(move taken)
+            }
+            .Err(_) => break
+        }
+    }
+    for old in parked {
+        let _ = std.hot.try_box_drop<KitRegistry>(old)
+    }
+    if created { 0 } else { -2 }
+}
+
+priv fn clear_kits_impl() {
+    let .Some((prefix, first_ever)) = hot_image_prefix() else { return }
+    if first_ever { return }
+    if claim_existing_kit_registry(prefix) is .Some((lease, reg)) {
+        reg.kits.clear()
+        std.hot.box_restore(move lease, move reg)
+    }
+}
+
+priv fn snapshot_registered_kits() -> Map<str, str> {
+    let .Some((prefix, first_ever)) = hot_image_prefix() else { return Map.new() }
+    if first_ever { return Map.new() }
+    if claim_existing_kit_registry(prefix) is .Some((lease, reg)) {
+        let copy = reg.kits.clone()
+        std.hot.box_restore(move lease, move reg)
+        return copy
+    }
+    Map.new()
+}
+
+priv fn lookup_virtual_kit(registered: Map<str, str>, req_path: str) -> Option<str> {
+    if registered.get_cloned(req_path) is .Some(src) {
+        return .Some(src)
+    }
+    lookup_embedded_std_kit(req_path)
+}
+
+priv fn load_virtual_program(
+    root_path: str,
+    input: str,
+    strict_uses: bool,
+    implicit_ui_fallback: bool = false,
+) -> lina.load.LoadedProgram {
+    let registered = snapshot_registered_kits()
+    let std_kits = embedded_std_kit_names()
+    for k in registered.keys_view() {
+        if k.starts_with("/std/") && k.ends_with(".lina") && k.len() > 10u64 {
+            let name = k[5u64..k.len() - 5u64].clone()
+            if !name.contains("/") && !std_kits.contains(name) {
+                std_kits.push(move name)
+            }
+        }
+    }
+    let extra_ui: Vec<str> = if implicit_ui_fallback && input.contains("ui::") && !registered.contains("/host/ui.lina") {
+        ["ui"]
+    } else {
+        []
+    }
+    let loader = lina.load.Loader.new_with_dirs(
+        root_path,
+        input,
+        .Some("/std"),
+        std_kits,
+        .Some("/host"),
+        strict_uses,
+        extra_ui,
+    )
+    while loader.next_request() is .Some(req_path) {
+        loader.supply(req_path, lookup_virtual_kit(registered, req_path))
+    }
+    loader.finish()
+}
+
 @derive(std.Json)
 priv struct InspectSummaryJson {
     priv pc: i64
@@ -310,36 +460,18 @@ priv fn fault_reason(code: i64, custom: str) -> str {
 }
 
 priv fn load_session_program(input: str) -> (Builder, lina.load.SourceMap, Vec<i64>) fails { Refusal } {
-    let uses_polars = input.contains("polars") || input.contains("DataFrame") || input.contains("PlExpr") || input.contains("GroupBy")
-    let (mod_ast, sm, file_spans): (lina.syntax.Module, lina.load.SourceMap, Vec<lina.check.SourceFileSpan>) = if uses_polars {
-        let loader = lina.load.Loader.new_with_std_kits("<page>", input, .Some("/std"), ["polars"])
-        while loader.next_request() is .Some(req_path) {
-            if req_path == "/std/polars.lina" {
-                loader.supply(req_path, .Some(EMBEDDED_POLARS_KIT.clone()))
-            } else {
-                loader.supply(req_path, .None)
-            }
-        }
-        let loaded = loader.finish()
-        if !loaded.diags.is_empty() {
-            let d = loaded.diags[0]
-            fail Refusal { at: d.at.start, reason: "load: ${d.message}" }
-        }
-        let spans: Vec<lina.check.SourceFileSpan> = []
-        for f in loaded.source_map.files {
-            spans.push(lina.check.SourceFileSpan { base: f.base, end: f.base + f.len, path: f.path.clone() })
-        }
-        (loaded.module, loaded.source_map, spans)
-    } else {
-        let parsed = lina.syntax.parse(input) catch {
-            lina.syntax.Error { at, message } => fail Refusal { at: at.start, reason: "parse: $message" }
-        }
-        let single_sm = lina.load.SourceMap.single("<page>", input)
-        let spans: Vec<lina.check.SourceFileSpan> = [
-            lina.check.SourceFileSpan { base: 0u32, end: input.len().to_u32(), path: "<page>" },
-        ]
-        (parsed, single_sm, spans)
+    let loaded = load_virtual_program("<page>", input, true)
+    if !loaded.diags.is_empty() {
+        let d = loaded.diags[0]
+        let prefix = if d.message.contains("was not registered") { "load" } else { "parse" }
+        fail Refusal { at: d.at.start, reason: "$prefix: ${d.message}" }
     }
+    let file_spans: Vec<lina.check.SourceFileSpan> = []
+    for f in loaded.source_map.files {
+        file_spans.push(lina.check.SourceFileSpan { base: f.base, end: f.base + f.len, path: f.path.clone() })
+    }
+    let mod_ast = loaded.module
+    let sm = loaded.source_map
 
     let prog = compile_module(mod_ast, file_spans, true)?
     let pc_lines: Vec<i64> = Vec.with_capacity(prog.pc_spans.len())
@@ -601,6 +733,23 @@ priv fn run_session_step(
     }
     s.exit_code = res.exit_code
     res
+}
+
+/// Registers or replaces an in-memory kit source under a virtual path such as
+/// `"/host/game.lina"` or `"/std/ui.lina"`.
+/// Returns `0` on success, `-1` on invalid UTF-8 or invalid virtual path, or `-2` if the
+/// slot table is exhausted.
+@export("lina_vm_register_kit")
+pub fn vm_register_kit(path: [u8], source: [u8]) -> i32 {
+    let .Ok(path_str) = try std.text.from_utf8_slice(path) else { return -1 }
+    let .Ok(src_str) = try std.text.from_utf8_slice(source) else { return -1 }
+    register_kit_impl(path_str, move src_str)
+}
+
+/// Empties the in-memory kit registry.
+@export("lina_vm_clear_kits")
+pub fn vm_clear_kits() {
+    clear_kits_impl()
 }
 
 /// Compiles `src` into a resumable `VmSession` stored in `std.hot`.

@@ -95,6 +95,10 @@ pub struct Loader {
     std_dir: Option<str> = .None
     /// Names of kit files (without `.lina`) under `std_dir` for dynamic `use std::Type` lookup.
     std_kits: Vec<str> = []
+    /// Optional virtual directory containing registered `/host/<kit>.lina` kits.
+    priv host_dir: Option<str> = .None
+    /// When true, any unresolved `use <kit>;` or `use std::<kit>;` emits a not-registered diagnostic.
+    priv strict_uses: bool = false
     /// Maps top-level type and pact names in `std_kits` to the kit module that declares them.
     std_symbol_index: Map<str, str> = Map.new()
     /// True once every kit in `std_kits` has been scanned into `std_symbol_index`.
@@ -129,8 +133,34 @@ pub fn Loader.new_with_std(root_path: str, root_src: str, std_dir: Option<str>) 
 /// `lina/std` directory, and the list of kit basenames (without `.lina`) under `std_dir`
 /// used to resolve `use std::Type` and `use std::{TypeA, TypeB}` by scanning the kits.
 pub fn Loader.new_with_std_kits(root_path: str, root_src: str, std_dir: Option<str>, std_kits: Vec<str>) -> Loader {
+    Loader.new_with_dirs(root_path, root_src, std_dir, std_kits, .None, false, [])
+}
+
+priv fn has_inline_module(m: lina.syntax.Module, target: str) -> bool {
+    for item in m.items {
+        if item is .Module(name) && name == target { return true }
+    }
+    false
+}
+
+/// Creates a new `Loader` with virtual `std_dir` and `host_dir` roots, optional `strict_uses`
+/// diagnostics for unregistered modules, and optional extra implicit `std::<kit>` imports.
+pub fn Loader.new_with_dirs(
+    root_path: str,
+    root_src: str,
+    std_dir: Option<str>,
+    std_kits: Vec<str>,
+    host_dir: Option<str>,
+    strict_uses: bool = false,
+    extra_implicit_std: [str] = [],
+) -> Loader {
     let norm_root = normalize_path(root_path)
-    let loader = Loader { std_dir: std_dir.clone(), std_kits: std_kits.clone() }
+    let loader = Loader {
+        std_dir: std_dir.clone()
+        std_kits: std_kits.clone()
+        host_dir: host_dir.clone()
+        strict_uses
+    }
     let effective = if norm_root.ends_with(".memex") { memex_code(root_src) } else { root_src.clone() }
     loader.raw_cache.insert(norm_root.clone(), .Some(root_src.clone()))
     let parsed = try lina.syntax.parse(effective)
@@ -166,6 +196,22 @@ pub fn Loader.new_with_std_kits(root_path: str, root_src: str, std_dir: Option<s
         }
         .Ok(m) => {
             let reqs = module_use_requests(m)
+            for kit in extra_implicit_std {
+                let already = for r in reqs {
+                    if r.alias == .Some(kit.clone()) { break true }
+                } else { false }
+                if !already && !has_inline_module(m, kit) {
+                    reqs.push(UseRequest {
+                        spec: "std::$kit"
+                        alias: .Some(kit.clone())
+                        granting: .None
+                        kind: .Std { mod_name: kit.clone(), imports: [], glob: false }
+                        item_idx: 0
+                        span: lina.syntax.Span { start: 0, end: 0 }
+                        is_implicit: true
+                    })
+                }
+            }
             for req in reqs {
                 if req.kind is .File { loader.has_quoted_use = true }
             }
@@ -437,11 +483,18 @@ priv fn advance(mut loader: Loader) {
                 .File => candidate_paths(from, req.spec)
                 .Std { mod_name, .. } => {
                     if loader.std_dir is .Some(dir) {
-                        if loader.std_kits.len() > 0 && !loader.std_kits.contains(mod_name) {
+                        if loader.host_dir.is_none() && loader.std_kits.len() > 0 && !loader.std_kits.contains(mod_name) {
                             []
                         } else {
                             [join_norm(dir, "$mod_name.lina")]
                         }
+                    } else {
+                        []
+                    }
+                }
+                .Host { mod_name, .. } => {
+                    if loader.host_dir is .Some(hdir) {
+                        [join_norm(hdir, "$mod_name.lina")]
                     } else {
                         []
                     }
@@ -471,9 +524,12 @@ priv fn advance(mut loader: Loader) {
                         let ak = a.clone()
                         let key = unit_key(cand, .Some(ak.clone()))
                         loader.stack[top_idx].alias_keys.insert(ak, key.clone())
-                        if req.kind is .Std { imports, glob, .. } {
-                            is_std = true
-                            loader.stack[top_idx].std_keys.push((key, imports.clone(), glob, req.is_implicit))
+                        match req.kind {
+                            .Std { imports, glob, .. } | .Host { imports, glob, .. } => {
+                                is_std = true
+                                loader.stack[top_idx].std_keys.push((key, imports.clone(), glob, req.is_implicit))
+                            }
+                            .File => {}
                         }
                     } else {
                         if req.kind is .File {
@@ -557,13 +613,44 @@ priv fn advance(mut loader: Loader) {
             } else {
                 req.spec.clone()
             }
+            let msg = if loader.strict_uses {
+                "`use \"${req.spec}\"`: module `${req.spec}` was not registered"
+            } else {
+                missing_include_message(req.spec, primary, from)
+            }
             loader.diags.push(Diag {
-                file: from.clone()
+                file: from
                 text: from_text
                 at: req.span
-                message: missing_include_message(req.spec, primary, from)
+                message: msg
             })
             loader.all_uses_loaded = false
+        } else if loader.strict_uses {
+            match req.kind {
+                .Host { mod_name, .. } => {
+                    if !has_inline_module(loader.stack[top_idx].module, mod_name) {
+                        loader.diags.push(Diag {
+                            file: loader.stack[top_idx].path.clone()
+                            text: loader.stack[top_idx].text.clone()
+                            at: req.span
+                            message: "`use $mod_name`: module `$mod_name` was not registered"
+                        })
+                        loader.all_uses_loaded = false
+                    }
+                }
+                .Std { mod_name, .. } => {
+                    if !req.is_implicit && mod_name != "vm" {
+                        loader.diags.push(Diag {
+                            file: loader.stack[top_idx].path.clone()
+                            text: loader.stack[top_idx].text.clone()
+                            at: req.span
+                            message: "`use std::$mod_name`: module `std::$mod_name` was not registered"
+                        })
+                        loader.all_uses_loaded = false
+                    }
+                }
+                .File => {}
+            }
         }
         loader.stack[top_idx].next_req += 1
         loader.stack[top_idx].probing = false
