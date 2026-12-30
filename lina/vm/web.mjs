@@ -68,6 +68,12 @@ check child.ops_used > 0`)
 assert.equal(child.ok, true)
 assert.equal(child.checks_passed, 4)
 
+assert.deepEqual(source(example("quantity_pacts")), {ok: true, message: "ok: 9 checks\n"})
+const genericSum = "fn sum<T: Add<Out = T>>(a: T, b: T) -> T { a + b }\n"
+for (const operands of ["1.0px, 1.0s", "1.0px↔, 1.0px↕"]) {
+    assert.equal(source.check(genericSum + `let bad = sum(${operands})`).ok, false)
+}
+
 const borrowed = `extern service Host {
     fn invoke(h: u64, op: u32, req: span<u8>, inout data: span<float>) -> i32 = "lina_plugin"
 }
