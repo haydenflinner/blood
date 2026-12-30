@@ -1,0 +1,158 @@
+namespace lina.load
+
+priv fn ecs_wave_literals(groups: [Vec<u64>]) -> str {
+    let waves: Vec<str> = []
+    for group in groups {
+        let ids: Vec<str> = []
+        for index in group { ids.push("$index") }
+        waves.push("[${std.text.join(ids, ", ")}]")
+    }
+    "[${std.text.join(waves, ", ")}]"
+}
+
+priv fn ecs_plan_source(m: lina.syntax.Module, schedule: EcsSchedule, plan: u64, at: lina.syntax.Span, mut layout: EcsLayout) -> str fails { EcsError } {
+    let access: Vec<EcsSystem> = []
+    let src = ""
+    let n = schedule.entries.len()
+    for i in 0..n {
+        let name = schedule.entries[i].name
+        let def = ecs_function(m, name) ?? fail ecs_invalid_schedule(at, "no system named `$name`")
+        let (system, code) = ecs_system(m, def, "${plan}_$i", mut layout)?
+        access.push(system)
+        src.push(code)
+    }
+    let groups = ecs_waves(schedule, access, at)?
+    let args: Vec<str> = []
+    let flags: Vec<str> = []
+    for i in 0..schedule.conditions.len() {
+        args.push("flag_$i: bool")
+        flags.push("flag_$i")
+    }
+    src.push("fn __ecs_plan_$plan(${std.text.join(args, ", ")}) -> Plan! { Plan { id = $plan, flags = [${std.text.join(flags, ", ")}], groups = ${ecs_wave_literals(groups)} } }\n")
+    src.push("""
+        fn __ecs_step_$plan(plan: Plan, world: World) -> StepResult {
+            let w = world
+            let report: [Run] = []
+        """)
+    src.push("\n")
+    for wave in 0..groups.len() {
+        src.push("{\nlet pending: [Cmd] = []\n")
+        for i in groups[wave] {
+            let entry = schedule.entries[i]
+            let key = plan * 256 + i
+            let guards: Vec<str> = ["true"]
+            for flag in entry.conditions { guards.push("plan.flags[$flag]") }
+            if entry.guard is .Some(name) { guards.push("$name(w)") }
+            let guard = std.text.join(guards, " && ")
+            let name = std.json.encode(entry.name)
+            let stage = std.json.encode(entry.stage)
+            src.push("""
+                {
+                    let before = pending.len()
+                    let count = if $guard { __ecs_run_${plan}_$i(w, w.cursors.get($key) ?? 0, &pending) } else { -1 }
+                    let ran = count >= 0
+                    if ran { w.cursors[$key] = w.revision }
+                    report.push(Run { name = $name, stage = $stage, wave = $wave,
+                        ran, skipped = !ran, entities_matched = count.max(0),
+                        writes = pending.len() - before, duration_us = 0 })
+                }
+                """)
+            src.push("\n")
+        }
+        src.push("for cmd in pending { w.commit(cmd) }\n}\n")
+    }
+    src.push("w.steps += 1\n")
+    src.push("StepResult { world = w, report }\n}\n")
+    src
+}
+
+priv fn ecs_plan_api(layout: EcsLayout, count: u64) -> str {
+    let src = """
+        struct Run {
+            name: str, stage: str, wave: int, ran: bool, skipped: bool,
+            entities_matched: int, writes: int, duration_us: int,
+        }
+        struct StepResult { world: World, report: [Run] }
+        struct Plan { id: int, flags: [bool], groups: [[int]] }
+        impl World {
+            fn run(inout self, plan: Plan) -> [Run] {
+                let result = plan.step(self)
+                self = result.world
+                result.report
+            }
+        }
+        impl Plan {
+            fn waves(self) -> [[int]] { self.groups }
+            fn step(self, world: World) -> StepResult {
+                let result = match self.id {
+        """
+    for i in 0..count { src.push("$i => __ecs_step_$i(self, world),\n") }
+    src.push("""
+                    _ => StepResult { world, report = [] },
+                }
+                let next = result.world
+            """)
+        src.push("\n")
+    // Clear every event store, including stores declared after the first plan.
+    for i in 0..layout.events.len() { src.push("next.ev$i = []\n") }
+    src.push("StepResult { world = next, report = result.report }\n}\n}\n")
+    src
+}
+
+priv fn ecs_expand(mut m: lina.syntax.Module) -> str fails { EcsError } {
+    let layout = EcsLayout {}
+    let plans = ""
+    let limit = m.exprs.len()
+    let count: u64 = 0
+    for i in 0..limit {
+        let expr = m.exprs[i].clone()
+        if expr.kind is .MethodCall { recv, name: "compile", args } && args.is_empty() {
+            // Other libraries also have compile methods. Only a chain rooted
+            // at the ECS Schedule constructor belongs to this pass.
+            let root = recv
+            while m.expr(root).kind is .MethodCall { recv: next, .. } { root = next }
+            if !(m.expr(root).kind is .Call { callee, .. }
+                && m.expr(callee).kind is .Path { owner, .. }
+                && (owner == "Schedule" || owner == "ecs::Schedule" || owner == "std::ecs::Schedule")) { continue }
+            let schedule = EcsSchedule {}
+            ecs_read_schedule(m, recv, mut schedule)?
+            plans.push(ecs_plan_source(m, schedule, count, expr.span, mut layout)?)
+            let call_args: Vec<lina.syntax.Arg> = []
+            for condition in schedule.conditions { call_args.push(lina.syntax.Arg { name: .None, value: condition }) }
+            let callee = lina.syntax.ExprId { raw: m.exprs.len().to_u32() }
+            m.exprs.push(lina.syntax.Expr { kind: .Name("__ecs_plan_$count"), span: expr.span })
+            m.exprs[i].kind = .Call { callee, args: call_args }
+            count += 1
+        }
+    }
+    ecs_specialize(mut m, limit, mut layout)?
+    "${ecs_world_source(layout)}${ecs_plan_api(layout, count)}$plans"
+}
+
+priv fn lower_ecs(move module: lina.syntax.Module, move map: SourceMap, mut diags: Vec<Diag>) -> (lina.syntax.Module, SourceMap) {
+    if !has_ecs_import(module) { return (move module, move map) }
+    let code = ecs_expand(mut module) catch {
+        EcsError { at, message } => {
+            let location = map.locate(at)
+            diags.push(Diag { file: location.file.clone(), text: location.text.clone(), at: location.span, message: message.clone() })
+            return (move module, move map)
+        }
+    }
+    let path = "<generated std::ecs>"
+    let kit = lina.syntax.parse(code) catch {
+        lina.syntax.Error { at, message } => {
+            diags.push(Diag { file: path.clone(), text: code.clone(), at, message: message.clone() })
+            return (move module, move map)
+        }
+    }
+    let (expanded, _) = merge_units([
+        LoadedUnit { path: path.clone(), text: code.clone(), module: kit },
+        LoadedUnit { path: "", text: "", module: move module, is_root: true },
+    ])
+    let shifted = SourceMap.single(path, code)
+    let displacement = code.len().to_u32() + 1u32
+    for file in map.files {
+        shifted.files.push(SourceFile { base: file.base + displacement, ..file.clone() })
+    }
+    (expanded, shifted)
+}

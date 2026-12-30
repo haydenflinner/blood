@@ -1,0 +1,166 @@
+namespace lina.load
+
+priv struct EcsEntry {
+    priv name: str
+    priv stage: str
+    priv guard: Option<str> = .None
+    priv conditions: Vec<u64> = []
+}
+
+priv struct EcsSchedule {
+    priv stages: Vec<str> = ["Update"]
+    priv entries: Vec<EcsEntry> = []
+    priv edges: Vec<(str, str)> = []
+    priv conditions: Vec<lina.syntax.ExprId> = []
+}
+
+priv struct EcsSystem {
+    priv name: str
+    priv input: str = ""
+    priv settle: str = ""
+    priv result: str = ""
+    priv arguments: Vec<str> = []
+    priv reads: Vec<str> = []
+    priv writes: Vec<str> = []
+    priv entities: bool = false
+}
+
+priv fn ecs_invalid_schedule(at: lina.syntax.Span, reason: str) -> EcsError {
+    EcsError { at, message: "checked ECS schedule: $reason" }
+}
+
+priv fn ecs_schedule_entry(schedule: EcsSchedule, name: str) -> Option<u64> {
+    for i in 0..schedule.entries.len() {
+        if schedule.entries[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+priv fn ecs_read_schedule(m: lina.syntax.Module, id: lina.syntax.ExprId, mut schedule: EcsSchedule, seed: Option<str> = .None, active: [u64] = []) fails { EcsError } {
+    let e = m.expr(id)
+    if e.kind is .Name(name) && seed is .Some(expected) && name == expected { return }
+    if e.kind is .Call { callee, args } && m.expr(callee).kind is .Path { owner, name }
+        && (owner == "Schedule" || owner == "ecs::Schedule" || owner == "std::ecs::Schedule") {
+        if name == "new" && args.is_empty() { return }
+        if name == "stages" && args.len() == 1 && m.expr(args[0].value).kind is .ListLit(items) {
+            schedule.stages.clear()
+            for item in items {
+                let .Str(stage) = m.expr(item).kind else { fail ecs_invalid_schedule(e.span, "stage names must be string literals") }
+                if schedule.stages.contains(stage) { fail ecs_invalid_schedule(e.span, "duplicate stage `$stage`") }
+                schedule.stages.push(stage.clone())
+            }
+            if schedule.stages.is_empty() { fail ecs_invalid_schedule(e.span, "at least one stage is required") }
+            return
+        }
+    }
+    let .MethodCall { recv, name, args } = e.kind else {
+        fail ecs_invalid_schedule(e.span, "compile a Schedule builder chain at its declaration")
+    }
+    ecs_read_schedule(m, recv, mut schedule, seed, active)?
+    if name == "when" && args.len() == 2 {
+        let branch_args = active.to_vec()
+        branch_args.push(schedule.conditions.len())
+        schedule.conditions.push(args[0].value)
+        let .Lambda { params, body, .. } = m.expr(args[1].value).kind else { fail ecs_invalid_schedule(e.span, "when takes a one-parameter builder lambda") }
+        if params.len() != 1 { fail ecs_invalid_schedule(e.span, "when takes a one-parameter builder lambda") }
+        ecs_read_schedule(m, body, mut schedule, .Some(params[0].clone()), branch_args)?
+        return
+    }
+    if name == "add" || name == "in_stage" {
+        let stage = schedule.stages[0].clone()
+        let slot: u64 = if name == "add" { 0 } else { 1 }
+        if args.len() != slot + 1 { fail ecs_invalid_schedule(e.span, "expected a stage and system or a single system") }
+        if slot == 1 {
+            let .Str(explicit) = m.expr(args[0].value).kind else { fail ecs_invalid_schedule(e.span, "stage names must be string literals") }
+            stage = explicit.clone()
+            if !schedule.stages.contains(stage) { fail ecs_invalid_schedule(e.span, "unknown stage `$stage`") }
+        }
+        let target = ecs_function_name(m, args[slot].value) ?? fail ecs_invalid_schedule(e.span, "system must be a named function")
+        if ecs_schedule_entry(schedule, target).is_some() { fail ecs_invalid_schedule(e.span, "duplicate system `$target`") }
+        schedule.entries.push(EcsEntry { name: target, stage, conditions: active.to_vec() })
+        return
+    }
+    if (name == "after" || name == "before" || name == "run_if") && args.len() == 1 && !schedule.entries.is_empty() {
+        let target = ecs_function_name(m, args[0].value) ?? fail ecs_invalid_schedule(e.span, "expected a named function")
+        let index = schedule.entries.len() - 1
+        let source = schedule.entries[index].name.clone()
+        if name == "run_if" { schedule.entries[index].guard = .Some(target) }
+        else { schedule.edges.push(if name == "after" { (target, source) } else { (source, target) }) }
+        return
+    }
+    fail ecs_invalid_schedule(e.span, "unsupported builder operation `$name`")
+}
+
+priv fn ecs_stage_index(stages: [str], name: str) -> u64 {
+    for i in 0..stages.len() { if stages[i] == name { return i } }
+    stages.len()
+}
+
+priv fn ecs_close_graph(mut paths: Vec<bool>, size: u64) {
+    for through in 0..size {
+        for from in 0..size {
+            if paths[from * size + through] {
+                for to in 0..size {
+                    if paths[through * size + to] { paths[from * size + to] = true }
+                }
+            }
+        }
+    }
+}
+
+priv fn ecs_overlap(a: [str], b: [str]) -> Option<str> {
+    for key in a {
+        for other in b { if key == other { return .Some(key.clone()) } }
+    }
+    .None
+}
+
+priv fn ecs_waves(schedule: EcsSchedule, access: [EcsSystem], at: lina.syntax.Span) -> Vec<Vec<u64>> fails { EcsError } {
+    let n = access.len()
+    if n > 256 { fail ecs_invalid_schedule(at, "at most 256 systems per plan") }
+    let paths: Vec<bool> = Vec.filled(n * n, false)
+    for i in 0..n {
+        let phase = ecs_stage_index(schedule.stages, schedule.entries[i].stage)
+        for j in 0..n {
+            paths[i * n + j] = phase < ecs_stage_index(schedule.stages, schedule.entries[j].stage)
+        }
+    }
+    for edge in schedule.edges {
+        let a = ecs_schedule_entry(schedule, edge.0) ?? fail ecs_invalid_schedule(at, "unknown system `${edge.0}`")
+        let b = ecs_schedule_entry(schedule, edge.1) ?? fail ecs_invalid_schedule(at, "unknown system `${edge.1}`")
+        paths[a * n + b] = true
+    }
+    ecs_close_graph(mut paths, n)
+    for i in 0..n {
+        if paths[i * n + i] { fail ecs_invalid_schedule(at, "ordering cycle at `${access[i].name}`") }
+        for j in (i + 1)..n {
+            if !paths[i * n + j] && !paths[j * n + i] && ecs_overlap(access[i].writes, access[j].writes) is .Some(key) {
+                fail ecs_invalid_schedule(at, "unordered writes: `${access[i].name}` and `${access[j].name}` both write `$key`")
+            }
+        }
+    }
+    for i in 0..n {
+        for j in 0..n {
+            if i != j && !paths[i * n + j] && !paths[j * n + i] && ecs_overlap(access[i].writes, access[j].reads).is_some() {
+                paths[i * n + j] = true
+                ecs_close_graph(mut paths, n)
+            }
+        }
+    }
+    let seen: Vec<bool> = Vec.filled(n, false)
+    let groups: Vec<Vec<u64>> = []
+    let remaining = n
+    while remaining > 0 {
+        let wave: Vec<u64> = []
+        for i in 0..n {
+            if seen[i] { continue }
+            let ready = true
+            for j in 0..n { if !seen[j] && paths[j * n + i] { ready = false } }
+            if ready { wave.push(i) }
+        }
+        if wave.is_empty() { fail ecs_invalid_schedule(at, "ordering cycle") }
+        for i in wave { seen[i] = true; remaining -= 1 }
+        groups.push(move wave)
+    }
+    groups
+}
