@@ -37,7 +37,12 @@ export function load(bytes, dispatch = () => 1, capacity = 1 << 20, hostCall = (
         const buf = allocBytes(encoder.encode(source))
         active = true
         try {
-            const n = mode === "text"
+            const seed = mode !== "check" && vm.lina_run_with_seed
+                ? globalThis.crypto?.getRandomValues(new BigInt64Array(1))[0]
+                : undefined
+            const n = seed !== undefined
+                ? vm.lina_run_with_seed(buf.ptr, buf.len, Number(mode !== "text"), seed, out, capacity)
+                : mode === "text"
                 ? vm.lina_source(buf.ptr, buf.len, out, capacity)
                 : vm.lina_report(buf.ptr, buf.len, Number(mode === "check"), out, capacity)
             if (n === 0) throw Error("Invalid text or insufficient output space")

@@ -109,6 +109,14 @@ standard kits. Check mode lowers reachable functions without invoking them.
 The root script path is `sys::arg(0)`. `sys::args()` contains only the
 arguments after the separator. JavaScript imports need a JS host.
 
+`int::random(limit)` and `float::random(limit)` share a stream. A
+`with Random = Random::seeded(seed) { ... }` region uses the same
+deterministic sequence in AOT and the VM. The native CLI seeds
+unscoped draws from the OS. The browser runner supplies a fresh seed
+from Web Crypto when available. Hosts calling the VM exports directly
+can pass their own seed to `lina_run_with_seed`; source calls without a
+supplied seed start at zero.
+
 **Run trusted code only.** Native scripts can read and write files, inspect
 the environment, access the network and start processes. The builder emits
 an allowlist of Blood adapters from the checked `@blood` declarations in
@@ -137,7 +145,7 @@ and one `lina.sysx.http.WsHub`, and closes all three on return.
 The process, file-lock, TCP, SQLite and WebSocket kits exchange integer
 handles through their hubs. Regex values carry the pattern string. The
 native adapters use `lina.sysx.regex` for matching, `lina.sysx.crypto`
-for the crypto kit, `lina.sysx.sqlite` (`pkg/bsqlite`) for SQLite
+for file hashing, `lina.sysx.sqlite` (`pkg/bsqlite`) for SQLite
 databases, and `lina.sysx.http` for HTTP clients, WebSocket clients and
 local servers. HTTPS and WSS use the early, unaudited `pkg/tls`
 implementation.

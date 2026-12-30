@@ -30,7 +30,14 @@ priv struct CallableFn {
     priv ret_ty: lina.check.Ty
 }
 
+@derive(Copy)
+priv enum Cleanup {
+    Expr(lina.syntax.ExprId)
+    Random(Place)
+}
+
 priv struct Builder {
+    priv source_base: u32 = 0
     priv narrowed: Map<str, Place> = Map.new()
     priv sites: Map<u32, Site> = Map.new()
     priv owner: str = ""
@@ -73,7 +80,7 @@ priv struct Builder {
     priv loop_results: Vec<Place> = []
     priv collectors: Vec<Place> = []
     priv loop_defer_marks: Vec<u64> = []
-    priv defers: Vec<lina.syntax.ExprId> = []
+    priv defers: Vec<Cleanup> = []
 }
 
 priv fn trim_attr_quotes(s: str) -> str {
@@ -564,6 +571,46 @@ priv fn function(mut b: Builder, f: u32, captures: [Place]) -> Place fails { Ref
     pack_values(mut b, captures, 2, f.to_i64())?
 }
 
+priv fn dispatch_pact(mut b: Builder, c: lina.check.Checked, pact: u32, method: u32, receiver: lina.check.Ty, inputs: [Place], at: lina.syntax.Span) -> Place fails { Refusal } {
+    if inputs.is_empty() || !c.pacts[pact].type_params.is_empty() { fail unsupported(at, "generic pact") }
+    let ty = c.unwrap_refined(receiver).clone()
+    if ty is .Param { id: 0, .. } && b.pact_self is .Some(self_ty) { ty = self_ty.clone() }
+    if !(ty is .Param { .. }) {
+        let index = lina.check.find_pact_impl_for_ty(c, pact, ty) ?? fail unsupported(at, "pact implementation")
+        return invoke_pact(mut b, c, index, method, inputs, at)?
+    }
+    let tag = reserve(mut b)?
+    put(mut b, .Tag, tag.start, inputs[0].start, 0, true, 2)
+    let d = reserve(mut b)?
+    let done: Vec<u64> = []
+    let tags: Vec<i64> = []
+    for index in 0..c.pact_impls.len() {
+        let impl_info = c.pact_impls[index]
+        if impl_info.pact != pact { continue }
+        let discriminator = match impl_info.target {
+            .Struct(s) | .GenericStruct { idx: s, .. } => s.to_i64() + 1
+            .Int => -1
+            .Float => -2
+            .Str => -3
+            .Bool => -4
+            _ => fail unsupported(at, "non-struct pact dispatch")
+        }
+        if tags.contains(discriminator) { fail unsupported(at, "pact dispatch requires type specialization") }
+        tags.push(discriminator)
+        let expected = literal(mut b, discriminator)?
+        let ok = binary(mut b, .Eq, tag, expected, false, at)?
+        let next = branch(mut b, .Unless, ok.start)
+        let result = invoke_pact(mut b, c, index.to_u32(), method, inputs, at)?
+        copy_into(mut b, d, result)?
+        done.push(branch(mut b, .Jump))
+        patch(mut b, next)
+    }
+    let missing = literal(mut b, 0, 0.0, false, 0)?
+    put(mut b, .Require, 0, missing.start)
+    for pc in done { patch(mut b, pc) }
+    return d
+}
+
 priv fn invoke_pact(mut b: Builder, c: lina.check.Checked, index: u32, method: u32, inputs: [Place], at: lina.syntax.Span) -> Place fails { Refusal } {
     let impl_info = c.pact_impls[index]
     if impl_info.method_fns[method] is .Some(f) {
@@ -836,43 +883,9 @@ priv fn call(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, targe
         }
     }
     if target is .PactMethod(pact, method) {
-        if inputs.is_empty() || !c.pacts[pact].type_params.is_empty() { fail unsupported(at, "generic pact") }
+        if inputs.is_empty() { fail unsupported(at, "pact receiver") }
         let ty = if recv is .Some((_, t)) { t } else { c.expr_ty[args[0].value.raw] }
-        if ty is .Param { id: 0, .. } && b.pact_self is .Some(self_ty) { ty = self_ty }
-        if !(ty is .Param { .. }) {
-            let index = lina.check.find_pact_impl_for_ty(c, pact, ty) ?? fail unsupported(at, "pact implementation")
-            return invoke_pact(mut b, c, index, method, inputs, at)?
-        }
-        let tag = reserve(mut b)?
-        put(mut b, .Tag, tag.start, inputs[0].start, 0, true, 2)
-        let d = reserve(mut b)?
-        let done: Vec<u64> = []
-        let tags: Vec<i64> = []
-        for index in 0..c.pact_impls.len() {
-            let impl_info = c.pact_impls[index]
-            if impl_info.pact != pact { continue }
-            let discriminator = match impl_info.target {
-                .Struct(s) | .GenericStruct { idx: s, .. } => s.to_i64() + 1
-                .Int => -1
-                .Float => -2
-                .Str => -3
-                .Bool => -4
-                _ => fail unsupported(at, "non-struct pact dispatch")
-            }
-            if tags.contains(discriminator) { fail unsupported(at, "pact dispatch requires type specialization") }
-            tags.push(discriminator)
-            let expected = literal(mut b, discriminator)?
-            let ok = binary(mut b, .Eq, tag, expected, false, at)?
-            let next = branch(mut b, .Unless, ok.start)
-            let result = invoke_pact(mut b, c, index.to_u32(), method, inputs, at)?
-            copy_into(mut b, d, result)?
-            done.push(branch(mut b, .Jump))
-            patch(mut b, next)
-        }
-        let missing = literal(mut b, 0, 0.0, false, 0)?
-        put(mut b, .Require, 0, missing.start)
-        for pc in done { patch(mut b, pc) }
-        return d
+        return dispatch_pact(mut b, c, pact, method, ty, inputs, at)?
     }
     if target is .Fn(f) {
         let .Fn(def) = m.items[b.functions[f]] else { fail unsupported(at, "call target") }
@@ -973,7 +986,12 @@ priv fn emit_defers(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked
     if b.defers.len() <= mark { return }
     let saved = b.defers.clone()
     while b.defers.len() > mark {
-        let id = b.defers.pop() ?? fail unsupported(b.cur_span, "defer stack")
+        let cleanup = b.defers.pop() ?? fail unsupported(b.cur_span, "defer stack")
+        if cleanup is .Random(saved) {
+            put(mut b, .RestoreRandom, 0, saved.start)
+            continue
+        }
+        let .Expr(id) = cleanup else { fail unsupported(b.cur_span, "defer stack") }
         // A cleanup can contain its own local bindings. Each copy of the
         // cleanup must resolve those bindings to its own registers.
         let locals = b.locals.clone()
@@ -2224,6 +2242,13 @@ priv fn raw_expr(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, i
         }
         .Unary { op, operand } => {
             let x = expression(mut b, m, c, operand)?
+            if target is .PactMethod(pact, method) {
+                return dispatch_pact(mut b, c, pact, method, c.expr_ty[operand.raw], [x], at)?
+            }
+            if c.op_methods.lookup(id.raw) is .Some(info) {
+                let callee = function(mut b, info.fn_idx, [])?
+                return invoke(mut b, c, target, callee, [x])?
+            }
             if op is .Neg && lina.check.interval_of(c.unwrap_refined(c.expr_ty[operand.raw])) is .Some(_) {
                 return interval_neg(mut b, x)?
             }
@@ -2296,6 +2321,25 @@ priv fn raw_expr(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, i
                 return d
             }
             let y = expression(mut b, m, c, rhs)?
+            if target is .PactMethod(pact, method) {
+                let result = if c.op_pact_impls.lookup(id.raw) is .Some(index) {
+                    invoke_pact(mut b, c, index, method, [x, y], at)?
+                } else {
+                    dispatch_pact(mut b, c, pact, method, c.expr_ty[lhs.raw], [x, y], at)?
+                }
+                return match op {
+                    .Ne => unary(mut b, .Not, result)?
+                    .Lt | .Le | .Gt | .Ge => {
+                        let zero = literal(mut b, 0)?
+                        binary(mut b, op, result, zero, false, at)?
+                    }
+                    _ => result
+                }
+            }
+            if c.op_methods.lookup(id.raw) is .Some(info) {
+                let callee = function(mut b, info.fn_idx, [])?
+                return invoke(mut b, c, target, callee, if info.swapped { [y, x] } else { [x, y] })?
+            }
             if op is .Div && target is .Fn(f) {
                 // The checker selects Path.join for each mixed path/string
                 // form. Its receiver is a Path and its argument is raw text.
@@ -2546,6 +2590,12 @@ priv fn raw_expr(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, i
                 } else { x }
                 put(mut b, .Print, 0, x.start, 0, target is .Builtin(.SysEprint))
                 literal(mut b, 0)?
+            }
+            .Builtin(.IntRandom) | .Builtin(.FloatRandom) => {
+                let bound = expression(mut b, m, c, args[0].value)?
+                let result = reserve(mut b)?
+                put(mut b, .DrawRandom, result.start, bound.start, 0, target is .Builtin(.FloatRandom))
+                result
             }
             .Builtin(.Abs) | .Builtin(.StrFromBytes) => {
                 let arg = expression(mut b, m, c, args[0].value)?
@@ -2805,6 +2855,30 @@ priv fn raw_expr(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, i
             copy_into(mut b, d, x)?
             patch(mut b, done)
             d
+        }
+        .With { bindings, body } => {
+            let infos = c.with_bindings.lookup(id.raw) ?? fail unsupported(at, "effect handler")
+            let seeds: Vec<Place> = []
+            for i in 0..bindings.len() {
+                let info = infos[i]
+                let spec = bindings[i].value
+                if !(info.builtin_fx is .Some(.Random)) || info.lent || !(c.target[spec.raw] is .Builtin(.RandomSeeded)) {
+                    fail unsupported(at, "effect handler")
+                }
+                let .Call { args, .. } = m.expr(spec).kind else { fail unsupported(at, "random seed") }
+                let seed = expression(mut b, m, c, args[0].value)?
+                seeds.push(snapshot(mut b, seed)?)
+            }
+            let mark = b.defers.len()
+            for seed in seeds {
+                let saved = reserve(mut b)?
+                put(mut b, .SeedRandom, saved.start, seed.start)
+                b.defers.push(.Random(saved))
+            }
+            let result = block(mut b, m, c, body)?
+            emit_defers(mut b, m, c, mark)?
+            b.defers.truncate(mark)
+            result ?? literal(mut b, 0)?
         }
         .Break(item) => { leave_loop(mut b, m, c, item, at)?; literal(mut b, 0)? }
         .Continue if !b.loop_defer_marks.is_empty() => {
@@ -3185,7 +3259,7 @@ priv fn statement_inner(mut b: Builder, m: lina.syntax.Module, c: lina.check.Che
         .Expr(e) => { let _ = expression(mut b, m, c, e)? }
         .Defer(e) => {
             if b.block_scopes.is_empty() { fail unsupported(s.span, "module defer") }
-            b.defers.push(e)
+            b.defers.push(.Expr(e))
         }
         .Check(e) => {
             let p = expression(mut b, m, c, e)?
