@@ -25,6 +25,20 @@ same for every target, and each folder holds a copy of it:
 blood run lina.vm.build.main -- "$out" x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu
 ```
 
+To build just the Android embedding artifacts, use Blood with Android static-library support
+and install an Android NDK with API 28 libraries. Blood discovers it through
+`ANDROID_NDK_HOME` or an installed Android SDK.
+
+```sh
+tools=$(mktemp -d)
+blood build --dev blood.drive.main -o "$tools/blood"
+PATH="$tools:$PATH" blood run lina.vm.build.main -- --android-ndk "$out"
+```
+
+Use `$out/aarch64-linux-android` for `arm64-v8a` and `$out/x86_64-linux-android` for
+`x86_64`. Each contains a Bionic PIC `liblina_vm.a` and its `lina_vm.h`. Pass
+`-Wl,-z,max-page-size=16384` when linking the final Android shared library.
+
 Open http://127.0.0.1:8080/ and change `advance(start, 5)` to
 `advance(start, 6)`. The first check fails. Change its expected value
 to 8 and all six checks pass. Switching examples retains edits in the tab.
