@@ -6,8 +6,8 @@ const bytes = readFileSync(process.argv[2]);
 const encode = new TextEncoder();
 const decode = new TextDecoder();
 
-function handle(tag) {
-    return Uint8Array.of(6, tag, 0, 1, 0, 0, 0);
+function handle(tag, id = 1) {
+    return Uint8Array.of(6, tag, 0, id, 0, 0, 0);
 }
 
 function text(value) {
@@ -15,7 +15,7 @@ function text(value) {
     return Uint8Array.of(4, chars.length, 0, 0, 0, ...chars);
 }
 
-function session(code, expected) {
+function session(code, expected, checks = 0) {
     const observed = [];
     const { exports: vm } = load(bytes, undefined, 1 << 20, (_ctx, module, hook, request, _bulk, out, len) => {
         assert.equal(module, 29);
@@ -26,6 +26,13 @@ function session(code, expected) {
         const data = step[1];
         if (hook === 10) assert.equal(decode.decode(request.subarray(9)), step[2]);
         if (hook === 12) assert.equal(new DataView(request.buffer, request.byteOffset).getBigInt64(5, true), step[2]);
+        if (hook === 13) assert.equal(new DataView(request.buffer, request.byteOffset).getFloat64(5, true), step[2]);
+        if (Array.isArray(step[2])) {
+            const [left, right] = step[2];
+            const tag = step[3] ?? 2;
+            const header = hook === 75 ? [1, 0, 0, 0, 7, 2, 0, 0, 0] : [2, 0, 0, 0];
+            assert.deepEqual(request, Uint8Array.of(...header, ...handle(tag, left), ...handle(tag, right)));
+        }
         out.set(data);
         len(data.length);
         return 0;
@@ -40,6 +47,11 @@ function session(code, expected) {
         id = vm.lina_vm_compile(ptr, source.length, 0, out, cap);
         assert.notEqual(id, 0n, decode.decode(new Uint8Array(vm.memory.buffer, out, cap)).split("\0")[0]);
         assert.equal(vm.lina_vm_resume(id, 1n, 0, out, cap), 0);
+        const n = vm.lina_vm_inspect(id, 0, ptr, 0, out, cap);
+        assert.ok(n > 0);
+        const summary = JSON.parse(decode.decode(new Uint8Array(vm.memory.buffer, out, n)));
+        assert.equal(summary.passed, checks);
+        assert.equal(summary.failed, 0);
         assert.deepEqual(observed, expected.map(step => step[0]));
     } finally {
         if (id) vm.lina_vm_free(id);
@@ -72,3 +84,35 @@ session(`
 ]);
 
 console.log("Plain query splicing and Z-set lifting, projection and consolidation passed on Wasm");
+
+session(`
+    use std::polars::{col}
+    let slice = 3
+    let a = col("a") > 0
+    let b = col("slice") == slice
+    let c = 4.5 / col("metric")
+    let d = (col("reading") - 2.5) * 3
+`, [
+    [10, handle(2, 1), "a"], [12, handle(2, 2), 0n], [30, handle(2, 3), [1, 2]],
+    [10, handle(2, 4), "slice"], [12, handle(2, 5), 3n], [34, handle(2, 6), [4, 5]],
+    [13, handle(2, 7), 4.5], [10, handle(2, 8), "metric"], [29, handle(2, 9), [7, 8]],
+    [10, handle(2, 10), "reading"], [13, handle(2, 11), 2.5], [27, handle(2, 12), [10, 11]],
+    [12, handle(2, 13), 3n], [28, handle(2, 14), [12, 13]],
+]);
+
+console.log("Polars int and float lifting passed on Wasm");
+
+session(`
+    use std::polars::{from_json}
+    let a = from_json("[]")!
+    let b = from_json("[]")!
+    let changes = (Δ (∫ stream([a, b]))).list()
+    check changes.len() == 1
+`, [
+    [2, handle(1, 1)],
+    [2, handle(1, 2)],
+    [75, Uint8Array.of(7, 2, 0, 0, 0, ...handle(1, 1), ...handle(1, 3)), [1, 2], 1],
+    [74, handle(1, 4), [3, 1], 1],
+], 1);
+
+console.log("Polars-backed Stream forward difference passed on Wasm");
