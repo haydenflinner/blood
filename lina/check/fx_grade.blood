@@ -1,0 +1,334 @@
+namespace lina.check
+
+// Which outside effects each function and top-level item of a checked program can reach.
+// One bit per name that a `granting` clause writes, plus one for code nobody has graded.
+
+pub const FX_DOC: u8 = 1u8
+pub const FX_NET: u8 = 2u8
+pub const FX_RNG: u8 = 4u8
+pub const FX_YIELD: u8 = 8u8
+pub const FX_IO: u8 = 16u8
+pub const FX_TIME: u8 = 32u8
+pub const FX_UNAUDITED: u8 = 64u8
+pub const FX_ANY: u8 = 63u8
+/// Every effect. The grade of a call whose code the checker cannot see.
+pub const FX_UNKNOWN: u8 = 127u8
+
+/// Names of the effects in `fx`, with `…` for ungraded code.
+pub fn fx_flags(fx: u8) -> Vec<str> {
+    let out: Vec<str> = []
+    for (bit, name) in [(FX_DOC, "doc"), (FX_NET, "net"), (FX_RNG, "rng"),
+        (FX_YIELD, "yield"), (FX_IO, "io"), (FX_TIME, "time"), (FX_UNAUDITED, "…")] {
+        if fx & bit != 0u8 { out.push(name.clone()) }
+    }
+    out
+}
+
+/// The effects a name in `@fx(..)` or `granting { .. }` stands for, or `None` for other names.
+/// No host function is graded `inference` yet, so that name allows nothing more.
+priv fn fx_named(name: str) -> Option<u8> {
+    match name {
+        "doc" => .Some(FX_DOC)
+        "net" => .Some(FX_NET)
+        "rng" => .Some(FX_RNG)
+        "yield" => .Some(FX_YIELD)
+        "io" => .Some(FX_IO)
+        "time" => .Some(FX_TIME)
+        "pure" | "inference" => .Some(0u8)
+        "any" => .Some(FX_ANY)
+        "unaudited" => .Some(FX_UNAUDITED)
+        _ => .None
+    }
+}
+
+/// What one place in the program does itself, and the functions and closures it calls.
+priv struct FxSite {
+    fx: u8 = 0u8
+    /// Indices into `Checked.fns`, then into `Checked.closures`.
+    calls: Vec<u32> = []
+    /// Functions named here as values, so that other code can call them.
+    named: Vec<u32> = []
+}
+
+priv struct FxEvent {
+    span: lina.syntax.Span
+    site: FxSite
+    /// The innermost closure body around this place.
+    closure: Option<lina.syntax.Span> = .None
+}
+
+/// Effects of a checked program, by function and by source range.
+pub struct FxGraph {
+    /// Sorted by start.
+    priv events: Vec<FxEvent>
+    /// Everything each function and then each closure can reach.
+    priv grades: Vec<u8>
+}
+
+priv fn fx_of_builtin(b: Builtin) -> u8 {
+    match b {
+        .IntRandom | .FloatRandom => FX_RNG
+        .TimeNowMs => FX_TIME
+        .Print | .SysEprint | .SysStdin | .SysStdinLines | .SysExit
+        | .SysArgs | .SysArg | .SysFile | .SysEnv
+        | .FsRead | .FsWrite | .FsExists | .FsCwd | .FsListDir => FX_IO
+        _ => 0u8
+    }
+}
+
+/// The effects a trusted `@host` function declares with `@fx(..)`.
+priv fn fx_of_host_attrs(attrs: [lina.syntax.Attr]) -> u8 {
+    let fx: u8 = 0u8
+    let declared = false
+    for attr in attrs {
+        if attr.name != "fx" { continue }
+        declared = true
+        for arg in attr.args {
+            let word = arg.trim()
+            let name = if word.len() >= 2 && word.starts_with("\"") && word.ends_with("\"") { word[1..word.len() - 1].clone() } else { word.clone() }
+            // A label this table does not know is ungraded.
+            fx |= if name == "inference" { FX_UNKNOWN } else { fx_named(name) ?? FX_UNKNOWN }
+        }
+    }
+    if declared && fx & FX_UNAUDITED == 0u8 { fx } else { FX_UNKNOWN }
+}
+
+priv fn fx_of_binding(binding: BloodBinding) -> u8 {
+    let fx: u8 = 0u8
+    for cap in binding.needs {
+        fx |= match cap {
+            "clock" => FX_TIME
+            "random" => FX_RNG
+            "net" | "dns" | "tls_roots" => FX_NET
+            "ui" => FX_DOC | FX_YIELD
+            "fs" | "stdio" | "env" | "process" | "signals" | "tty" => FX_IO
+            // Waiting on what the call already holds, and running its own code in parallel.
+            "poll" | "threads" => 0u8
+            _ => FX_UNKNOWN
+        }
+    }
+    fx
+}
+
+/// Adds the functions that a call of method `k` of pact `p` can reach: those of `concrete`
+/// when the implementation is known, else those of every implementation.
+priv fn add_pact_calls(c: Checked, mut site: FxSite, p: u32, k: u64, concrete: Option<u32>) {
+    for j in 0..c.pact_impls.len() {
+        if concrete is .Some(selected) && selected.to_u64() != j { continue }
+        let imp = c.pact_impls[j]
+        if imp.pact != p || k >= imp.method_fns.len() { continue }
+        if imp.method_fns[k] is .Some(f) {
+            site.calls.push(f)
+        } else if !imp.is_builtin {
+            site.fx |= FX_UNKNOWN
+        }
+    }
+}
+
+priv fn fx_expr_site(m: lina.syntax.Module, c: Checked, i: u32) -> FxSite {
+    let site = FxSite {}
+    let expr = m.exprs[i]
+    if c.polars_string_comparisons.lookup(i) is .Some(plan) { site.calls.push(plan.literal) }
+    if c.op_methods.lookup(i) is .Some(op) { site.calls.push(op.fn_idx) }
+    if c.expr_subscripts.lookup(i) is .Some(_) || c.subscript_removes.lookup(i) is .Some(_) {
+        site.fx |= FX_UNKNOWN
+    }
+    // `with P = handler { .. }` chooses the code that `P` effects run, so it answers for them.
+    if expr.kind is .With { bindings, .. } && c.with_bindings.get_view(i) is .Some(infos) {
+        for b in 0..std.num.min(bindings.len(), infos.len()) {
+            if infos[b].builtin_fx.is_some() { continue }
+            let p = infos[b].pact
+            let concrete = find_pact_impl_for_ty(c, p, c.expr_ty[bindings[b].value.raw])
+            for k in 0..c.pacts[p].methods.len() { add_pact_calls(c, mut site, p, k, concrete) }
+        }
+    }
+    match c.target[i] {
+        .Fn(f) => {
+            // A name or path alone is also used for function values.
+            match expr.kind {
+                .Name(_) | .Path { .. } => { site.named.push(f) }
+                _ => { site.calls.push(f) }
+            }
+        }
+        .Builtin(b) => { site.fx |= fx_of_builtin(b) }
+        .PactMethod(p, k) => {
+            if !c.effect_calls.contains(i) { add_pact_calls(c, mut site, p, k.to_u64(), c.op_pact_impls.lookup(i)) }
+        }
+        .CallValue => {
+            if c.local_calls.lookup(i) is .Some(k) {
+                site.calls.push(c.fns.len().to_u32() + k)
+            } else {
+                site.fx |= FX_UNKNOWN
+            }
+        }
+        .Hof => {
+            if expr.kind is .MethodCall { args, .. } {
+                for arg in args {
+                    if !(c.expr_ty[arg.value.raw] is .Fn { .. }) { continue }
+                    match c.target[arg.value.raw] {
+                        .InlineClosure(_) => {}
+                        .Closure(k) => { site.calls.push(c.fns.len().to_u32() + k) }
+                        .Fn(f) => { site.calls.push(f) }
+                        _ => { site.fx |= FX_UNKNOWN }
+                    }
+                }
+            }
+        }
+        .ServiceCall(_, _) | .LibCall(_, _) => { site.fx |= FX_UNKNOWN }
+        .None => match expr.kind {
+            .MethodCall { name: "total_cmp", .. } => { site.fx |= FX_UNKNOWN }
+            .OptionalCall { .. } => { site.fx |= FX_UNKNOWN }
+            _ => {}
+        }
+        // The VM member is available, but the host vocabulary has no grade for it.
+        .Member | .NumConv => {
+            if expr.kind is .MethodCall { name: "total_cmp", .. } { site.fx |= FX_UNKNOWN }
+        }
+        _ => {}
+    }
+    site
+}
+
+priv fn covers(outer: lina.syntax.Span, inner: lina.syntax.Span) -> bool {
+    outer.start <= inner.start && inner.end <= outer.end
+}
+
+priv fn fx_events(m: lina.syntax.Module, c: Checked) -> Vec<FxEvent> {
+    let events: Vec<FxEvent> = []
+    for i in 0..m.exprs.len() {
+        let site = fx_expr_site(m, c, i.to_u32())
+        if site.fx != 0u8 || !site.calls.is_empty() || !site.named.is_empty() {
+            events.push(FxEvent { span: m.exprs[i].span, site: move site })
+        }
+    }
+    for i in 0..m.stmts.len() {
+        let st = m.stmts[i]
+        if st.kind is .Yield(_) {
+            events.push(FxEvent { span: st.span, site: FxSite { fx: FX_YIELD } })
+        } else if c.assign_op_pacts.lookup(i.to_u32()) is .Some((imp, method)) {
+            if c.pact_impls[imp].method_fns[method] is .Some(f) {
+                events.push(FxEvent { span: st.span, site: FxSite { calls: [f] } })
+            }
+        } else if c.assign_op_methods.lookup(i.to_u32()) is .Some(op) {
+            events.push(FxEvent { span: st.span, site: FxSite { calls: [op.fn_idx] } })
+        }
+    }
+    events.sort_by_key(|ev: FxEvent| -> u32 { ev.span.start })
+    let bodies: Vec<lina.syntax.Span> = []
+    for cl in c.closures {
+        if cl.named is .None { bodies.push(m.exprs[cl.body].span) }
+    }
+    // Outer bodies first, so the open ones form a stack with the innermost last.
+    bodies.sort_by_key(|sp: lina.syntax.Span| -> (u32, u32) { (sp.start, 0xFFFF_FFFFu32 - sp.end) })
+    let open: Vec<lina.syntax.Span> = []
+    let next: u64 = 0
+    for i in 0..events.len() {
+        let at = events[i].span
+        while next < bodies.len() && bodies[next].start <= at.start {
+            open.push(bodies[next])
+            next += 1
+        }
+        while !open.is_empty() && open[open.len() - 1].end < at.start { open.truncate(open.len() - 1) }
+        let k = open.len()
+        while k > 0 {
+            k -= 1
+            if covers(open[k], at) {
+                events[i].closure = .Some(open[k])
+                break
+            }
+        }
+    }
+    events
+}
+
+/// Everything in `span`. Code in a closure counts where the closure is called, so it is
+/// left out unless `written` asks for all code written there, functions named as values included.
+priv fn fx_site_in(events: [FxEvent], span: lina.syntax.Span, written: bool = false) -> FxSite {
+    let site = FxSite {}
+    let lo: u64 = 0
+    let hi = events.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if events[mid].span.start < span.start { lo = mid + 1 } else { hi = mid }
+    }
+    for i in lo..events.len() {
+        let ev = events[i]
+        if ev.span.start > span.end { break }
+        if !covers(span, ev.span) { continue }
+        if !written && ev.closure is .Some(body) && body != span && covers(span, body) { continue }
+        site.fx |= ev.site.fx
+        for f in ev.site.calls { site.calls.push(f) }
+        if written {
+            for f in ev.site.named { site.calls.push(f) }
+        }
+    }
+    site
+}
+
+priv fn fx_fn_site(f: lina.syntax.FnDef, info: FnInfo, events: [FxEvent]) -> FxSite {
+    // Only the labels on functions of `std` and host kits are trusted.
+    if f.attrs.any({ a => a.name == "host" }) {
+        return FxSite { fx: if f.from_std { fx_of_host_attrs(f.attrs) } else { FX_UNKNOWN } }
+    }
+    if info.blood_bind is .Some(binding) {
+        return FxSite { fx: if f.from_std { fx_of_binding(binding) } else { FX_UNKNOWN } }
+    }
+    if !f.has_body { return FxSite { fx: FX_UNKNOWN } }
+    fx_site_in(events, f.span)
+}
+
+priv fn fx_reached(site: FxSite, grades: [u8]) -> u8 {
+    let fx = site.fx
+    for f in site.calls {
+        fx |= if f.to_u64() < grades.len() { grades[f] } else { FX_UNKNOWN }
+    }
+    fx
+}
+
+/// Grades every function and closure of the checked module `m`.
+pub fn fx_graph(m: lina.syntax.Module, c: Checked) -> FxGraph {
+    let events = fx_events(m, c)
+    let sites: Vec<FxSite> = []
+    for item in m.items {
+        if item is .Fn(f) {
+            let fi = sites.len().to_u32()
+            if c.multi_arms.get_view(fi) is .Some(arms) {
+                let calls: Vec<u32> = []
+                for arm in arms { calls.push(arm.fn_idx) }
+                sites.push(FxSite { calls })
+            } else {
+                sites.push(fx_fn_site(f, c.fns[fi], events))
+            }
+        }
+    }
+    for cl in c.closures {
+        if cl.named is .Some(fi) {
+            sites.push(FxSite { calls: [fi] })
+        } else {
+            sites.push(fx_site_in(events, m.exprs[cl.body].span))
+        }
+    }
+    let grades: Vec<u8> = Vec.filled(sites.len(), 0u8)
+    let changed = true
+    while changed {
+        changed = false
+        for i in 0..sites.len() {
+            let fx = fx_reached(sites[i], grades)
+            if grades[i] != fx {
+                grades[i] = fx
+                changed = true
+            }
+        }
+    }
+    FxGraph { events, grades }
+}
+
+/// What running the code in `span` can reach.
+pub fn FxGraph.reached_in(g: FxGraph, span: lina.syntax.Span) -> u8 {
+    fx_reached(fx_site_in(g.events, span), g.grades)
+}
+
+/// What the code written in `span` can reach whoever calls it, closures included.
+priv fn fx_written_in(g: FxGraph, span: lina.syntax.Span) -> u8 {
+    fx_reached(fx_site_in(g.events, span, true), g.grades)
+}
