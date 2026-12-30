@@ -258,6 +258,7 @@ uses the same convention and emits JSON Lines.
 Tool exports in `lina/vm/exports_tools.blood` follow the same UTF-8 slice and
 `mut out: [u8]` buffer convention:
 - Hashing (`lina.hash`): `lina_fn_links_json`, `lina_pin_page_json`.
+- `lina_shelf_fields_json(source, out)` returns shelf field objects with `schema`, `id`, `kind`, nullable `choices`, `raw`, and UTF-16 `start`. The shelf analyzer omits fields with privacy attributes or legacy privacy comments before serialization.
 - Shokado lowering & checked CPU VM (`lina.shokado`): `lina_shokado_lower_json`,
   `lina_shokado_eval_lanes_json`, `lina_shokado_ecs_fuse_json`,
   `lina_shokado_ecs_eval_lane_json`, `lina_shokado_ecs_reduce_json`,
