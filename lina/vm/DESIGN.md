@@ -309,6 +309,29 @@ Tool exports in `lina/vm/exports_tools.blood` follow the same UTF-8 slice and
   `lina_loop_to_tail_recurse_json`, `lina_code_drags_json`, `lina_symbols_json`,
   `lina_inlay_hints_json`, `lina_symbol_at_json`, `lina_dims_json`.
 
+### Coverage and comparison probes
+
+`lina_vm_coverage_plan_json(session, out)` lists the compiled session's
+statement, decision, arm, static call, named field, and comparison probes.
+Each entry has a plan-local ID and a source path with half-open byte offsets.
+Recompiling the same source and kits produces the same IDs. The plan includes
+static call sites even when execution takes no path to them.
+
+`lina_vm_coverage_control(session, enable, reset)` controls capture, with
+each flag set to 0 or 1. Capture defaults to off. Reset clears the observations
+and leaves the guest and its instruction budget intact. Probes are attached to
+existing instruction boundaries. Same-session guest snapshots preserve the
+collector's accumulated observations so a host can aggregate multiple trials.
+
+`lina_vm_coverage_report_json(session, out)` returns the cumulative hit and
+outcome counts, unique condition vectors, and recent numeric comparisons.
+Condition vectors use `-1` for masked leaves, `0` for false, and `1` for true.
+Numeric comparisons report original operands as strings and finite distances
+as numbers. Reports retain up to 4,096 distinct condition vectors and the
+latest 4,096 comparison samples, with drop counts for both. Plan and report
+reads return the byte count, zero for short output, or -1 for an unavailable
+session. Host code owns corpus scheduling and persistence.
+
 The exported column functions are
 `lina_execute` (f64), `lina_execute_f32`, `lina_execute_i64` and `lina_execute_u8`. Each takes
 `(code, word_count, columns, data, cell_count)` with disjoint borrowed arrays.
