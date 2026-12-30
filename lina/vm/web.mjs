@@ -35,9 +35,13 @@ for (let i = 0; i < 100; i++) assert.equal(source(counter).message, first.messag
 const average = (performance.now() - begin) * 10
 assert.equal(dispatched, 101)
 console.log(`source cold ${elapsed.toFixed(3)} ms, warm ${average.toFixed(3)} us`)
-for (const [name, n] of [["timer",7], ["countdown",7], ["units",8], ["kinematics",6]]) {
+for (const [name, n] of [["timer",7], ["countdown",7], ["units",8], ["kinematics",6], ["browser_kits",16]]) {
     assert.deepEqual(source(example(name)), { ok: true, message: `ok: ${n} checks\n` })
 }
+const browserKits = source.report(example("browser_kits"))
+assert.equal(browserKits.ok, true)
+assert.equal(browserKits.checks_passed, 16)
+assert.equal(browserKits.events[0].name, "(v + v).x ≈ 6.0")
 for (const bad of ["let =", "check 2", "check false", "print(1 ~/ 0)", "print([1][-1])"]) {
     assert.equal(source(bad).ok, false)
 }
