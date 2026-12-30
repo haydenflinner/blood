@@ -15,6 +15,16 @@ node lina/vm/web.mjs "$out/page/vm.wasm"
 http-server "$out/page" -a 127.0.0.1 -p 8080
 ```
 
+The builder also writes the embeddable library `liblina_vm.a` and its
+header `lina_vm.h` for this machine. Name target triples after the
+output folder to get the library for other machines too, one folder
+each (`$out/x86_64-unknown-linux-gnu/liblina_vm.a`); the header is the
+same for every target, and each folder holds a copy of it:
+
+```sh
+blood run lina.vm.build.main -- "$out" x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu
+```
+
 Open http://127.0.0.1:8080/ and change `advance(start, 5)` to
 `advance(start, 6)`. The first check fails. Change its expected value
 to 8 and all six checks pass. Switching examples retains edits in the tab.
