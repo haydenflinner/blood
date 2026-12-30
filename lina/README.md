@@ -72,6 +72,21 @@ lina run lina/examples/wordcount.lina -- README.md   # arguments after -- reach 
 
 `print`, `sys::args`, `sys::stdin`, `sys::exit`, `fs::read`, `fs::write`, `fs::exists` and `int::random` are available; a function that reaches none of them cannot touch the system.
 
+## Ed25519 signatures
+
+`std::crypto` accepts raw `std::bytes::Bytes` for Ed25519 keys, messages,
+and signatures. Derive a public key or sign with a 32-byte seed. Verification
+takes a 32-byte public key and a 64-byte signature and returns false on
+malformed input or a signature mismatch. See [the RFC vector example](examples/ed25519.lina).
+
+These operations run without capabilities in native AOT and the native
+`lina-vm`. The browser VM and `tsgen` do not expose these Blood bindings.
+For browser applications, keep the signing key in the host and obtain signatures
+through an explicit async host boundary. A host using WebCrypto can import an
+Ed25519 private key as PKCS#8 for signing and a raw public key for verification.
+WebCrypto does not directly derive a public key from a raw seed, so provision
+the public key alongside the private key.
+
 ## Libraries and WebAssembly modules
 
 A function marked `@export("name")` is callable from C or JavaScript, and an `extern service` block names functions the host supplies:
