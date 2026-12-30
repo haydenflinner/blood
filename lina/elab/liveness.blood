@@ -61,6 +61,9 @@ priv fn collect_let_slots_stmt(m: lina.syntax.Module, c: lina.check.Checked, id:
             if c.let_slot[id.raw] is .Some(slot) {
                 add_live(mut owned, slot)
             }
+            if st.kind is .LetPat { pat: .Tuple { .. }, unwrap: false, .. } && c.let_pat_slots.lookup(id.raw) is .Some(slots) {
+                for slot in slots { add_live(mut owned, slot) }
+            }
             collect_let_slots_expr(m, c, value, mut owned)
             if otherwise is .Some(b) { collect_let_slots_block(m, c, b, mut owned) }
         }
@@ -162,6 +165,9 @@ priv fn collect_let_slots_expr(m: lina.syntax.Module, c: lina.check.Checked, id:
         .Match { scrutinee, arms, .. } => {
             collect_let_slots_expr(m, c, scrutinee, mut owned)
             for arm in arms {
+                if c.bit_arm_slots.lookup(arm.body.raw) is .Some(slots) {
+                    for slot in slots { add_live(mut owned, slot) }
+                }
                 if arm.guard is .Some(g) { collect_let_slots_expr(m, c, g, mut owned) }
                 collect_let_slots_expr(m, c, arm.body, mut owned)
             }
@@ -616,6 +622,9 @@ priv fn live_val_expr(
                 if arm.guard is .Some(g) {
                     l_arm = live_val_expr(mut ctx, m, c, g, false, move l_arm, record)
                 }
+                if c.bit_arm_slots.lookup(arm.body.raw) is .Some(slots) {
+                    for slot in slots { remove_live(mut l_arm, slot) }
+                }
                 union_live(mut arms_live, l_arm)
             }
             live_val_expr(mut ctx, m, c, scrutinee, false, move arms_live, record)
@@ -713,6 +722,9 @@ priv fn live_val_stmt(
     match st.kind {
         .Let { value, otherwise, .. } | .LetPat { value, otherwise, .. } => {
             if c.let_slot[id.raw] is .Some(slot) { remove_live(mut live, slot) }
+            if c.let_pat_slots.lookup(id.raw) is .Some(slots) {
+                for slot in slots { remove_live(mut live, slot) }
+            }
             let l_after = if otherwise is .Some(b) {
                 let l_else = live_val_block(mut ctx, m, c, b, .Discard, clone_live(live), record)
                 union_live(mut live, l_else)
@@ -919,17 +931,23 @@ priv fn block_only_borrows_names(m: lina.syntax.Module, c: lina.check.Checked, i
 priv fn stmt_only_borrows_names(m: lina.syntax.Module, c: lina.check.Checked, id: lina.syntax.StmtId, names: [str]) -> bool {
     let st = m.stmt(id)
     match st.kind {
-        .Let { value, otherwise, .. } => {
+        .Let { value, otherwise, .. } | .LetPat { value, otherwise, .. } => {
             if !expr_only_borrows_names(m, c, value, names, true) { return false }
             if otherwise is .Some(b) { block_only_borrows_names(m, c, b, names, false) } else { true }
         }
-        .Expr(e) | .Check(e) | .Defer(e) => expr_only_borrows_names(m, c, e, names, false)
+        .Expr(e) | .Check(e) => expr_only_borrows_names(m, c, e, names, false)
+        .Raise(e) => expr_only_borrows_names(m, c, e, names, true)
         .Return(v) => if v is .Some(e) { expr_only_borrows_names(m, c, e, names, true) } else { true }
         .Assign { target, op, value } => {
-            if m.expr(target).kind is .Name(n) && has_name(names, n) { return false }
+            if place_root_local(c, m, target) is .Some(slot) && has_name(names, c.locals[slot].name) { return false }
             if !expr_only_borrows_names(m, c, target, names, false) { return false }
             let _ = op
             expr_only_borrows_names(m, c, value, names, true)
+        }
+        .For { iter, body, guard, inout, .. } => {
+            !inout && expr_only_borrows_names(m, c, iter, names, false)
+                && (if guard is .Some(g) { expr_only_borrows_names(m, c, g, names, false) } else { true })
+                && block_only_borrows_names(m, c, body, names, false)
         }
         _ => false
     }
@@ -952,10 +970,24 @@ priv fn expr_only_borrows_names(m: lina.syntax.Module, c: lina.check.Checked, id
             }
         }
         .Field { base, .. } => {
-            if inner_kept && !is_copy(c, c.expr_ty[id.raw], 0) {
-                // Reading a non-Copy field in a keeping context clones it, which is fine.
-            }
             expr_only_borrows_names(m, c, base, names, false)
+        }
+        .Index { base, index } => expr_only_borrows_names(m, c, base, names, false) && expr_only_borrows_names(m, c, index, names, false)
+        .ListLit(items) | .Tuple(items) => {
+            for item in items {
+                if !expr_only_borrows_names(m, c, item, names, true) { return false }
+            }
+            true
+        }
+        .FStr(parts) => {
+            for p in parts {
+                if p is .Hole(h) && !expr_only_borrows_names(m, c, h, names, false) { return false }
+            }
+            true
+        }
+        .Unary { op: .Borrow, operand } => {
+            if place_root_local(c, m, operand) is .Some(slot) && has_name(names, c.locals[slot].name) { return false }
+            expr_only_borrows_names(m, c, operand, names, false)
         }
         .Unary { operand, .. } | .PrefixGlyph { operand, .. } => {
             let k_op = if c.op_methods.lookup(id.raw) is .Some(omi) { fn_param_kept(c, omi.fn_idx, 0) } else { false }
@@ -970,7 +1002,18 @@ priv fn expr_only_borrows_names(m: lina.syntax.Module, c: lina.check.Checked, id
             let k_both = op == .Coalesce
             expr_only_borrows_names(m, c, lhs, names, k_both) && expr_only_borrows_names(m, c, rhs, names, k_both)
         }
-        .Call { args, .. } | .GenericCall { args, .. } => {
+        .Call { callee, args } | .GenericCall { callee, args, .. } => {
+            if m.expr(callee).kind is .Name("__lina_bitstring") {
+                for a in args {
+                    if !expr_only_borrows_names(m, c, a.value, names, false) { return false }
+                }
+                if m.bit_exprs.lookup(id.raw) is .Some(specs) {
+                    for sp in specs {
+                        if sp.size_expr is .Some(e) && !expr_only_borrows_names(m, c, e, names, false) { return false }
+                    }
+                }
+                return true
+            }
             match c.target[id.raw] {
                 .Fn(f) => {
                     for i in 0..args.len() {
@@ -992,6 +1035,7 @@ priv fn expr_only_borrows_names(m: lina.syntax.Module, c: lina.check.Checked, id
                 }
                 .Member => {
                     let .Some(mem) = lina.check.member_of(c.unwrap_refined(c.expr_ty[recv.raw]), name) else { return false }
+                    if mem.recv == .Mut && place_root_local(c, m, recv) is .Some(slot) && has_name(names, c.locals[slot].name) { return false }
                     if mem.recv == .Move || mem.recv == .Mut {
                         if !expr_only_borrows_names(m, c, recv, names, true) { return false }
                     } else if !expr_only_borrows_names(m, c, recv, names, false) {
@@ -1007,11 +1051,17 @@ priv fn expr_only_borrows_names(m: lina.syntax.Module, c: lina.check.Checked, id
             }
         }
         .Try(inner) => expr_only_borrows_names(m, c, inner, names, true)
+        .Raise(inner) => expr_only_borrows_names(m, c, inner, names, true)
         .Block(b) => block_only_borrows_names(m, c, b, names, inner_kept)
         .If { cond, then, otherwise } => {
             if !expr_only_borrows_names(m, c, cond, names, false) { return false }
             if !block_only_borrows_names(m, c, then, names, inner_kept) { return false }
             if otherwise is .Some(o) { expr_only_borrows_names(m, c, o, names, inner_kept) } else { true }
+        }
+        .For { iter, body, guard, is_collect, .. } => {
+            expr_only_borrows_names(m, c, iter, names, false)
+                && (if guard is .Some(g) { expr_only_borrows_names(m, c, g, names, false) } else { true })
+                && expr_only_borrows_names(m, c, body, names, is_collect)
         }
         .Is { value, .. } => expr_only_borrows_names(m, c, value, names, false)
         _ => false
@@ -1022,8 +1072,9 @@ priv fn expr_only_borrows_names(m: lina.syntax.Module, c: lina.check.Checked, id
 priv fn can_borrow_match(m: lina.syntax.Module, c: lina.check.Checked, scrutinee: lina.syntax.ExprId, arms: [lina.syntax.MatchArm], tail_kept: bool) -> bool {
     let scrut_ty = c.expr_ty[scrutinee.raw]
     if is_copy(c, scrut_ty, 0) || scrut_ty is .AnyErr(_) { return false }
-    if !(m.expr(scrutinee).kind is .Name(_)) { return false }
-    let .Local(slot) = c.target[scrutinee.raw] else { return false }
+    if !is_place_expr(m, scrutinee) { return false }
+    let .Some(slot) = place_root_local(c, m, scrutinee) else { return false }
+    if c.locals[slot].mutated { return false }
     for arm in arms {
         if arm.guard is .Some(g) && expr_mutates_target(c, m, g, .Some(slot), "") { return false }
         if expr_mutates_target(c, m, arm.body, .Some(slot), "") { return false }
