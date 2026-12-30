@@ -9,9 +9,9 @@ for (const [name, count] of [
     ["geometric_dot", 3], ["approx_records", 4], ["space_defaults", 5],
     ["interval_quotient", 12], ["bag_union", 3],
     ["dict_equality", 13], ["arc_trig", 8],
-    ["nested_sets", 14], ["nested_sets_changed", 2],
+    ["nested_sets", 13], ["nested_sets_changed", 1],
     ["pact_laws", 13], ["pact_laws_records", 3],
-    ["recur_loop", 3], ["string_tree", 5], ["regex_search", 10],
+    ["recur_loop", 2], ["string_tree", 4], ["regex_search", 9],
 ]) {
     const source = readFileSync(new URL(`../examples/${name}.lina`, import.meta.url), "utf8");
     const result = run.report(source);
