@@ -114,8 +114,14 @@ arguments after the separator. JavaScript imports need a JS host.
 deterministic sequence in AOT and the VM. The native CLI seeds
 unscoped draws from the OS. The browser runner supplies a fresh seed
 from Web Crypto when available. Hosts calling the VM exports directly
-can pass their own seed to `lina_run_with_seed`; source calls without a
-supplied seed start at zero.
+can pass their own seed to `lina_run_with_seed` for a one-shot run.
+For a resident session, call `lina_vm_set_seed(vm_id, seed)` after
+compile and before the first guest instruction. The seed is an unsigned
+64-bit word, passed as a BigInt in Wasm. The setter returns `-1` for an
+invalid handle or `-2` after execution starts. A reboot can compile a
+fresh session or restore a checkpoint captured before boot. Session
+snapshots include both the scoped and unscoped RNG state. Draws default
+to the zero seed when a host supplies none.
 
 **Run trusted code only.** Native scripts can read and write files, inspect
 the environment, access the network and start processes. The builder emits
