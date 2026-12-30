@@ -1,0 +1,137 @@
+namespace vm
+
+priv struct StateError {
+    priv code: str
+    priv message: str
+}
+
+priv fn active_register_count(s: VmSession) -> u64 {
+    let m = s.machine
+    let count = if m.active_entry >= 0 {
+        s.program.globals.len().to_i64() + m.base + s.program.entries[m.active_entry.to_u64()].cells
+    } else { s.program.cells }
+    std.num.min(count.to_u64(), m.regs.len())
+}
+
+priv fn state_text(mut out: std.bytes.Bytes, text: str) {
+    out.push_u64_le(text.len())
+    out.push_str(text)
+}
+
+priv fn state_rng(mut out: std.bytes.Bytes, seed: Option<i64>) {
+    if seed is .Some(bits) {
+        out.push_byte(1u8)
+        out.push_u64_le(bits.to_u64())
+    } else { out.push_byte(0u8) }
+}
+
+priv fn state_float_bits(x: f64) -> u64 {
+    if x.is_nan() { 0x7ff8000000000000u64 } else { std.f64.to_bits(x) }
+}
+
+// Hash rows by contents, memoized by the transient arena index. Only the
+// digests enter the encoding, so compacting or sharing rows has no effect.
+priv fn hash_value(v: Value, heap: [Vec<Value>], mut rows: Map<i64, [u8; 32]>, depth: u64 = 0) -> [u8; 32] fails { StateError } {
+    let bytes = std.bytes.Bytes.new()
+    state_text(mut bytes, kind_label(v.kind))
+    bytes.push_u64_le(v.tag.to_u64())
+    if aggregate(v) {
+        if depth >= 512 || v.n < 0 || v.n.to_u64() >= heap.len() {
+            fail StateError { code: "value", message: "invalid or deeply nested heap value" }
+        }
+        let row_digest = if rows.lookup(v.n) is .Some(cached) { cached } else {
+            let row = heap[v.n.to_u64()]
+            let encoded = std.bytes.Bytes.new()
+            encoded.push_u64_le(row.len())
+            for item in row { encoded.push_bytes(hash_value(item, heap, mut rows, depth + 1)?) }
+            let digest = std.crypto.sha256(encoded)
+            rows.insert(v.n, digest)
+            digest
+        }
+        bytes.push_bytes(row_digest)
+    } else {
+        bytes.push_u64_le(v.n.to_u64())
+        bytes.push_u64_le(state_float_bits(v.x))
+        state_text(mut bytes, v.text)
+    }
+    std.crypto.sha256(bytes)
+}
+
+priv fn state_hash(s: VmSession) -> [u8; 32] fails { StateError } {
+    let m = s.machine
+    let bytes = std.bytes.Bytes.new()
+    state_text(mut bytes, "lina.vm.state.v1")
+    bytes.push_u64_le(s.source_map.files.len())
+    for file in s.source_map.files {
+        state_text(mut bytes, file.path)
+        state_text(mut bytes, file.text)
+    }
+    state_rng(mut bytes, m.random_state)
+    state_rng(mut bytes, m.system_random_state)
+    for n in [m.pc, m.base, m.depth, m.active_entry, m.resume, m.check_at,
+              m.passed, m.fuel, m.total_ops, m.fault, m.pending_yield_reg, s.yielded_site, s.exit_code] {
+        bytes.push_u64_le(n.to_u64())
+    }
+    bytes.push_byte(if m.world_rows >= 0 { 1u8 } else { 0u8 })
+    bytes.push_byte(if m.in_call { 1u8 } else { 0u8 })
+    if m.in_call {
+        for n in [m.call_floor, m.saved_pc, m.saved_base, m.saved_entry] { bytes.push_u64_le(n.to_u64()) }
+    }
+    for i in 0..m.depth.to_u64() {
+        let frame = m.stack[i]
+        for n in [frame.pc, frame.base, frame.dst, frame.args, frame.callee_reg, frame.caller_entry, frame.count.to_i64()] {
+            bytes.push_u64_le(n.to_u64())
+        }
+        bytes.push_byte(if frame.move_args { 1u8 } else { 0u8 })
+        bytes.push_byte(if frame.mark >= 0 { 1u8 } else { 0u8 })
+    }
+    let rows: Map<i64, [u8; 32]> = Map.new()
+    bytes.push_u64_le(active_register_count(s))
+    for i in 0..active_register_count(s) {
+        bytes.push_bytes(hash_value(m.regs[i], m.heap, mut rows)?)
+    }
+    bytes.push_bytes(hash_value(m.call_result, m.heap, mut rows)?)
+    if s.last_call_ret_ty is .Some(ty) {
+        bytes.push_byte(1u8)
+        state_text(mut bytes, "$ty")
+    } else { bytes.push_byte(0u8) }
+    state_text(mut bytes, s.stdout)
+    state_text(mut bytes, s.stderr)
+    bytes.push_byte(if s.truncated { 1u8 } else { 0u8 })
+    bytes.push_u64_le(s.events.len())
+    for event in s.events {
+        state_text(mut bytes, kind_label(event.kind))
+        state_text(mut bytes, event.text)
+        bytes.push_byte(if event.stderr { 1u8 } else { 0u8 })
+    }
+    bytes.push_u64_le(s.checks.len())
+    for check in s.checks {
+        bytes.push_u32_le(check.span.start)
+        bytes.push_u32_le(check.span.end)
+        bytes.push_byte(if check.passed { 1u8 } else { 0u8 })
+        if check.message is .Some(message) {
+            bytes.push_byte(1u8)
+            state_text(mut bytes, message)
+        } else { bytes.push_byte(0u8) }
+    }
+    state_text(mut bytes, s.last_fault)
+    std.crypto.sha256(bytes)
+}
+
+/// Writes a 32-byte SHA-256 digest of resident guest state. Returns 32 on
+/// success, 0 if the output is too short, -1 for an invalid or busy session,
+/// or -2 if a live value cannot be encoded. Debug traces and heap allocation
+/// bookkeeping do not participate.
+@export("lina_vm_state_hash")
+pub fn vm_state_hash(vm_id: u64, mut out: [u8]) -> i32 {
+    if out.len() < 32 { return 0 }
+    let .Some(boxed) = std.hot.try_box_take<SessionBox>(vm_id) else { return -1 }
+    let result = if boxed.slots.is_empty() { -1 } else {
+        match (try state_hash(boxed.slots[0])) {
+            .Ok(digest) => write_exact_or_zero(mut out, digest)
+            .Err(_) => -2
+        }
+    }
+    let _ = std.hot.try_box_put<SessionBox>(vm_id, move boxed)
+    result
+}

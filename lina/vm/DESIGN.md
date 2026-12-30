@@ -255,6 +255,34 @@ result length, negative for diagnostics and zero for invalid UTF-8 or
 insufficient space. `lina_report(utf8, byte_count, check_only, output, capacity)`
 uses the same convention and emits JSON Lines.
 
+### Resident state
+
+`lina_vm_state_hash(session, out)` writes 32 raw SHA-256 bytes. It covers the
+current continuation, live registers and globals, reachable heap values,
+both guest RNG streams, and captured results. It traverses heap values by
+contents and excludes arena offsets, sharing, debugger traces, and host
+state. Host-backed values contribute their logical handle IDs. The return
+is 32 on success, zero for a short buffer, -1 for an unavailable session,
+or -2 for an unencodable live value.
+
+`lina_vm_export_state_json(session, out)` and
+`lina_vm_import_state_json(new_session, bytes, out)` transport a versioned
+checkpoint at a host yield or after top-level completion. Pass the export
+bytes through unchanged. Import takes a newly compiled session, matches
+globals and record fields by name, relocates named functions, and checks
+the suspended call chain and its register layout before committing. The
+new session provides the host context and instruction budget. An edit to an
+inactive function can take effect on the next frame without replaying the
+initializer. Opaque host handles, anonymous closures, active external calls,
+and incompatible layouts produce structured errors.
+
+The two migration calls return a positive JSON byte count on success or the
+negative byte count of a `{code, message}` diagnostic. Zero means the output
+buffer is too short. A refused import leaves the destination unchanged.
+The success report has `carried` and `fresh` fields. Layout version 1
+requires existing bindings and fields to match and reports an empty `fresh`
+list. Supply state produced by the trusted resident host.
+
 Tool exports in `lina/vm/exports_tools.blood` follow the same UTF-8 slice and
 `mut out: [u8]` buffer convention:
 - Hashing (`lina.hash`): `lina_fn_links_json`, `lina_pin_page_json`.

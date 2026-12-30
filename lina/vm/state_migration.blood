@@ -1,0 +1,246 @@
+namespace vm
+
+priv const STATE_VERSION: u32 = 1u32
+priv const STATE_BYTES_MAX: u64 = 16777216u64
+priv const STATE_SLOTS_MAX: u64 = 1048576u64
+
+@derive(std.Json)
+priv struct KeptGlobal {
+    priv binding: StateMember
+    priv value: KeptValue
+}
+
+@derive(std.Json)
+priv struct KeptState {
+    priv version: u32
+    priv globals: Vec<KeptGlobal>
+    priv records: Vec<StateRecord>
+    priv enums: str
+    priv heap: Vec<KeptRow>
+    priv callers: Vec<StatePoint>
+    priv paused: Option<StatePoint>
+    priv registers: Vec<KeptValue>
+    priv operations: str
+    priv scoped_rng: Option<str>
+    priv system_rng: Option<str>
+}
+
+@derive(std.Json)
+priv struct StateReport {
+    priv carried: u64
+    priv fresh: Vec<str> = []
+}
+
+@derive(std.Json)
+priv struct StateFault {
+    priv code: str
+    priv message: str
+}
+
+priv fn write_state_fault(e: StateError, mut out: [u8]) -> i32 {
+    let text = std.json.encode(StateFault { code: e.code.clone(), message: e.message.clone() })
+    -write_exact_or_zero(mut out, std.bytes.of_str(text))
+}
+
+priv fn keep_state(s: VmSession) -> KeptState fails { StateError } {
+    let m = s.machine
+    let p = s.program
+    if m.in_call || m.resume != 0 || !s.last_fault.is_empty() {
+        fail StateError { code: "session_phase", message: "migration requires a frame yield or completed top level" }
+    }
+    if m.pending_yield_reg < 0 && m.pc < p.tape.len().to_i64() {
+        fail StateError { code: "session_phase", message: "session is not paused at a host yield" }
+    }
+    let rows = StateRows {}
+    let globals: Vec<KeptGlobal> = []
+    for i in 0..p.state.globals.len() {
+        globals.push(KeptGlobal { binding: p.state.globals[i].clone(), value: keep_value(p, m.heap, m.regs[i], mut rows)? })
+    }
+    let callers: Vec<StatePoint> = []
+    let registers: Vec<KeptValue> = []
+    let paused: Option<StatePoint> = if m.pending_yield_reg >= 0 {
+        for i in 0..m.depth.to_u64() {
+            let frame = m.stack[i]
+            callers.push(state_point(p, frame.caller_entry, frame.pc)?)
+        }
+        for i in globals.len()..active_register_count(s) {
+            registers.push(keep_value(p, m.heap, m.regs[i], mut rows)?)
+        }
+        .Some(state_point(p, m.active_entry, m.pc)?)
+    } else { .None }
+    KeptState {
+        version: STATE_VERSION
+        globals
+        records: p.state.records.clone()
+        enums: p.state.enums.clone()
+        heap: move rows.items
+        callers
+        paused
+        registers
+        operations: "${m.total_ops}"
+        scoped_rng: m.random_state.map({ move n => "$n" })
+        system_rng: m.system_random_state.map({ move n => "$n" })
+    }
+}
+
+priv fn state_seed(seed: Option<str>) -> Option<i64> fails { StateError } {
+    if seed is .Some(bits) { .Some(read_state_int(bits)?) } else { .None }
+}
+
+priv fn apply_kept_globals(p: Builder, kept: KeptState, mut m: Machine) -> () fails { StateError } {
+    let globals = p.state.globals
+    if globals.len() != kept.globals.len() { fail state_mismatch("global count changed") }
+    let positions: Map<str, u64> = Map.new()
+    for i in 0..globals.len() { positions.insert(globals[i].name.clone(), i) }
+    for i in 0..kept.globals.len() {
+        let named = kept.globals[i]
+        let name = named.binding.name
+        let slot = positions.remove(name) ?? fail state_mismatch("missing or duplicate global `$name`")
+        if globals[slot] != named.binding { fail state_mismatch("type changed for global `$name`") }
+        if kept.paused.is_some() && slot != i {
+            fail state_mismatch("global register order changed while paused")
+        }
+        m.regs[slot] = restore_value(p, kept.heap, m.heap, named.value)?
+    }
+}
+
+priv fn apply_kept_frames(p: Builder, kept: KeptState, mut m: Machine, point: StatePoint) -> i64 fails { StateError } {
+    let (active_entry, active_pc) = resolve_state_point(p, point, .HostCall)?
+    let resumed: Vec<(i64, i64)> = []
+    for frame in kept.callers { resumed.push(resolve_state_point(p, frame, .Call)?) }
+    if (!resumed.is_empty() && resumed[0].0 != -1) || (resumed.is_empty() && active_entry != -1) {
+        fail state_mismatch("portable call stack has no top-level frame")
+    }
+    let globals = p.globals.len().to_i64()
+    for i in 0..resumed.len() {
+        let (owner, pc) = resumed[i]
+        let child = if i + 1u64 < resumed.len() { resumed[i + 1u64].0 } else { active_entry }
+        if child < 0 { fail state_mismatch("invalid child frame") }
+        let step = p.tape[pc.to_u64() - 1]
+        let child_entry = p.entries[child.to_u64()]
+        // Every imported row predates this frame's next instruction. A
+        // local return may discard allocations made after the import.
+        let callee_reg = if child_entry.writes_env { address(step.b, m.base, globals) } else { -1 }
+        let mark = if child_entry.local_rows { m.heap.len().to_i64() } else { -1 }
+        m.stack.push(Frame {
+            pc, base: m.base, dst: address(step.dst, m.base, globals), args: address(step.a, m.base, globals)
+            callee_reg, caller_entry: owner, mark, count: step.count.to_i32(), move_args: step.real
+        })
+        m.base += step.number.to_i64()
+        if m.base > STATE_SLOTS_MAX.to_i64() { fail state_mismatch("portable frame register limit exceeded") }
+    }
+    m.depth = m.stack.len().to_i64()
+    m.active_entry = active_entry
+    m.pc = active_pc
+    let step = p.tape[active_pc.to_u64() - 1]
+    m.pending_yield_reg = address(step.dst, m.base, globals)
+    let needed = if active_entry < 0 { p.cells } else { globals + m.base + p.entries[active_entry.to_u64()].cells }
+    if needed > STATE_SLOTS_MAX.to_i64() || m.pending_yield_reg < 0
+        || m.pending_yield_reg >= globals + kept.registers.len().to_i64() {
+        fail state_mismatch("invalid portable register layout")
+    }
+    while m.regs.len() < needed.to_u64() { m.regs.push(value(.Missing, 0)) }
+    step.b
+}
+
+priv fn prepare_kept_state(s: VmSession, kept: KeptState) -> (Machine, i64, StateReport) fails { StateError } {
+    if s.machine.total_ops != 0 || s.machine.pc != 0 || s.machine.in_call {
+        fail StateError { code: "session_phase", message: "migration destination must be newly compiled" }
+    }
+    if kept.version != STATE_VERSION { fail StateError { code: "version", message: "unsupported portable state version" } }
+    if kept.heap.len() > STATE_SLOTS_MAX || kept.globals.len() + kept.registers.len() > STATE_SLOTS_MAX || kept.callers.len() > 256 {
+        fail StateError { code: "limit", message: "portable state exceeds resident VM limits" }
+    }
+    let p = s.program
+    if p.state.enums != kept.enums { fail state_mismatch("variant layout changed") }
+    let m = new_machine(p.cells, s.machine.fuel)
+    m.heap = restore_rows(p, kept.records, kept.heap)?
+    m.exclusive = Vec.filled(m.heap.len(), false)
+    apply_kept_globals(p, kept, mut m)?
+    let site = if kept.paused is .Some(point) {
+        let site = apply_kept_frames(p, kept, mut m, point)?
+        let globals = kept.globals.len()
+        for i in 0..kept.registers.len() {
+            let slot = globals + i
+            let val = restore_value(p, kept.heap, m.heap, kept.registers[i])?
+            if slot >= m.regs.len() { m.regs.push(move val) }
+            else { m.regs[slot] = move val }
+        }
+        for i in 0..m.stack.len() {
+            let frame = m.stack[i]
+            let instruction = p.tape[frame.pc.to_u64() - 1]
+            let callee = address(instruction.b, frame.base, globals.to_i64()).to_u64()
+            let child = if i + 1 < m.stack.len() { m.stack[i + 1].caller_entry } else { m.active_entry }
+            if callee >= m.regs.len() || !(m.regs[callee].kind is .Function) || m.regs[callee].tag != child {
+                fail state_mismatch("paused call no longer names the same function")
+            }
+        }
+        site
+    } else {
+        if !kept.registers.is_empty() || !kept.callers.is_empty() { fail state_mismatch("missing paused site") }
+        m.pc = p.tape.len().to_i64()
+        -1
+    }
+    m.random_state = state_seed(kept.scoped_rng)?
+    m.system_random_state = state_seed(kept.system_rng)?
+    m.total_ops = read_state_int(kept.operations)?
+    if m.total_ops <= 0 { fail StateError { code: "malformed", message: "invalid portable instruction count" } }
+    let local_count = if m.active_entry < 0 { 0 } else { p.entry_locals[m.active_entry.to_u64()].len() }
+    (m, site, StateReport { carried: kept.globals.len() + local_count })
+}
+
+/// Exports named guest state from a frame yield or a completed top level.
+/// Returns the JSON byte count, or the negative byte count of a structured
+/// JSON error. A short output buffer returns zero without writing.
+@export("lina_vm_export_state_json")
+pub fn vm_export_state_json(vm_id: u64, mut out: [u8]) -> i32 {
+    let bad = StateError { code: "session", message: "invalid or busy VM session" }
+    let .Some(boxed) = std.hot.try_box_take<SessionBox>(vm_id) else { return write_state_fault(bad, mut out) }
+    let written = if boxed.slots.is_empty() { write_state_fault(bad, mut out) } else {
+        match (try keep_state(boxed.slots[0])) {
+            .Ok(state) => {
+                let json = std.json.encode(state)
+                if json.len() > STATE_BYTES_MAX {
+                    write_state_fault(StateError { code: "limit", message: "portable state exceeds byte limit" }, mut out)
+                } else { write_exact_or_zero(mut out, std.bytes.of_str(json)) }
+            }
+            .Err(e) => write_state_fault(e, mut out)
+        }
+    }
+    let _ = std.hot.try_box_put<SessionBox>(vm_id, move boxed)
+    written
+}
+
+/// Imports portable state into a newly compiled session. A successful import
+/// writes a JSON report with carried bindings and commits the whole state.
+/// A mismatch writes a structured JSON error, returning its negative byte
+/// count. A short output buffer returns zero. Neither case changes the VM.
+@export("lina_vm_import_state_json")
+pub fn vm_import_state_json(vm_id: u64, data: [u8], mut out: [u8]) -> i32 {
+    if data.len() > STATE_BYTES_MAX {
+        return write_state_fault(StateError { code: "limit", message: "portable state exceeds byte limit" }, mut out)
+    }
+    let .Ok(text) = try std.text.from_utf8_slice(data) else {
+        return write_state_fault(StateError { code: "malformed", message: "invalid UTF-8 in portable state" }, mut out)
+    }
+    let .Ok(kept) = try std.json.decode<KeptState>(text) else {
+        return write_state_fault(StateError { code: "malformed", message: "invalid portable state JSON" }, mut out)
+    }
+    let bad = StateError { code: "session", message: "invalid or busy VM session" }
+    let .Some(boxed) = std.hot.try_box_take<SessionBox>(vm_id) else { return write_state_fault(bad, mut out) }
+    let written = if boxed.slots.is_empty() { write_state_fault(bad, mut out) } else {
+        match (try prepare_kept_state(boxed.slots[0], kept)) {
+            .Ok((machine, site, report)) => {
+                let count = write_exact_or_zero(mut out, std.bytes.of_str(std.json.encode(report)))
+                if count > 0 {
+                    boxed.slots[0].machine = move machine
+                    boxed.slots[0].yielded_site = site
+                }
+                count
+            }
+            .Err(e) => write_state_fault(e, mut out)
+        }
+    }
+    let _ = std.hot.try_box_put<SessionBox>(vm_id, move boxed)
+    written
+}
