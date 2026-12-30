@@ -282,13 +282,16 @@ boundary takes over the other's piece.
   parameters of generic types is therefore written once for each concrete
   type. (The copy-in/copy-out tuple it used before did not build with a
   return value and could not return early.)
-- **Open: only the native `lina-vm` reaches the terminal.** `lina-vm` binds
-  `lina.sysx.tty`. `liblina_vm.a` and `vm.wasm` bind no host function at
-  all, and refuse a program at compile time when a `@blood` function is
-  reachable, also through an impl the program never constructs
-  (`SystemTty` behind `Tty`). A host that wants a terminal there registers
-  its own `/std/tty.lina` kit (and `/std/tui.lina`) whose primitives are
-  `@host` functions.
+- **Only the native `lina-vm` reaches the terminal (decided).** `lina-vm`
+  binds `lina.sysx.tty` and the pure `lina.rt` helpers behind `std::bits`
+  and `std::unicode`. `liblina_vm.a` and `vm.wasm` stay free of
+  capabilities: all access to the system crosses `lina_host_call`. A host
+  that wants a terminal there registers its own `/std/tty.lina` kit whose
+  primitives are `@host` functions. Open: those two builds bind no `@blood`
+  function at all today, the pure `lina.rt` helpers included, and refuse a
+  program at compile time when one is reachable, also through an impl the
+  program never constructs (`SystemTty` behind `Tty`); and no VM build
+  lowers `str.graphemes()`, which `std::tui` uses.
 
 ## 7a. Differences from Lina on purpose (the list for corpus migration)
 
