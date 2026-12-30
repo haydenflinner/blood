@@ -18,6 +18,9 @@ pub struct HubInfo {
     /// A closure given to such a parameter takes the hub as an argument and does not
     /// capture it, so the call and the closure never borrow the hub together.
     pub cb_slots: Vec<u32> = []
+    /// True in the table that finds the effect pacts (`Checked.effect_pacts`): there a call
+    /// of any pact method counts with every impl, because the pacts are not known yet.
+    pub every_pact: bool = false
 }
 
 /// True when callback parameter `slot` is handed this hub by its function at each call.
@@ -136,10 +139,41 @@ priv fn callback_args_use_info(c: Checked, h: HubInfo, call: lina.syntax.ExprId,
     false
 }
 
+/// True when some impl of method `m_idx` of pact `p_idx` reaches the hub. An impl that takes
+/// the pact's default body counts with every method it writes, because the default body
+/// may call any of them.
+priv fn pact_method_uses_info(c: Checked, h: HubInfo, p_idx: u32, m_idx: u32) -> bool {
+    let mi = m_idx.to_u64()
+    for pi in c.pact_impls {
+        if pi.pact != p_idx || pi.is_builtin { continue }
+        if mi < pi.method_fns.len() && pi.method_fns[mi] is .Some(impl_f) {
+            if h.fn_uses_hub(impl_f) { return true }
+        } else {
+            for mf in pi.method_fns {
+                if mf is .Some(f) && h.fn_uses_hub(f) { return true }
+            }
+        }
+    }
+    false
+}
+
+/// True when `f` binds a host function that takes a hub or needs any capability.
+priv fn fn_has_any_direct_effect(f: FnInfo) -> bool {
+    let .Some(b) = f.blood_bind else { return false }
+    b.uses_hub || b.needs.len() > 0 || is_rx_cached_path(b.path) || is_sqlite_path(b.path)
+        || is_ws_path(b.path) || is_ui_host_path(b.path) || is_tty_path(b.path)
+}
+
 priv fn expr_uses_info(c: Checked, m: lina.syntax.Module, h: HubInfo, is_rx: bool, id: lina.syntax.ExprId) -> bool {
     if is_rx && expr_is_direct_rx(c, m, id) { return true }
     if h.is_host {
         if c.target[id.raw] is .Builtin(b) && builtin_counts(h, b) { return true }
+    }
+    // A direct call of an effect pact's method has no trait to go through: it is written as a
+    // call of one impl, and a generic caller is written once for each type. Every impl counts
+    // here, so the generic function holds what any of its copies needs.
+    if c.target[id.raw] is .PactMethod(p_idx, m_idx) && c.effect_calls.lookup(id.raw) is .None {
+        if (h.every_pact || c.is_effect_pact(p_idx)) && pact_method_uses_info(c, h, p_idx, m_idx) { return true }
     }
     if c.effect_calls.lookup(id.raw) is .Some(eci) {
         for pi in c.pact_impls {
@@ -475,8 +509,9 @@ priv fn solve_hub_info(c: Checked, m: lina.syntax.Module, is_rx: bool) -> HubInf
 }
 
 priv fn solve_hub_mode(c: Checked, m: lina.syntax.Module, mode: u8) -> HubInfo {
-    let is_rx = mode == 1u8
-    let with_output = mode == 5u8
+    let every = mode == 8u8
+    let is_rx = mode == 1u8 || every
+    let with_output = mode == 5u8 || every
     let is_host = mode == 2u8 || with_output
     let is_db = mode == 3u8
     let is_ws = mode == 4u8
@@ -488,7 +523,9 @@ priv fn solve_hub_mode(c: Checked, m: lina.syntax.Module, mode: u8) -> HubInfo {
     let fn_hub = Vec.filled(nf, false)
     let any_hub = false
     for i in 0..nf {
-        let direct = if is_host {
+        let direct = if every {
+            fn_has_any_direct_effect(c.fns[i])
+        } else if is_host {
             fn_has_direct_host_effect(c.fns[i], with_output)
         } else if c.fns[i].blood_bind is .Some(b) {
             if is_rx {
@@ -516,6 +553,7 @@ priv fn solve_hub_mode(c: Checked, m: lina.syntax.Module, mode: u8) -> HubInfo {
         has_hub: any_hub
         is_host
         with_output
+        every_pact: every
         fn_hub
         closure_hub: Vec.filled(nc, false)
         fn_type_hub: Vec.filled(nt, false)
@@ -596,6 +634,50 @@ priv fn solve_hub_mode(c: Checked, m: lina.syntax.Module, mode: u8) -> HubInfo {
     }
     if !info.has_hub { return HubInfo {} }
     info
+}
+
+/// True when pact `p_idx` has an impl method that reaches a host effect or a hidden hub.
+/// Blood traits are pure, so such a pact has no trait: a call of its method is written as a
+/// call of one impl, and a generic function that calls it is written once for each type.
+pub fn Checked.is_effect_pact(c: Checked, p_idx: u32) -> bool {
+    let i = p_idx.to_u64()
+    i < c.effect_pacts.len() && c.effect_pacts[i]
+}
+
+/// Fills `Checked.effect_pacts`. It runs before the generic functions are specialized,
+/// because a generic function that calls an effect pact's method is one of them. A pact
+/// with type parameters, associated types or a generic impl keeps its trait.
+priv fn compute_effect_pacts(mut c: Checked, m: lina.syntax.Module) {
+    let flags = Vec.filled(c.pacts.len(), false)
+    let user_impl = false
+    for pi in c.pact_impls {
+        if !pi.is_builtin && !c.pacts[pi.pact].is_builtin { user_impl = true }
+    }
+    if !user_impl {
+        c.effect_pacts = flags
+        return
+    }
+    let h = solve_hub_mode(c, m, 8u8)
+    for pi in c.pact_impls {
+        if pi.is_builtin { continue }
+        let p = c.pacts[pi.pact]
+        if p.is_builtin || is_builtin_std_trait_pact(c, pi.pact) { continue }
+        if p.type_params.len() > 0 || p.assoc_types.len() > 0 { continue }
+        for mf in pi.method_fns {
+            if mf is .Some(f) && h.fn_uses_hub(f) { flags[pi.pact.to_u64()] = true }
+        }
+    }
+    // A pact whose handler a function hands to a callback has no trait either.
+    for i in 0..flags.len() {
+        if i < c.cb_fx_pacts.len() && c.cb_fx_pacts[i] {
+            let p = c.pacts[i]
+            if !p.is_builtin && p.type_params.len() == 0 && p.assoc_types.len() == 0 { flags[i] = true }
+        }
+    }
+    for pi in c.pact_impls {
+        if !pi.is_builtin && pi.impl_params.len() > 0 { flags[pi.pact.to_u64()] = false }
+    }
+    c.effect_pacts = flags
 }
 
 /// Fixed-point reachability analysis for `@hub` bound functions, cached regex operations,
