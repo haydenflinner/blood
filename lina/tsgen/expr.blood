@@ -18,6 +18,7 @@ priv struct Source {
     priv decimal_diagnostic: Option<(u32, str)> = .None
     priv decimal_literals: Map<(u32, u32), str> = Map.new()
     priv host_any_args: Map<(u32, u32), (u32, lina.check.Ty)> = Map.new()
+    priv checked_ops: Option<lina.check.Checked> = .None
     priv host_any_defs: Option<lina.check.Checked> = .None
     priv text: str
     priv tree: lina.syntax.Module
@@ -27,7 +28,7 @@ priv fn parse(text: str) -> Source fails { lina.syntax.Error } {
     let tree = lina.syntax.parse(text)?
     let units: Vec<(str, lina.check.Unit)> = []
     lina.check.collect_module_units(tree, mut units)
-    Source { text: text.clone(), approx_calls: approx_dispatches(tree), atoms: uses_atoms(tree), tree, units }
+    Source { text: text.clone(), approx_calls: approx_dispatches(tree), atoms: uses_atoms(tree), checked_ops: checked_ops(tree), tree, units }
 }
 
 priv fn ts_num_lit(v: f64) -> str {
@@ -652,6 +653,8 @@ priv fn bare_expr(m: Source, id: lina.syntax.ExprId, record: bool) -> str fails 
         .Atom(name) => atom_js(name, [])
         .Name(n) => if n == "self" { "this" } else { ident(n) }
         .Path { owner, name } => {
+            if owner == "float" && name == "INF" { return "Infinity" }
+            if owner == "float" && name == "NEG_INF" { return "(-Infinity)" }
             if decimal_constructor(owner, name) is .Some(fn_name) { fn_name }
             else if owner == "bytes" { "__linaBytes.${ident(name)}" }
             else { "${js_path(owner.clone())}.${ident(name)}" }
@@ -769,6 +772,9 @@ priv fn bare_expr(m: Source, id: lina.syntax.ExprId, record: bool) -> str fails 
             }
         }
         .Call { callee, args } => {
+            if m.checked_ops is .Some(c) && c.interval_ctors.lookup(id.raw) is .Some(ctor) {
+                return ts_interval_ctor(m, ctor, args)?
+            }
             if m.tree.expr(callee).kind is .Name("__lina_bitstring") {
                 return bitstring_expr(m, id, args)?
             }
@@ -782,7 +788,12 @@ priv fn bare_expr(m: Source, id: lina.syntax.ExprId, record: bool) -> str fails 
             "${expr(m, callee)?}?.(${std.text.join(parts, ", ")})"
         }
         .MethodCall { recv, name, args } => {
+            if ts_pact_site(m, id) is .Some(site) { return ts_pact_call(m, site, recv, args)? }
             let base = expr(m, recv)?
+            if shape(m, recv) == "set" {
+                if name == "contains" && args.len() == 1 { return "($base).has(${expr(m, args[0].value)?})" }
+                if name == "items" && args.is_empty() { return "Array.from($base)" }
+            }
             if m.decimal_conversions.lookup((at, e.span.end)) is .Some(parse) {
                 return if parse { "__linaDecimal.parse($base)" } else { "__linaDecimal.fromInt($base)" }
             }
@@ -905,7 +916,13 @@ priv fn bare_expr(m: Source, id: lina.syntax.ExprId, record: bool) -> str fails 
             } else { "($base)" }
             "$obj.$method(${call_arguments(m, args, parts)})"
         }
+        .NamedOp { op, lhs, rhs } if op == "∪" || op == "∩" =>
+            "__linaBagOp(${expr(m, lhs)?}, ${expr(m, rhs)?}, ${op == "∩"})"
         .Binary { op, lhs, rhs } => {
+            if op == .PlusMinus || interval_type(m, lhs) || interval_type(m, rhs) {
+                require_interval_check(m, e.span)?
+                return ts_interval_binary(m, op, lhs, rhs)?
+            }
             if is_decimal_expr(m, lhs) && is_decimal_expr(m, rhs) {
                 return decimal_binary(op, expr(m, lhs)?, expr(m, rhs)?, at)?
             }
@@ -921,7 +938,6 @@ priv fn bare_expr(m: Source, id: lina.syntax.ExprId, record: bool) -> str fails 
                 if shape(m, lhs) == "int" && shape(m, rhs) == "int" { return "($a === $b)" }
                 return "((a, b) => Math.abs(a - b) <= Math.max(1e-15, 1e-12 * Math.max(Math.abs(a), Math.abs(b))))($a, $b)"
             }
-            if op is .PlusMinus { fail Unsupported { at, reason: "interval `a ± t`: intervals do not eject to TypeScript yet; run the program natively with `lina test`" } }
             if op is .Pipe {
                 let first = expr(m, lhs)?
                 if m.tree.expr(rhs).kind is .Call { callee, args } {
@@ -980,10 +996,14 @@ priv fn bare_expr(m: Source, id: lina.syntax.ExprId, record: bool) -> str fails 
             "($left ${operator(op, at)?} $right)"
         }
         .Unary { op, operand } => {
+            if ts_pact_site(m, id) is .Some(site) { return ts_pact_call(m, site, operand, [])? }
+            if op == .Not && m.checked_ops is .Some(c) && (c.expr_ty[id.raw] is .Int || c.expr_ty[id.raw] is .Float || c.expr_ty[id.raw] is .Quantity(_) || c.expr_ty[id.raw] is .IntQuantity(_)) {
+                return "(-${expr(m, operand)?})"
+            }
             if op is .Neg && is_decimal_expr(m, operand) { return "__linaDecimal.neg(${expr(m, operand)?})" }
             let prefix = match op {
                 .Not => "!"
-                .Neg => "-"
+                .Neg => if interval_type(m, operand) { return "__linaIvMath(0, ${expr(m, operand)?}, \"-\")" } else { "-" }
                 .BitNot => return "Number(~BigInt(${expr(m, operand)?}))"
                 .Borrow => return expr(m, operand)?
             }
@@ -999,6 +1019,11 @@ priv fn bare_expr(m: Source, id: lina.syntax.ExprId, record: bool) -> str fails 
         .Range { start: .Some(lo), end: .Some(hi), inclusive } => {
             let plus = if inclusive { " + 1" } else { "" }
             "((lo,hi) => Array.from({length: Math.max(0, hi - lo$plus)}, (_,i) => lo + i))(${expr(m, lo)?}, ${expr(m, hi)?})"
+        }
+        .SetLit(items) => {
+            let parts: Vec<str> = []
+            for item in items { parts.push(expr(m, item)?) }
+            "new Set([${std.text.join(parts, ", ")}])"
         }
         .ListLit(items) | .Tuple(items) => {
             let parts: Vec<str> = []
@@ -1040,7 +1065,11 @@ priv fn bare_expr(m: Source, id: lina.syntax.ExprId, record: bool) -> str fails 
                     }
                 }
             }
-            "({${std.text.join(parts, ", ")}})"
+            let object = "({${std.text.join(parts, ", ")}})"
+            if e.kind is .StructLit { name, .. } && ts_pact_record(m, name) {
+                return "__linaPactRecord($object, ${std.json.encode(name)})"
+            }
+            object
         }
         .MapLit(items) => {
             let numeric = for kv in items {
@@ -1101,7 +1130,7 @@ priv fn bare_expr(m: Source, id: lina.syntax.ExprId, record: bool) -> str fails 
                 match p {
                     .Text(s) => values.push(std.json.encode(s))
                     .Hole(x) => {
-                        if (format_unit_of_expr(m, x) is .Some((unit, _, true)) && step_unit_named(m, unit)) || position_expr(m, x) {
+                        if interval_type(m, x) || (format_unit_of_expr(m, x) is .Some((unit, _, true)) && step_unit_named(m, unit)) || position_expr(m, x) {
                             values.push(format_hole(m, x, "")?)
                             continue
                         }
