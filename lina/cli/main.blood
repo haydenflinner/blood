@@ -67,6 +67,28 @@ pub fn resolved_namespace_of(path: str) -> str needs { std.sys.Fs } {
     namespace_of(resolved)
 }
 
+/// The spelling that names the generated package of a file in a new folder of the temporary
+/// folder `temp`: `<temp>/*/<rest>`. `.None` for a file anywhere else.
+priv fn temp_copy_spelling(resolved: str, temp: str) -> Option<str> {
+    let at = normalize_ns_path(resolved)
+    let base = normalize_ns_path(temp)
+    let head = if base.ends_with("/") { base } else { "$base/" }
+    if head == "/" || !at.starts_with(head) { return .None }
+    for i in head.len()..at.len() {
+        if at.byte(i) == '/' { return .Some("$head*${at[i..]}") }
+    }
+    .None
+}
+
+/// The generated package `lina run` builds `path` in. A tool that copies sources to a new
+/// temporary folder and runs them gets the package of its earlier copies, so Blood checks
+/// and compiles only what changed. Any other file has a package of its own.
+priv fn run_package_of(path: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    let temp = stamp_main_path(std.sys.temp_dir())
+    if temp_copy_spelling(stamp_main_path(path), temp) is .Some(shared) { return namespace_of(shared) }
+    resolved_namespace_of(path)
+}
+
 /// True when elaborated Blood code defines `pub fn main(`.
 pub fn has_main(code: str) -> bool {
     code.contains("\npub fn main(") || code.starts_with("pub fn main(")
@@ -195,8 +217,8 @@ priv fn compile_collect(path: str, text: str, allow_vm_only: bool, ns_override: 
 }
 
 /// Parses, checks and elaborates `text`, returning its window options as well.
-priv fn compile_with_opts(path: str, text: str, compact: bool, built: bool = false) -> Option<(lina.elab.Emitted, lina.elab.WindowOptions, Vec<str>)> needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
-    match compile_collect(path, text, false, .None, built) {
+priv fn compile_with_opts(path: str, text: str, compact: bool, built: bool = false, ns_override: Option<str> = .None) -> Option<(lina.elab.Emitted, lina.elab.WindowOptions, Vec<str>)> needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    match compile_collect(path, text, false, ns_override, built) {
         .Ok { emitted, window, sources } => .Some((emitted, window, sources))
         .Refused { refusals, texts } => {
             if texts.len() > 0 {
@@ -1535,8 +1557,9 @@ priv fn stamp_main_path(path: str) -> str needs { std.sys.Fs } {
 /// has no stamp.
 priv fn run_if_fresh(path: str, run_args: [str]) -> Option<u8> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process } fails { std.sys.IoError } {
     let ns = resolved_namespace_of(path)
+    let pkg = run_package_of(path)
     let root = workspace_root_here()
-    let place = place_of(ns, false, root)
+    let place = place_of(pkg, false, root)
     let gen_dir = std.path.join(place.root, place.target)
     let (stamp_path, lines_path) = stamp_paths(gen_dir, ns)
     let read: Option<str> = try std.sys.Fs.read_text(stamp_path)
@@ -1547,7 +1570,7 @@ priv fn run_if_fresh(path: str, run_args: [str]) -> Option<u8> needs { std.sys.F
     if stamp.home != rt_src { return .None }
     if !run_stamp_holds(stamp) { return .None }
     let bin_path = std.path.join(gen_dir, "$ns.bin")
-    .Some(run_stream_stderr(bin_path, run_args, ns, path, [], [], .Some(lines_path))?)
+    .Some(run_stream_stderr(bin_path, run_args, pkg, path, [], [], .Some(lines_path))?)
 }
 
 /// Writes the run stamp of the program just built from `path`, so the next `lina run` of an
@@ -1582,12 +1605,34 @@ priv fn write_run_stamp(
     if stamp_done is .None { return }
 }
 
+/// Writes the package `pkg` and builds it as `<ns>.bin` in the package folder, which it
+/// returns with Blood's own result.
+priv fn build_run_program(place: Place, rt_src: str, pkg: str, ns: str, out: lina.elab.Emitted) -> (str, RunResult) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process } fails { std.sys.IoError, std.Malformed } {
+    let gen_dir = sync_workspace(place, rt_src, pkg, out)?
+    remove_companion_packages(place.root, pkg)
+    let built = run_blood(place.root, blood_args_run_build(pkg, std.path.join(gen_dir, "$ns.bin")))?
+    (gen_dir, move built)
+}
+
+/// `build_run_program` for a package that other programs share: they take turns, so each
+/// binary comes from its own source.
+priv fn build_shared_program(place: Place, rt_src: str, pkg: str, ns: str, out: lina.elab.Emitted) -> (str, RunResult) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.make_dir_all(place.root)?
+    let guard = std.sys.Fs.open(std.path.join(place.root, ".$pkg.lock"), .ReadWriteCreate)?
+    defer std.sys.Fs.close_quiet(move guard)
+    std.sys.Fs.lock(guard, .Exclusive)?
+    build_run_program(place, rt_src, pkg, ns, out)?
+}
+
 priv fn exec_run_or_build(path: str, is_build: bool, output: Option<str>, target: Option<str>, emit_opt: Option<str>, run_args: [str], reload: Reload) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, DarwinHostInfo } fails { std.sys.IoError, std.Malformed } {
     if !is_build {
         if run_if_fresh(path, run_args)? is .Some(code) { return code }
     }
     let text = std.sys.Fs.read_text(path)?
-    let .Some((out, win_opts, sources)) = compile_with_opts(path, text, false, is_build) else { return 1 }
+    // `ns` names the files of this program, `pkg` the generated package that holds its code.
+    let ns = resolved_namespace_of(path)
+    let pkg = if is_build { ns.clone() } else { run_package_of(path) }
+    let .Some((out, win_opts, sources)) = compile_with_opts(path, text, false, is_build, .Some(pkg.clone())) else { return 1 }
     let uses_ui = out.uses_ui
     let resolved_target = blood_target(target)
     let kind: Artifact = if is_build { artifact_of(out, resolved_target, emit_opt) } else { .Program }
@@ -1606,7 +1651,6 @@ priv fn exec_run_or_build(path: str, is_build: bool, output: Option<str>, target
         std.sys.Stdio.eprintln(MISSING_RT_MSG)
         return 2
     }
-    let ns = resolved_namespace_of(path)
     let web = is_build && target is .Some(t) && t == WEB_TARGET
     if web && out.web.len() == 0 {
         std.sys.Stdio.eprintln("lina: $path opens no window, so there is nothing to put on a web page: add a top-level `ui::run(title, model)`")
@@ -1631,22 +1675,21 @@ priv fn exec_run_or_build(path: str, is_build: bool, output: Option<str>, target
     let line_table = out.line_table.clone()
     let test_line_table = out.test_line_table.clone()
     let allow_undefined = is_build && kind == .WebModule && out.has_imports && resolved_target is .Some(bt) && bt.starts_with("wasm32")
-    let place = place_of(ns, out.uses_ui, root)
-    let gen_dir = sync_workspace(place, rt_src, ns, out, allow_undefined)?
-    remove_companion_packages(place.root, ns)
+    let place = place_of(pkg, out.uses_ui, root)
     if !is_build {
+        let (gen_dir, built) = if pkg == ns { build_run_program(place, rt_src, pkg, ns, out)? } else { build_shared_program(place, rt_src, pkg, ns, out)? }
         let bin_path = std.path.join(gen_dir, "$ns.bin")
-        let build_args = blood_args_run_build(ns, bin_path)
-        let built = run_blood(place.root, build_args)?
-        let (bcode, bstdout, bstderr) = finish_build_or_run(ns, path, gen_dir, line_table.clone(), test_line_table.clone(), move built)
+        let (bcode, bstdout, bstderr) = finish_build_or_run(pkg, path, gen_dir, line_table.clone(), test_line_table.clone(), move built)
         if bcode != 0u8 {
             if bstdout.len() > 0 { std.sys.Stdio.write_out(bstdout)? }
             write_err(bstderr)
             return bcode
         }
         if !uses_ui { write_run_stamp(path, gen_dir, rt_src, sources, line_table, test_line_table) }
-        return run_stream_stderr(bin_path, run_args, ns, path, line_table, test_line_table)?
+        return run_stream_stderr(bin_path, run_args, pkg, path, line_table, test_line_table)?
     }
+    let gen_dir = sync_workspace(place, rt_src, pkg, out, allow_undefined)?
+    remove_companion_packages(place.root, pkg)
     let args = blood_args_build(ns, kind, resolved_out, resolved_target)
     let ran = run_blood(place.root, args)?
     let (code, stdout, stderr) = finish_build_or_run(ns, path, gen_dir, line_table, test_line_table, move ran)
