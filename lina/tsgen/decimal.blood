@@ -1,0 +1,159 @@
+namespace lina.tsgen
+
+priv fn decimal_type_name(name: str) -> bool {
+    name == "dec" || name == "Decimal" || name == "std::Decimal"
+}
+
+priv fn decimal_constructor(owner: str, name: str) -> Option<str> {
+    if !decimal_type_name(owner) { return .None }
+    match name {
+        "parse" => .Some("__linaDecimal.parse")
+        "from_int" => .Some("String")
+        _ => .None
+    }
+}
+
+priv fn decimal_method(base: str, name: str, values: str) -> str {
+    if name == "decimal_text" || name == "show" || name == "to_str" { return base.clone() }
+    let rest = if values.is_empty() { "" } else { ", $values" }
+    "__linaDecimal.$name($base$rest)"
+}
+
+priv fn has_decimals(m: Source) -> bool {
+    for ty in m.tree.types {
+        if ty.kind is .Name(n) && decimal_type_name(n) { return true }
+        if ty.kind is .Generic { name, .. } && decimal_type_name(name) { return true }
+    }
+    for expr in m.tree.exprs {
+        if expr.kind is .Path { owner, .. } && decimal_type_name(owner) { return true }
+    }
+    !m.decimals.is_empty()
+}
+
+priv fn is_decimal_expr(m: Source, id: lina.syntax.ExprId) -> bool {
+    let span = m.tree.expr(id).span
+    m.decimals.contains((span.start, span.end))
+}
+
+priv fn set_decimal_types(mut m: Source, prog: lina.load.LoadedProgram) {
+    if prog.source_map.files.is_empty() || !prog.diags.is_empty() { return }
+    let root = prog.source_map.files[prog.source_map.files.len() - 1]
+    let checked = lina.check.check(prog.module)
+    for i in 0..prog.module.exprs.len() {
+        let span = prog.module.exprs[i].span
+        if span.start < root.base || span.end > root.base + root.len { continue }
+        let key = (span.start - root.base, span.end - root.base)
+        if checked.decimal_struct(checked.expr_ty[i]).is_some() { let _ = m.decimals.insert(key) }
+        if checked.expr_ty[i] is .Fallible(inner) && checked.decimal_struct(inner).is_some() {
+            let _ = m.fallible_decimals.insert(key)
+        }
+        if checked.decimal_literals.get_cloned(i.to_u32()) is .Some(text) {
+            m.decimal_literals.insert(key, move text)
+        }
+    }
+}
+
+priv fn decimal_binary(op: lina.syntax.BinOp, left: str, right: str, at: u32) -> str fails { Unsupported } {
+    let method = match op {
+        .Add => "add"
+        .Sub => "sub"
+        .Mul => "mul"
+        .Div => "div"
+        .Eq | .Ne | .Lt | .Le | .Gt | .Ge => {
+            return "(__linaDecimal.compare($left, $right) ${operator(op, at)?} 0)"
+        }
+        _ => fail Unsupported { at, reason: "decimal operator" }
+    }
+    "__linaDecimal.$method($left, $right)"
+}
+
+/// Browser decimal values are canonical text. Arithmetic uses signed BigInt coefficients.
+priv fn decimal_runtime(ts: bool) -> str {
+    let text = """
+        const __linaDecimal = (() => {
+          const pow = (n@NUMBER@) => 10n ** BigInt(n);
+          const abs = (n@BIGINT@) => n < 0n ? -n : n;
+          const unpack = (s@STRING@)@PAIR@ => {
+            const dot = s.indexOf(".");
+            return [BigInt(s.replace(".", "")), dot < 0 ? 0 : s.length - dot - 1];
+          };
+          const pack = (n@BIGINT@, scale@NUMBER@) => {
+            if (scale < 0) return String(n * pow(-scale));
+            const digits = String(abs(n)).padStart(scale + 1, "0");
+            const sign = n < 0n ? "-" : "";
+            return sign + (scale ? digits.slice(0, -scale) + "." + digits.slice(-scale) : digits);
+          };
+          const parse = (s@STRING@) => {
+            if (!/^-?[0-9]+(?:[.][0-9]+)?$/.test(s)) throw new Error("Expected a decimal without an exponent");
+            return pack(...unpack(s));
+          };
+          const align = (a@STRING@, b@STRING@)@ALIGNED@ => {
+            const [x, sx] = unpack(a), [y, sy] = unpack(b);
+            const s = Math.max(sx, sy);
+            return [x * pow(s - sx), y * pow(s - sy), s];
+          };
+          const add = (a@STRING@, b@STRING@) => {
+            const [x, y, s] = align(a, b);
+            return pack(x + y, s);
+          };
+          const neg = (a@STRING@) => { const [x, s] = unpack(a); return pack(-x, s); };
+          const sub = (a@STRING@, b@STRING@) => add(a, neg(b));
+          const compare = (a@STRING@, b@STRING@) => {
+            const [x, y] = align(a, b);
+            return x < y ? -1 : x > y ? 1 : 0;
+          };
+          const mul = (a@STRING@, b@STRING@) => {
+            const [x, sx] = unpack(a), [y, sy] = unpack(b);
+            return pack(x * y, sx + sy);
+          };
+          const div = (a@STRING@, b@STRING@) => {
+            const [x, sx] = unpack(a), [y, sy] = unpack(b);
+            if (!y) throw Object.assign(new RangeError("division by zero"), { [Symbol.for("lina.fault")]: true });
+            if (!x) return "0";
+            const u = abs(x), v = abs(y);
+            const guess = String(u).length - String(v).length;
+            const below = guess >= 0 ? u < v * pow(guess) : u * pow(-guess) < v;
+            const shift = 15 - guess + (below ? 1 : 0);
+            const n = shift >= 0 ? u * pow(shift) : u;
+            const d = shift < 0 ? v * pow(-shift) : v;
+            let q = n / d;
+            const twice = 2n * (n % d);
+            if (twice > d || (twice === d && q % 2n !== 0n)) q++;
+            let scale = shift + sx - sy;
+            while (scale > 0 && q % 10n === 0n) { q /= 10n; scale--; }
+            return pack((x < 0n) !== (y < 0n) ? -q : q, scale);
+          };
+          const round = (a@STRING@, places@NUMBER@) => {
+            const [x, s] = unpack(a);
+            if (s <= places) return a;
+            const drop = s - places;
+            if (drop > String(abs(x)).length) return pack(0n, Math.max(0, places));
+            const divisor = pow(drop);
+            const magnitude = (abs(x) + divisor / 2n) / divisor;
+            return pack(x < 0n ? -magnitude : magnitude, places);
+          };
+          const fixed = (a@STRING@, precision@NUMBER@, scale@NUMBER@) => {
+            const [n, s] = unpack(a);
+            if (precision < 1 || precision > 65 || scale < 0 || scale > Math.min(30, precision)
+                || s > scale || (n !== 0n && String(abs(n)).length - s > precision - scale)) {
+              throw new Error("Decimal exceeds precision or scale");
+            }
+            return pack(n * pow(scale - s), scale);
+          };
+          const to_int = (a@STRING@) => {
+            const [n, s] = unpack(a);
+            const integer = n / pow(s);
+            if (integer < -(1n << 63n) || integer >= (1n << 63n)) throw new Error("Decimal out of 64-bit integer range");
+            return Number(integer);
+          };
+          return { parse, add, sub, mul, div, neg, compare, fixed, round, to_int,
+                   to_float: Number, abs: (a@STRING@) => a.startsWith("-") ? a.slice(1) : a };
+        })();
+
+        """
+    text.replace("@STRING@", if ts { ": string" } else { "" })
+        .replace("@NUMBER@", if ts { ": number" } else { "" })
+        .replace("@BIGINT@", if ts { ": bigint" } else { "" })
+        .replace("@PAIR@", if ts { ": [bigint, number]" } else { "" })
+        .replace("@ALIGNED@", if ts { ": [bigint, bigint, number]" } else { "" })
+}

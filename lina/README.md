@@ -70,6 +70,22 @@ takes a signed integer literal. The power multiplies each dimension exponent
 by `k` and yields a plain float when the dimension cancels. See
 [`dimensional_math.lina`](examples/dimensional_math.lina).
 
+Use `dec` (also spelled `Decimal`) for exact base-10 arithmetic. A number in
+a decimal slot takes its value and scale from the literal, so `let price: dec = 1.10`
+keeps two fractional digits. For example, `check price + 2.20 == 3.30` compares the
+exact values.
+
+## Compiler tables
+
+`lina meta tables file.lina` prints a `lina.meta.v1` JSON object with declarations,
+call edges, effects, annotations, and machine members. Use `--no-solve` to read
+declarations without type checking, or `--pages` to include Memex pages when
+walking a directory.
+
+```sh
+lina meta query fns --where name=step --select file,line --json file.lina
+```
+
 ## Programs that talk to the system
 
 ```sh
