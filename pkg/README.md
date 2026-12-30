@@ -121,6 +121,7 @@ Gzip, Deflate and Zstandard are in `std.compress`.
 - `shader`: WGSL fragment shaders that also run on the CPU
 - `svg`: parses SVG and draws it on the CPU
 - `time`: time zones
+- `time.zoneinfo`: bundled IANA time-zone data and lookup
 - `timeline`: frame and shutter timing for video
 
 ## Systems and testing
