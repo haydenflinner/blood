@@ -64,6 +64,12 @@ check (parse_port("http") catch 8080) == 8080
 
 Also in the language: enums with `match` that must cover every case, tuples, generics, pacts (`pact Priced { fn price(self) -> usd }`, `impl Priced for Book`, `fn total<T: Priced>(xs: [T])`), dicts, closures, `for .. collect`, f-strings, `where` and `ensures` on functions, top-level state, and fixed-width numbers, `span<T>` and SIMD for code at the machine boundary.
 
+Unit types and glued literal suffixes can group factors, as in `m^3/(kg*s^2)`
+and `16.0(m/s)^2`. A dimensional quantity raised with `.pow(k)` or `^ k`
+takes a signed integer literal. The power multiplies each dimension exponent
+by `k` and yields a plain float when the dimension cancels. See
+[`dimensional_math.lina`](examples/dimensional_math.lina).
+
 ## Programs that talk to the system
 
 ```sh
