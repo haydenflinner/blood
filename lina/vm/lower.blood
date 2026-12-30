@@ -63,7 +63,7 @@ priv struct Builder {
     priv json_sites: Vec<JsonSite> = []
     priv host_sites: Vec<HostSite> = []
     priv handle_structs: Map<u32, u16> = Map.new()
-    priv parents: Map<i64, (Place, Place)> = Map.new()
+    priv parents: Map<i64, (Place, Place, u64)> = Map.new()
     priv evaluated: Map<u32, Place> = Map.new()
     priv breaks: Vec<u64> = []
     priv continues: Vec<u64> = []
@@ -404,9 +404,23 @@ priv fn pack_values(mut b: Builder, fields: [Place], kind: i64 = 0, tag: i64 = 0
 
 priv fn project(mut b: Builder, p: Place, key: Place, dict: bool = false) -> Place fails { Refusal } {
     let d = reserve(mut b)?
+    let pc = b.tape.len()
     put(mut b, if dict { Code.Lookup } else { Code.Index }, d.start, p.start, key.start)
-    b.parents.insert(d.start, (p, key))
+    b.parents.insert(d.start, (p, key, pc))
     d
+}
+
+// A freshly projected read temporary can be consumed by the next path step.
+// A literal selector may fall between them. Any other instruction keeps the
+// ordinary sharing path, since it could observe or change the receiver.
+priv fn borrow_read_input(mut b: Builder, input: Place, first: i64, consumer: u64) {
+    if input.start < first { return }
+    let .Some((_, _, producer)) = b.parents.lookup(input.start) else { return }
+    for pc in producer + 1..consumer {
+        if !(b.tape[pc].kind is .Literal) { return }
+    }
+    b.tape[producer].real = true
+    b.tape[consumer].count = 2
 }
 
 priv fn write_back(mut b: Builder, p: Place) {
@@ -958,9 +972,9 @@ priv fn raised_text(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked
     dst
 }
 
-priv fn expression_inner(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, id: lina.syntax.ExprId) -> Place fails { Refusal } {
+priv fn expression_inner(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, id: lina.syntax.ExprId, read_path: bool) -> Place fails { Refusal } {
     if b.tape.len() >= 1048576 { fail unsupported(m.expr(id).span, "instruction limit") }
-    let p = raw_expr(mut b, m, c, id)?
+    let p = raw_expr(mut b, m, c, id, read_path)?
     if c.union_narrow_reads.lookup(id.raw) is .Some((from, members)) {
         if members.len() == 1 {
             let zero = literal(mut b, 0)?
@@ -1054,11 +1068,11 @@ priv fn remap_union(mut b: Builder, c: lina.check.Checked, from: u32, to: u32, v
     result
 }
 
-priv fn expression(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, id: lina.syntax.ExprId) -> Place fails { Refusal } {
+priv fn expression(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, id: lina.syntax.ExprId, read_path: bool = false) -> Place fails { Refusal } {
     if b.evaluated.lookup(id.raw) is .Some(p) { return p }
     let prev = b.cur_span
     b.cur_span = m.expr(id).span
-    let res = try expression_inner(mut b, m, c, id)
+    let res = try expression_inner(mut b, m, c, id, read_path)
     b.cur_span = prev
     res?
 }
@@ -1936,7 +1950,7 @@ priv fn assign_subscript(mut b: Builder, m: lina.syntax.Module, c: lina.check.Ch
     }
 }
 
-priv fn raw_expr(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, id: lina.syntax.ExprId) -> Place fails { Refusal } {
+priv fn raw_expr(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, id: lina.syntax.ExprId, read_path: bool) -> Place fails { Refusal } {
     let e = m.expr(id)
     let at = e.span
     let target = c.target[id.raw]
@@ -2568,8 +2582,14 @@ priv fn raw_expr(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, i
                     saved.push(arg.value.raw)
                 }
             }
-            let p = expression(mut b, m, c, recv)?
+            let scalar_read = target is .Member && (name == "len" || name == "is_empty")
+            let first = b.cells
+            let p = expression(mut b, m, c, recv, scalar_read)?
+            let pc = b.tape.len()
             let result = method(mut b, m, c, c.expr_ty[id.raw], target, recv, p, c.expr_ty[recv.raw], name, args, at)?
+            if scalar_read && pc < b.tape.len() && b.tape[pc].kind is .Length {
+                borrow_read_input(mut b, p, first, pc)
+            }
             for item in saved { let _ = b.evaluated.remove(item) }
             result
         }
@@ -2595,8 +2615,13 @@ priv fn raw_expr(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, i
             p
         }
         .Field { base, name } => {
-            let x = expression(mut b, m, c, base)?
-            field(mut b, c, c.expr_ty[base.raw], x, name, at)?
+            let first = b.cells
+            let x = expression(mut b, m, c, base, read_path)?
+            let result = field(mut b, c, c.expr_ty[base.raw], x, name, at)?
+            if read_path && result.start != x.start && b.parents.lookup(result.start) is .Some((parent, _, pc)) && parent.start == x.start {
+                borrow_read_input(mut b, x, first, pc)
+            }
+            result
         }
         .Range { start: .Some(_), end: .Some(_), .. } => for_loop(mut b, m, c, id, .RangeValues, .None, false, at)?
         .ListLit(items) | .SetLit(items) => {
@@ -2631,7 +2656,8 @@ priv fn raw_expr(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, i
             d
         }
         .Index { base, index } => {
-            let p = expression(mut b, m, c, base)?
+            let first = b.cells
+            let p = expression(mut b, m, c, base, read_path)?
             if c.expr_subscripts.lookup(id.raw) is .Some(si) {
                 let sub = c.subscripts[si]
                 let key = expression(mut b, m, c, index)?
@@ -2654,6 +2680,9 @@ priv fn raw_expr(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, i
                 project(mut b, p, zero)?
             } else { p }
             let result = project(mut b, container, i, base_ty is .Dict(_, _))?
+            if read_path && container.start == p.start {
+                borrow_read_input(mut b, p, first, b.tape.len() - 1)
+            }
             if c.narrow_unwraps.lookup(id.raw).is_some() { put(mut b, .Require, 0, result.start) }
             result
         }
@@ -3030,7 +3059,7 @@ priv fn statement_inner(mut b: Builder, m: lina.syntax.Module, c: lina.check.Che
     match s.kind {
         .Let { value, otherwise, .. } => {
             let .Some(slot) = c.let_slot[id.raw] else { fail unsupported(s.span, "local binding") }
-            let p = expression(mut b, m, c, value)?
+            let p = expression(mut b, m, c, value, true)?
             if otherwise is .Some(fallback) {
                 let present = unary(mut b, .Present, p)?
                 let absent = unary(mut b, .Not, present)?
