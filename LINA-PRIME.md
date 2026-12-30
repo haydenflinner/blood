@@ -248,6 +248,12 @@ boundary takes over the other's piece.
   reported as one.
 - **Semantic break.** Value semantics changes the meaning of existing Lina
   programs that mutate through aliases.
+- **Debt: a group signal runs `/bin/sh`.** `kill_group` in
+  `lina/sys/process.blood` signals a process group by running the `kill`
+  built into `/bin/sh`, because `std.sys.Process.kill` takes one pid and
+  refuses a group. Remove it when the build uses the fork's own std: add a
+  group signal to `std.sys.Process` and call that. (The fork has issues
+  turned off, so the debt is recorded here and beside the function.)
 
 ## 7a. Differences from Lina on purpose (the list for corpus migration)
 
