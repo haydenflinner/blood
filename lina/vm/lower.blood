@@ -571,8 +571,8 @@ priv fn function(mut b: Builder, f: u32, captures: [Place]) -> Place fails { Ref
     pack_values(mut b, captures, 2, f.to_i64())?
 }
 
-priv fn dispatch_pact(mut b: Builder, c: lina.check.Checked, pact: u32, method: u32, receiver: lina.check.Ty, inputs: [Place], at: lina.syntax.Span) -> Place fails { Refusal } {
-    if inputs.is_empty() || !c.pacts[pact].type_params.is_empty() { fail unsupported(at, "generic pact") }
+priv fn dispatch_pact(mut b: Builder, c: lina.check.Checked, pact: u32, method: u32, receiver: lina.check.Ty, inputs: [Place], at: lina.syntax.Span, homogeneous_op: Option<lina.syntax.BinOp> = .None) -> Place fails { Refusal } {
+    if inputs.is_empty() || (!c.pacts[pact].type_params.is_empty() && homogeneous_op.is_none()) { fail unsupported(at, "generic pact") }
     let ty = c.unwrap_refined(receiver).clone()
     if ty is .Param { id: 0, .. } && b.pact_self is .Some(self_ty) { ty = self_ty.clone() }
     if !(ty is .Param { .. }) {
@@ -587,6 +587,7 @@ priv fn dispatch_pact(mut b: Builder, c: lina.check.Checked, pact: u32, method: 
     for index in 0..c.pact_impls.len() {
         let impl_info = c.pact_impls[index]
         if impl_info.pact != pact { continue }
+        if homogeneous_op.is_some() && !lina.check.homogeneous_operator_impl(impl_info) { continue }
         let discriminator = match impl_info.target {
             .Struct(s) | .GenericStruct { idx: s, .. } => s.to_i64() + 1
             .Int => -1
@@ -600,7 +601,9 @@ priv fn dispatch_pact(mut b: Builder, c: lina.check.Checked, pact: u32, method: 
         let expected = literal(mut b, discriminator)?
         let ok = binary(mut b, .Eq, tag, expected, false, at)?
         let next = branch(mut b, .Unless, ok.start)
-        let result = invoke_pact(mut b, c, index.to_u32(), method, inputs, at)?
+        let result = if homogeneous_op is .Some(op) && impl_info.is_builtin {
+            binary(mut b, op, inputs[0], inputs[1], impl_info.target is .Float, at)?
+        } else { invoke_pact(mut b, c, index.to_u32(), method, inputs, at)? }
         copy_into(mut b, d, result)?
         done.push(branch(mut b, .Jump))
         patch(mut b, next)
@@ -1423,6 +1426,10 @@ priv fn method(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, res
             _ => Transform.Max
         }
         return for_loop(mut b, m, c, recv, .Apply(p, d, mode), .None, false, at)?
+    } else if ty is .List(elem) && name == "integrate" {
+        let total = reserve(mut b)?
+        let real = elem is .Float || elem is .Quantity(_)
+        return for_loop(mut b, m, c, recv, .Apply(p, total, .Integrate(real)), .None, false, at)?
     } else if ty is .List(_) && (name == "fold" || name == "collapse") && args.len() == 2 {
         let init = expression(mut b, m, c, args[0].value)?
         let seed = snapshot(mut b, init)?
@@ -2329,7 +2336,9 @@ priv fn raw_expr(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, i
                 let result = if c.op_pact_impls.lookup(id.raw) is .Some(index) {
                     invoke_pact(mut b, c, index, method, [x, y], at)?
                 } else {
-                    dispatch_pact(mut b, c, pact, method, c.expr_ty[lhs.raw], [x, y], at)?
+                    let left_ty = c.expr_ty[lhs.raw]
+                    let homogeneous = c.pacts[pact].is_builtin && (op is .Add || op is .Sub) && left_ty is .Param { .. } && left_ty == c.expr_ty[rhs.raw]
+                    dispatch_pact(mut b, c, pact, method, left_ty, [x, y], at, if homogeneous { .Some(op) } else { .None })?
                 }
                 return match op {
                     .Ne => unary(mut b, .Not, result)?
@@ -2939,7 +2948,7 @@ priv fn block(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, id: 
 }
 
 @derive(Copy)
-priv enum Transform { Map, MapIndexed, FlatMap, Filter, Count, Any, All, Find, Position, Sum, Product, Min, Max, Fold(Place) }
+priv enum Transform { Map, MapIndexed, FlatMap, Filter, Count, Any, All, Find, Position, Sum, Product, Min, Max, Fold(Place), Integrate(bool) }
 
 @derive(Copy)
 priv enum Body {
@@ -3049,6 +3058,15 @@ priv fn for_loop(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, i
     }
     b.collectors.push(result)
     match body {
+        .Apply(_, total, .Integrate(real)) => {
+            let first = branch(mut b, .Unless, i.start)
+            put(mut b, .Add, total.start, total.start, value.start, real)
+            let append = branch(mut b, .Jump)
+            patch(mut b, first)
+            copy_into(mut b, total, value)?
+            patch(mut b, append)
+            put(mut b, .Append, result.start, total.start)
+        }
         .Apply(_, _, .Sum) => put(mut b, .Add, result.start, result.start, value.start, c.expr_ty[iter.raw] is .List(.Float))
         .Apply(_, _, .Product) => put(mut b, .Mul, result.start, result.start, value.start, c.expr_ty[iter.raw] is .List(.Float))
         .Apply(_, _, .Min) | .Apply(_, _, .Max) => {
@@ -3251,7 +3269,11 @@ priv fn statement_inner(mut b: Builder, m: lina.syntax.Module, c: lina.check.Che
             } else { .None }
             let x = expression(mut b, m, c, value)?
             let x = if op is .Some(bin) && old is .Some(before) {
-                if c.assign_op_pacts.lookup(id.raw) is .Some((impl_idx, method)) {
+                if c.assign_op_methods.lookup(id.raw) is .Some(info) {
+                    let callee = function(mut b, info.fn_idx, [])?
+                    let inputs = if info.swapped { [x, before] } else { [before, x] }
+                    invoke(mut b, c, .Fn(info.fn_idx), callee, inputs)?
+                } else if c.assign_op_pacts.lookup(id.raw) is .Some((impl_idx, method)) {
                     invoke_pact(mut b, c, impl_idx, method, [before, x], s.span)?
                 } else {
                     combine(mut b, c, bin, target, value, before, x, s.span)?
