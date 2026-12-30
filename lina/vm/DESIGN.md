@@ -184,7 +184,9 @@ value before evaluating the right-hand side. A write projection preserves
 a child's private mark only when its parent is private. A write-back to a
 private parent can move a temporary value into its slot. Persistent loop
 binders still share on write-back. A write-back of the same handle leaves
-the slot alone.
+the slot alone. A mutating list method whose argument is evaluated after the
+receiver (a closure or an explicit borrow) projects its receiver the ordinary
+shared way, since that argument may capture the parent.
 
 Direct calls with no world access move `inout` parameters into and out of
 the callee. Eligible local arguments to direct calls with no world access
