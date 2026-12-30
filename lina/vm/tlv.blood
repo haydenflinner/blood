@@ -41,8 +41,15 @@ priv fn vm_value_to_tlv(
     defs: JsonDefs,
     use_bulk: bool,
     mut bulk_out: Vec<u8>,
+    open: Option<u32> = .None,
+    depth: u32 = 0,
 ) -> vm.tlv.TlvValue fails { TlvError } {
-    let unwrapped: Option<lina.check.Ty> = if ty_opt is .Some(t) {
+    if open.is_some() && depth > 128 { fail TlvError { message: "HostAny value nested deeper than 128" } }
+    let concrete_ty = ty_opt.clone()
+    while open.is_some() && concrete_ty is .Some(.Refined(index)) {
+        concrete_ty = .Some(defs.refined[index].base.clone())
+    }
+    let unwrapped: Option<lina.check.Ty> = if concrete_ty is .Some(t) {
         match t {
             .Fallible(inner) => .Some(inner.clone())
             _ => .Some(t.clone())
@@ -54,7 +61,7 @@ priv fn vm_value_to_tlv(
         return .Null
     }
     if unwrapped is .Some(.Nullable(inner)) {
-        return vm_value_to_tlv(v, heap, .Some(inner.clone()), defs, use_bulk, mut bulk_out)?
+        return vm_value_to_tlv(v, heap, .Some(inner.clone()), defs, use_bulk, mut bulk_out, open, depth)?
     }
     if unwrapped is .Some(.Unit) {
         return .Null
@@ -80,7 +87,7 @@ priv fn vm_value_to_tlv(
             let entries: Vec<vm.tlv.KvEntry> = Vec.with_capacity(fields.len() / 2u64)
             for i in 0..(fields.len() / 2u64) {
                 let tk = vm_value_to_tlv(fields[i * 2u64], heap, k_ty, defs, false, mut bulk_out)?
-                let tv = vm_value_to_tlv(fields[i * 2u64 + 1u64], heap, v_ty, defs, use_bulk, mut bulk_out)?
+                let tv = vm_value_to_tlv(fields[i * 2u64 + 1u64], heap, v_ty, defs, use_bulk, mut bulk_out, open, depth + 1)?
                 entries.push(vm.tlv.KvEntry { key: move tk, val: move tv })
             }
             .Dict(move entries)
@@ -88,11 +95,17 @@ priv fn vm_value_to_tlv(
         .Variant => {
             let fields = heap[v.n.to_u64()]
             let enum_idx: Option<u32> = match unwrapped {
-                .Some(.Enum(e)) | .Some(.GenericEnum { idx: e, .. }) => .Some(e)
+                .Some(.Enum(e)) | .Some(.EnumVariant(e, _)) | .Some(.GenericEnum { idx: e, .. }) => .Some(e)
                 _ => .None
             }
             let enum_id = enum_idx ?? 0u32
             let discr = if v.tag >= 0 && v.tag <= 65535 { v.tag.to_u16() } else { 0u16 }
+            if open.is_some() && open != enum_idx {
+                let e = enum_idx ?? fail TlvError { message: "missing HostAny variant type" }
+                let variant = defs.enums[e].variants[discr.to_u64()]
+                let args = if unwrapped is .Some(t) { type_args(t) } else { [] }
+                return host_any_record(fields, variant.fields, variant.payload, .Some(variant.name.clone()), args, heap, defs, mut bulk_out, open, depth)?
+            }
             let payload: vm.tlv.TlvValue = if fields.is_empty() {
                 .Null
             } else if enum_idx is .Some(e) && e.to_u64() < defs.enums.len() && discr.to_u64() < defs.enums[e].variants.len() {
@@ -133,6 +146,9 @@ priv fn vm_value_to_tlv(
             if v.tag > 0 {
                 let s_idx = (v.tag - 1).to_u32()
                 let args = if unwrapped is .Some(ut) { type_args(ut) } else { [] }
+                if open.is_some() {
+                    return host_any_record(fields, defs.structs[s_idx].fields, [], .None, args, heap, defs, mut bulk_out, open, depth)?
+                }
                 let out: Vec<vm.tlv.TlvValue> = Vec.with_capacity(fields.len())
                 for fi in 0..fields.len() {
                     let fty: Option<lina.check.Ty> = if s_idx.to_u64() < defs.structs.len() && fi < defs.structs[s_idx].fields.len() {
@@ -148,7 +164,7 @@ priv fn vm_value_to_tlv(
                 let out: Vec<vm.tlv.TlvValue> = Vec.with_capacity(fields.len())
                 for i in 0..fields.len() {
                     let ety: Option<lina.check.Ty> = if i < elem_tys.len() { .Some(elem_tys[i].clone()) } else { .None }
-                    out.push(vm_value_to_tlv(fields[i], heap, ety, defs, use_bulk, mut bulk_out)?)
+                    out.push(vm_value_to_tlv(fields[i], heap, ety, defs, use_bulk, mut bulk_out, open, depth + 1)?)
                 }
                 return .List(move out)
             }
@@ -173,12 +189,47 @@ priv fn vm_value_to_tlv(
             }
             let out: Vec<vm.tlv.TlvValue> = Vec.with_capacity(fields.len())
             for item in fields {
-                out.push(vm_value_to_tlv(item, heap, elem_ty, defs, use_bulk, mut bulk_out)?)
+                out.push(vm_value_to_tlv(item, heap, elem_ty, defs, use_bulk, mut bulk_out, open, depth + 1)?)
             }
             .List(move out)
         }
         .Function => fail TlvError { message: "closures cannot cross the TLV host boundary" }
     }
+}
+
+/// Open arguments use dictionaries for records and variants. The scene walker
+/// reads the variant's lowercase name as the kind unless a field supplies it.
+priv fn host_any_record(
+    values: [Value],
+    fields: [lina.check.FieldInfo],
+    payload: [lina.check.Ty],
+    variant: Option<str>,
+    args: [lina.check.Ty],
+    heap: [Vec<Value>],
+    defs: JsonDefs,
+    mut bulk: Vec<u8>,
+    open: Option<u32>,
+    depth: u32,
+) -> vm.tlv.TlvValue fails { TlvError } {
+    let entries: Vec<vm.tlv.KvEntry> = []
+    let has_kind = false
+    for i in 0..fields.len() {
+        let field = fields[i]
+        if field.name == "kind" { has_kind = true }
+        let val = vm_value_to_tlv(values[i], heap, .Some(json_type(field.ty, args)), defs, true, mut bulk, open, depth + 1)?
+        entries.push(vm.tlv.KvEntry { key: .Utf8(field.name.clone()), val: move val })
+    }
+    for i in 0..payload.len() {
+        let val = vm_value_to_tlv(values[i], heap, .Some(json_type(payload[i], args)), defs, true, mut bulk, open, depth + 1)?
+        entries.push(vm.tlv.KvEntry { key: .Utf8("$i"), val: move val })
+    }
+    if variant is .Some(name) {
+        entries.push(vm.tlv.KvEntry { key: .Utf8(lina.check.HOST_ANY_VARIANT), val: .Utf8(name.clone()) })
+        if !has_kind {
+            entries.push(vm.tlv.KvEntry { key: .Utf8("kind"), val: .Utf8(std.text.lower(name)) })
+        }
+    }
+    .Dict(entries)
 }
 
 priv fn tlv_to_vm_value(
