@@ -317,9 +317,10 @@ boundary takes over the other's piece.
   the list, and a pass over n cells costs n squared. `std::tui` redraws
   this way (`Buffer.clear`, `render_view`, `diff_to_ansi`), which is why
   a 120x34 frame takes hundreds of milliseconds on `liblina_vm.a`. Native
-  builds are not affected. The fix is an ownership rule for write paths
-  and `inout` arguments in `lina/vm/vm.lina`; the conditions it has to
-  keep are in `lina/vm/DESIGN.md` under "Writes in place".
+  builds are not affected. A write-back skips the parent update if its
+  slot already holds the same handle. Field projections and `inout`
+  arguments still need ownership rules. See "Writes in place" in
+  `lina/vm/DESIGN.md`.
 
 ## 7a. Differences from Lina on purpose (the list for corpus migration)
 
