@@ -1,0 +1,63 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { load } from "./runner.mjs";
+
+// Run beside the native fixtures against the staged Wasm artifact.
+const bytes = readFileSync(process.argv[2]);
+const run = load(bytes);
+for (const [name, count] of [["geometric_dot", 3], ["approx_records", 4]]) {
+    const source = readFileSync(new URL(`../examples/${name}.lina`, import.meta.url), "utf8");
+    const result = run.report(source);
+    assert.equal(result.ok, true, JSON.stringify(result));
+    assert.equal(result.checks_passed, count, JSON.stringify(result));
+}
+
+const hooks = [];
+const decoder = new TextDecoder();
+const { exports: vm } = load(bytes, undefined, 1 << 20, (_ctx, module, fn, req, _bulk, response, setLen) => {
+    assert.equal(module, 29);
+    hooks.push(fn);
+    const input = new DataView(req.buffer, req.byteOffset, req.byteLength);
+    let slot;
+    if (fn === 10 || fn === 15) {
+        assert.equal(input.getUint32(0, true), 1);
+        assert.equal(input.getUint8(4), 4);
+        assert.equal(input.getUint32(5, true), req.length - 9);
+        assert.equal(decoder.decode(req.subarray(9)), fn === 10 ? "status" : "open");
+        slot = fn === 10 ? 201 : 202;
+    } else {
+        assert.ok(fn === 34 || fn === 35);
+        assert.equal(input.getUint32(0, true), 2);
+        assert.equal(req.length, 18);
+        assert.deepEqual([input.getUint8(4), input.getUint16(5, true)], [6, 2]);
+        assert.deepEqual([input.getUint8(11), input.getUint16(12, true)], [6, 2]);
+        assert.deepEqual([input.getUint32(7, true), input.getUint32(14, true)],
+            fn === 34 ? [201, 202] : [202, 201]);
+        slot = 200 + fn;
+    }
+    const output = new DataView(response.buffer, response.byteOffset, response.byteLength);
+    output.setUint8(0, 6);
+    output.setUint16(1, 2, true);
+    output.setUint32(3, slot, true);
+    setLen(7);
+    return 0;
+});
+
+const source = new TextEncoder().encode('use std::polars::*;\nlet equal = col("status") == "open"\nlet different = "open" != col("status")');
+const capacity = 4096;
+const ptr = vm.blood_alloc(source.length, 16) >>> 0;
+const out = vm.blood_alloc(capacity, 16) >>> 0;
+new Uint8Array(vm.memory.buffer, ptr, source.length).set(source);
+let session = 0n;
+try {
+    new Uint8Array(vm.memory.buffer, out, capacity).fill(0);
+    session = vm.lina_vm_compile(ptr, source.length, 0, out, capacity);
+    assert.notEqual(session, 0n, decoder.decode(new Uint8Array(vm.memory.buffer, out, capacity)).split("\0")[0]);
+    assert.equal(vm.lina_vm_resume(session, 1n, 0, out, capacity), 0);
+    assert.deepEqual(hooks, [10, 15, 34, 15, 10, 35]);
+} finally {
+    if (session) vm.lina_vm_free(session);
+    vm.blood_free(out, capacity);
+    vm.blood_free(ptr, source.length);
+}
+console.log("Dot, record Approx, and Polars string comparisons passed on Wasm");
