@@ -42,6 +42,7 @@ priv struct Builder {
     priv global_names: Vec<(str, i64)> = []
     priv const_entries: Map<u32, u32> = Map.new()
     priv const_body: bool = false
+    priv subscript_start: u32 = 0
     priv locals: Vec<Option<Place>>
     priv structs: Vec<u64> = []
     priv enums: Vec<u64> = []
@@ -439,7 +440,7 @@ priv fn field(mut b: Builder, c: lina.check.Checked, ty: lina.check.Ty, base: Pl
 
 // Catch and pattern binders have no recorded definition span yet. Resolve
 // only uses in the binder's lexical body, never unrelated local names.
-priv fn bind_body(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, scope: lina.syntax.Span, name: str, p: Place, slots: [u32] = []) {
+priv fn bind_body(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, scope: lina.syntax.Span, name: str, p: Place, slots: [u32] = [], params_only: bool = false) {
     if !slots.is_empty() {
         for slot in slots {
             if c.locals[slot].name == name { b.locals[slot] = .Some(p) }
@@ -447,7 +448,7 @@ priv fn bind_body(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, 
         return
     }
     for i in 0..c.target.len() {
-        if c.target[i] is .Local(slot) && c.locals[slot].name == name && b.locals[slot].is_none() {
+        if c.target[i] is .Local(slot) && c.locals[slot].name == name && b.locals[slot].is_none() && (!params_only || c.locals[slot].param) {
             let at = m.exprs[i].span
             if at.start >= scope.start && at.end <= scope.end { b.locals[slot] = .Some(p) }
         }
@@ -811,7 +812,7 @@ priv fn call(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, targe
     res
 }
 
-priv fn invoke(mut b: Builder, c: lina.check.Checked, target: lina.check.Target, callee: Place, inputs: [Place], mut_callee: bool = false) -> Place fails { Refusal } {
+priv fn invoke(mut b: Builder, c: lina.check.Checked, target: lina.check.Target, callee: Place, inputs: [Place], mut_callee: bool = false, mut_receiver: bool = false) -> Place fails { Refusal } {
     let params = reserve(mut b, inputs.len().to_i64())?
     for i in 0..inputs.len() { put(mut b, .Copy, params.start + i.to_i64(), inputs[i].start) }
     let result = reserve(mut b)?
@@ -832,6 +833,10 @@ priv fn invoke(mut b: Builder, c: lina.check.Checked, target: lina.check.Target,
             put(mut b, .Copy, inputs[index].start, params.start + index.to_i64())
             write_back(mut b, inputs[index])
         }
+    } else if mut_receiver {
+        let recv = inputs[0]
+        put(mut b, .Copy, recv.start, params.start)
+        write_back(mut b, recv)
     } else if target is .CallValue && mut_callee {
         write_back(mut b, callee)
     }
@@ -1495,6 +1500,52 @@ priv fn optional(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, i
     d
 }
 
+@derive(Copy)
+priv enum SubscriptArm { Get, Set, Remove }
+
+priv fn call_subscript(mut b: Builder, c: lina.check.Checked, index: u32, arm: SubscriptArm, inputs: [Place]) -> Place fails { Refusal } {
+    let offset: u32 = match arm { .Get => 0, .Set => 1, .Remove => 2 }
+    let callee = function(mut b, b.subscript_start + index * 3 + offset, [])?
+    invoke(mut b, c, .None, callee, inputs, mut_receiver: !(arm is .Get))?
+}
+
+priv fn subscript_place(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, sub: lina.check.SubscriptInfo, base: Place, key: Place) -> Place fails { Refusal } {
+    let id = sub.inout_yield ?? fail unsupported(sub.span, "subscript missing inout arm")
+    if sub.params.len() != 1 { fail unsupported(sub.span, "subscript index arity") }
+    let param = sub.params[0].slot
+    let saved_self = b.locals[sub.self_slot]
+    let saved_key = b.locals[param]
+    b.locals[sub.self_slot] = .Some(base)
+    b.locals[param] = .Some(key)
+    let result = try expression(mut b, m, c, lina.syntax.ExprId { raw: id })
+    b.locals[sub.self_slot] = saved_self
+    b.locals[param] = saved_key
+    result?
+}
+
+priv fn assign_subscript(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, si: u32, target: lina.syntax.ExprId, op: Option<lina.syntax.BinOp>, value: lina.syntax.ExprId, at: lina.syntax.Span) fails { Refusal } {
+    let .Index { base, index } = m.expr(target).kind else { fail unsupported(at, "subscript assignment target") }
+    let sub = c.subscripts[si]
+    let receiver = expression(mut b, m, c, base)?
+    let key = expression(mut b, m, c, index)?
+    let key = snapshot(mut b, key)?
+    let use_set = sub.set_body.is_some() && (op.is_none() || sub.inout_yield.is_none())
+    if use_set {
+        let input = if op is .Some(bin) {
+            let before = call_subscript(mut b, c, si, .Get, [receiver, key])?
+            let rhs = expression(mut b, m, c, value)?
+            combine(mut b, c, bin, target, value, before, rhs, at)?
+        } else { expression(mut b, m, c, value)? }
+        let _ = call_subscript(mut b, c, si, .Set, [receiver, key, input])?
+    } else {
+        let place = subscript_place(mut b, m, c, sub, receiver, key)?
+        let rhs = expression(mut b, m, c, value)?
+        let input = if op is .Some(bin) { combine(mut b, c, bin, target, value, place, rhs, at)? } else { rhs }
+        copy_into(mut b, place, input)?
+        write_back(mut b, place)
+    }
+}
+
 priv fn raw_expr(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, id: lina.syntax.ExprId) -> Place fails { Refusal } {
     let e = m.expr(id)
     let at = e.span
@@ -2008,6 +2059,12 @@ priv fn raw_expr(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, i
             _ => fail unsupported(at, "call")
         }
         .MethodCall { recv, name, args } | .GenericMethodCall { recv, name, args, .. } => {
+            if c.subscript_removes.lookup(id.raw) is .Some(si) {
+                let .Index { base, index } = m.expr(recv).kind else { fail unsupported(at, "subscript remove target") }
+                let receiver = expression(mut b, m, c, base)?
+                let key = expression(mut b, m, c, index)?
+                return call_subscript(mut b, c, si, .Remove, [receiver, key])?
+            }
             if target is .ServiceCall(si, oi) {
                 let op = c.extern_services[si].ops[oi]
                 if op.symbol != "lina_plugin" || op.params.len() != 4 || !(op.params[0].ty is .Num(.U64))
@@ -2093,6 +2150,15 @@ priv fn raw_expr(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, i
         }
         .Index { base, index } => {
             let p = expression(mut b, m, c, base)?
+            if c.expr_subscripts.lookup(id.raw) is .Some(si) {
+                let sub = c.subscripts[si]
+                let key = expression(mut b, m, c, index)?
+                if sub.get_body.is_some() && !(sub.inout_yield.is_some() && c.subscript_places.lookup(id.raw).is_some()) {
+                    return call_subscript(mut b, c, si, .Get, [p, key])?
+                }
+                let key = snapshot(mut b, key)?
+                return subscript_place(mut b, m, c, sub, p, key)?
+            }
             if m.expr(index).kind is .Range { .. } {
                 let (lo, hi) = bounds(mut b, m, c, p, index)?
                 let d = reserve(mut b)?
@@ -2514,6 +2580,9 @@ priv fn statement_inner(mut b: Builder, m: lina.syntax.Module, c: lina.check.Che
             }
         }
         .Assign { target, op, value } => {
+            if c.expr_subscripts.lookup(target.raw) is .Some(si) {
+                return assign_subscript(mut b, m, c, si, target, op, value, s.span)?
+            }
             let p = expression(mut b, m, c, target)?
             let x = expression(mut b, m, c, value)?
             if op is .Some(bin) {
@@ -2577,7 +2646,8 @@ priv fn fn_qualified_name(c: lina.check.Checked, f: u64) -> str {
 }
 
 priv fn lower(m: lina.syntax.Module, c: lina.check.Checked, session_mode: bool = false) -> Builder fails { Refusal } {
-    let callable_count = c.fns.len() + c.closures.len() + c.inline_closures.len()
+    let subscript_start = c.fns.len() + c.closures.len() + c.inline_closures.len()
+    let callable_count = subscript_start + c.subscripts.len() * 3
     let const_defs: Vec<(u32, lina.syntax.ExprId)> = []
     let next_global: u32 = 0
     for item in m.items {
@@ -2593,6 +2663,7 @@ priv fn lower(m: lina.syntax.Module, c: lina.check.Checked, session_mode: bool =
     let total_entries = callable_count + const_defs.len()
     let b = Builder {
         cells: c.globals.len().to_i64()
+        subscript_start: subscript_start.to_u32()
         entries: Vec.filled(total_entries, Entry { pc: 0, cells: 0, local_rows: false, writes_env: false })
         entry_names: Vec.filled(total_entries, "")
         entry_spans: Vec.filled(total_entries, lina.syntax.Span { start: 0, end: 0 })
@@ -2632,7 +2703,7 @@ priv fn lower(m: lina.syntax.Module, c: lina.check.Checked, session_mode: bool =
                 }
                 _ => statement(mut b, m, c, s)?
             }
-            .Struct(_) | .Fn(_) | .TypeAlias(_) | .Enum(_) | .Pact(_) | .PactImpl(_) | .Use(_) | .ExternService(_) | .Module(_) | .UnitDecl { .. } => {}
+            .Struct(_) | .Fn(_) | .TypeAlias(_) | .Enum(_) | .Pact(_) | .PactImpl(_) | .Use(_) | .ExternService(_) | .Module(_) | .UnitDecl { .. } | .Subscript(_) => {}
             _ => fail Refusal { at: 0, reason: "module item" }
         }
         if init is .Some(id) {
@@ -2731,6 +2802,31 @@ priv fn lower(m: lina.syntax.Module, c: lina.check.Checked, session_mode: bool =
                 let params = Place { start: c.globals.len().to_i64(), size: c.fns[f].params.len().to_i64() }
                 host_call(mut b, binding.path, params)?
             } else { block(mut b, m, c, def.body)? ?? literal(mut b, 0)? }
+        } else if f.to_u64() >= subscript_start {
+            let offset = f.to_u64() - subscript_start
+            let sub = c.subscripts[offset / 3]
+            let arm = offset % 3
+            let raw = match arm {
+                0 => sub.get_body
+                1 => sub.set_body
+                _ => sub.remove_body
+            } ?? fail unsupported(sub.span, "missing subscript arm")
+            let id = lina.syntax.BlockId { raw }
+            let span = m.block(id).span
+            b.cur_span = span
+            b.entry_spans[f] = span
+            b.entry_names[f] = "${c.structs[sub.owner].name}::subscript"
+            let receiver = reserve(mut b)?
+            bind_body(mut b, m, c, span, "self", receiver, params_only: true)
+            for param in sub.params {
+                let p = reserve(mut b)?
+                bind_body(mut b, m, c, span, param.name, p, params_only: true)
+            }
+            if arm == 1 {
+                let p = reserve(mut b)?
+                b.locals[sub.set_val_slot] = .Some(p)
+            }
+            block(mut b, m, c, id)? ?? literal(mut b, 0)?
         } else if b.environments.lookup(f) is .Some(captures) {
             let info = c.inline_closures[f.to_u64() - c.fns.len() - c.closures.len()]
             writes_env = !info.changes.is_empty()
