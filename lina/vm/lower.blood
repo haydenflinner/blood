@@ -21,6 +21,7 @@ priv struct HostSite {
     priv mod_id: u16
     priv fn_id: u16
     priv param_tys: Vec<lina.check.Ty> = []
+    priv open_args: Map<u64, u32> = Map.new()
     priv ret_ty: lina.check.Ty
 }
 
@@ -664,6 +665,12 @@ priv fn dispatch_pact(mut b: Builder, c: lina.check.Checked, pact: u32, method: 
     return d
 }
 
+priv fn dispatch_binary_pact(mut b: Builder, c: lina.check.Checked, pact: u32, method: u32, op: lina.syntax.BinOp, lhs: lina.syntax.ExprId, rhs: lina.syntax.ExprId, left: Place, right: Place, at: lina.syntax.Span) -> Place fails { Refusal } {
+    let ty = c.expr_ty[lhs.raw]
+    let homogeneous = c.pacts[pact].is_builtin && (op is .Add || op is .Sub) && ty is .Param { .. } && ty == c.expr_ty[rhs.raw]
+    dispatch_pact(mut b, c, pact, method, ty, [left, right], at, if homogeneous { .Some(op) } else { .None })?
+}
+
 priv fn invoke_pact(mut b: Builder, c: lina.check.Checked, index: u32, method: u32, inputs: [Place], at: lina.syntax.Span) -> Place fails { Refusal } {
     let impl_info = c.pact_impls[index]
     if impl_info.method_fns[method] is .Some(f) {
@@ -976,6 +983,33 @@ priv fn call(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, targe
         if inputs.len() != c.fns[f].params.len() || !def.ensures_clauses.is_empty() || !def.needs.is_empty() {
             fail unsupported(at, "arity, effects or postconditions")
         }
+        if c.fns[f].host && parse_host_attr(def.attrs) is .Some((mod_id, fn_id)) {
+            let open_args: Map<u64, u32> = Map.new()
+            let param_tys: Vec<lina.check.Ty> = []
+            for param in c.fns[f].params { param_tys.push(param.ty.clone()) }
+            for i in 0..args.len() {
+                if c.coerce[args[i].value.raw] is .ToHostAny(index) {
+                    let pos = if args[i].name is .Some(name) {
+                        lina.check.find_param_slot(c.fns[f].params, skip, name) ?? fail unsupported(at, "named parameter")
+                    } else { i + skip }
+                    open_args.insert(pos, index)
+                    param_tys[pos] = c.unwrap_refined(c.expr_ty[args[i].value.raw])
+                }
+            }
+            if !open_args.is_empty() {
+                if !c.fn_wheres[f].is_empty() { fail unsupported(at, "HostAny hook preconditions") }
+                let params = reserve(mut b, inputs.len().to_i64())?
+                for i in 0..inputs.len() {
+                    put(mut b, .Copy, params.start + i.to_i64(), inputs[i].start)
+                }
+                let site_idx = b.host_sites.len().to_i64()
+                let ret_ty = c.fns[f].ret.clone()
+                b.host_sites.push(HostSite { mod_id, fn_id, param_tys, open_args, ret_ty: ret_ty.clone() })
+                let d = reserve(mut b)?
+                put(mut b, .HostCall, d.start, params.start, site_idx, ret_ty is .Fallible(_), params.size)
+                return d
+            }
+        }
         if !c.fns[f].type_params.is_empty() && parse_host_attr(def.attrs) is .Some((mod_id, fn_id)) {
             if !c.fn_wheres[f].is_empty() { fail unsupported(at, "generic host preconditions") }
             let rty = call_ret_ty ?? fail unsupported(at, "generic host return type")
@@ -1134,7 +1168,7 @@ priv fn expression_inner(mut b: Builder, m: lina.syntax.Module, c: lina.check.Ch
         }
     }
     match c.coerce[id.raw] {
-        .None | .Wrap | .OkWrap | .WrapOkWrap | .OkMapWrap => p
+        .None | .Wrap | .OkWrap | .WrapOkWrap | .OkMapWrap | .ToHostAny(_) => p
         .IntListToBytes(_) | .IntListToBytesWrap(_) => pack_values(mut b, [p])?
         .PathToStr | .PathToStrWrap => {
             // The checked Path kit stores raw in slot zero. A present
@@ -1298,6 +1332,9 @@ priv fn pattern_fields(mut b: Builder, m: lina.syntax.Module, c: lina.check.Chec
 }
 
 priv fn pattern(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, scope: lina.syntax.Span, pat: lina.syntax.Pat, ty: lina.check.Ty, value: Place, mut reject: Vec<u64>, global: bool = false, slots: [u32] = []) fails { Refusal } {
+    if lina.syntax.atom_pat_as_path(pat) is .Some(path) {
+        return pattern(mut b, m, c, scope, path, ty, value, mut reject, global, slots)?
+    }
     if ty is .AnyErr(_) { return any_err_pattern(mut b, m, c, scope, pat, value, mut reject)? }
     let test_value = match pat {
         .Wild(_) => return
@@ -2233,7 +2270,7 @@ priv fn raw_expr(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, i
         let values: Vec<Place> = []
         if e.kind is .Call { args, .. } {
             for arg in args { values.push(expression(mut b, m, c, arg.value)?) }
-        } else if !(e.kind is .Name(_)) && !(e.kind is .Path { .. }) { fail unsupported(at, "named variant fields") }
+        } else if !(e.kind is .Name(_)) && !(e.kind is .Path { .. }) && !(e.kind is .Atom(_)) { fail unsupported(at, "named variant fields") }
         return pack_values(mut b, values, 3, v.to_i64())?
     }
     match e.kind {
@@ -2442,9 +2479,7 @@ priv fn raw_expr(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, i
                 let result = if c.op_pact_impls.lookup(id.raw) is .Some(index) {
                     invoke_pact(mut b, c, index, method, [x, y], at)?
                 } else {
-                    let left_ty = c.expr_ty[lhs.raw]
-                    let homogeneous = c.pacts[pact].is_builtin && (op is .Add || op is .Sub) && left_ty is .Param { .. } && left_ty == c.expr_ty[rhs.raw]
-                    dispatch_pact(mut b, c, pact, method, left_ty, [x, y], at, if homogeneous { .Some(op) } else { .None })?
+                    dispatch_binary_pact(mut b, c, pact, method, op, lhs, rhs, x, y, at)?
                 }
                 return match op {
                     .Ne => unary(mut b, .Not, result)?
@@ -3383,6 +3418,8 @@ priv fn statement_inner(mut b: Builder, m: lina.syntax.Module, c: lina.check.Che
                     invoke(mut b, c, .Fn(info.fn_idx), callee, inputs)?
                 } else if c.assign_op_pacts.lookup(id.raw) is .Some((impl_idx, method)) {
                     invoke_pact(mut b, c, impl_idx, method, [before, x], s.span)?
+                } else if c.assign_op_bounds.lookup(id.raw) is .Some((pact, method)) {
+                    dispatch_binary_pact(mut b, c, pact, method, bin, target, value, before, x, s.span)?
                 } else {
                     combine(mut b, c, bin, target, value, before, x, s.span)?
                 }
@@ -3474,7 +3511,7 @@ priv fn lower(m: lina.syntax.Module, c: lina.check.Checked, session_mode: bool =
         entry_locals: Vec.filled(total_entries, [])
         fixed_entries: total_entries
         locals: Vec.filled(c.locals.len(), .None)
-        json: JsonDefs { structs: c.structs.clone(), enums: c.enums.clone() }
+        json: JsonDefs { structs: c.structs.clone(), enums: c.enums.clone(), refined: c.refined.clone() }
     }
     for i in 0..c.mono_json_fns.len() {
         b.json_entries.insert(c.mono_json_fns[i].name.clone(), (json_start + i).to_u32())
