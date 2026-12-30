@@ -9,6 +9,9 @@ for (const [name, count] of [
     ["geometric_dot", 3], ["approx_records", 4], ["space_defaults", 5],
     ["interval_quotient", 12], ["bag_union", 3],
     ["dict_equality", 13], ["arc_trig", 8],
+    ["nested_sets", 14], ["nested_sets_changed", 2],
+    ["pact_laws", 13], ["pact_laws_records", 3],
+    ["recur_loop", 3], ["string_tree", 5], ["regex_search", 10],
 ]) {
     const source = readFileSync(new URL(`../examples/${name}.lina`, import.meta.url), "utf8");
     const result = run.report(source);
@@ -23,6 +26,13 @@ const uuid = run.report(`
     check Uuid::from_ulid(id.to_ulid())! == id
 `);
 assert.deepEqual([uuid.ok, uuid.checks_passed], [true, 2], JSON.stringify(uuid));
+
+const broken = run.report(`
+    pact Flip { fn flipped(self) -> Self; check back |x| x.flipped().flipped() == x }
+    impl Flip for int { fn flipped(self) -> int { self + 1 } }
+`);
+assert.equal(broken.ok, false, JSON.stringify(broken));
+assert.match(JSON.stringify(broken), /law `back` for `impl Flip for int`/);
 
 const hooks = [];
 const decoder = new TextDecoder();
