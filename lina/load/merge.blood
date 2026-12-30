@@ -1539,7 +1539,7 @@ priv fn rewrite_unqual_block(
 /// Builds unqualified type/value rewrite maps from a unit's `std_imports`.
 /// For a std kit whose module alias matches a type or pact it defines (such as `use std::Path;`),
 /// that type name is also exposed unqualified so `holder: Path` and `Path::here()` resolve.
-priv fn unaliased_scope_types(unit_idx: u64, units: [LoadedUnit], all_decls: [UnitDecls]) -> Set<str> {
+priv fn unaliased_scope_names(unit_idx: u64, units: [LoadedUnit], all_decls: [UnitDecls]) -> Set<str> {
     let out: Set<str> = Set.new()
     let visited: Set<u64> = Set.new()
     let queue: Vec<u64> = [unit_idx]
@@ -1552,6 +1552,9 @@ priv fn unaliased_scope_types(unit_idx: u64, units: [LoadedUnit], all_decls: [Un
             let _ = out.insert(nm.clone())
         }
         for nm in all_decls[idx].pacts.items_view() {
+            let _ = out.insert(nm.clone())
+        }
+        for nm in all_decls[idx].values.items_view() {
             let _ = out.insert(nm.clone())
         }
         for d in units[idx].unaliased_deps {
@@ -1605,6 +1608,7 @@ priv fn build_unqual_tables(
                     ut.insert(nm.clone(), prefix_name(target_prefix, nm))
                 }
             }
+            if link.is_implicit && shadowed.contains(nm) { continue }
             if td.values.contains(nm) {
                 uv.insert(nm.clone(), prefix_name(target_prefix, nm))
             } else if is_json_kit && (nm == "encode" || nm == "decode") {
@@ -2021,6 +2025,114 @@ priv fn rename_unit_priv_values(mut m: lina.syntax.Module, renames: Map<str, str
     }
 }
 
+/// Copies the nodes of `um` between the marks `from` and `to` to the end of `out`, with their
+/// side tables. `ctx` says how far each id moves.
+priv fn copy_nodes(
+    mut out: lina.syntax.Module,
+    um: lina.syntax.Module,
+    ctx: MergeCtx,
+    from: lina.syntax.NodeMarks,
+    to: lina.syntax.NodeMarks,
+    top_let_stmts: Set<u32>,
+) {
+    for ei in from.exprs..to.exprs {
+        out.exprs.push(remap_expr(ctx, um.exprs[ei].clone()))
+    }
+    for si in from.stmts..to.stmts {
+        out.stmts.push(remap_stmt(ctx, um.stmts[si].clone(), top_let_stmts.contains(si)))
+    }
+    for bi in from.blocks..to.blocks {
+        out.blocks.push(remap_block(ctx, um.blocks[bi]))
+    }
+    for ti in from.types..to.types {
+        let has_pins = um.type_assoc_pins.lookup(ti) is .Some(_)
+        out.types.push(remap_type_expr(ctx, um.types[ti].clone(), has_pins))
+    }
+    um.type_assoc_pins.for_each { tid_raw, pins =>
+        if tid_raw < from.types || tid_raw >= to.types { return }
+        let mapped: Vec<(str, lina.syntax.TypeId)> = []
+        for pin in pins {
+            let (pname, ptid) = pin
+            mapped.push((pname.clone(), map_type(ctx, ptid)))
+        }
+        out.type_assoc_pins.insert(tid_raw + ctx.type_base, mapped)
+    }
+    um.bit_exprs.for_each { eid_raw, specs =>
+        if eid_raw < from.exprs || eid_raw >= to.exprs { return }
+        let mapped: Vec<lina.syntax.BitSegSpec> = []
+        for sp in specs {
+            let se: Option<lina.syntax.ExprId> = if sp.size_expr is .Some(e) { .Some(map_expr(ctx, e)) } else { .None }
+            mapped.push(lina.syntax.BitSegSpec {
+                kind: sp.kind
+                endian: sp.endian
+                signed: sp.signed
+                fixed_size: sp.fixed_size
+                size_expr: se
+                unit: sp.unit
+                has_unit: sp.has_unit
+                span: shift_span(ctx, sp.span)
+            })
+        }
+        out.bit_exprs.insert(eid_raw + ctx.expr_base, mapped)
+    }
+    for pi in from.bit_pats..to.bit_pats {
+        let specs = um.bit_pats[pi]
+        let mapped: Vec<lina.syntax.BitSegSpec> = []
+        for sp in specs {
+            let se: Option<lina.syntax.ExprId> = if sp.size_expr is .Some(e) { .Some(map_expr(ctx, e)) } else { .None }
+            mapped.push(lina.syntax.BitSegSpec {
+                kind: sp.kind
+                endian: sp.endian
+                signed: sp.signed
+                fixed_size: sp.fixed_size
+                size_expr: se
+                unit: sp.unit
+                has_unit: sp.has_unit
+                span: shift_span(ctx, sp.span)
+            })
+        }
+        out.bit_pats.push(mapped)
+    }
+    um.struct_lit_type_args.for_each { eid_raw, targs =>
+        if eid_raw < from.exprs || eid_raw >= to.exprs { return }
+        let mapped: Vec<lina.syntax.TypeId> = []
+        for tid in targs {
+            mapped.push(map_type(ctx, tid))
+        }
+        out.struct_lit_type_args.insert(eid_raw + ctx.expr_base, mapped)
+    }
+    um.fallible_err_types.for_each { tid_raw, et =>
+        if tid_raw < from.types || tid_raw >= to.types { return }
+        out.fallible_err_types.insert(tid_raw + ctx.type_base, map_type(ctx, et))
+    }
+    um.num_literals.for_each { eid_raw, lit =>
+        if eid_raw < from.exprs || eid_raw >= to.exprs { return }
+        out.num_literals.insert(eid_raw + ctx.expr_base, lit.clone())
+    }
+}
+
+/// Copies the closure body of `law`, read from `source`, to the end of `m`, where `source` is
+/// `m` as it was parsed. Returns the copy.
+priv fn copy_law_body(mut m: lina.syntax.Module, source: lina.syntax.Module, law: lina.syntax.PactLaw) -> lina.syntax.ExprId {
+    let at = m.marks()
+    let ctx = MergeCtx {
+        span_base: 0
+        expr_base: at.exprs - law.from.exprs
+        stmt_base: at.stmts - law.from.stmts
+        block_base: at.blocks - law.from.blocks
+        type_base: at.types - law.from.types
+        bit_pat_base: at.bit_pats - law.from.bit_pats
+        self_prefix: .None
+        self_decls: UnitDecls {}
+        alias_table: Map.new()
+        unqual_types: Map.new()
+        unqual_values: Map.new()
+        all_decls: []
+    }
+    copy_nodes(mut m, source, ctx, law.from, law.to, Set.new())
+    map_expr(ctx, law.body)
+}
+
 /// Merges `units` (dependencies first, root last) into one `lina.syntax.Module` and
 /// a `SourceMap` linking every virtual span back to its originating file.
 /// Top-level `check` statements from included files are omitted (matching Rust Lina's
@@ -2080,7 +2192,7 @@ pub fn merge_units(units: [LoadedUnit]) -> (lina.syntax.Module, SourceMap) {
             }
         }
 
-        let shadowed = unaliased_scope_types(i, units, all_decls)
+        let shadowed = unaliased_scope_names(i, units, all_decls)
         let (unqual_types, unqual_values) = build_unqual_tables(u.std_imports, units, all_decls, shadowed)
 
         let ctx = MergeCtx {
@@ -2128,84 +2240,16 @@ pub fn merge_units(units: [LoadedUnit]) -> (lina.syntax.Module, SourceMap) {
             }
         }
 
-        for ex in um.exprs {
-            out.exprs.push(remap_expr(ctx, ex.clone()))
-        }
+        copy_nodes(mut out, um, ctx, lina.syntax.NodeMarks {}, um.marks(), top_let_stmts)
         for i_fa in 0..um.file_allows.len() {
             let (nm, sp) = um.file_allows[i_fa]
             out.file_allows.push((nm.clone(), shift_span(ctx, sp)))
         }
-        for si in 0..um.stmts.len() {
-            let is_top_let = top_let_stmts.contains(si.to_u32())
-            out.stmts.push(remap_stmt(ctx, um.stmts[si].clone(), is_top_let))
-        }
-        for b in um.blocks {
-            out.blocks.push(remap_block(ctx, b))
-        }
-        for ti in 0..um.types.len() {
-            let has_pins = um.type_assoc_pins.lookup(ti.to_u32()) is .Some(_)
-            out.types.push(remap_type_expr(ctx, um.types[ti].clone(), has_pins))
-        }
-        um.type_assoc_pins.for_each { tid_raw, pins =>
-            let mapped: Vec<(str, lina.syntax.TypeId)> = []
-            for pin in pins {
-                let (pname, ptid) = pin
-                mapped.push((pname.clone(), map_type(ctx, ptid)))
-            }
-            out.type_assoc_pins.insert(tid_raw + ctx.type_base, mapped)
-        }
-        um.bit_exprs.for_each { eid_raw, specs =>
-            let mapped: Vec<lina.syntax.BitSegSpec> = []
-            for sp in specs {
-                let se: Option<lina.syntax.ExprId> = if sp.size_expr is .Some(e) { .Some(map_expr(ctx, e)) } else { .None }
-                mapped.push(lina.syntax.BitSegSpec {
-                    kind: sp.kind
-                    endian: sp.endian
-                    signed: sp.signed
-                    fixed_size: sp.fixed_size
-                    size_expr: se
-                    unit: sp.unit
-                    has_unit: sp.has_unit
-                    span: shift_span(ctx, sp.span)
-                })
-            }
-            out.bit_exprs.insert(eid_raw + ctx.expr_base, mapped)
-        }
-        for specs in um.bit_pats {
-            let mapped: Vec<lina.syntax.BitSegSpec> = []
-            for sp in specs {
-                let se: Option<lina.syntax.ExprId> = if sp.size_expr is .Some(e) { .Some(map_expr(ctx, e)) } else { .None }
-                mapped.push(lina.syntax.BitSegSpec {
-                    kind: sp.kind
-                    endian: sp.endian
-                    signed: sp.signed
-                    fixed_size: sp.fixed_size
-                    size_expr: se
-                    unit: sp.unit
-                    has_unit: sp.has_unit
-                    span: shift_span(ctx, sp.span)
-                })
-            }
-            out.bit_pats.push(mapped)
-        }
-        um.struct_lit_type_args.for_each { eid_raw, targs =>
-            let mapped: Vec<lina.syntax.TypeId> = []
-            for tid in targs {
-                mapped.push(map_type(ctx, tid))
-            }
-            out.struct_lit_type_args.insert(eid_raw + ctx.expr_base, mapped)
-        }
         for mo in um.macro_origins {
             out.macro_origins.push(lina.syntax.MacroOrigin { span: shift_span(ctx, mo.span), name: mo.name.clone() })
         }
-        um.fallible_err_types.for_each { tid_raw, et =>
-            out.fallible_err_types.insert(tid_raw + ctx.type_base, map_type(ctx, et))
-        }
         for (q_span, value) in um.old_let_unwraps {
             out.old_let_unwraps.push((shift_span(ctx, q_span), map_expr(ctx, value)))
-        }
-        um.num_literals.for_each { eid_raw, lit =>
-            out.num_literals.insert(eid_raw + ctx.expr_base, lit.clone())
         }
         for (kw, iter) in um.old_for_inouts {
             out.old_for_inouts.push((shift_span(ctx, kw), map_expr(ctx, iter)))
@@ -2340,7 +2384,7 @@ pub fn merge_units(units: [LoadedUnit]) -> (lina.syntax.Module, SourceMap) {
                     }
                     let laws: Vec<lina.syntax.PactLaw> = []
                     for law in move def.laws {
-                        laws.push(lina.syntax.PactLaw { name: law.name, params: law.params, body_text: law.body_text, span: shift_span(ctx, law.span) })
+                        laws.push(lina.syntax.PactLaw { name: law.name, params: law.params, body: map_expr(ctx, law.body), body_text: law.body_text, span: shift_span(ctx, law.span) })
                     }
                     out.items.push(.Pact(lina.syntax.PactDef {
                         name

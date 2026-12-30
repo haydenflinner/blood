@@ -1,0 +1,260 @@
+namespace lina.load
+
+// Pact laws (`check comm |a, b| a.op(b) == b.op(a)` inside a pact) run as ordinary checks.
+// Each impl in the root file gets one function per law, a copy of the law's body with the
+// impl's type for its parameters, and one check that calls it over the type's samples:
+//
+//     fn __law_Flip_0(a: Side, b: Side) -> bool { (a == b) == (b == a) }
+//     check Side::samples().all(|a| Side::samples().all(|b| __law_Flip_0(a, b)))
+//
+// The function joins the file of the pact before the files merge, so the body resolves its
+// names where it was written. The impl's type has its final name only after they merge, so
+// until then the function names it with a stand-in.
+//
+// The step runs on the syntax tree, so every backend checks and runs the same program.
+// Impls in included files get no checks, just as the top-level checks there do not run.
+
+priv const INT_SAMPLES: [i64; 4] = [0, 1, -2, 7]
+priv const FLOAT_SAMPLES: [f64; 5] = [0.0, 1.0, -2.5, 0.5, 3.0]
+priv const STR_SAMPLES: [str; 3] = ["", "a", "hello"]
+
+/// The last segment of a name such as `kit::Turnable`.
+priv fn last_segment(name: str) -> str {
+    let i = name.rfind("::") catch { std.NotFound { .. } => return name.clone() }
+    name[i + 2..].clone()
+}
+
+/// Whether `def` skips the law named `name` with `@skip_law(name, "why")`.
+priv fn impl_skips_law(def: lina.syntax.PactImplDef, name: Option<str>) -> bool {
+    let .Some(n) = name else { return false }
+    def.attrs.any { a => a.name == "skip_law" && a.args.len() > 0 && a.args[0] == n }
+}
+
+/// One `impl Pact for T` of the root file: the pact without its module path, and where the
+/// impl starts in that file, which tells the impls apart.
+priv struct RootImpl {
+    pact: str
+    start: u32
+}
+
+priv fn root_impls(root: lina.syntax.Module) -> Vec<RootImpl> {
+    let out: Vec<RootImpl> = []
+    for item in root.items {
+        if item is .PactImpl(def) { out.push(RootImpl { pact: last_segment(def.pact), start: def.span.start }) }
+    }
+    out
+}
+
+/// The name that stands for the type of the impl at `start` until the files merge.
+priv fn stand_in(start: u32) -> str {
+    "__LawSelf_$start"
+}
+
+/// Adds one function to `m` for each law of a pact in `m` and each impl in `impls` that may
+/// be of that pact, at the law's span.
+priv fn add_law_functions(mut m: lina.syntax.Module, impls: [RootImpl]) {
+    let wanted = m.items.any { item =>
+        if item is .Pact(pact) { !pact.laws.is_empty() && impls.any { imp => imp.pact == pact.name } } else { false }
+    }
+    if !wanted { return }
+    let source = m.clone()
+    for item in source.items {
+        let .Pact(pact) = item else { continue }
+        for imp in impls {
+            if imp.pact != pact.name { continue }
+            for k in 0..pact.laws.len() { add_law_function(mut m, source, pact.laws[k], imp.start, "__law_${imp.start}_${pact.name}_$k") }
+        }
+    }
+}
+
+priv fn add_law_function(mut m: lina.syntax.Module, source: lina.syntax.Module, law: lina.syntax.PactLaw, start: u32, name: str) {
+    let at = m.marks()
+    let tail = copy_law_body(mut m, source, law)
+    let end = m.marks()
+    for i in at.exprs..end.exprs {
+        if m.exprs[i].kind is .Path { owner: "Self", name: member } {
+            m.exprs[i].kind = .Path { owner: stand_in(start), name: member.clone() }
+        }
+    }
+    for i in at.types..end.types {
+        if m.types[i].kind is .Name("Self") { m.types[i].kind = .Name(stand_in(start)) }
+    }
+    let own = push_type(mut m, .Name(stand_in(start)), law.span)
+    let ret = push_type(mut m, .Name("bool"), law.span)
+    let params: Vec<lina.syntax.Param> = []
+    for p in law.params {
+        params.push(lina.syntax.Param { name: p.clone(), ty: .Some(own), inout: false, span: law.span })
+    }
+    let body = lina.syntax.BlockId { raw: m.blocks.len().to_u32() }
+    m.blocks.push(lina.syntax.Block { stmts: [], tail: .Some(tail), span: law.span })
+    m.items.push(.Fn(lina.syntax.FnDef { name: name.clone(), owner: .None, pact: .None, params, ret: .Some(ret), body, span: law.span }))
+}
+
+priv fn push_type(mut m: lina.syntax.Module, move kind: lina.syntax.TypeKind, span: lina.syntax.Span) -> lina.syntax.TypeId {
+    m.types.push(lina.syntax.TypeExpr { kind, span })
+    lina.syntax.TypeId { raw: (m.types.len() - 1).to_u32() }
+}
+
+priv fn push_expr(mut m: lina.syntax.Module, move kind: lina.syntax.ExprKind, span: lina.syntax.Span) -> lina.syntax.ExprId {
+    m.exprs.push(lina.syntax.Expr { kind, span })
+    lina.syntax.ExprId { raw: (m.exprs.len() - 1).to_u32() }
+}
+
+/// The expression for the samples of `target`, or `.None` when it has none to try.
+priv fn samples_expr(mut m: lina.syntax.Module, target: str, span: lina.syntax.Span) -> Option<lina.syntax.ExprId> {
+    let items: Vec<lina.syntax.ExprId> = []
+    match target {
+        "int" => {
+            for v in INT_SAMPLES {
+                let digits = push_expr(mut m, .Int(v.abs()), span)
+                items.push(if v < 0 { push_expr(mut m, .Unary { op: .Neg, operand: digits }, span) } else { digits })
+            }
+        }
+        "float" => {
+            for v in FLOAT_SAMPLES {
+                let digits = push_expr(mut m, .Float(v.abs()), span)
+                items.push(if v < 0.0 { push_expr(mut m, .Unary { op: .Neg, operand: digits }, span) } else { digits })
+            }
+        }
+        "bool" => {
+            items.push(push_expr(mut m, .Bool(false), span))
+            items.push(push_expr(mut m, .Bool(true), span))
+        }
+        "str" => {
+            for v in STR_SAMPLES { items.push(push_expr(mut m, .Str(v.clone()), span)) }
+        }
+        _ => {
+            let own = false
+            let variants: Vec<str> = []
+            for item in m.items {
+                if item is .Fn(f) && f.name == "samples" && f.owner is .Some(owner) && owner == target && f.pact.is_none() && f.params.is_empty() {
+                    own = true
+                }
+                if item is .Enum(e) && e.name == target && e.type_params.is_empty() {
+                    let plain = e.variants.all { v => v.payload.is_empty() && v.named_fields.is_empty() }
+                    if plain { for v in e.variants { variants.push(v.name.clone()) } }
+                }
+            }
+            if own {
+                let callee = push_expr(mut m, .Path { owner: target.clone(), name: "samples" }, span)
+                return .Some(push_expr(mut m, .Call { callee, args: [] }, span))
+            }
+            for v in variants { items.push(push_expr(mut m, .Path { owner: target.clone(), name: v.clone() }, span)) }
+        }
+    }
+    if items.is_empty() { return .None }
+    .Some(push_expr(mut m, .ListLit(items), span))
+}
+
+/// The head of an impl, `impl Flip for Card`, as a span and as text. `base` is where `text`
+/// starts among the program's files.
+priv fn impl_head(def: lina.syntax.PactImplDef, text: str, base: u32) -> (lina.syntax.Span, str) {
+    let start = (def.span.start - base).to_u64()
+    let whole = text[start..(def.span.end - base).to_u64()]
+    let target = whole.find(" for ") ?? 0
+    let open = target + (whole[target..].find("{") ?? whole.len() - target)
+    let head = whole[0..std.num.min(open, whole.find("@skip_law") ?? open)].trim_end()
+    (lina.syntax.Span { start: def.span.start, end: def.span.start + head.len().to_u32() }, head.clone())
+}
+
+/// Adds the checks that hold each impl of the root file to the laws of its pact, and records
+/// what they check in `m.laws`. The root file's `text` starts at `base`.
+priv fn add_law_checks(mut m: lina.syntax.Module, text: str, base: u32) {
+    let checks = lina.syntax.LawChecks {}
+    // The type for each stand-in, and the law functions that a check calls.
+    let targets: Map<str, str> = Map.new()
+    let called: Set<str> = Set.new()
+    for i in 0..m.items.len() {
+        let .PactImpl(def) = m.items[i].clone() else { continue }
+        if def.span.start < base || def.span.end.to_u64() > base.to_u64() + text.len() { continue }
+        let pact: Option<lina.syntax.PactDef> = .None
+        for item in m.items {
+            if item is .Pact(p) && p.name == def.pact { pact = .Some(p.clone()) }
+        }
+        let .Some(pd) = pact else { continue }
+        let held: Vec<lina.syntax.PactLaw> = []
+        for law in pd.laws {
+            if !impl_skips_law(def, law.name) { held.push(law.clone()) }
+        }
+        if held.is_empty() { continue }
+        let (span, head) = impl_head(def, text, base)
+        if !pd.type_params.is_empty() || !def.type_params.is_empty() {
+            checks.refused.push((span, "the laws of pact `${pd.name}` do not run for `$head`, because it is generic: skip each with `@skip_law(name, \"why\")` and check it at the top level"))
+            continue
+        }
+        let start = def.span.start - base
+        for k in 0..held.len() {
+            // A check is known by where it starts, so each law of the impl starts one byte later.
+            let at = lina.syntax.Span { start: span.start + k.to_u32(), end: span.end }
+            let law = held[k].clone()
+            let callee_name: Option<str> = .None
+            for item in m.items {
+                if item is .Fn(f) && f.span == law.span && last_segment(f.name).starts_with("__law_${start}_") { callee_name = .Some(f.name.clone()) }
+            }
+            let .Some(name) = callee_name else { continue }
+            let args: Vec<lina.syntax.Arg> = []
+            for p in law.params { args.push(lina.syntax.Arg { name: .None, value: push_expr(mut m, .Name(p.clone()), at) }) }
+            let callee = push_expr(mut m, .Name(name.clone()), at)
+            let cond = push_expr(mut m, .Call { callee, args }, at)
+            let sampled = true
+            let p = law.params.len()
+            while p > 0 {
+                p -= 1
+                let .Some(list) = samples_expr(mut m, def.target, at) else { sampled = false; break }
+                let each = push_expr(mut m, .Lambda { params: [law.params[p].clone()], body: cond, is_async: false }, at)
+                cond = push_expr(mut m, .MethodCall { recv: list, name: "all", args: [lina.syntax.Arg { name: .None, value: each }] }, at)
+            }
+            if !sampled {
+                checks.refused.push((span, "pact `${pd.name}` has laws that `${def.target}` must keep, and there are no values of it to try: add `impl ${def.target} { fn samples() -> [${def.target}] { [..] } }`, or skip each law with `@skip_law(name, \"why\")`"))
+                break
+            }
+            let _ = called.insert(name)
+            targets.insert(stand_in(start), def.target.clone())
+            checks.labels.insert(cond.raw, "law ${law.label()} for `$head`")
+            m.stmts.push(lina.syntax.Stmt { kind: .Check(cond), span: at })
+            m.items.push(.Stmt(lina.syntax.StmtId { raw: (m.stmts.len() - 1).to_u32() }))
+        }
+    }
+    m.laws = .Some(checks)
+    name_law_types(mut m, targets)
+    keep_law_functions(mut m, called)
+}
+
+/// Whether `name` is a function made from a pact law.
+pub fn is_law_function(name: str) -> bool {
+    last_segment(name).starts_with("__law_")
+}
+
+/// Replaces each stand-in with the type it stands for.
+priv fn name_law_types(mut m: lina.syntax.Module, targets: Map<str, str>) {
+    if targets.is_empty() { return }
+    for i in 0..m.types.len() {
+        if m.types[i].kind is .Name(n) && targets.get_cloned(n) is .Some(target) { m.types[i].kind = .Name(target) }
+    }
+    for i in 0..m.exprs.len() {
+        if m.exprs[i].kind is .Path { owner, name } && targets.get_cloned(owner) is .Some(target) {
+            m.exprs[i].kind = .Path { owner: target, name: name.clone() }
+        }
+    }
+}
+
+/// Drops the law functions that no check calls: those of skipped laws, of refused impls, and
+/// of a pact that only shares its name with the impl's pact.
+priv fn keep_law_functions(mut m: lina.syntax.Module, called: Set<str>) {
+    let use_spans: Map<u32, lina.syntax.Span> = Map.new()
+    let items: Vec<lina.syntax.Item> = []
+    for i in 0..m.items.len() {
+        if m.items[i] is .Fn(f) && is_law_function(f.name) && !called.contains(f.name) { continue }
+        if m.use_spans.lookup(i.to_u32()) is .Some(sp) { use_spans.insert(items.len().to_u32(), sp) }
+        items.push(m.items[i].clone())
+    }
+    m.items = items
+    m.use_spans = use_spans
+}
+
+/// Expands the pact laws of a program made of one file.
+pub fn expand_laws(mut m: lina.syntax.Module, text: str) {
+    let impls = root_impls(m)
+    add_law_functions(mut m, impls)
+    add_law_checks(mut m, text, 0)
+}
