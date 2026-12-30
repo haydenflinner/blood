@@ -1,0 +1,591 @@
+namespace vm
+
+@derive(std.Json)
+priv struct AuditInputPage {
+    priv name: str
+    priv src: str
+}
+
+priv struct AuditDirective {
+    priv span: lina.syntax.Span
+    priv page: str
+    priv granting: Option<Vec<str>>
+}
+
+priv struct AuditPageRange {
+    priv name: str
+    priv src: str
+    priv base: u32
+    priv directives: Vec<AuditDirective>
+}
+
+priv struct AuditSplice {
+    priv src: str = ""
+    priv pages: Vec<AuditPageRange> = []
+    priv seen: Set<str> = Set.new()
+    priv missing: Vec<str> = []
+    priv bytes: u64 = 0
+}
+
+@derive(std.Json)
+priv struct AuditPage {
+    priv name: str
+    priv fx: Vec<str>
+    priv unaudited: bool
+}
+
+@derive(std.Json)
+priv struct AuditSegment {
+    priv page: str
+    priv start: u32
+    priv end: u32
+    priv fx: Vec<str>
+}
+
+priv struct AuditWarning {
+    priv file: str
+    priv line: u32
+    priv col: u32
+    priv len: u64
+    priv severity: str
+    priv text: str
+    priv code: Option<str>
+}
+
+priv fn AuditWarning.json(d: AuditWarning) -> std.json.Value {
+    let fields = std.json.object()
+    fields.push("file", .Str { value: d.file.clone() })
+    fields.push("line", std.json.Value.from_u64(d.line.to_u64()))
+    fields.push("col", std.json.Value.from_u64(d.col.to_u64()))
+    fields.push("len", std.json.Value.from_u64(d.len))
+    fields.push("severity", .Str { value: d.severity.clone() })
+    fields.push("text", .Str { value: d.text.clone() })
+    if d.code is .Some(code) { fields.push("code", .Str { value: code.clone() }) }
+    std.json.ObjectBuilder.finish(move fields)
+}
+
+@derive(std.Json)
+priv struct AuditReport {
+    priv pages: Vec<AuditPage>
+    priv segments: Vec<AuditSegment>
+    priv warnings: Vec<std.json.Value>
+}
+
+priv const AUDIT_DOC: u8 = 1u8
+priv const AUDIT_NET: u8 = 2u8
+priv const AUDIT_RNG: u8 = 4u8
+priv const AUDIT_YIELD: u8 = 8u8
+priv const AUDIT_IO: u8 = 16u8
+priv const AUDIT_TIME: u8 = 32u8
+priv const AUDIT_UNAUDITED: u8 = 64u8
+priv const AUDIT_ANY: u8 = 63u8
+priv const AUDIT_UNKNOWN: u8 = 127u8
+
+priv fn audit_flags(fx: u8) -> Vec<str> {
+    let out: Vec<str> = []
+    for (bit, name) in [(AUDIT_DOC, "doc"), (AUDIT_NET, "net"), (AUDIT_RNG, "rng"),
+        (AUDIT_YIELD, "yield"), (AUDIT_IO, "io"), (AUDIT_TIME, "time"), (AUDIT_UNAUDITED, "…")] {
+        if fx & bit != 0u8 { out.push(name.clone()) }
+    }
+    out
+}
+
+priv fn audit_grade(name: str) -> u8 {
+    match name {
+        "doc" => AUDIT_DOC
+        "net" => AUDIT_NET
+        "rng" => AUDIT_RNG
+        "yield" => AUDIT_YIELD
+        "io" => AUDIT_IO
+        "time" => AUDIT_TIME
+        "pure" => 0u8
+        "any" => AUDIT_ANY
+        "unaudited" => AUDIT_UNAUDITED
+        _ => AUDIT_UNKNOWN
+    }
+}
+
+// Leave the offsets of all remaining tokens unchanged when removing quoted uses.
+priv fn audit_blank_directive(src: str, span: lina.syntax.Span) -> str {
+    let out = ""
+    for i in span.start.to_u64()..span.end.to_u64() {
+        match src.byte(i) {
+            '\n' => { out.push("\n") }
+            '\r' => { out.push("\r") }
+            _ => { out.push(" ") }
+        }
+    }
+    out
+}
+
+priv fn audit_append_page(
+    mut splice: AuditSplice,
+    name: str,
+    src: str,
+    includes: Map<str, str>,
+) -> Result<(), str> {
+    splice.bytes += src.len()
+    if splice.bytes > 8388608u64 { return .Err("unresolved includes: (include size limit reached: 8388608 bytes)") }
+    let m = lina.syntax.parse(src) catch {
+        lina.syntax.Error { at, message } => return .Err("$name at byte ${at.start}: $message")
+    }
+    for item in m.items {
+        if item is .Embed { name: embedded, .. } {
+            return .Err("cannot audit unspliced embed `$embedded` in `$name`")
+        }
+    }
+    let directives: Vec<AuditDirective> = []
+    for req in lina.load.module_use_requests(m) {
+        if !(req.kind is .File) { continue }
+        let end = req.span.end.to_u64()
+        let span = if end < src.len() && src.byte(end) == ';' {
+            lina.syntax.Span { start: req.span.start, end: req.span.end + 1u32 }
+        } else {
+            req.span
+        }
+        directives.push(AuditDirective { span, page: req.spec.clone(), granting: req.granting.clone() })
+        let key = std.text.ascii_lower_str(req.spec)
+        if !splice.seen.insert(key.clone()) { continue }
+        // The root occupies one entry in seen.
+        if splice.seen.len() > 257u64 { return .Err("unresolved includes: (include limit reached: 256 pages)") }
+        let .Some(child) = includes.get_cloned(key) else {
+            splice.missing.push(req.spec.clone())
+            continue
+        }
+        if audit_append_page(mut splice, req.spec, child, includes) is .Err(err) { return .Err(err.clone()) }
+    }
+
+    let base = splice.src.len().to_u32()
+    let cursor: u64 = 0
+    for directive in directives {
+        let sp = directive.span
+        splice.src.push(src[cursor..sp.start.to_u64()])
+        splice.src.push(audit_blank_directive(src, sp))
+        cursor = sp.end.to_u64()
+    }
+    splice.src.push(src[cursor..src.len()])
+    splice.src.push("\n\n")
+    splice.pages.push(AuditPageRange { name: name.clone(), src: src.clone(), base, directives })
+    .Ok(())
+}
+
+priv fn audit_page_at(pages: [AuditPageRange], at: u32) -> Option<u64> {
+    for i in 0..pages.len() {
+        let p = pages[i]
+        if at >= p.base && at <= p.base + p.src.len().to_u32() { return .Some(i) }
+    }
+    .None
+}
+
+priv struct AuditSite {
+    priv fx: u8 = 0u8
+    priv calls: Vec<u32> = []
+}
+
+priv struct AuditEvent {
+    priv span: lina.syntax.Span
+    priv site: AuditSite
+}
+
+priv fn audit_builtin(b: lina.check.Builtin) -> u8 {
+    match b {
+        .IntRandom | .FloatRandom => AUDIT_RNG
+        .TimeNowMs => AUDIT_TIME
+        .Print | .SysEprint | .SysStdin | .SysStdinLines | .SysExit
+        | .SysArgs | .SysArg | .SysFile | .SysEnv
+        | .FsRead | .FsWrite | .FsExists | .FsCwd | .FsListDir => AUDIT_IO
+        _ => 0u8
+    }
+}
+
+priv fn audit_host_grade(attrs: [lina.syntax.Attr]) -> u8 {
+    let fx: u8 = 0u8
+    let declared = false
+    for attr in attrs {
+        if attr.name != "fx" { continue }
+        declared = true
+        for arg in attr.args { fx |= audit_grade(trim_attr_quotes(arg)) }
+    }
+    if declared && fx & AUDIT_UNAUDITED == 0u8 { fx } else { AUDIT_UNKNOWN }
+}
+
+priv fn audit_bound_grade(binding: lina.check.BloodBinding) -> u8 {
+    let fx: u8 = 0u8
+    for cap in binding.needs {
+        fx |= match cap {
+            "clock" => AUDIT_TIME
+            "random" => AUDIT_RNG
+            "net" | "dns" | "tls_roots" => AUDIT_NET
+            "ui" => AUDIT_DOC | AUDIT_YIELD
+            "fs" | "stdio" | "env" | "process" | "signals" | "tty" => AUDIT_IO
+            _ => AUDIT_UNKNOWN
+        }
+    }
+    fx
+}
+
+priv fn audit_expr_site(m: lina.syntax.Module, c: lina.check.Checked, i: u32) -> AuditSite {
+    let site = AuditSite {}
+    let expr = m.exprs[i]
+    if c.op_methods.lookup(i) is .Some(op) { site.calls.push(op.fn_idx) }
+    if c.expr_subscripts.lookup(i) is .Some(_) || c.subscript_removes.lookup(i) is .Some(_) {
+        site.fx |= AUDIT_UNKNOWN
+    }
+    match c.target[i] {
+        .Fn(f) => {
+            // A name/path alone is also used for function values.
+            match expr.kind {
+                .Name(_) | .Path { .. } => {}
+                _ => { site.calls.push(f) }
+            }
+        }
+        .Builtin(b) => { site.fx |= audit_builtin(b) }
+        .PactMethod(p, k) => {
+            // A generic or dynamic dispatch can reach any checked implementation.
+            let concrete = c.op_pact_impls.lookup(i)
+            for j in 0..c.pact_impls.len() {
+                if concrete is .Some(selected) && selected.to_u64() != j { continue }
+                let imp = c.pact_impls[j]
+                if imp.pact != p || k.to_u64() >= imp.method_fns.len() { continue }
+                if imp.method_fns[k] is .Some(f) {
+                    site.calls.push(f)
+                } else if !imp.is_builtin {
+                    site.fx |= AUDIT_UNKNOWN
+                }
+            }
+        }
+        .CallValue => {
+            if c.local_calls.lookup(i) is .Some(k) {
+                site.calls.push(c.fns.len().to_u32() + k)
+            } else {
+                site.fx |= AUDIT_UNKNOWN
+            }
+        }
+        .Hof => {
+            if expr.kind is .MethodCall { args, .. } {
+                for arg in args {
+                    if !(c.expr_ty[arg.value.raw] is .Fn { .. }) { continue }
+                    match c.target[arg.value.raw] {
+                        .InlineClosure(_) => {}
+                        .Closure(k) => { site.calls.push(c.fns.len().to_u32() + k) }
+                        _ => { site.fx |= AUDIT_UNKNOWN }
+                    }
+                }
+            }
+        }
+        .ServiceCall(_, _) | .LibCall(_, _) => { site.fx |= AUDIT_UNKNOWN }
+        .None => match expr.kind {
+            .MethodCall { name: "total_cmp", .. } => { site.fx |= AUDIT_UNKNOWN }
+            .OptionalCall { .. } => { site.fx |= AUDIT_UNKNOWN }
+            _ => {}
+        }
+        // The VM member is available, but the host vocabulary has no grade for it.
+        .Member | .NumConv => {
+            if expr.kind is .MethodCall { name: "total_cmp", .. } { site.fx |= AUDIT_UNKNOWN }
+        }
+        _ => {}
+    }
+    site
+}
+
+priv fn audit_events(m: lina.syntax.Module, c: lina.check.Checked) -> Vec<AuditEvent> {
+    let events: Vec<AuditEvent> = []
+    for i in 0..m.exprs.len() {
+        let site = audit_expr_site(m, c, i.to_u32())
+        if site.fx != 0u8 || !site.calls.is_empty() {
+            events.push(AuditEvent { span: m.exprs[i].span, site: move site })
+        }
+    }
+    for i in 0..m.stmts.len() {
+        let st = m.stmts[i]
+        if st.kind is .Yield(_) {
+            events.push(AuditEvent { span: st.span, site: AuditSite { fx: AUDIT_YIELD } })
+        } else if c.assign_op_pacts.lookup(i.to_u32()) is .Some((imp, method)) {
+            if c.pact_impls[imp].method_fns[method] is .Some(f) {
+                events.push(AuditEvent { span: st.span, site: AuditSite { calls: [f] } })
+            }
+        } else if c.assign_op_methods.lookup(i.to_u32()) is .Some(op) {
+            events.push(AuditEvent { span: st.span, site: AuditSite { calls: [op.fn_idx] } })
+        }
+    }
+    events
+}
+
+priv fn audit_contains(outer: lina.syntax.Span, inner: lina.syntax.Span) -> bool {
+    outer.start <= inner.start && inner.end <= outer.end
+}
+
+priv fn audit_site(
+    events: [AuditEvent],
+    deferred: [lina.syntax.Span],
+    span: lina.syntax.Span,
+) -> AuditSite {
+    let site = AuditSite {}
+    for ev in events {
+        if !audit_contains(span, ev.span) { continue }
+        let inside_closure = for body in deferred {
+            if body != span && audit_contains(span, body) && audit_contains(body, ev.span) { break true }
+        } else {
+            false
+        }
+        if inside_closure { continue }
+        site.fx |= ev.site.fx
+        for f in ev.site.calls { site.calls.push(f) }
+    }
+    site
+}
+
+priv fn audit_fn_site(
+    f: lina.syntax.FnDef,
+    info: lina.check.FnInfo,
+    sources: lina.load.SourceMap,
+    events: [AuditEvent],
+    deferred: [lina.syntax.Span],
+    root: str,
+) -> AuditSite {
+    let file = sources.locate(f.span).file
+    let trusted = file != root
+    if parse_host_attr(f.attrs) is .Some(_) {
+        return AuditSite { fx: if trusted { audit_host_grade(f.attrs) } else { AUDIT_UNKNOWN } }
+    }
+    if info.blood_bind is .Some(binding) {
+        return AuditSite { fx: if trusted { audit_bound_grade(binding) } else { AUDIT_UNKNOWN } }
+    }
+    if !f.has_body { return AuditSite { fx: AUDIT_UNKNOWN } }
+    audit_site(events, deferred, f.span)
+}
+
+priv fn audit_reached(site: AuditSite, grades: [u8]) -> u8 {
+    let fx = site.fx
+    for f in site.calls {
+        fx |= if f.to_u64() < grades.len() { grades[f] } else { AUDIT_UNKNOWN }
+    }
+    fx
+}
+
+priv fn audit_function_grades(
+    loaded: lina.load.LoadedProgram,
+    c: lina.check.Checked,
+    events: [AuditEvent],
+    deferred: [lina.syntax.Span],
+    root: str,
+) -> Vec<u8> {
+    let sites: Vec<AuditSite> = []
+    for item in loaded.module.items {
+        if item is .Fn(f) {
+            let fi = sites.len().to_u32()
+            if c.multi_arms.get_view(fi) is .Some(arms) {
+                let calls: Vec<u32> = []
+                for arm in arms { calls.push(arm.fn_idx) }
+                sites.push(AuditSite { calls })
+            } else {
+                sites.push(audit_fn_site(f, c.fns[fi], loaded.source_map, events, deferred, root))
+            }
+        }
+    }
+    for cl in c.closures {
+        if cl.named is .Some(fi) {
+            sites.push(AuditSite { calls: [fi] })
+        } else {
+            sites.push(audit_site(events, deferred, loaded.module.exprs[cl.body].span))
+        }
+    }
+    let grades: Vec<u8> = Vec.filled(sites.len(), 0u8)
+    let changed = true
+    while changed {
+        changed = false
+        for i in 0..sites.len() {
+            let fx = audit_reached(sites[i], grades)
+            if grades[i] != fx {
+                grades[i] = fx
+                changed = true
+            }
+        }
+    }
+    grades
+}
+
+priv fn audit_warning(p: AuditPageRange, span: lina.syntax.Span, d: lina.check.Diag) -> std.json.Value {
+    let start = span.start - p.base
+    let end = span.end - p.base
+    let pos = lina.lsp.byte_to_pos(p.src, start.to_u64())
+    let line = pos.line + 1u32
+    let col = pos.character + 1u32
+    let len = lina.lsp.byte_offset_to_utf16(p.src, end.to_u64()) - lina.lsp.byte_offset_to_utf16(p.src, start.to_u64())
+    let text = "${d.message}\n╭─[${p.name}:$line:$col]"
+    if d.help is .Some(help) { text.push("\n  help: $help") }
+    AuditWarning { file: p.name.clone(), line, col, len: std.num.max(len, 1u64), severity: "warning", text, code: d.lint.clone() }.json()
+}
+
+priv fn audit_item_span(m: lina.syntax.Module, i: u64) -> Option<(lina.syntax.Span, bool)> {
+    match m.items[i] {
+        .Stmt(s) => .Some((m.stmt(s).span, true))
+        .Const(d) => .Some((d.span, true))
+        .Fn(f) if f.owner is .None => .Some((f.span, false))
+        .Struct(d) => .Some((d.span, false))
+        .Enum(d) => .Some((d.span, false))
+        .TypeAlias(d) if d.owner is .None => .Some((d.span, false))
+        .Pact(d) => .Some((d.span, false))
+        .PactImpl(d) => .Some((d.span, false))
+        .Machine(d) => .Some((d.span, false))
+        .ExternService(d) => .Some((d.span, false))
+        .UnitDecl { span, .. } => .Some((span, true))
+        .Effect(b) => .Some((m.block(b).span, true))
+        .Use(_) => {
+            if m.use_spans.lookup(i.to_u32()) is .Some(s) { .Some((s, false)) } else { .None }
+        }
+        _ => .None
+    }
+}
+
+priv fn audit_segments(
+    m: lina.syntax.Module,
+    pages: [AuditPageRange],
+    root_base: u32,
+    events: [AuditEvent],
+    deferred: [lina.syntax.Span],
+    grades: [u8],
+    mut page_fx: Vec<u8>,
+) -> Vec<AuditSegment> {
+    let ordered: Vec<(u32, AuditSegment)> = []
+    for i in 0..m.items.len() {
+        let .Some((sp, runs)) = audit_item_span(m, i) else { continue }
+        if sp.start < root_base { continue }
+        let .Some(k) = audit_page_at(pages, sp.start - root_base) else { continue }
+        let p = pages[k]
+        let base = root_base + p.base
+        let fx = if runs { audit_reached(audit_site(events, deferred, sp), grades) } else { 0u8 }
+        page_fx[k] |= fx
+        ordered.push((sp.start, AuditSegment { page: p.name.clone(), start: sp.start - base, end: sp.end - base, fx: audit_flags(fx) }))
+    }
+    for p in pages {
+        for directive in p.directives {
+            let d = directive.span
+            ordered.push((root_base + p.base + d.start, AuditSegment { page: p.name.clone(), start: d.start, end: d.end, fx: [] }))
+        }
+    }
+    ordered.sort_by_key(|entry: (u32, AuditSegment)| -> u32 { entry.0 })
+    let segments: Vec<AuditSegment> = []
+    for (_, segment) in move ordered { segments.push(move segment) }
+    segments
+}
+
+priv fn audit_check_grants(
+    m: lina.syntax.Module,
+    pages: [AuditPageRange],
+    root_base: u32,
+    grades: [u8],
+    page_fx: [u8],
+) -> Option<str> {
+    let grants: Map<str, u8> = Map.new()
+    for page in pages {
+        for directive in page.directives {
+            let .Some(names) = directive.granting else { continue }
+            let flags: u8 = 0u8
+            for n in names {
+                let fx = audit_grade(n)
+                // Typed pact grants have no flag in the host effect vocabulary.
+                if fx != AUDIT_UNKNOWN { flags |= fx }
+            }
+            let key = std.text.ascii_lower_str(directive.page)
+            let previous = grants.get_cloned(key) ?? AUDIT_UNKNOWN
+            grants.insert(move key, previous & flags)
+        }
+    }
+    if grants.is_empty() { return .None }
+    let footprints: Vec<u8> = []
+    for fx in page_fx { footprints.push(fx) }
+    let fn_slot: u64 = 0
+    for item in m.items {
+        if item is .Fn(f) {
+            if f.span.start >= root_base && audit_page_at(pages, f.span.start - root_base) is .Some(k) {
+                footprints[k] |= grades[fn_slot]
+            }
+            fn_slot += 1u64
+        }
+    }
+    for i in 0..pages.len {
+        let name = pages[i].name
+        let .Some(grant) = grants.get_cloned(std.text.ascii_lower_str(name)) else { continue }
+        let missing = footprints[i] & (AUDIT_UNKNOWN ^ grant)
+        if missing != 0u8 {
+            let flags = std.text.join(audit_flags(missing), ", ")
+            return .Some("include `$name` exceeds its grant ($flags)")
+        }
+    }
+    .None
+}
+
+priv fn audit_report(name: str, own: str, includes_json: str) -> Result<str, str> {
+    let includes: Vec<AuditInputPage> = std.json.decode(includes_json) ?? return .Err("expected includes JSON array of {name, src} objects")
+    let by_name: Map<str, str> = Map.new()
+    for inc in includes {
+        let key = std.text.ascii_lower_str(inc.name)
+        if !by_name.contains(key) { by_name.insert(move key, inc.src.clone()) }
+    }
+    let splice = AuditSplice {}
+    let _ = splice.seen.insert(std.text.ascii_lower_str(name))
+    if audit_append_page(mut splice, name, own, by_name) is .Err(err) { return .Err(err.clone()) }
+    if !splice.missing.is_empty() {
+        let missing = std.text.join(splice.missing, ", ")
+        return .Err("unresolved includes: $missing")
+    }
+
+    let root = "<audit-page>"
+    let loaded = load_virtual_program(root, splice.src, true)
+    if !loaded.diags.is_empty() {
+        let d = loaded.diags[0]
+        return .Err(d.message.clone())
+    }
+    let source_map = loaded.source_map
+    let root_base: u32 = 0u32
+    for f in source_map.files {
+        if f.path == root { root_base = f.base }
+    }
+    let m = loaded.module
+    let checked = lina.check.check(m)
+    let warnings: Vec<std.json.Value> = []
+    let diags = lina.check.audit_unused_bindings(m, checked, splice.src, root_base)
+    for d in checked.diags { diags.push(d.clone()) }
+    diags.sort_by_key(|d: lina.check.Diag| -> u32 { d.at.start })
+    for d in diags {
+        let loc = source_map.locate(d.at)
+        if d.severity == .Error { return .Err(d.message.clone()) }
+        if loc.file == root && audit_page_at(splice.pages, loc.span.start) is .Some(k) {
+            warnings.push(audit_warning(splice.pages[k], loc.span, d))
+        }
+    }
+
+    let events = audit_events(m, checked)
+    let deferred: Vec<lina.syntax.Span> = []
+    for cl in checked.closures {
+        if cl.named is .None { deferred.push(m.exprs[cl.body].span) }
+    }
+    let grades = audit_function_grades(loaded, checked, events, deferred, root)
+    let page_fx: Vec<u8> = Vec.filled(splice.pages.len(), 0u8)
+    let segments = audit_segments(m, splice.pages, root_base, events, deferred, grades, mut page_fx)
+    if audit_check_grants(m, splice.pages, root_base, grades, page_fx) is .Some(err) { return .Err(err.clone()) }
+    let pages: Vec<AuditPage> = []
+    // The root is appended last for evaluation, and listed first in the response.
+    for i in 0..splice.pages.len() {
+        let k = (i + splice.pages.len() - 1u64) % splice.pages.len()
+        let fx = page_fx[k]
+        pages.push(AuditPage { name: splice.pages[k].name.clone(), fx: audit_flags(fx), unaudited: fx & AUDIT_UNAUDITED != 0u8 })
+    }
+    .Ok(std.json.encode(AuditReport { pages, segments, warnings }))
+}
+
+/// Audits source and its supplied page includes without running code.
+/// All inputs are UTF-8, with includes encoded as a JSON array of `{name, src}`.
+/// On success returns the number of JSON bytes written to `out`. A negative
+/// count writes error text. Invalid UTF-8 or an undersized output returns zero.
+@export("lina_audit_page_json")
+pub fn audit_page_json(name: [u8], src: [u8], includes_json: [u8], mut out: [u8]) -> i32 {
+    let page_name = std.text.from_utf8_slice(name) ?? return 0
+    let source = std.text.from_utf8_slice(src) ?? return 0
+    let includes = std.text.from_utf8_slice(includes_json) ?? return 0
+    match audit_report(page_name, source, includes) {
+        .Ok(json) => write_json_out(json, mut out)
+        .Err(err) => write_error_out(err, mut out)
+    }
+}
