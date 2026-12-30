@@ -87,6 +87,8 @@ priv struct VmSession {
     priv truncated: bool = false
     priv last_fault: str = ""
     priv exit_code: i64 = 0
+    /// Host replies land here. Empty until the first host call, and all zero between calls.
+    priv reply: Vec<u8> = []
 }
 
 priv struct VmSnapshot {
@@ -507,6 +509,7 @@ priv fn bridge_host_invoke(
     defs: JsonDefs,
     args: [Value],
     heap: [Vec<Value>],
+    mut reply: Vec<u8>,
 ) -> HostOutcome needs { HostBridge } {
     let bulk: Vec<u8> = []
     let tlv_args: Vec<vm.tlv.TlvValue> = Vec.with_capacity(args.len())
@@ -523,8 +526,7 @@ priv fn bridge_host_invoke(
     let req_opt: Option<[u8]> = if req_bytes.is_empty() { .None } else { .Some(req_bytes.view_of()) }
     let bulk_opt: Option<[u8]> = if bulk.is_empty() { .None } else { .Some(bulk.view_of()) }
 
-    let cap = HOST_RESP_INITIAL_CAP
-    let resp_buf = Vec.filled<u8>(cap, 0u8)
+    if reply.is_empty() { reply = Vec.filled<u8>(HOST_RESP_INITIAL_CAP, 0u8) }
     let resp_len: u32 = 0u32
     let status = HostBridge.call(
         session_ctx,
@@ -534,13 +536,14 @@ priv fn bridge_host_invoke(
         req_bytes.len().to_u32(),
         bulk_opt,
         bulk.len().to_u32(),
-        mut resp_buf,
-        cap.to_u32(),
+        mut reply,
+        HOST_RESP_INITIAL_CAP.to_u32(),
         mut resp_len,
     )
-    if resp_len.to_u64() > cap && resp_len.to_u64() <= HOST_RESP_MAX_CAP {
-        cap = resp_len.to_u64()
-        resp_buf = Vec.filled<u8>(cap, 0u8)
+    if resp_len.to_u64() > HOST_RESP_INITIAL_CAP && resp_len.to_u64() <= HOST_RESP_MAX_CAP {
+        // A long reply gets a buffer of its own, so the session keeps only the small one.
+        let large = Vec.filled<u8>(resp_len.to_u64(), 0u8)
+        let cap = resp_len
         resp_len = 0u32
         status = HostBridge.call(
             session_ctx,
@@ -550,14 +553,22 @@ priv fn bridge_host_invoke(
             req_bytes.len().to_u32(),
             bulk_opt,
             bulk.len().to_u32(),
-            mut resp_buf,
-            cap.to_u32(),
+            mut large,
+            cap,
             mut resp_len,
         )
+        // The refused first try can have written any part of the small buffer.
+        std.slice.fill(mut reply, 0u8)
+        return decode_host_reply(site, defs, heap, status, large[0..std.num.min(resp_len, cap).to_u64()])
     }
-    let used_len = std.num.min(resp_len.to_u64(), resp_buf.len())
-    let payload = resp_buf[0..used_len]
+    let used = std.num.min(resp_len.to_u64(), reply.len())
+    let out = decode_host_reply(site, defs, heap, status, reply[0..used])
+    // Clear what this reply used, so a later short reply can never show bytes of this one.
+    std.slice.fill(mut reply[0..used], 0u8)
+    out
+}
 
+priv fn decode_host_reply(site: HostSite, defs: JsonDefs, heap: [Vec<Value>], status: i32, payload: [u8]) -> HostOutcome {
     if status == 0 {
         if payload.is_empty() {
             return HostOutcome { code: 0, rows: [], root: whole(0) }
@@ -637,6 +648,7 @@ priv fn run_session_step(
     let truncated = s.truncated
     let last_fault = std.mem.take(mut s.last_fault)
     let coverage = std.mem.replace(mut s.coverage, CoverageRun {})
+    let reply = std.mem.take(mut s.reply)
     let probe_enabled = coverage.enabled
     let rx = lina.sysx.regex.RegexCache.new()
     let res = step_machine<i64>(
@@ -653,7 +665,7 @@ priv fn run_session_step(
         s.program.strings,
         { site_idx, args, heap =>
             let site = s.program.host_sites[site_idx.to_u64()]
-            let out = bridge_host_invoke(session_ctx, site, s.program.json, args, heap)
+            let out = bridge_host_invoke(session_ctx, site, s.program.json, args, heap, mut reply)
             if out.code == 2 { yielded_site_idx = site_idx }
             out
         },
@@ -745,6 +757,7 @@ priv fn run_session_step(
     s.truncated = truncated
     s.last_fault = move last_fault
     s.coverage = move coverage
+    s.reply = move reply
     if res.state == 1 {
         s.yielded_site = yielded_site_idx
     } else {
