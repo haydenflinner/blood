@@ -1,0 +1,186 @@
+namespace vm
+
+@derive(Eq, std.Json)
+priv struct StateMember {
+    priv name: str
+    priv ty: str
+}
+
+@derive(Eq, std.Json)
+priv struct StateRecord {
+    priv name: str
+    priv fields: Vec<StateMember>
+}
+
+priv struct StateLayout {
+    priv globals: Vec<StateMember> = []
+    priv records: Vec<StateRecord> = []
+    priv enums: str = ""
+    priv functions: Map<str, str> = Map.new()
+    priv locals: Map<(u32, i64), str> = Map.new()
+}
+
+priv fn state_fields(c: lina.check.Checked, fields: [lina.check.FieldInfo]) -> Vec<StateMember> {
+    let out: Vec<StateMember> = []
+    for field in fields {
+        out.push(StateMember { name: field.name.clone(), ty: c.show_ty(field.ty) })
+    }
+    out
+}
+
+priv fn state_layout(c: lina.check.Checked) -> StateLayout {
+    let layout = StateLayout {}
+    for g in c.globals {
+        layout.globals.push(StateMember { name: g.name.clone(), ty: c.show_ty(g.ty) })
+    }
+    for info in c.structs {
+        layout.records.push(StateRecord { name: info.name.clone(), fields: state_fields(c, info.fields) })
+    }
+    let enums: Vec<StateRecord> = []
+    for info in c.enums {
+        let variants: Vec<StateMember> = []
+        for variant in info.variants {
+            let fields = state_fields(c, variant.fields)
+            for i in 0..variant.payload.len() {
+                fields.push(StateMember { name: "$i", ty: c.show_ty(variant.payload[i]) })
+            }
+            variants.push(StateMember { name: variant.name.clone(), ty: std.json.encode(fields) })
+        }
+        enums.push(StateRecord { name: info.name.clone(), fields: move variants })
+    }
+    enums.sort_by { a, b => a.name.cmp(b.name) }
+    layout.enums = std.json.encode(enums)
+    for i in 0..c.fns.len() {
+        let f = c.fns[i]
+        let params: Vec<str> = []
+        for p in f.params {
+            let ty = c.show_ty(p.ty)
+            params.push(if p.inout { "&$ty" } else { ty.clone() })
+        }
+        params.push(c.show_ty(f.ret))
+        layout.functions.insert(fn_qualified_name(c, i), std.json.encode(params))
+    }
+    layout
+}
+
+@derive(Eq, std.Json)
+priv struct StatePoint {
+    priv owner: str
+    priv offset: u64
+    priv prefix: str
+}
+
+priv fn state_mismatch(message: str) -> StateError {
+    StateError { code: "layout_mismatch", message: message.clone() }
+}
+
+priv fn state_entry(p: Builder, name: str) -> i64 fails { StateError } {
+    if name == "<top>" { return -1 }
+    let found: i64 = -1
+    for i in 0..p.entry_names.len() {
+        if p.entry_names[i] != name { continue }
+        if found >= 0 { fail state_mismatch("ambiguous function `$name`") }
+        found = i.to_i64()
+    }
+    if found < 0 { fail state_mismatch("missing function `$name`") }
+    found
+}
+
+priv fn state_entry_name(p: Builder, index: i64) -> str fails { StateError } {
+    if index == -1 { return "<top>" }
+    if index < 0 || index.to_u64() >= p.entry_names.len() {
+        fail state_mismatch("invalid function entry")
+    }
+    let name = p.entry_names[index.to_u64()]
+    if name.is_empty() || name == "<closure>" || state_entry(p, name)? != index {
+        fail state_mismatch("cannot rebind an unnamed function")
+    }
+    name.clone()
+}
+
+priv fn state_entry_begin(p: Builder, entry: i64) -> i64 {
+    if entry < 0 { 0 } else { p.entries[entry.to_u64()].pc }
+}
+
+priv fn state_entry_end(p: Builder, start: i64) -> i64 {
+    let end = p.tape.len().to_i64()
+    for entry in p.entries {
+        if entry.pc > start && entry.pc < end { end = entry.pc }
+    }
+    end
+}
+
+// A paused frame may move with its containing function. Its already executed
+// prefix must still assign the same slots. Relocate code and constant-pool
+// references before checking that prefix.
+priv fn state_point(p: Builder, entry: i64, pc: i64) -> StatePoint fails { StateError } {
+    let owner = state_entry_name(p, entry)?
+    let start = state_entry_begin(p, entry)
+    if pc <= start || pc > state_entry_end(p, start) {
+        fail state_mismatch("invalid continuation in `$owner`")
+    }
+    let bytes = std.bytes.Bytes.new()
+    state_text(mut bytes, p.state.functions.lookup(owner) ?? "")
+    if entry >= 0 {
+        let bindings = p.entry_locals[entry.to_u64()]
+        bytes.push_u64_le(bindings.len())
+        for (name, slot) in bindings {
+            state_text(mut bytes, name)
+            bytes.push_u64_le(slot.to_u64())
+            state_text(mut bytes, p.state.locals.lookup((entry.to_u32(), slot)) ?? "")
+        }
+    }
+    for i in start.to_u64()..pc.to_u64() {
+        let ins = p.tape[i]
+        let (dst, a, b, number) = (ins.dst, ins.a, ins.b, ins.number)
+        bytes.push_u64_le(std.Hash.hash(ins.kind))
+        match ins.kind {
+            .Jump | .Unless => { dst -= start }
+            .Text => { state_text(mut bytes, p.strings[a.to_u64()]); a = 0 }
+            .Bound => { state_text(mut bytes, p.strings[b.to_u64()]); b = 0 }
+            .Pack if b == 2 => {
+                let name = state_entry_name(p, number.to_i64())?
+                state_text(mut bytes, name)
+                state_text(mut bytes, p.state.functions.lookup(name) ?? "")
+                number = 0.0
+            }
+            .Pack if b == 0 && number > 0.0 => {
+                let rec = p.state.records[number.to_u64() - 1]
+                state_text(mut bytes, rec.name)
+                number = 0.0
+            }
+            .HostCall => {
+                let site = p.host_sites[b.to_u64()]
+                bytes.push_u16_le(site.mod_id)
+                bytes.push_u16_le(site.fn_id)
+                state_text(mut bytes, "${site.param_tys}")
+                state_text(mut bytes, "${site.ret_ty}")
+                b = 0
+            }
+            .Json => {
+                let site = p.json_sites[ins.count.to_u64()]
+                state_text(mut bytes, "${site.ty}")
+                bytes.push_byte(if site.decode { 1u8 } else { 0u8 })
+                bytes.push_byte(if site.faults { 1u8 } else { 0u8 })
+            }
+            _ => {}
+        }
+        for n in [dst, a, b, ins.count] { bytes.push_u64_le(n.to_u64()) }
+        bytes.push_byte(if ins.real { 1u8 } else { 0u8 })
+        bytes.push_u64_le(state_float_bits(number))
+    }
+    StatePoint { owner, offset: (pc - start).to_u64(), prefix: std.enc.hex_32(std.crypto.sha256(bytes)) }
+}
+
+priv fn resolve_state_point(p: Builder, point: StatePoint, op: Code) -> (i64, i64) fails { StateError } {
+    let entry = state_entry(p, point.owner)?
+    let start = state_entry_begin(p, entry)
+    if point.offset == 0 || point.offset > (state_entry_end(p, start) - start).to_u64() {
+        fail state_mismatch("paused site moved or disappeared in `${point.owner}`")
+    }
+    let pc = start + point.offset.to_i64()
+    if p.tape[pc.to_u64() - 1].kind != op || state_point(p, entry, pc)? != point {
+        fail state_mismatch("paused site or register layout changed in `${point.owner}`")
+    }
+    (entry, pc)
+}
