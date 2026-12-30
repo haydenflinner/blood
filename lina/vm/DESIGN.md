@@ -2,7 +2,7 @@
 
 ## Run
 
-From the repository root with Blood 0.0.26, Clang and wasm-ld on PATH,
+From the repository root with Blood 0.0.27, Clang and wasm-ld on PATH,
 use a fresh build directory outside the checkout. Node runs the Wasm
 integration tests. Any static HTTP server can serve the page.
 
@@ -286,7 +286,7 @@ uses SIMD comparison masks and select. Narrow reductions, filters and
 gathers widen into f64 scratch columns and convert back, retaining low
 bits for byte reductions. Compaction, gather and integer division are
 scalar. Signed i64 uses exact checked scalar arithmetic throughout.
-Blood 0.0.26 lacks the signed i64x2 operations needed by Lina′.
+Blood 0.0.27 has no `std.simd.i64x2`, so there is no vector form to use.
 Float and integer collects with two reads of the binder or one read
 and a literal broadcast lower to add, subtract, multiply or divide.
 Strict comparisons of a binder with a numeric literal in an identity

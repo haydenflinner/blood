@@ -224,10 +224,15 @@ boundary takes over the other's piece.
 
 ## 6. Fork policy
 
-- Pin upstream at the current base (`0d7826d7f`, Blood 0.0.26). Lift
-  deliberately, never track.
-- All Lina′ code lives under `lina/` (ours, no merge surface). `compiler/`,
-  `std/`, `pkg/` stay byte-identical to the pin unless a delta is approved.
+- Pin upstream at the current base (upstream `dev` at `b0df23392`, built
+  with the Blood 0.0.27 release; lifted from `0d7826d7f` and 0.0.26 on
+  2026-12-30). Lift deliberately, never track. A lift is gated with the
+  new `blood` binary under a private `BLOOD_CACHE_DIR` before the live
+  toolchain and `origin/lina` move together.
+- All Lina′ code lives under `lina/` (ours, no merge surface). The fork is
+  ours to edit: a change to `compiler/`, `std/` or `pkg/` is allowed when it
+  gives the cleaner design, stays minimal, and goes in its own labeled
+  commit, because each one is merge surface at the next lift.
 - Push only to `origin` (`haydenflinner/blood`).
 
 ## 7. Known risks and open items
