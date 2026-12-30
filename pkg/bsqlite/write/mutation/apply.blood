@@ -36,7 +36,7 @@ priv fn mu_certify_lockstep_fast(mut p: Pager, t: Table, primary: TreeSpec, ix: 
                     if col_hits > 1 { return false }
                 }
             }
-            .Rowid => return false,
+            .Rowid | .Expression(_) => return false,
             .NullAlias => (),
         }
     }
@@ -305,7 +305,7 @@ priv fn mu_certify_verified(
             if !(ord is .Equal) { fail .Corrupt }
         }
         if partial_match(ix, t, row, mut pbuf)? {
-            encode_record_into(row, ix.slots.view_of(), mut tmp.out)?
+            index_record_for(ix, t, row, ix.slots.len(), mut tmp.out.bytes)?
             mu_require_at(mut p, t, ix, mut idx, tmp.out.bytes.view_of(), mut tmp.decode)?
             count += 1
         }
@@ -331,7 +331,7 @@ priv fn mu_certify(mut p: Pager, cat: Catalog, table: TableId, ix: TreeSpec, mut
     while at is .Some(pos) {
         let row = mu_at(mut p, primary, t, defaults.view_of(), src, pos, mut tmp.decode)?
         if partial_match(ix, t, row, mut pbuf)? {
-            encode_record_into(row, ix.slots.view_of(), mut tmp.out)?
+            index_record_for(ix, t, row, ix.slots.len(), mut tmp.out.bytes)?
             sort_add(mut p.work, mut rows, cat, ix.id, .Add, seq, tmp.out.bytes.view_of())?
             seq += 1
         }
@@ -391,7 +391,7 @@ priv fn verify_prefix_miss(mut p: Pager, cat: Catalog, table: TableId, ix: TreeS
     while at is .Some(pos) {
         let stored = mu_at(mut p, primary, t, defaults.view_of(), c, pos, mut d)?
         if partial_match(ix, t, stored, mut pbuf)? {
-            put_record(stored.vals.view_of(), stored.id, ix.slots.view_of()[0..terms.to_u64()], mut bytes)?
+            index_record_for(ix, t, stored, terms.to_u64(), mut bytes)?
             if compare_record(ix, bytes.view_of(), prefix, terms, mut d)? is .Equal { fail Error.Corrupt }
         }
         at = advance(mut p, primary, mut c, mut d)?
@@ -413,13 +413,7 @@ priv fn mu_unique_hit(mut p: Pager, cat: Catalog, table: TableId, ix: TreeSpec, 
     if n == 0 || n.to_u64() > ix.slots.len() { fail Error.Corrupt }
     let pbuf = std.bytes.Bytes.new()
     if !partial_match(ix, t, row, mut pbuf)? { return .None }
-    let prefix = ix.slots.view_of()[0..n.to_u64()]
-    let nullable = for field in prefix {
-        let .Column(col) = field else { fail Error.Corrupt }
-        if row.vals[col.raw] is .Null { break true }
-    } else { false }
-    if nullable { return .None }
-    put_record(row.vals.view_of(), row.id, prefix, mut buf)?
+    if !unique_index_record(ix, t, row, n.to_u64(), mut buf)? { return .None }
     if !mu_find(mut p, ix, .Record(buf.view_of(), n), mut d)? {
         mu_verify_miss(mut p, cat, table, ix, n, facts, row, buf.view_of(), mut d)?
         return .None
@@ -659,24 +653,24 @@ priv fn write_rowid_cell(mut p: Pager, spec: TreeSpec, row: WriteRow, op: RowidW
     }
 }
 
-priv fn mu_add_tree(mut p: Pager, spec: TreeSpec, row: WriteRow,
+priv fn mu_add_tree(mut p: Pager, t: Table, spec: TreeSpec, row: WriteRow,
                mut work: StatementWork, mut tmp: TreeWork) needs { std.sys.Fs } fails { Error } {
     if spec.kind is .Rowids {
         write_rowid_cell(mut p, spec, row, .Add, .None, mut work, mut tmp)?
         return
     }
-    encode_record_into(row, spec.slots.view_of(), mut work.val_buf)?
+    index_record_for(spec, t, row, spec.slots.len(), mut work.val_buf.bytes)?
     let after = work.val_buf.bytes.view_of()
     change_cell(mut p, spec, .Add(.Record(after, spec.order.len().to_u32()), after), mut tmp)?
 }
 
-priv fn mu_add_tree_at(mut p: Pager, spec: TreeSpec, row: WriteRow, h: ChangeHint,
+priv fn mu_add_tree_at(mut p: Pager, t: Table, spec: TreeSpec, row: WriteRow, h: ChangeHint,
                   val_ready: bool, mut work: StatementWork, mut tmp: TreeWork) needs { std.sys.Fs } fails { Error } {
     if spec.kind is .Rowids {
         write_rowid_cell(mut p, spec, row, .Add, .Some(h), mut work, mut tmp)?
         return
     }
-    if !val_ready { encode_record_into(row, spec.slots.view_of(), mut work.val_buf)? }
+    if !val_ready { index_record_for(spec, t, row, spec.slots.len(), mut work.val_buf.bytes)? }
     let after = work.val_buf.bytes.view_of()
     change_cell_at(mut p, spec, .Add(.Record(after, spec.order.len().to_u32()), after), h, mut tmp)?
 }
@@ -690,19 +684,19 @@ priv fn mu_write_insert_hinted(mut p: Pager, cat: Catalog, table: TableId, mut f
     let pbuf = std.bytes.Bytes.new()
     let primary_first = h.tree == pspec.id
     if primary_first {
-        mu_add_tree_at(mut p, pspec, row, h, primary_ready, mut work, mut tmp)?
+        mu_add_tree_at(mut p, t, pspec, row, h, primary_ready, mut work, mut tmp)?
     }
     for tree in rules.secondaries {
         let spec = cat.trees[tree.raw]
         if !partial_match(spec, t, row, mut pbuf)? { continue }
         if !primary_first && h.tree == spec.id {
-            mu_add_tree_at(mut p, spec, row, h, false, mut work, mut tmp)?
+            mu_add_tree_at(mut p, t, spec, row, h, false, mut work, mut tmp)?
         } else {
-            mu_add_tree(mut p, spec, row, mut work, mut tmp)?
+            mu_add_tree(mut p, t, spec, row, mut work, mut tmp)?
         }
     }
     if !primary_first {
-        mu_add_tree(mut p, pspec, row, mut work, mut tmp)?
+        mu_add_tree(mut p, t, pspec, row, mut work, mut tmp)?
     }
     mu_account(mut facts, table, row, true)
 }
@@ -752,10 +746,10 @@ priv fn mu_edit(mut p: Pager, t: Table, spec: TreeSpec, old: Option<view WriteRo
     let old_active = old is .Some && (!secondary || active.old)
     let next_active = next is .Some && (!secondary || active.next)
     if old_active {
-        if old is .Some(a) { encode_record_into(a, spec.slots.view_of(), mut work.key_buf)? }
+        if old is .Some(a) { index_record_for(spec, t, a, spec.slots.len(), mut work.key_buf.bytes)? }
     }
     if next_active {
-        if next is .Some(b) { encode_record_into(b, spec.slots.view_of(), mut work.val_buf)? }
+        if next is .Some(b) { index_record_for(spec, t, b, spec.slots.len(), mut work.val_buf.bytes)? }
     }
     let before = work.key_buf.bytes.view_of()
     let after = work.val_buf.bytes.view_of()
