@@ -626,6 +626,43 @@ int32_t blood_duckdb_appender_create(uint64_t conn,
     return 0;
 }
 
+uint64_t blood_duckdb_appender_column_count(uint64_t app) {
+    if (app == 0) {
+        return 0;
+    }
+    return (uint64_t)duckdb_appender_column_count((duckdb_appender)app);
+}
+
+int32_t blood_duckdb_appender_column_type(uint64_t app, uint64_t col) {
+    if (app == 0 || col >= duckdb_appender_column_count((duckdb_appender)app)) {
+        return 0;
+    }
+    duckdb_logical_type lt = duckdb_appender_column_type((duckdb_appender)app, (idx_t)col);
+    int32_t id = (int32_t)duckdb_get_type_id(lt);
+    duckdb_destroy_logical_type(&lt);
+    return id;
+}
+
+int32_t blood_duckdb_appender_add_column(uint64_t app, const uint8_t *name, uint64_t name_len) {
+    if (app == 0 || name == NULL || name_len == 0) {
+        return 2;
+    }
+    char *zname = bdb_zstr(name, name_len);
+    if (zname == NULL) {
+        return 1;
+    }
+    duckdb_state st = duckdb_appender_add_column((duckdb_appender)app, zname);
+    free(zname);
+    return st == DuckDBSuccess ? 0 : 1;
+}
+
+int32_t blood_duckdb_appender_clear_columns(uint64_t app) {
+    if (app == 0) {
+        return 2;
+    }
+    return duckdb_appender_clear_columns((duckdb_appender)app) == DuckDBSuccess ? 0 : 1;
+}
+
 uint64_t blood_duckdb_appender_error(uint64_t app, uint8_t *buf, uint64_t cap) {
     if (app == 0) {
         return 0;

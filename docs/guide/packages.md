@@ -1,6 +1,6 @@
 # Packages and First-Party Libraries
 
-One `package.blood` per package; `workspace.blood` groups members. `blood show`/`map` cover `std`, workspace members and added packages. Before writing any reusable helper, run `blood pkg search [QUERY...]` (offline) and preview with `blood pkg add NAME --dry-run` (`pkg info` reads `package.lock`/workspace only).
+Each package has a `package.blood`. A `workspace.blood` groups members. Before adding helpers, run `blood pkg search` and preview dependencies with `blood pkg add NAME --dry-run`.
 
 ## Manifest (`package.blood`)
 

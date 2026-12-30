@@ -10,14 +10,16 @@ row-group appends beat page rewriting.
 
 - `duckdb.Database` — `open(path)`, `open_read_only(path)`, `memory()`; `exec` for
   DDL/DML scripts (returns rows changed), `query` → `sql.Rows`, `exec_rows`, typed
-  `Error` variants mapped variants mapped from `duckdb_error_type`, `close(move db)`.
+  `Error` variants mapped from `duckdb_error_type`, `close(move db)`.
 - `duckdb.Database.query_as<T: sql.Row>` / `query_one_as` / `query_opt_as` — decode rows
   into `@derive(sql.Row)` structs by column name, same contract as `sql.query_as`.
 - `duckdb.Statement` — `Database.prepare`, typed `bind_*` (null, bool, int, uint, float,
   text, blob, timestamp µs, date days, time µs, interval) or `bind_all([sql.Val])`,
   `query`, `exec`, `param_count`, `param_type`, `finish`.
 - `duckdb.Appender` — the `duckdb_appender_*` fast bulk path: `begin_row`, `append_*`,
-  `end_row`, `row([sql.Val])`, `flush`, `close`. Use this for recording writes.
+  `end_row`, `row([sql.Val])`, `flush`, `close`. Call `add_column` in row order
+  before writing to select a subset of the table's columns. DuckDB supplies omitted
+  defaults, including sequence values and timestamps, and computes generated columns.
 - Transactions — `Database.begin` / `begin_read_only` / `commit` / `rollback`.
 
 All handles are `linear` structs; they must be consumed by `close`/`finish`, so native
