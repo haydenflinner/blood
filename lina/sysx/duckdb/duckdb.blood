@@ -1,0 +1,593 @@
+/// DuckDB host handle table backed by `pkg/duckdb` (`libduckdb` through `duckdb.Sys`).
+///
+/// Flat `std::DuckDb` handles (with `open`, `open_rw`, `memory`, `append`, and explicit
+/// `close`) wrap `duckdb.Database` — the columnar twin of `pkg/bsqlite` for append-friendly
+/// recording data (usage archives, OpenTelemetry spans).
+///
+/// Threaded through functions reaching `lina.sysx.duckdb.*` as `mut lina_ddb: lina.sysx.duckdb.Hub`.
+namespace lina.sysx.duckdb
+
+// Tagged SQL cell across the `@blood` boundary: `(tag, int_val, float_val, text_val)`.
+// `tag`: `0` = Null, `1` = Int, `2` = Float, `3` = Text, `4` = Blob (RFC 4648 base64),
+// `5` = Bool (int_val 0/1). Row entry: `(column_name, tag, int_val, float_val, text_val)`.
+
+priv struct DdbEntry {
+    conn: duckdb.Database
+    read_only: bool
+    path: str
+}
+
+/// Per-program DuckDB connection table addressed by integer handle ids.
+pub struct Hub {
+    priv entries: Vec<Option<DdbEntry>>
+}
+
+pub fn Hub.new() -> Hub {
+    Hub { entries: [] }
+}
+
+/// Closes every open DuckDB handle and consumes `hub`.
+pub fn Hub.close(move hub: Hub) needs { duckdb.Sys } {
+    for slot in move hub.entries {
+        match move slot {
+            .Some(DdbEntry { conn, read_only: _, path: _ }) => duckdb.Database.close(move conn)
+            .None => ()
+        }
+    }
+}
+
+priv fn take_entry(mut hub: Hub, idx: u64) -> Option<DdbEntry> {
+    std.mem.replace(mut hub.entries.items[idx], .None)
+}
+
+priv fn put_entry(mut hub: Hub, idx: u64, move entry: DdbEntry) needs { duckdb.Sys } {
+    let prev = std.mem.replace(mut hub.entries.items[idx], .Some(move entry))
+    match move prev {
+        .Some(DdbEntry { conn, read_only: _, path: _ }) => duckdb.Database.close(move conn)
+        .None => ()
+    }
+}
+
+priv fn insert_entry(mut hub: Hub, move conn: duckdb.Database, read_only: bool, path: str) -> i64 {
+    let id = (hub.entries.len() + 1u64).to_i64()
+    hub.entries.push(.Some(DdbEntry { conn: move conn, read_only, path: path.clone() }))
+    id
+}
+
+priv fn slot_of(hub: Hub, id: i64) -> Result<u64, str> {
+    if id < 1i64 { return .Err("duckdb: handle $id is closed") }
+    let idx = (id - 1i64).to_u64()
+    if idx >= hub.entries.len() || hub.entries[idx] is .None {
+        return .Err("duckdb: handle $id is closed")
+    }
+    .Ok(idx)
+}
+
+priv fn base64_encode(bytes: [u8]) -> str {
+    let alpha = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    let out = ""
+    let i: u64 = 0
+    let n = bytes.len()
+    while i < n {
+        let b0 = bytes[i].to_u32()
+        let has1 = i + 1u64 < n
+        let has2 = i + 2u64 < n
+        let b1 = if has1 { bytes[i + 1u64].to_u32() } else { 0u32 }
+        let b2 = if has2 { bytes[i + 2u64].to_u32() } else { 0u32 }
+        let triple = (b0 << 16u32) | (b1 << 8u32) | b2
+        let c0 = ((triple >> 18u32) & 63u32).to_u64()
+        let c1 = ((triple >> 12u32) & 63u32).to_u64()
+        let c2 = ((triple >> 6u32) & 63u32).to_u64()
+        let c3 = (triple & 63u32).to_u64()
+        out.push(alpha[c0..c0 + 1u64])
+        out.push(alpha[c1..c1 + 1u64])
+        if has1 { out.push(alpha[c2..c2 + 1u64]) } else { out.push("=") }
+        if has2 { out.push(alpha[c3..c3 + 1u64]) } else { out.push("=") }
+        i += 3u64
+    }
+    out
+}
+
+priv fn b64_val(b: u8) -> i64 {
+    if b >= 'A' && b <= 'Z' { return (b - 'A').to_i64() }
+    if b >= 'a' && b <= 'z' { return (b - 'a').to_i64() + 26i64 }
+    if b >= '0' && b <= '9' { return (b - '0').to_i64() + 52i64 }
+    if b == '+' { return 62i64 }
+    if b == '/' { return 63i64 }
+    -1i64
+}
+
+priv fn base64_decode(s: str) -> Result<Vec<u8>, str> {
+    let clean: Vec<u8> = []
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == ' ' || b == '\n' || b == '\r' || b == '\t' { continue }
+        clean.push(b)
+    }
+    if clean.len() % 4u64 != 0u64 {
+        return .Err("duckdb: invalid base64 length")
+    }
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < clean.len() {
+        let c0 = clean[i]
+        let c1 = clean[i + 1u64]
+        let c2 = clean[i + 2u64]
+        let c3 = clean[i + 3u64]
+        let v0 = b64_val(c0)
+        let v1 = b64_val(c1)
+        if v0 < 0i64 || v1 < 0i64 { return .Err("duckdb: invalid base64 character") }
+        let p2 = c2 == '='
+        let p3 = c3 == '='
+        if p2 && !p3 { return .Err("duckdb: invalid base64 padding") }
+        let v2 = if p2 { 0i64 } else { b64_val(c2) }
+        let v3 = if p3 { 0i64 } else { b64_val(c3) }
+        if (!p2 && v2 < 0i64) || (!p3 && v3 < 0i64) { return .Err("duckdb: invalid base64 character") }
+        let triple = (v0 << 18i64) | (v1 << 12i64) | (v2 << 6i64) | v3
+        out.push(((triple >> 16i64) & 255i64).to_u8())
+        if !p2 { out.push(((triple >> 8i64) & 255i64).to_u8()) }
+        if !p3 { out.push((triple & 255i64).to_u8()) }
+        if (p2 || p3) && i + 4u64 < clean.len() {
+            return .Err("duckdb: trailing data after base64 padding")
+        }
+        i += 4u64
+    }
+    .Ok(move out)
+}
+
+priv fn raw_to_owned(params: [(i64, i64, f64, str)]) -> Result<Vec<sql.Val>, str> {
+    let out: Vec<sql.Val> = []
+    for p in params {
+        match p.0 {
+            0i64 => out.push(.Null)
+            1i64 => out.push(.Int(p.1))
+            2i64 => {
+                if !std.f64.is_finite(p.2) {
+                    return .Err("DuckDB requires a finite float parameter")
+                }
+                out.push(.Real(p.2))
+            }
+            3i64 => out.push(.Text(p.3.clone()))
+            4i64 => {
+                let bytes = match base64_decode(p.3) {
+                    .Ok(b) => move b
+                    .Err(e) => return .Err(e)
+                }
+                out.push(.Bytes(move bytes))
+            }
+            5i64 => out.push(.Bool(p.1 != 0i64))
+            other => return .Err("duckdb: unknown parameter tag $other")
+        }
+    }
+    .Ok(move out)
+}
+
+priv fn owned_to_raw(v: sql.Val) -> (i64, i64, f64, str) {
+    match v {
+        .Null => (0i64, 0i64, 0.0f64, "")
+        .Bool(b) => (5i64, if b { 1i64 } else { 0i64 }, 0.0f64, "")
+        .Int(i) => (1i64, i, 0.0f64, "")
+        .Real(f) => (2i64, 0i64, f, "")
+        .Text(s) => (3i64, 0i64, 0.0f64, s.clone())
+        .Bytes(bytes) => (4i64, 0i64, 0.0f64, base64_encode(bytes.view_of()))
+        .Ext { .. } => (0i64, 0i64, 0.0f64, "")
+    }
+}
+
+priv fn quote_ident(name: str) -> str {
+    let out = "\""
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b == '"' {
+            out.push("\"\"")
+        } else {
+            out.push(name[i..i + 1u64])
+        }
+    }
+    out.push("\"")
+    out
+}
+
+priv fn rowset_to_raw(rs: sql.Rows) -> Vec<Vec<(str, i64, i64, f64, str)>> {
+    let out: Vec<Vec<(str, i64, i64, f64, str)>> = []
+    let ncols = rs.columns.len()
+    for rec in rs.items {
+        let row: Vec<(str, i64, i64, f64, str)> = []
+        for ci in 0..ncols {
+            let col_name = rs.columns[ci].clone()
+            let raw = match rec.vals.get_view(ci) {
+                .Some(cell) => owned_to_raw(cell)
+                .None => (0i64, 0i64, 0.0f64, "")
+            }
+            row.push((col_name, raw.0, raw.1, raw.2, raw.3))
+        }
+        out.push(move row)
+    }
+    out
+}
+
+priv fn err_kind(e: duckdb.Error) -> str {
+    match e {
+        .Open { .. } => "open"
+        .Closed { .. } => "closed"
+        .Sql { .. } => "sql"
+        .Constraint { .. } => "constraint"
+        .Transaction { .. } => "transaction"
+        .NotFound { .. } => "not_found"
+        .Io { .. } => "io"
+        .Parameter { .. } => "parameter"
+        .Append { .. } => "append"
+        .Decode { .. } => "decode"
+        .Busy { .. } => "busy"
+        .Interrupt { .. } => "interrupt"
+        .Internal { .. } => "internal"
+    }
+}
+
+priv fn err_text(op: str, e: duckdb.Error) -> str {
+    "duckdb $op error (${err_kind(e)}): ${duckdb.Error.message(e)}"
+}
+
+/// Opens a DuckDB database file read-only.
+pub fn duckdb_open(mut hub: Hub, path: str) -> Result<i64, str> needs { duckdb.Sys } {
+    let db = match (try duckdb.Database.open_read_only(path)) {
+        .Ok(d) => move d
+        .Err(e) => return .Err(err_text("open '$path'", e))
+    }
+    .Ok(insert_entry(mut hub, move db, true, path))
+}
+
+/// Opens (or creates) a DuckDB database file read-write.
+pub fn duckdb_open_rw(mut hub: Hub, path: str) -> Result<i64, str> needs { duckdb.Sys } {
+    let db = match (try duckdb.Database.open(path)) {
+        .Ok(d) => move d
+        .Err(e) => return .Err(err_text("open_rw '$path'", e))
+    }
+    .Ok(insert_entry(mut hub, move db, false, path))
+}
+
+/// Opens a fresh, isolated, read-write in-memory DuckDB database.
+pub fn duckdb_memory(mut hub: Hub) -> Result<i64, str> needs { duckdb.Sys } {
+    let db = match (try duckdb.Database.memory()) {
+        .Ok(d) => move d
+        .Err(e) => return .Err(err_text("memory", e))
+    }
+    .Ok(insert_entry(mut hub, move db, false, ":memory:"))
+}
+
+/// Returns `duckdb_library_version()` (e.g. `"v2.0.1"`).
+pub fn duckdb_version(mut _hub: Hub) -> str needs { duckdb.Sys } {
+    duckdb.version()
+}
+
+/// Runs a parameterized query and returns all rows as `(column_name, tag, int, float, text)` tuples.
+pub fn duckdb_query(mut hub: Hub, id: i64, s: str, params: [(i64, i64, f64, str)]) -> Result<Vec<Vec<(str, i64, i64, f64, str)>>, str> needs { duckdb.Sys } {
+    let idx = match slot_of(hub, id) {
+        .Ok(i) => i
+        .Err(e) => return .Err(e)
+    }
+    let bound = match raw_to_owned(params) {
+        .Ok(b) => move b
+        .Err(e) => return .Err(e)
+    }
+    let .Some(entry) = take_entry(mut hub, idx) else { return .Err("duckdb: handle $id is closed") }
+    let rows = (try query_run(mut entry.conn, s, bound.view_of()))
+    put_entry(mut hub, idx, move entry)
+    match rows {
+        .Ok(rs) => .Ok(rowset_to_raw(rs))
+        .Err(e) => .Err(err_text("query", e))
+    }
+}
+
+priv fn query_run(mut conn: duckdb.Database, s: str, params: [sql.Val]) -> sql.Rows needs { duckdb.Sys } fails { duckdb.Error } {
+    if params.len() == 0u64 {
+        conn.query(s)?
+    } else {
+        let st = conn.prepare(s)?
+        defer duckdb.Statement.finish(move st)
+        st.bind_all(params)?
+        st.query()?
+    }
+}
+
+/// Runs a parameterized query and returns the first row, or `None` when no rows match.
+pub fn duckdb_query_one(mut hub: Hub, id: i64, s: str, params: [(i64, i64, f64, str)]) -> Result<Option<Vec<(str, i64, i64, f64, str)>>, str> needs { duckdb.Sys } {
+    let rows = match duckdb_query(mut hub, id, s, params) {
+        .Ok(r) => move r
+        .Err(e) => return .Err(e)
+    }
+    if rows.len() == 0u64 {
+        .Ok(.None)
+    } else {
+        .Ok(.Some(rows[0u64].clone()))
+    }
+}
+
+/// Runs a parameterized query and returns the first cell of the first row (or Null if empty).
+pub fn duckdb_scalar(mut hub: Hub, id: i64, s: str, params: [(i64, i64, f64, str)]) -> Result<(i64, i64, f64, str), str> needs { duckdb.Sys } {
+    let rows = match duckdb_query(mut hub, id, s, params) {
+        .Ok(r) => move r
+        .Err(e) => return .Err(e)
+    }
+    if rows.len() == 0u64 || rows[0u64].len() == 0u64 {
+        return .Ok((0i64, 0i64, 0.0f64, ""))
+    }
+    let c = rows[0u64][0u64]
+    .Ok((c.1, c.2, c.3, c.4.clone()))
+}
+
+/// Executes one parameterized statement and returns the affected row count.
+pub fn duckdb_exec(mut hub: Hub, id: i64, s: str, params: [(i64, i64, f64, str)]) -> Result<i64, str> needs { duckdb.Sys } {
+    let idx = match slot_of(hub, id) {
+        .Ok(i) => i
+        .Err(e) => return .Err(e)
+    }
+    let bound = match raw_to_owned(params) {
+        .Ok(b) => move b
+        .Err(e) => return .Err(e)
+    }
+    let .Some(entry) = take_entry(mut hub, idx) else { return .Err("duckdb: handle $id is closed") }
+    if entry.read_only {
+        put_entry(mut hub, idx, move entry)
+        return .Err("duckdb: exec denied on read-only connection (use DuckDb::open_rw or DuckDb::memory)")
+    }
+    let res = (try exec_run(mut entry.conn, s, bound.view_of()))
+    put_entry(mut hub, idx, move entry)
+    match res {
+        .Ok(n) => .Ok(n)
+        .Err(e) => .Err(err_text("exec", e))
+    }
+}
+
+priv fn exec_run(mut conn: duckdb.Database, s: str, params: [sql.Val]) -> i64 needs { duckdb.Sys } fails { duckdb.Error } {
+    if params.len() == 0u64 {
+        conn.exec(s)?
+    } else {
+        let st = conn.prepare(s)?
+        defer duckdb.Statement.finish(move st)
+        st.bind_all(params)?
+        st.exec()?
+    }
+}
+
+/// Executes one or more semicolon-separated SQL statements.
+pub fn duckdb_exec_batch(mut hub: Hub, id: i64, s: str) -> Result<(), str> needs { duckdb.Sys } {
+    let idx = match slot_of(hub, id) {
+        .Ok(i) => i
+        .Err(e) => return .Err(e)
+    }
+    let .Some(entry) = take_entry(mut hub, idx) else { return .Err("duckdb: handle $id is closed") }
+    if entry.read_only {
+        put_entry(mut hub, idx, move entry)
+        return .Err("duckdb: exec_batch denied on read-only connection (use DuckDb::open_rw or DuckDb::memory)")
+    }
+    let res = (try entry.conn.exec(s))
+    put_entry(mut hub, idx, move entry)
+    match res {
+        .Ok(_) => .Ok(())
+        .Err(e) => .Err(err_text("exec_batch", e))
+    }
+}
+
+/// Bulk-appends `rows` (each a tagged-cell list) into `table` through `duckdb_appender_*`.
+/// `table` may be schema-qualified (`"main.spans"`); it is not an identifier-quoted string.
+pub fn duckdb_append(mut hub: Hub, id: i64, table: str, rows: Vec<Vec<(i64, i64, f64, str)>>) -> Result<i64, str> needs { duckdb.Sys } {
+    duckdb_append_cols(mut hub, id, table, Vec.new<str>(), rows)
+}
+
+/// Bulk-appends `rows` into only the named `columns` of `table` (a subset append);
+/// every column not listed receives its declared default — `nextval`,
+/// `CURRENT_TIMESTAMP`, generated expressions, or `NULL` — on each row.
+pub fn duckdb_append_cols(mut hub: Hub, id: i64, table: str, columns: Vec<str>, rows: Vec<Vec<(i64, i64, f64, str)>>) -> Result<i64, str> needs { duckdb.Sys } {
+    let idx = match slot_of(hub, id) {
+        .Ok(i) => i
+        .Err(e) => return .Err(e)
+    }
+    let .Some(entry) = take_entry(mut hub, idx) else { return .Err("duckdb: handle $id is closed") }
+    if entry.read_only {
+        put_entry(mut hub, idx, move entry)
+        return .Err("duckdb: append denied on read-only connection (use DuckDb::open_rw or DuckDb::memory)")
+    }
+    let vals: Vec<Vec<sql.Val>> = []
+    for r in rows {
+        let row = match raw_to_owned(r) {
+            .Ok(v) => move v
+            .Err(e) => {
+                put_entry(mut hub, idx, move entry)
+                return .Err(e)
+            }
+        }
+        vals.push(move row)
+    }
+    let res = (try append_run(mut entry.conn, table, columns.view_of(), vals.view_of()))
+    put_entry(mut hub, idx, move entry)
+    match res {
+        .Ok(n) => .Ok(n)
+        .Err(e) => .Err(err_text("append", e))
+    }
+}
+
+priv fn append_run(mut conn: duckdb.Database, table: str, columns: [str], rows: [Vec<sql.Val>]) -> i64 needs { duckdb.Sys } fails { duckdb.Error } {
+    let a = conn.appender(.None, table)?
+    let n: i64 = 0
+    let res: Result<(), duckdb.Error> = try {
+        for c in columns {
+            a.add_column(c)?
+        }
+        for r in rows {
+            a.row(r)?
+            n += 1i64
+        }
+        a.flush()?
+        .Ok(())
+    } catch { e => .Err(e) }
+    match res {
+        .Ok(_) => {
+            duckdb.Appender.close(move a)?
+            n
+        }
+        .Err(e) => {
+            let _ = (try duckdb.Appender.close(move a)).ok()
+            fail e
+        }
+    }
+}
+
+/// Runs `BEGIN TRANSACTION` on the connection.
+pub fn duckdb_begin(mut hub: Hub, id: i64) -> Result<(), str> needs { duckdb.Sys } {
+    let idx = match slot_of(hub, id) {
+        .Ok(i) => i
+        .Err(e) => return .Err(e)
+    }
+    let .Some(entry) = take_entry(mut hub, idx) else { return .Err("duckdb: handle $id is closed") }
+    let res = (try entry.conn.begin())
+    put_entry(mut hub, idx, move entry)
+    match res {
+        .Ok(_) => .Ok(())
+        .Err(e) => .Err(err_text("begin", e))
+    }
+}
+
+/// Runs `COMMIT` on the connection.
+pub fn duckdb_commit(mut hub: Hub, id: i64) -> Result<(), str> needs { duckdb.Sys } {
+    let idx = match slot_of(hub, id) {
+        .Ok(i) => i
+        .Err(e) => return .Err(e)
+    }
+    let .Some(entry) = take_entry(mut hub, idx) else { return .Err("duckdb: handle $id is closed") }
+    let res = (try entry.conn.commit())
+    put_entry(mut hub, idx, move entry)
+    match res {
+        .Ok(_) => .Ok(())
+        .Err(e) => .Err(err_text("commit", e))
+    }
+}
+
+/// Runs `ROLLBACK` on the connection.
+pub fn duckdb_rollback(mut hub: Hub, id: i64) -> Result<(), str> needs { duckdb.Sys } {
+    let idx = match slot_of(hub, id) {
+        .Ok(i) => i
+        .Err(e) => return .Err(e)
+    }
+    let .Some(entry) = take_entry(mut hub, idx) else { return .Err("duckdb: handle $id is closed") }
+    let res = (try entry.conn.rollback())
+    put_entry(mut hub, idx, move entry)
+    match res {
+        .Ok(_) => .Ok(())
+        .Err(e) => .Err(err_text("rollback", e))
+    }
+}
+
+/// Returns `(name, kind, sql)` for every table and view in `duckdb_tables()`/`duckdb_views()`.
+pub fn duckdb_tables(mut hub: Hub, id: i64) -> Result<Vec<(str, str, str)>, str> needs { duckdb.Sys } {
+    let s = "SELECT table_name AS name, 'table' AS kind, sql FROM duckdb_tables() WHERE NOT internal UNION ALL SELECT view_name, 'view', sql FROM duckdb_views() WHERE NOT internal ORDER BY 2, 1"
+    let rows = match duckdb_query(mut hub, id, s, []) {
+        .Ok(r) => move r
+        .Err(e) => return .Err(e)
+    }
+    let out: Vec<(str, str, str)> = []
+    for r in rows {
+        if r.len() >= 3u64 {
+            out.push((r[0u64].4.clone(), r[1u64].4.clone(), r[2u64].4.clone()))
+        }
+    }
+    .Ok(move out)
+}
+
+/// Returns `(cid, name, col_type, notnull, dflt, pk)` from `PRAGMA table_info(table)`.
+pub fn duckdb_schema(mut hub: Hub, id: i64, table: str) -> Result<Vec<(i64, str, str, bool, Option<str>, i64)>, str> needs { duckdb.Sys } {
+    let rows = match duckdb_query(mut hub, id, "PRAGMA table_info(${quote_ident(table)})", []) {
+        .Ok(r) => move r
+        .Err(e) => return .Err(e)
+    }
+    let out: Vec<(i64, str, str, bool, Option<str>, i64)> = []
+    for r in rows {
+        if r.len() >= 6u64 {
+            let dflt: Option<str> = if r[4u64].1 == 0i64 { .None } else { .Some(r[4u64].4.clone()) }
+            let notnull = r[3u64].2 != 0i64 || (r[3u64].1 == 5i64 && r[3u64].2 != 0i64)
+            let pk = r[5u64].2 != 0i64 || (r[5u64].1 == 5i64 && r[5u64].2 != 0i64)
+            out.push((r[0u64].2, r[1u64].4.clone(), r[2u64].4.clone(), notnull, dflt, if pk { 1i64 } else { 0i64 }))
+        }
+    }
+    .Ok(move out)
+}
+
+/// Returns index metadata `(seq, name, unique, origin, partial, columns)` from `duckdb_indexes()`.
+pub fn duckdb_indexes(mut hub: Hub, id: i64, table: str) -> Result<Vec<(i64, str, bool, str, bool, Vec<str>)>, str> needs { duckdb.Sys } {
+    let s = "SELECT idx.index_name, idx.is_unique, idx.is_primary, col.column_name FROM duckdb_indexes() idx, unnest(idx.column_names) AS col(column_name) WHERE idx.table_name = ? ORDER BY idx.index_name"
+    let rows = match duckdb_query(mut hub, id, s, [(3i64, 0i64, 0.0f64, table.clone())]) {
+        .Ok(r) => move r
+        .Err(e) => return .Err(e)
+    }
+    let out: Vec<(i64, str, bool, str, bool, Vec<str>)> = []
+    for r in rows {
+        if r.len() >= 4u64 {
+            let idx_name = r[0u64].4.clone()
+            let unique = r[1u64].2 != 0i64 || (r[1u64].1 == 5i64 && r[1u64].2 != 0i64)
+            let primary = r[2u64].2 != 0i64 || (r[2u64].1 == 5i64 && r[2u64].2 != 0i64)
+            let found = false
+            for i in 0..out.len() {
+                if out[i].1 == idx_name {
+                    out[i].5.push(r[3u64].4.clone())
+                    found = true
+                }
+            }
+            if !found {
+                out.push((out.len().to_i64(), idx_name, unique, if primary { "pk" } else { "" }, false, [r[3u64].4.clone()].to_vec()))
+            }
+        }
+    }
+    .Ok(move out)
+}
+
+/// Returns foreign-key metadata `(id, seq, table, from, to, on_update, on_delete)` from
+/// `information_schema.referential_constraints` joined to `key_column_usage`.
+pub fn duckdb_foreign_keys(mut hub: Hub, id: i64, table: str) -> Result<Vec<(i64, i64, str, str, str, str, str)>, str> needs { duckdb.Sys } {
+    let s = "SELECT kcu.ordinal_position, kcu2.table_name, kcu.column_name, kcu2.column_name, rc.update_rule, rc.delete_rule FROM information_schema.referential_constraints rc JOIN information_schema.key_column_usage kcu ON kcu.constraint_catalog = rc.constraint_catalog AND kcu.constraint_schema = rc.constraint_schema AND kcu.constraint_name = rc.constraint_name JOIN information_schema.key_column_usage kcu2 ON kcu2.constraint_catalog = rc.unique_constraint_catalog AND kcu2.constraint_schema = rc.unique_constraint_schema AND kcu2.constraint_name = rc.unique_constraint_name AND kcu2.ordinal_position = kcu.position_in_unique_constraint WHERE kcu.table_name = ? ORDER BY rc.constraint_name, kcu.ordinal_position"
+    let rows = match duckdb_query(mut hub, id, s, [(3i64, 0i64, 0.0f64, table.clone())]) {
+        .Ok(r) => move r
+        .Err(e) => return .Err(e)
+    }
+    let out: Vec<(i64, i64, str, str, str, str, str)> = []
+    for r in rows {
+        if r.len() >= 6u64 {
+            out.push((out.len().to_i64(), r[0u64].2, r[1u64].4.clone(), r[2u64].4.clone(), r[3u64].4.clone(), r[4u64].4.clone(), r[5u64].4.clone()))
+        }
+    }
+    .Ok(move out)
+}
+
+/// DuckDB has no single-file byte snapshot on `Database`; use `EXPORT DATABASE` to a directory.
+pub fn duckdb_to_bytes(mut _hub: Hub, _id: i64) -> Result<str, str> {
+    .Err("duckdb: to_bytes is not supported (use EXPORT DATABASE to write a snapshot directory)")
+}
+
+/// Returns `true` when handle `id` was opened read-only (or is closed).
+pub fn duckdb_is_read_only(mut hub: Hub, id: i64) -> bool {
+    let .Ok(idx) = slot_of(hub, id) else { return true }
+    match hub.entries[idx] {
+        .Some(e) => e.read_only
+        .None => true
+    }
+}
+
+/// Returns the database path (or `":memory:"`, `"<closed>"`).
+pub fn duckdb_path(mut hub: Hub, id: i64) -> str {
+    let .Ok(idx) = slot_of(hub, id) else { return "<closed>" }
+    match hub.entries[idx] {
+        .Some(e) => e.path.clone()
+        .None => "<closed>"
+    }
+}
+
+/// Closes handle `id` and releases its underlying `duckdb.Database`.
+pub fn duckdb_close(mut hub: Hub, id: i64) needs { duckdb.Sys } {
+    if id < 1i64 { return }
+    let idx = (id - 1i64).to_u64()
+    if idx >= hub.entries.len() { return }
+    let slot = take_entry(mut hub, idx)
+    match move slot {
+        .Some(DdbEntry { conn, read_only: _, path: _ }) => duckdb.Database.close(move conn)
+        .None => ()
+    }
+}

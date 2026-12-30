@@ -296,6 +296,14 @@ boundary takes over the other's piece.
   through an impl the program never constructs: a function with a `Tty`
   bound is refused for `MemoryTty` too, because the bundled `SystemTty` is
   behind the same pact.
+- **`std::duckdb` (flat `DuckDb`) is for native builds only.** It is the
+  columnar twin of `std::sqlite`, for data that is appended and then read
+  in bulk (a usage archive, spans). It links the system's `libduckdb`
+  through `pkg/duckdb` (`brew install duckdb` on macOS; `libduckdb` in the
+  linker path on Linux), and only a program that names it gets that
+  dependency. `lina-vm` does not bind it: a `lina-vm` that linked
+  `libduckdb` would not start on a machine without the library. A program
+  that uses it is refused there by name.
 
 ## 7a. Differences from Lina on purpose (the list for corpus migration)
 
