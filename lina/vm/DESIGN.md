@@ -32,6 +32,7 @@ and install an Android NDK with API 28 libraries. Blood discovers it through
 ```sh
 tools=$(mktemp -d)
 blood build --dev blood.drive.main -o "$tools/blood"
+"$tools/blood" build --std-store "$tools/std-store"
 PATH="$tools:$PATH" blood run lina.vm.build.main -- --android-ndk "$out"
 ```
 
