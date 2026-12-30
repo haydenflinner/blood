@@ -25,6 +25,8 @@ export function load(bytes, dispatch = () => 1, capacity = 1 << 20, hostCall = (
     const decoder = new TextDecoder()
     const out = vm.blood_alloc(capacity, 16) >>> 0
     if (!out) throw Error("Output allocation failed")
+    // The instruction budget of a run whose caller names none: the VM's own standard count.
+    const standard = vm.lina_standard_budget()
     function allocBytes(data) {
         const size = Math.max(1, data.length)
         const ptr = vm.blood_alloc(size, 16) >>> 0
@@ -32,8 +34,9 @@ export function load(bytes, dispatch = () => 1, capacity = 1 << 20, hostCall = (
         if (data.length) new Uint8Array(vm.memory.buffer, ptr, data.length).set(data)
         return { ptr, len: data.length, size }
     }
-    function invoke(source, mode) {
+    function invoke(source, mode, budget = standard) {
         if (active) throw Error("A plugin cannot reenter its VM")
+        const ops = BigInt.asUintN(64, BigInt(budget))
         const buf = allocBytes(encoder.encode(source))
         active = true
         try {
@@ -41,10 +44,10 @@ export function load(bytes, dispatch = () => 1, capacity = 1 << 20, hostCall = (
                 ? globalThis.crypto?.getRandomValues(new BigInt64Array(1))[0]
                 : undefined
             const n = seed !== undefined
-                ? vm.lina_run_with_seed(buf.ptr, buf.len, Number(mode !== "text"), seed, out, capacity)
+                ? vm.lina_run_with_seed(buf.ptr, buf.len, Number(mode !== "text"), seed, ops, out, capacity)
                 : mode === "text"
-                ? vm.lina_source(buf.ptr, buf.len, out, capacity)
-                : vm.lina_report(buf.ptr, buf.len, Number(mode === "check"), out, capacity)
+                ? vm.lina_source(buf.ptr, buf.len, ops, out, capacity)
+                : vm.lina_report(buf.ptr, buf.len, Number(mode === "check"), ops, out, capacity)
             if (n === 0) throw Error("Invalid text or insufficient output space")
             const message = decoder.decode(new Uint8Array(vm.memory.buffer, out, Math.abs(n)))
             if (mode === "text") return { ok: n > 0, message }
@@ -56,9 +59,11 @@ export function load(bytes, dispatch = () => 1, capacity = 1 << 20, hostCall = (
             vm.blood_free(buf.ptr, buf.size)
         }
     }
-    const run = source => invoke(source, "text")
+    // `budget` is the most instructions the run may take, as a number or a bigint.
+    const run = (source, budget) => invoke(source, "text", budget)
     run.check = source => invoke(source, "check")
-    run.report = source => invoke(source, "run")
+    run.report = (source, budget) => invoke(source, "run", budget)
+    run.standardBudget = standard
     run.exports = vm
     run.manifest = source => {
         const buf = allocBytes(encoder.encode(source))

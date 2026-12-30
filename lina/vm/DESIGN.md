@@ -114,10 +114,13 @@ for each print or check and a final result. Printed scalar values carry
 JSON types. Other values keep their display text. VM diagnostic codes,
 operation counts and spans can differ from Rust Lina. A failed check,
 compile refusal, fault, nonzero exit or clipped CLI output fails the run.
-For a longer run, `run --budget OPS` sets an explicit positive instruction
-limit for that evaluation, including any child evaluations. The native
-CLI defaults to two billion operations. The embedded APIs default to
-one million. Capture, row and frame limits still apply.
+Every evaluation has an instruction budget, which also covers its child
+evaluations. The standard budget is 100,000,000 instructions, and
+`lina_standard_budget()` returns it. The native CLI and a new session
+start from it, so a program that finishes in one place finishes in the
+others. `run --budget OPS` sets another positive count for the CLI,
+`lina_vm_set_budget` for a session, and each one-shot export takes its
+budget from the caller. Capture, row and frame limits still apply.
 
 Native `check` and `run` use `lina.load` to resolve quoted imports and
 standard kits. Check mode lowers reachable functions without invoking them.
@@ -272,10 +275,13 @@ methods and some source-level fixed-width operations remain incomplete.
 
 ## ABI and host boundary
 
-`lina_source(utf8, byte_count, output, capacity)` returns the signed UTF-8
-result length, negative for diagnostics and zero for invalid UTF-8 or
-insufficient space. `lina_report(utf8, byte_count, check_only, output, capacity)`
-uses the same convention and emits JSON Lines.
+`lina_source(utf8, byte_count, budget, output, capacity)` returns the signed
+UTF-8 result length, negative for diagnostics and zero for invalid UTF-8 or
+insufficient space. `lina_report(utf8, byte_count, check_only, budget, output, capacity)`
+uses the same convention and emits JSON Lines. `budget` is an unsigned 64-bit
+instruction count; a run that reaches it reports "instruction budget
+exhausted". Pass `lina_standard_budget()` unless the host has a reason to
+choose another count. `lina_run_with_seed` takes its budget after the seed.
 
 ### Resident state
 
