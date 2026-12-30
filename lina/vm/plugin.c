@@ -111,6 +111,25 @@ int32_t lina_host_call(
             write_u32_le(resp_tlv_out + 1, total - 5u);
             return 0;
         }
+        if (fn_id == 8u) {
+            // A key-value read: "owner" holds 640, "name" holds text, any other key is null.
+            if (!req_tlv_ptr || req_tlv_len < 9u || read_u32_le(req_tlv_ptr) != 1u || resp_tlv_cap < 9u) return -3;
+            uint32_t key_len = read_u32_le(req_tlv_ptr + 5);
+            if (key_len == 4u && !memcmp(req_tlv_ptr + 9, "name", 4u)) {
+                return write_tlv_utf8(resp_tlv_out, resp_tlv_cap, resp_tlv_len_out, "ada", 0);
+            }
+            if (key_len == 5u && !memcmp(req_tlv_ptr + 9, "owner", 5u)) {
+                resp_tlv_out[0] = 0x02u;
+                memset(resp_tlv_out + 1, 0, 8u);
+                resp_tlv_out[1] = 0x80u;
+                resp_tlv_out[2] = 0x02u;
+                *resp_tlv_len_out = 9u;
+                return 0;
+            }
+            resp_tlv_out[0] = 0x00u;
+            *resp_tlv_len_out = 1u;
+            return 0;
+        }
         return -3;
     }
 

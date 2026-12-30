@@ -1,0 +1,206 @@
+namespace lina.check
+
+// `let d = g.debts[0]` binds a copy (`r[lina.value.copy]`). When the program then changes `d`,
+// never uses `d` whole, and goes on to read `g`, the change was almost surely meant for `g`.
+// The older language shared the element, so such code compiled and quietly answered wrong.
+// The expression arena is scanned flat: every fact here is one name's use and its parent.
+
+/// A binding a name can reach: a local slot or a top-level `let`.
+@derive(Copy, Eq, Hash)
+priv enum Binding {
+    Slot(u32)
+    Top(u32)
+}
+
+/// One use of a binding: the whole place built on the name (`d.x[0]` for `d`) and the
+/// expression around that place.
+@derive(Copy)
+priv struct Use {
+    priv place: lina.syntax.ExprId
+    priv around: Option<lina.syntax.ExprId>
+}
+
+priv fn binding_of(c: Checked, id: lina.syntax.ExprId) -> Option<Binding> {
+    match c.target[id.raw] {
+        .Local(s) => .Some(.Slot(s))
+        .Global(g) => .Some(.Top(g))
+        _ => .None
+    }
+}
+
+/// The parent of each place part, method receiver and borrowed operand, by child `ExprId.raw`.
+priv fn place_parents(m: lina.syntax.Module) -> Map<u32, u32> {
+    let up: Map<u32, u32> = Map.new()
+    for i in 0..m.exprs.len() {
+        match m.exprs[i].kind {
+            .Field { base, .. } | .Index { base, .. } => { up.insert(base.raw, i.to_u32()) }
+            .MethodCall { recv, .. } | .GenericMethodCall { recv, .. } => { up.insert(recv.raw, i.to_u32()) }
+            .Unary { op: .Borrow, operand } => { up.insert(operand.raw, i.to_u32()) }
+            _ => {}
+        }
+    }
+    up
+}
+
+priv fn use_at(m: lina.syntax.Module, up: Map<u32, u32>, name: u32) -> Use {
+    let at = name
+    loop {
+        let .Some(p) = up.lookup(at) else { return Use { place: lina.syntax.ExprId { raw: at }, around: .None } }
+        let k = m.exprs[p].kind
+        if k is .Field { .. } || k is .Index { .. } {
+            at = p
+        } else {
+            return Use { place: lina.syntax.ExprId { raw: at }, around: .Some(lina.syntax.ExprId { raw: p }) }
+        }
+    }
+}
+
+/// True when two places on one root can name the same storage: the shorter path is a prefix
+/// of the longer. Two index expressions differ only when both are different whole literals.
+priv fn copy_source_overlaps(m: lina.syntax.Module, a: lina.syntax.ExprId, b: lina.syntax.ExprId) -> bool {
+    let pa = copy_steps(m, a)
+    let pb = copy_steps(m, b)
+    for i in 0..std.num.min(pa.len(), pb.len()) {
+        match (m.expr(pa[i]).kind, m.expr(pb[i]).kind) {
+            (.Field { name: x, .. }, .Field { name: y, .. }) => if x != y { return false }
+            (.Index { index: x, .. }, .Index { index: y, .. }) => {
+                if m.expr(x).kind is .Int(p) && m.expr(y).kind is .Int(q) && p != q { return false }
+            }
+            _ => {}
+        }
+    }
+    true
+}
+
+/// The field and index steps of a place, outermost root first.
+priv fn copy_steps(m: lina.syntax.Module, id: lina.syntax.ExprId) -> Vec<lina.syntax.ExprId> {
+    let steps: Vec<lina.syntax.ExprId> = []
+    let at = id
+    loop {
+        match m.expr(at).kind {
+            .Field { base, .. } | .Index { base, .. } => {
+                steps.push(at)
+                at = base
+            }
+            _ => break
+        }
+    }
+    steps.reverse()
+    steps
+}
+
+/// The binding made by a plain `let name = value`, when a later change to it can matter.
+priv fn let_binding(c: Checked, tops: Map<u32, u32>, sid: u32) -> Option<Binding> {
+    if tops.lookup(sid) is .Some(g) { return .Some(.Top(g)) }
+    if c.let_slot[sid] is .Some(s) { return .Some(.Slot(s)) }
+    .None
+}
+
+/// Refuses the first change to a copied element that the source, read later, never sees.
+priv fn check_kept_copies(mut c: Checker, m: lina.syntax.Module) {
+    let tops: Map<u32, u32> = Map.new()
+    for item in m.items {
+        let .Stmt(s) = item else { continue }
+        let .Let { name, .. } = m.stmt(s).kind else { continue }
+        for g in 0..c.out.globals.len() {
+            if c.out.globals[g].name == name { tops.insert(s.raw, g.to_u32()) }
+        }
+    }
+    let lets: Vec<(u32, lina.syntax.ExprId, Binding, Binding)> = []
+    for sid in 0..m.stmts.len() {
+        let .Let { name, value, unwrap: false, .. } = m.stmts[sid].kind else { continue }
+        let vk = m.expr(value).kind
+        if !(vk is .Field { .. } || vk is .Index { .. }) { continue }
+        if is_macro_local_name(name) || !is_container_ty(c.out, c.out.expr_ty[value.raw]) { continue }
+        let .Some(copy) = let_binding(c.out, tops, sid.to_u32()) else { continue }
+        let .Some(source) = binding_of(c.out, place_root_expr(m, value)) else { continue }
+        if copy != source { lets.push((sid.to_u32(), value, copy, source)) }
+    }
+    if lets.is_empty() { return }
+
+    let up = place_parents(m)
+    let uses: Vec<Vec<Use>> = []
+    let uses_of: Map<Binding, u64> = Map.new()
+    for l in lets {
+        for b in [l.2, l.3] {
+            if uses_of.contains(b) { continue }
+            uses_of.insert(b, uses.len())
+            uses.push([])
+        }
+    }
+    for i in 0..m.exprs.len() {
+        if !(m.exprs[i].kind is .Name(_)) { continue }
+        let .Some(b) = binding_of(c.out, lina.syntax.ExprId { raw: i.to_u32() }) else { continue }
+        if uses_of.lookup(b) is .Some(at) { uses[at].push(use_at(m, up, i.to_u32())) }
+    }
+    let assigned: Map<u32, u32> = Map.new()
+    for sid in 0..m.stmts.len() {
+        if m.stmts[sid].kind is .Assign { target, .. } { assigned.insert(target.raw, sid.to_u32()) }
+    }
+    for l in lets {
+        let .Some(copy_at) = uses_of.lookup(l.2) else { continue }
+        let .Some(source_at) = uses_of.lookup(l.3) else { continue }
+        let .Some(change) = first_kept_change(m, uses[copy_at], assigned) else { continue }
+        if !source_read_after(m, uses[source_at], assigned, l.1, change.start) { continue }
+        let told = false
+        for d in c.out.diags {
+            if d.at.start == change.start { told = true }
+        }
+        if told { continue }
+        let .Let { name, .. } = m.stmts[l.0].kind else { continue }
+        let from = place_text(m, l.1)
+        report(mut c, change, "`$name` is its own copy of `$from`, so this change does not reach `$from`, which is read again later: change `$from` itself, store the copy back with `$from = $name`, or write `let $name = $from.copy()` to keep them apart")
+    }
+}
+
+/// The first change made through a member of the copy, or none when the copy is also used
+/// whole (returned, passed, stored, compared), which gives the change somewhere to go.
+priv fn first_kept_change(m: lina.syntax.Module, uses: [Use], assigned: Map<u32, u32>) -> Option<lina.syntax.Span> {
+    let first: Option<lina.syntax.Span> = .None
+    for u in uses {
+        let whole = m.expr(u.place).kind is .Name(_)
+        let change: Option<lina.syntax.Span> = if assigned.lookup(u.place.raw) is .Some(sid) {
+            if whole { return .None }
+            .Some(m.stmts[sid].span)
+        } else if u.around is .Some(a) {
+            let e = m.expr(a)
+            match e.kind {
+                .MethodCall { name, .. } if is_mutating_member_name(name) => .Some(e.span)
+                _ => if whole { return .None } else { .None }
+            }
+        } else {
+            if whole { return .None }
+            .None
+        }
+        if change is .Some(at) && (first is .None || first is .Some(f) && at.start < f.start) { first = change }
+    }
+    first
+}
+
+/// True when the copied place is read after `from`, and nothing writes over it there.
+priv fn source_read_after(m: lina.syntax.Module, uses: [Use], assigned: Map<u32, u32>, source: lina.syntax.ExprId, from: u32) -> bool {
+    let read = false
+    for u in uses {
+        if m.expr(u.place).span.start <= from || !copy_source_overlaps(m, u.place, source) { continue }
+        if assigned.contains(u.place.raw) { return false }
+        read = true
+    }
+    read
+}
+
+/// A place as the program wrote it, with any index that is not a name or number as `..`.
+priv fn place_text(m: lina.syntax.Module, id: lina.syntax.ExprId) -> str {
+    match m.expr(id).kind {
+        .Name(n) => n.clone()
+        .Field { base, name } => "${place_text(m, base)}.$name"
+        .Index { base, index } => {
+            let at = match m.expr(index).kind {
+                .Name(n) => n.clone()
+                .Int(n) => "$n"
+                _ => ".."
+            }
+            "${place_text(m, base)}[$at]"
+        }
+        _ => ".."
+    }
+}
