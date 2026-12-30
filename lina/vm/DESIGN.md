@@ -221,7 +221,25 @@ methods and some source-level fixed-width operations remain incomplete.
 `lina_source(utf8, byte_count, output, capacity)` returns the signed UTF-8
 result length, negative for diagnostics and zero for invalid UTF-8 or
 insufficient space. `lina_report(utf8, byte_count, check_only, output, capacity)`
-uses the same convention and emits JSON Lines. The exported column functions are
+uses the same convention and emits JSON Lines.
+
+Tool exports in `lina/vm/exports_tools.blood` follow the same UTF-8 slice and
+`mut out: [u8]` buffer convention:
+- Hashing (`lina.hash`): `lina_fn_links_json`, `lina_pin_page_json`.
+- Shokado lowering & checked CPU VM (`lina.shokado`): `lina_shokado_lower_json`,
+  `lina_shokado_eval_lanes_json`, `lina_shokado_ecs_fuse_json`,
+  `lina_shokado_ecs_eval_lane_json`, `lina_shokado_ecs_reduce_json`,
+  `lina_shokado_ecs_reduce_lcg_json`, `lina_shokado_slice_map_json`,
+  `lina_shokado_slice_map_eval_lane_json`. Each returns `+byte_len` of
+  structured JSON (`ok: false` with `diagnostics` on lowering or evaluation
+  failure, never a negative length) or `0` on invalid UTF-8 or an undersized
+  buffer.
+- Editor & LSP queries (`lina.lsp`): `lina_simplify_source_json`,
+  `lina_bool_to_enum_source_json`, `lina_match_arms_source_json`,
+  `lina_loop_to_tail_recurse_json`, `lina_code_drags_json`, `lina_symbols_json`,
+  `lina_inlay_hints_json`, `lina_symbol_at_json`, `lina_dims_json`.
+
+The exported column functions are
 `lina_execute` (f64), `lina_execute_f32`, `lina_execute_i64` and `lina_execute_u8`. Each takes
 `(code, word_count, columns, data, cell_count)` with disjoint borrowed arrays.
 Supply 1–256 initialized columns of equal length. Element (c, r) is at
