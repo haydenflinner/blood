@@ -1,0 +1,148 @@
+namespace lina.lsp
+
+@derive(std.Json)
+priv struct ShelfField {
+    priv schema: str
+    priv id: str
+    priv kind: str
+    priv choices: Option<Vec<str>>
+    priv raw: str
+    priv start: u64
+}
+
+priv fn shelf_attr(attrs: [lina.syntax.Attr], name: str) -> bool {
+    for a in attrs { if a.name == name { return true } }
+    false
+}
+
+priv fn shelf_tag_count(attrs: [lina.syntax.Attr]) -> u64 {
+    let count: u64 = 0
+    for a in attrs { if a.name == "tag" { count += 1 } }
+    count
+}
+
+priv fn shelf_decl_start(span: lina.syntax.Span, attrs: [lina.syntax.Attr]) -> u64 {
+    let start = span.start.to_u64()
+    for a in attrs { start = std.num.min(start, a.span.start.to_u64()) }
+    start
+}
+
+priv fn shelf_comment(line: str) -> Option<str> {
+    let text = line.trim()
+    if text.starts_with("///") { return .Some(text[3..].trim().clone()) }
+    if text.starts_with("//") { return .Some(text[2..].trim().clone()) }
+    if text.starts_with("#") { return .Some(text[1..].trim().clone()) }
+    .None
+}
+
+priv fn shelf_private_marker(comment: str) -> bool {
+    for marker in ["@secret", "@pii"] {
+        if comment == marker || comment.starts_with("$marker(")
+            || comment.starts_with("$marker:") || comment.starts_with("$marker ")
+            || comment.starts_with("$marker\t") { return true }
+    }
+    false
+}
+
+priv fn shelf_leading_lines(src: str, start: u64) -> Vec<str> {
+    let prefix = src[0..start].trim_end()
+    let lines = prefix.lines()
+    if !lines.is_empty() && lines[lines.len() - 1].trim() == "pub" {
+        let _ = lines.pop() ?? ""
+    }
+    lines
+}
+
+priv fn shelf_legacy_tag(src: str, start: u64) -> bool {
+    let lines = shelf_leading_lines(src, start)
+    if lines.is_empty() { return false }
+    lines[lines.len() - 1].trim() == "// @tag"
+}
+
+priv fn shelf_private(src: str, start: u64, end: u64, attrs: [lina.syntax.Attr]) -> bool {
+    if shelf_attr(attrs, "secret") || shelf_attr(attrs, "pii") { return true }
+    let lines = shelf_leading_lines(src, start)
+    let i = lines.len()
+    while i > 0 {
+        i -= 1
+        let .Some(comment) = shelf_comment(lines[i]) else { break }
+        if shelf_private_marker(comment) { return true }
+    }
+    let trailing = src[end..].lines()
+    if !trailing.is_empty() {
+        let text = trailing[0].trim()
+        let comment = if text.starts_with(",") || text.starts_with(";") { shelf_comment(text[1..]) } else { shelf_comment(text) }
+        if comment is .Some(tag) && shelf_private_marker(tag) { return true }
+    }
+    false
+}
+
+priv fn shelf_field_end(m: lina.syntax.Module, f: lina.syntax.FieldDef) -> u64 {
+    let end = m.types[f.ty.raw].span.end.to_u64()
+    if f.default is .Some(value) { end = m.expr(value).span.end.to_u64() }
+    for attr in f.attrs { end = std.num.max(end, attr.span.end.to_u64()) }
+    end
+}
+
+/// Returns shelf editor fields in source order, with private values omitted and UTF-16 offsets.
+pub fn shelf_fields_json(src: str) -> str {
+    let terminated = "$src\n"
+    let m = lina.syntax.parse(terminated) ?? return "[]"
+    let schemas: Map<str, lina.syntax.StructDef> = Map.new()
+    let choices: Map<str, Vec<str>> = Map.new()
+    let native = false
+    let legacy = false
+    for item in m.items {
+        if item is .Struct(s) {
+            let tags = shelf_tag_count(s.attrs)
+            if tags > 1 { return "[]" }
+            native = native || tags == 1
+            for f in s.fields {
+                let field_tags = shelf_tag_count(f.attrs)
+                if field_tags > 1 { return "[]" }
+                native = native || field_tags == 1
+            }
+            legacy = legacy || shelf_legacy_tag(src, shelf_decl_start(s.span, s.attrs))
+            schemas.insert(s.name.clone(), s.clone())
+        } else if item is .Enum(e) {
+            let labels: Vec<str> = []
+            for v in e.variants {
+                if v.payload.is_empty() && v.named_fields.is_empty() { labels.push(v.name.clone()) }
+            }
+            choices.insert(e.name.clone(), move labels)
+        }
+    }
+    let fields: Vec<ShelfField> = []
+    for item in m.items {
+        let .Stmt(statement) = item else { continue }
+        let .Let { value, .. } = m.stmt(statement).kind else { continue }
+        let .StructLit { name, fields: values, .. } = m.expr(value).kind else { continue }
+        let .Some(schema) = schemas.get_view(name) else { continue }
+        let start = shelf_decl_start(schema.span, schema.attrs)
+        if !native && legacy && !shelf_legacy_tag(src, start) { continue }
+        if shelf_private(src, start, schema.span.end.to_u64(), schema.attrs) { continue }
+        let whole_schema = shelf_attr(schema.attrs, "tag")
+        for v in values {
+            for f in schema.fields {
+                if v.name != f.name { continue }
+                if native && !whole_schema && !shelf_attr(f.attrs, "tag") { break }
+                if shelf_private(src, shelf_decl_start(f.span, f.attrs), shelf_field_end(m, f), f.attrs) { break }
+                let span = m.expr(v.value).span
+                let byte = span.start.to_u64()
+                let end = span.end.to_u64()
+                if end > src.len() || byte >= end || !src.is_char_boundary(byte) || !src.is_char_boundary(end) { break }
+                let kind = m.show_type(f.ty)
+                fields.push(ShelfField {
+                    schema: name.clone()
+                    id: f.name.clone()
+                    choices: choices.get_cloned(kind)
+                    kind
+                    raw: src[byte..end].clone()
+                    start: byte_offset_to_utf16(src, byte)
+                })
+                break
+            }
+        }
+    }
+    std.json.encode(fields)
+}
