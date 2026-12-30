@@ -74,6 +74,8 @@ for (const operands of ["1.0px, 1.0s", "1.0px↔, 1.0px↕"]) {
     assert.equal(source.check(genericSum + `let bad = sum(${operands})`).ok, false)
 }
 
+assert.deepEqual(source(example("time_iana_zones")), {ok: true, message: "ok: 4 checks\n"})
+
 const borrowed = `extern service Host {
     fn invoke(h: u64, op: u32, req: span<u8>, inout data: span<float>) -> i32 = "lina_plugin"
 }
@@ -113,7 +115,7 @@ assert.equal(visits, 1)
 // Check both boundaries independently, then run pure escaping closures.
 const nativeClosures = source(example("closures"))
 assert.equal(nativeClosures.ok, false)
-assert.match(nativeClosures.message, /process::output/)
+assert.match(nativeClosures.message, /module `process` is not imported/)
 assert.deepEqual(source('check re"[0-9]".is_match("7")'), {
     ok: false, message: "refused at byte 0: native host binding denied\n"
 })
@@ -125,10 +127,30 @@ check adder(3)(5) == 8
 check four(9) == 13
 `), {ok: true, message: "ok: 3 checks\n"})
 
+// The example launchers open native windows. In this host, deliver the same
+// initial model's outline over the browser plugin.
+const headlessFrame = `
+extern service BrowserFrame {
+    fn send(handle: u64, method: u32, request: span<u8>, inout data: span<float>) -> i32 = "lina_plugin"
+}
+fn browser_frame(outline: str) -> () {
+    let data: [float] = []
+    let request = for b in outline.bytes() collect b.to_u8()
+    let _ = BrowserFrame.send(1u64, 1u32, request, &data)
+}
+`
+function headlessExample(name) {
+    const text = example(name)
+    if (!name.startsWith("ui-")) return text
+    const launcher = /^ui::run(?:_ticking)?\("[^"]+", (\w+).*\)$/m
+    assert.match(text, launcher, name)
+    return text.replace(launcher, "browser_frame(ui::outline($1))") + headlessFrame
+}
+
 // Vary the actual editor text. Include parsing, checking, lowering, model
 // updates, view construction and the host's UTF-8 decode in every sample.
-for (const [name, checks] of [["escapes",7], ["bitwise_and_floor_div",7], ["str_members",36], ["roster",10], ["collect",22], ["iteration",17], ["enum_methods",15], ["tuples",38], ["dict_members",26], ["expr_eval",8],  ["dicts",25], ["fallible",31], ["ui-counter",7], ["ui-timer",6], ["ui-crud",17], ["ui-todo",16], ["ui-temperature",15], ["ui-flight",24], ["ui-circles",23], ["ui-cells",23]]) {
-    const text = example(name)
+for (const [name, checks] of [["escapes",7], ["bitwise_and_floor_div",7], ["str_members",36], ["roster",10], ["collect",22], ["iteration",17], ["enum_methods",15], ["tuples",38], ["dict_members",26], ["expr_eval",8],  ["dicts",25], ["fallible",31], ["ui-counter",7], ["ui-timer",8], ["ui-crud",17], ["ui-todo",16], ["ui-temperature",16], ["ui-flight",24], ["ui-circles",24], ["ui-cells",24]]) {
+    const text = headlessExample(name)
     let frame = ""
     let delivered = 0
     const latencies = []
@@ -159,7 +181,7 @@ for (const [name, checks] of [["escapes",7], ["bitwise_and_floor_div",7], ["str_
         latencies.sort((a,b) => a-b)
         console.log(`${name} edit to host frame p50 ${latencies[49].toFixed(2)} us, p95 ${latencies[94].toFixed(2)} us`)
     }
-    if (name === "ui-counter") assert.match(frame, /heading Presses/)
+    if (name === "ui-counter") assert.match(frame, /heading "Presses"/)
     console.log(`${name} first ${first.toFixed(3)} ms, warm ${((performance.now() - warm) * 10).toFixed(3)} us`)
 }
 
