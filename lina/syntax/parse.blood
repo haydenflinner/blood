@@ -11,6 +11,7 @@ priv struct Parser {
     allow_bodyless: bool = false
     in_lambda_params: bool = false
     paren_depth: u64 = 0
+    table_cell_depth: Option<u64> = .None
 }
 
 priv fn annotate_macro_error(origins: [MacroOrigin], move err: Error) -> Error {
@@ -3301,6 +3302,9 @@ priv fn Parser.parse_postfix(mut p: Parser, no_struct: bool) -> ExprId fails { E
     let e = p.parse_primary(no_struct)?
     while true {
         let t = p.peek()
+        if p.table_cell_depth == .Some(p.paren_depth) && (t.newline_before || (!t.glued && (t.kind == .LParen || t.kind == .LBracket || t.kind == .LBrace))) {
+            break
+        }
         if t.kind == .Dot {
             let _ = p.bump()
             if p.at(.Int) {
@@ -4695,6 +4699,101 @@ priv fn Parser.skip_balanced_braces(mut p: Parser, open_span: Span) -> Span fail
     fail Error { at: open_span, message: "this `{` has no closing `}`" }
 }
 
+/// Table syntax retains the ordered headers and the cells of each source row.
+priv struct TableLiteral {
+    priv headers: Vec<ExprId>
+    priv rows: Vec<Vec<ExprId>>
+    priv span: Span
+}
+
+priv fn Parser.parse_table_literal(mut p: Parser) -> ExprId fails { Error } {
+    let start = p.bump().span
+    let _ = p.expect(.LBrace, "`{` to open a table")?
+    let headers: Vec<ExprId> = []
+    let names: Set<str> = Set.new()
+    while !p.at(.RBrace) && !p.at(.Eof) && (headers.is_empty() || !p.peek().newline_before) {
+        let token = p.peek()
+        let name = if token.kind == .Str {
+            p.string_tok_text(p.bump())
+        } else {
+            p.text(p.field_name("a table column name or string")?)
+        }
+        if !names.insert(name.clone()) {
+            fail Error { at: token.span, message: "duplicate table column `$name`" }
+        }
+        headers.push(p.add_expr(.Str(name), token.span))
+        let _ = p.eat(.Comma)
+    }
+    let rows: Vec<Vec<ExprId>> = []
+    while !p.at(.RBrace) && !p.at(.Eof) {
+        let at = p.peek().span
+        let row: Vec<ExprId> = []
+        while !p.at(.RBrace) && !p.at(.Eof) && (row.is_empty() || !p.peek().newline_before) {
+            let prev = p.table_cell_depth
+            p.table_cell_depth = .Some(p.paren_depth)
+            row.push(p.parse_unary(false)?)
+            p.table_cell_depth = prev
+            let _ = p.eat(.Comma)
+        }
+        if row.len() != headers.len() {
+            fail Error { at, message: "this table row has ${row.len()} cells but the table names ${headers.len()} columns" }
+        }
+        rows.push(move row)
+    }
+    let close = p.expect(.RBrace, "`}` to close a table")?
+    if !headers.is_empty() && rows.is_empty() {
+        fail Error { at: close.span, message: "a table with named columns needs a row to infer their types" }
+    }
+    p.lower_table_literal(TableLiteral { headers, rows, span: start.join(close.span) })
+}
+
+priv fn Parser.table_call(mut p: Parser, move owner: str, move name: str, value: ExprId, span: Span) -> ExprId {
+    let callee = p.add_expr(.Path { owner, name }, span)
+    p.add_expr(.Call { callee, args: [Arg { name: .None, value }] }, span)
+}
+
+/// Check each column through ordinary list inference before packing ordered maps for
+/// the typed Polars constructor. Column temporaries preserve legacy evaluation order.
+priv fn Parser.lower_table_literal(mut p: Parser, table: TableLiteral) -> ExprId {
+    let span = table.span
+    if table.headers.is_empty() {
+        let callee = p.add_expr(.Path { owner: "std::polars::DataFrame", name: "empty" }, span)
+        return p.add_expr(.Call { callee, args: [] }, span)
+    }
+    let stmts: Vec<StmtId> = []
+    let columns: Vec<str> = []
+    for j in 0..table.headers.len() {
+        let name = "__lina_col_${span.start}_$j"
+        let cells: Vec<ExprId> = []
+        for row in table.rows { cells.push(row[j]) }
+        let value = p.add_expr(.ListLit(cells), p.expr_span(table.headers[j]))
+        stmts.push(p.add_stmt(.Let { name: name.clone(), ty: .None, value, unwrap: false, otherwise: .None }, span))
+        columns.push(move name)
+    }
+    let records: Vec<ExprId> = []
+    for i in 0..table.rows.len() {
+        let entries: Vec<MapEntry> = []
+        for j in 0..table.headers.len() {
+            let at = p.expr_span(table.rows[i][j])
+            let base = p.add_expr(.Name(columns[j].clone()), at)
+            let index = p.add_expr(.Int(i.to_i64()), at)
+            let cell = p.add_expr(.Index { base, index }, at)
+            let callee = p.add_expr(.Name("__lina_table_cell"), at)
+            let value = p.add_expr(.Call { callee, args: [Arg { name: .None, value: cell }] }, at)
+            entries.push(MapEntry { key: table.headers[j], value, span: at })
+        }
+        let record = p.add_expr(.MapLit(entries), span)
+        records.push(p.table_call("std::polars::HostAny", "Map", record, span))
+    }
+    let list = p.add_expr(.ListLit(records), span)
+    let rows = p.table_call("std::polars::HostAny", "List", list, span)
+    let call = p.table_call("std::polars", "to_dataframe", rows, span)
+    let checked = p.add_expr(.Unwrap(call), span)
+    let block = BlockId { raw: p.m.blocks.len().to_u32() }
+    p.m.blocks.push(Block { stmts, tail: .Some(checked), span })
+    p.add_expr(.Block(block), span)
+}
+
 priv fn Parser.parse_primary(mut p: Parser, no_struct: bool) -> ExprId fails { Error } {
     let t = p.peek()
     match t.kind {
@@ -4799,7 +4898,10 @@ priv fn Parser.parse_primary(mut p: Parser, no_struct: bool) -> ExprId fails { E
             if !no_struct && p.text(t) == "html" && p.peek_at(1).kind == .LBrace {
                 return p.parse_html()?
             }
-            if !no_struct && (p.text(t) == "query" || p.text(t) == "datalog" || p.text(t) == "table") && p.peek_at(1).kind == .LBrace {
+            if !no_struct && p.text(t) == "table" && p.peek_at(1).kind == .LBrace {
+                return p.parse_table_literal()?
+            }
+            if !no_struct && (p.text(t) == "query" || p.text(t) == "datalog") && p.peek_at(1).kind == .LBrace {
                 let bw = p.text(p.bump())
                 let end_span = p.skip_balanced_braces(t.span)?
                 let callee = p.add_expr(.Name("__lina_block_$bw"), t.span)
