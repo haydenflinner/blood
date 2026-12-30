@@ -156,12 +156,16 @@ priv const NAMED: [(str, Dim); 27] = [
 
 /// `d ^ n`: every base exponent scales by `n`; axis parities vanish on even powers.
 pub fn Dim.powi(d: Dim, n: i8) -> Dim {
+    dim_power(d, n.to_i64())
+}
+
+priv fn dim_power(d: Dim, n: i64) -> Dim {
     let out = d
-    for i in 0..DIMS { out.exps[i] = d.exps[i] * n }
+    for i in 0..DIMS { out.exps[i] = (d.exps[i].to_i64() * n).to_i8() }
     for i in 0..MAX_AXES {
         out.axes[i] = if n % 2 == 0 { 0 } else { d.axes[i] }
     }
-    out.user_exp = d.user_exp * n
+    out.user_exp = (d.user_exp.to_i64() * n).to_i8()
     if n != 1 {
         out.step = 0
         out.at = false
@@ -645,7 +649,7 @@ priv fn f64_powi(base: f64, exp: i32) -> f64 {
     if neg { 1.0 / acc } else { acc }
 }
 
-/// Parses a unit expression such as `usd/kWh`, `m/s`, `kW*h`, `m/s/s`, `m/s^2`,
+/// Parses a unit expression such as `usd/kWh`, `m^3/(kg*s^2)`, `kW*h`,
 /// `px↔`, `wpx↓`, or `snorm`. Multiplication and division associate left to right.
 pub fn parse_unit_expr(text: str) -> Option<Unit> {
     parse_unit_expr_core(text, [])
@@ -659,18 +663,49 @@ priv fn unit_named_slices(user_units: [(str, Unit)], name: str) -> Option<Unit> 
 }
 
 priv fn parse_unit_expr_core(text: str, user_units: [(str, Unit)]) -> Option<Unit> {
+    let .Some((dim, scale, exact, end)) = parse_unit_product(text, user_units, 0) else { return .None }
+    if end != text.len() { return .None }
+    let kind: UnitKind = if dim.is_integer() || dim.step != 0 { .Integer } else { .Float }
+    if exact is .Some(es) {
+        if es.to_f64() is .Some(exact_f64) { scale = exact_f64 }
+    }
+    .Some(Unit { dim, scale, kind }.with_exact(exact))
+}
+
+priv fn combine_unit_dims(a: Dim, b: Dim, divide: bool) -> Option<Dim> {
+    let sign: i64 = if divide { -1 } else { 1 }
+    for i in 0..DIMS {
+        let exp = a.exps[i].to_i64() + sign * b.exps[i].to_i64()
+        if exp < -128 || exp > 127 { return .None }
+    }
+    if a.user_id == 0 || a.user_id == b.user_id {
+        let exp = a.user_exp.to_i64() + sign * b.user_exp.to_i64()
+        if exp < -128 || exp > 127 { return .None }
+    }
+    .Some(if divide { a.per(b) } else { a.times(b) })
+}
+
+priv fn parse_unit_product(text: str, user_units: [(str, Unit)], start: u64) -> Option<(Dim, f64, Option<ExactScale>, u64)> {
     let dim = NO_DIM
     let scale = 1.0
     let exact: Option<ExactScale> = .Some(ExactScale.one())
-    let pos: u64 = 0
+    let pos = start
     let len = text.len()
     let mul_op = true
     loop {
-        let name_start = pos
-        pos = unit_name_end(text, pos)
-        if pos == name_start { return .None }
-        let uname = text[name_start..pos]
-        let .Some(unit) = unit_named_slices(user_units, uname) else { return .None }
+        if pos == len { return .None }
+        let (unit_dim, unit_scale, unit_exact) = if text.byte(pos) == '(' {
+            let .Some((inner_dim, inner_scale, inner_exact, end)) = parse_unit_product(text, user_units, pos + 1) else { return .None }
+            if end == len || text.byte(end) != ')' { return .None }
+            pos = end + 1
+            (inner_dim, inner_scale, inner_exact)
+        } else {
+            let name_start = pos
+            pos = unit_name_end(text, pos)
+            if pos == name_start { return .None }
+            let .Some(named) = unit_named_slices(user_units, text[name_start..pos]) else { return .None }
+            (named.dim, named.scale, named.exact_scale())
+        }
         let exp: i8 = 1
         if pos < len && text.byte(pos) == '^' {
             pos += 1
@@ -690,33 +725,21 @@ priv fn parse_unit_expr_core(text: str, user_units: [(str, Unit)]) -> Option<Uni
         }
         let .Some((ax_dim, next_pos)) = consume_axis_suffix(text, pos) else { return .None }
         pos = next_pos
-        let s = f64_powi(unit.scale, exp.to_i32())
-        for i in 0..DIMS {
-            let term = unit.dim.exps[i].to_i64() * exp.to_i64()
-            let next = if mul_op {
-                dim.exps[i].to_i64() + term
-            } else {
-                dim.exps[i].to_i64() - term
-            }
-            if next < -128 || next > 127 { return .None }
-        }
-        let step = unit.dim.powi(exp)
+        let s = f64_powi(unit_scale, exp.to_i32())
+        let .Some(step) = dim_powi_checked(unit_dim, exp.to_i64()) else { return .None }
         if ax_dim.has_axes() { step = ax_dim.with_axes(step) }
-        dim = if mul_op { dim.times(step) } else { dim.per(step) }
+        let .Some(combined) = combine_unit_dims(dim, step, !mul_op) else { return .None }
+        dim = combined
         if mul_op { scale *= s } else { scale /= s }
-        exact = match (exact, unit.exact_scale()) {
+        exact = match (exact, unit_exact) {
             (.Some(acc), .Some(ue)) => match ExactScale.powi(ue, exp.to_i32()) {
                 .Some(pe) => if mul_op { ExactScale.mul(acc, pe) } else { ExactScale.div(acc, pe) }
                 .None => .None
             }
             _ => .None
         }
-        if pos == len {
-            let kind: UnitKind = if dim.is_integer() || dim.step != 0 { .Integer } else { .Float }
-            if exact is .Some(es) {
-                if es.to_f64() is .Some(exact_f64) { scale = exact_f64 }
-            }
-            return .Some(Unit { dim, scale, kind }.with_exact(exact))
+        if pos == len || text.byte(pos) == ')' {
+            return .Some((dim, scale, exact, pos))
         }
         let sep = text.byte(pos)
         if sep == '*' {
