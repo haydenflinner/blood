@@ -96,6 +96,17 @@ int32_t lina_host_call(
 
     // Test fixture module 29 (`std::polars` handle & `rows<T>` round-trip in `session_tests.blood`).
     if (mod_id == 29u) {
+        if (fn_id == 1u) {
+            return write_tlv_handle(resp_tlv_out, resp_tlv_cap, resp_tlv_len_out, 1u, 103u);
+        }
+        if (fn_id == 112u) {
+            // One DataFrame handle and one UTF-8 column name.
+            if (!req_tlv_ptr || req_tlv_len != 17u || read_u32_le(req_tlv_ptr) != 2u) return -3;
+            if (req_tlv_ptr[4] != 0x06u || read_u16_le(req_tlv_ptr + 5) != 1u || read_u32_le(req_tlv_ptr + 7) != 103u) return -3;
+            if (req_tlv_ptr[11] != 0x04u || read_u32_le(req_tlv_ptr + 12) != 1u || req_tlv_ptr[16] != 'x') return -3;
+            return write_tlv_utf8(resp_tlv_out, resp_tlv_cap, resp_tlv_len_out, "[1]", 0);
+        }
+
         if (fn_id == 2u) {
             // `polars::from_json(...) -> DataFrame!`
             return write_tlv_handle(resp_tlv_out, resp_tlv_cap, resp_tlv_len_out, 1u, 101u);
@@ -123,6 +134,9 @@ int32_t lina_host_call(
             return 0;
         }
         if (fn_id == 40u) {
+            if (req_tlv_ptr && req_tlv_len == 11u && req_tlv_ptr[4] == 0x06u && read_u16_le(req_tlv_ptr + 5) == 1u && read_u32_le(req_tlv_ptr + 7) == 103u) {
+                return write_tlv_utf8(resp_tlv_out, resp_tlv_cap, resp_tlv_len_out, "[{\"x\":1}]", 0);
+            }
             // `DataFrame.rows<T>(self) -> [T]!` (JSON wire decoded by `JsonDefs` in VM)
             if (!req_tlv_ptr || req_tlv_len < 11u || req_tlv_ptr[4] != 0x06u || read_u32_le(req_tlv_ptr + 7) != 102u) return -3;
             return write_tlv_utf8(resp_tlv_out, resp_tlv_cap, resp_tlv_len_out, "[{\"step\":2,\"loss\":0.25}]", 0);
