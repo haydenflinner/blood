@@ -4,8 +4,8 @@ namespace bsqlite
 /// reference comes from inside a different WITH. Links skip those inner names.
 @derive(Copy)
 priv struct CteId { priv raw: u64 }
-priv struct CteBody { priv head: CteId, priv sql: str, priv base: Option<u64>, priv columns: Vec<str> }
-priv enum CteState { Pending(CteBody), Described(CteBody), Resolving, Ready, ReadyOuter(CteBody) }
+priv struct CteBody { priv head: CteId, priv sql: str, priv base: Option<u64>, priv columns: Vec<str>, priv recursive: bool }
+priv enum CteState { Pending(CteBody), Described(CteBody), Resolving, Recursive(u64), Ready, ReadyOuter(CteBody) }
 priv struct CteBinding {
     priv name: str, priv next: Option<CteId>, priv table: u64, priv state: CteState,
     priv used_outer: bool = false, priv syntax_checked: bool = false,
@@ -30,7 +30,7 @@ priv fn cte_prior_kind(b: CteBinding) -> SavedCteKind {
     match b.state {
         .ReadyOuter(_) => .ReadyOuter,
         .Described(_) => .Described,
-        .Pending(_) | .Resolving | .Ready => .Pending,
+        .Pending(_) | .Resolving | .Recursive(_) | .Ready => .Pending,
     }
 }
 
@@ -127,7 +127,104 @@ priv fn eval_derived_with_outer(mut p: Pager, s: Schema, mut env: Scope, move ch
     child_result(mut p, s, mut env, depth, move c, pushed)?
 }
 
-priv fn eval_cte_body(mut p: Pager, s: Schema, mut env: Scope, body: CteBody, depth: u64) -> (Result<Relation, Error>, CteOuterMeta) needs { std.sys.Fs } {
+priv fn eval_cte_query(mut p: Pager, s: Schema, mut env: Scope, id: CteId, body: CteBody, move child: Query, depth: u64) -> Relation needs { std.sys.Fs } fails { Error } {
+    if body.recursive && child.arms.len() == 2 && child.arms[1].op is .Union | .UnionAll {
+        let arm = child.arms[1]
+        let step = child_query(mut env, arm.sql, arm.base)?
+        let references: u64 = 0
+        for src in step.sources {
+            if !src.in_main && src.sql.len == 0 && src.tvf_kind is .None && name_eq(src.name, env.bindings[id.raw].name) {
+                references += 1
+            }
+        }
+        if references > 0 {
+            if references != 1 || child.ctes.len() > 0 || child.order.len() > 0 || child.has_limit ||
+                step.agg_args.len() > 0 || step.group_by.len() > 0 || has_win_syntax(step) {
+                fail Error.Unsupported
+            }
+            let anchor = child_query(mut env, child.arms[0].sql, child.arms[0].base)?
+            let seed = eval_derived_with_outer(mut p, s, mut env, move anchor, depth + 1, .Absent)?
+            name_relation(mut seed, body.columns.view_of(), env.hash_key)?
+            return run_recursive_cte(mut p, s, mut env, id, move seed, step, arm.op is .Union, depth + 1)?
+        }
+    }
+    let rel = eval_derived_with_outer(mut p, s, mut env, move child, depth, .Absent)?
+    name_relation(mut rel, body.columns.view_of(), env.hash_key)?
+    rel
+}
+
+priv fn enqueue_recursive_rows(mut env: Scope, mut result: Relation, move rows: Vec<OutRow>, distinct: bool, mut charged: u64) fails { Error } {
+    for row in move rows {
+        if distinct {
+            let seen = for prior in result.rows {
+                spend_row_execution(mut env)?
+                if set_compare(result.set_coll.view_of(), prior, row) is .Equal { break true }
+            } else { false }
+            if seen { continue }
+        }
+        charge(mut env.retained, row.bytes)?
+        charged += row.bytes
+        row.ord = result.rows.len() + 1
+        result.rows.push(move row)
+    }
+}
+
+/// The result rows also form the FIFO. A recursive SELECT sees only the
+/// current row, while UNION checks duplicates across the entire queue.
+priv fn run_recursive_cte(mut p: Pager, s: Schema, mut env: Scope, id: CteId, move result: Relation, step: Query, distinct: bool, depth: u64) -> Relation needs { std.sys.Fs } fails { Error } {
+    let table = env.bindings[id.raw].table
+    let working = relation()
+    working.cols = result.cols.clone()
+    working.set_coll = result.set_coll.clone()
+    working.in_coll = result.in_coll.clone()
+    let previous = std.mem.replace(mut env.tables[table], move working)
+    let charged: u64 = 0
+    let active: u64 = 0
+    env.bindings[id.raw].state = .Recursive(depth + 1)
+    defer {
+        env.bindings[id.raw].state = .Resolving
+        env.tables[table] = move previous
+        env.retained -= charged + active
+    }
+    // Bind once even for an empty anchor, both to check the step's shape
+    // and to register its prepared fragments and column collations.
+    let sample = {
+        let saved = env.describe_only
+        env.describe_only = true
+        defer { env.describe_only = saved }
+        eval_derived_with_outer(mut p, s, mut env, step.clone(), depth, .Absent)?
+    }
+    if sample.cols.len() != result.cols.len() { fail Error.Unsupported }
+    for i in 0..result.set_coll.len() {
+        if result.set_coll[i] is .None { result.set_coll[i] = sample.set_coll[i] }
+    }
+    let initial = std.mem.replace(mut result.rows, [])
+    result.rowids.clear()
+    enqueue_recursive_rows(mut env, mut result, move initial, distinct, mut charged)?
+    let next: u64 = 0
+    let statements = env.statements
+    while next < result.rows.len() {
+        spend_row_execution(mut env)?
+        let row = result.rows[next]
+        charge(mut env.retained, row.bytes)?
+        active = row.bytes
+        env.tables[table].rows.push(row.clone())
+        env.tables[table].retained = active
+        let found = eval_derived_with_outer(mut p, s, mut env, step.clone(), depth, .Absent)?
+        env.tables[table].rows.clear()
+        env.tables[table].retained = 0
+        env.retained -= active
+        active = 0
+        // Each iteration reuses the same validated statement tree.
+        env.statements = statements
+        enqueue_recursive_rows(mut env, mut result, move found.rows, distinct, mut charged)?
+        next += 1
+    }
+    result.retained = charged
+    result
+}
+
+priv fn eval_cte_body(mut p: Pager, s: Schema, mut env: Scope, id: CteId, body: CteBody, depth: u64) -> (Result<Relation, Error>, CteOuterMeta) needs { std.sys.Fs } {
     let caller = env.visible
     let saved_used: bool = env.used_outer
     let saved_min_nt: u32 = env.min_non_trig_depth
@@ -142,9 +239,7 @@ priv fn eval_cte_body(mut p: Pager, s: Schema, mut env: Scope, body: CteBody, de
     env.min_outer_depth = std.u32.MAX
     let res = try {
         let child = child_query(mut env, body.sql, body.base)?
-        let rel = eval_derived_with_outer(mut p, s, mut env, move child, depth, .Absent)?
-        name_relation(mut rel, body.columns.view_of(), env.hash_key)?
-        rel
+        eval_cte_query(mut p, s, mut env, id, body, move child, depth)?
     }
     let max_d = std.u32.MAX
     if track_max {
@@ -178,14 +273,14 @@ priv fn declare_ctes(mut q: Query, mut env: Scope) fails { Error } {
     if q.ctes.len() > 128 - env.statements { fail Error.ResourceLimit }
     let head = CteId { raw: env.bindings.len() + q.ctes.len() - 1 }
     while (try q.ctes.pop()).ok() is .Some(cte) {
-        let CommonTable { name, columns, sql, base, .. } = move cte
+        let CommonTable { name, columns, sql, base, recursive, .. } = move cte
         // Reserve in the declaring query. A child's scratch tables go
         // away when it returns, but a CTE first used there must survive.
         let table = env.tables.len()
         env.tables.push(relation())
         let next = env.visible
         env.visible = .Some(CteId { raw: env.bindings.len() })
-        let body = CteBody { head, sql, base, columns }
+        let body = CteBody { head, sql, base, columns, recursive }
         env.bindings.push(CteBinding { name, next, table, state: .Pending(move body) })
     }
 }
@@ -224,7 +319,7 @@ priv fn materialize_cte(mut p: Pager, s: Schema, mut env: Scope, id: CteId, dept
     let body = enter_cte(mut env.bindings[id.raw])?
     let saved_nondet: bool = env.used_nondet
     env.used_nondet = false
-    let (res, meta) = eval_cte_body(mut p, s, mut env, body, depth)
+    let (res, meta) = eval_cte_body(mut p, s, mut env, id, body, depth)
     let cte_nondet: bool = env.used_nondet
     // An uncorrelated CTE cached as .Ready freezes its rows across reuses, so
     // only an uncached outer-dependent volatile CTE propagates nondeterminism.
@@ -279,7 +374,7 @@ priv fn describe_cte(mut p: Pager, s: Schema, mut env: Scope, id: CteId, depth: 
         return table
     }
     let body = enter_cte(mut env.bindings[id.raw])?
-    let (res, meta) = eval_cte_body(mut p, s, mut env, body, depth)
+    let (res, meta) = eval_cte_body(mut p, s, mut env, id, body, depth)
     match move res {
         .Ok(rel) => {
             if env.lexical_probe is .Active { env.bindings[id.raw].syntax_checked = true }
