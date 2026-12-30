@@ -1,0 +1,776 @@
+/// Checked DuckDB API (`namespace duckdb`): open a database file or `:memory:`, execute SQL,
+/// prepared statements with typed binds, materialized `sql.Rows` results, by-name `query_as`
+/// decoding, the `duckdb_appender_*` bulk-insert API, transactions, and typed errors.
+///
+/// Every handle (`Database`, `Statement`, `Appender`) is `linear`: dropping one without its
+/// consuming `close`/`finish` is a compile error, so connections, results, and appenders
+/// always release their `libduckdb` objects.
+///
+/// Result values surface as `sql.Val`: numeric columns keep their value, `TIMESTAMP*` maps to
+/// `Val.Int` microseconds since epoch, `DATE` to `Val.Int` days since epoch, `TIME*` to
+/// `Val.Int` microseconds since midnight, `INTERVAL` and nested/large types to `Val.Text`
+/// (DuckDB's canonical text form), and `BLOB` to `Val.Bytes`.
+namespace duckdb
+
+// `duckdb_error_type` ids relied on for typed failure mapping.
+priv const ERR_TRANSACTION: i32 = 10
+priv const ERR_CATALOG: i32 = 13
+priv const ERR_PARSER: i32 = 14
+priv const ERR_CONSTRAINT: i32 = 18
+priv const ERR_CONNECTION: i32 = 21
+priv const ERR_SYNTAX: i32 = 22
+priv const ERR_INVALID: i32 = 23
+priv const ERR_IO: i32 = 28
+priv const ERR_INTERRUPT: i32 = 29
+priv const ERR_OUT_OF_MEMORY: i32 = 33
+priv const ERR_PARAM_UNRESOLVED: i32 = 35
+priv const ERR_PARAM_NOT_ALLOWED: i32 = 36
+priv const ERR_DEPENDENCY: i32 = 38
+priv const ERR_HTTP: i32 = 39
+priv const ERR_RESOURCE_IN_USE: i32 = 44
+
+// `DUCKDB_TYPE` ids relied on for result decoding.
+priv const T_BOOLEAN: i32 = 1
+priv const T_TINYINT: i32 = 2
+priv const T_SMALLINT: i32 = 3
+priv const T_INTEGER: i32 = 4
+priv const T_BIGINT: i32 = 5
+priv const T_UTINYINT: i32 = 6
+priv const T_USMALLINT: i32 = 7
+priv const T_UINTEGER: i32 = 8
+priv const T_UBIGINT: i32 = 9
+priv const T_FLOAT: i32 = 10
+priv const T_DOUBLE: i32 = 11
+priv const T_TIMESTAMP: i32 = 12
+priv const T_DATE: i32 = 13
+priv const T_TIME: i32 = 14
+priv const T_INTERVAL: i32 = 15
+priv const T_HUGEINT: i32 = 16
+priv const T_DECIMAL: i32 = 19
+priv const T_TIMESTAMP_S: i32 = 20
+priv const T_TIMESTAMP_MS: i32 = 21
+priv const T_TIMESTAMP_NS: i32 = 22
+priv const T_TIME_TZ: i32 = 30
+priv const T_TIMESTAMP_TZ: i32 = 31
+priv const T_UHUGEINT: i32 = 32
+priv const T_TIME_NS: i32 = 39
+priv const T_TIMESTAMP_TZ_NS: i32 = 42
+priv const T_BLOB: i32 = 18
+
+priv const TEXT_PROBE: u64 = 256u64
+
+/// Every failure `pkg/duckdb` raises, each carrying the engine's own message.
+@derive(std.Eq)
+pub enum Error {
+    /// `open`/`connect` failed (missing file, bad path, version conflict, read-only).
+    Open { message: str }
+    /// A `linear` handle was already consumed or never bound (defensive; normally unreachable).
+    Closed { message: str }
+    /// SQL parse, bind-analysis, planning, or execution failure (`message` is DuckDB's text).
+    Sql { message: str }
+    /// A UNIQUE/NOT NULL/CHECK/FK constraint refused the write.
+    Constraint { message: str }
+    /// BEGIN/COMMIT/ROLLBACK misuse or a transaction conflict.
+    Transaction { message: str }
+    /// The named schema, table, column, or index does not exist.
+    NotFound { message: str }
+    /// File or network I/O failed underneath the engine.
+    Io { message: str }
+    /// A bound parameter index, count, or value was rejected.
+    Parameter { message: str }
+    /// An appender operation failed (bad column count, type mismatch, constraint on flush).
+    Append { message: str }
+    /// A result cell could not decode into the requested field type (`query_as` path).
+    Decode { message: str }
+    /// Another process or connection holds a required resource.
+    Busy { message: str }
+    /// The query was interrupted (Ctrl+C / `duckdb_interrupt`).
+    Interrupt { message: str }
+    /// Any other engine failure (internal errors, OOM, conversion failures).
+    Internal { message: str }
+}
+
+/// The human-readable engine message carried by `e`.
+pub fn Error.message(e: Error) -> view str from { e } {
+    match e {
+        .Open { message } | .Closed { message } | .Sql { message } | .Constraint { message }
+        | .Transaction { message } | .NotFound { message } | .Io { message }
+        | .Parameter { message } | .Append { message } | .Decode { message }
+        | .Busy { message } | .Interrupt { message } | .Internal { message } => message,
+    }
+}
+
+impl std.Show for Error {
+    fn show(e: Self, mut s: str) {
+        let tag: str = match e {
+            .Open { .. } => "Open",
+            .Closed { .. } => "Closed",
+            .Sql { .. } => "Sql",
+            .Constraint { .. } => "Constraint",
+            .Transaction { .. } => "Transaction",
+            .NotFound { .. } => "NotFound",
+            .Io { .. } => "Io",
+            .Parameter { .. } => "Parameter",
+            .Append { .. } => "Append",
+            .Decode { .. } => "Decode",
+            .Busy { .. } => "Busy",
+            .Interrupt { .. } => "Interrupt",
+            .Internal { .. } => "Internal",
+        }
+        s.push("Error.$tag(${Error.message(e)})")
+    }
+}
+
+/// Map a `duckdb_error_type` id plus its message onto the [[Error]] taxonomy.
+priv fn error_of(kind: i32, move message: str) -> Error {
+    match kind {
+        ERR_PARSER | ERR_SYNTAX => .Sql { message },
+        ERR_CATALOG => .NotFound { message },
+        ERR_CONSTRAINT => .Constraint { message },
+        ERR_TRANSACTION => .Transaction { message },
+        ERR_IO => .Io { message },
+        ERR_INTERRUPT => .Interrupt { message },
+        ERR_PARAM_UNRESOLVED | ERR_PARAM_NOT_ALLOWED | ERR_INVALID => .Parameter { message },
+        ERR_RESOURCE_IN_USE => .Busy { message },
+        _ => .Internal { message },
+    }
+}
+
+/// Map a `sql.Error` from `sql.Row` decoding onto [[Error]].
+priv fn sql_err(e: sql.Error, what: str) -> Error {
+    match e {
+        .Decode => .Decode { message: "query_as: $what" },
+        .NotFound => .NotFound { message: "query_as: $what" },
+        .Constraint | .UniqueViolation | .ForeignKeyViolation => .Constraint { message: "query_as: $what" },
+        .Transaction => .Transaction { message: "query_as: $what" },
+        .Syntax { at } => .Sql { message: "query_as: $what at byte $at" },
+        _ => .Internal { message: "query_as: $what (${e})" },
+    }
+}
+
+// --- needed-length text fetch helpers -----------------------------------------
+// Each shim fetcher returns the full byte length and writes a prefix into the caller's
+// buffer; these probe with `TEXT_PROBE` and re-fetch into an exact-size buffer on overflow.
+
+priv fn utf8(v: Vec<u8>, n: u64) -> str {
+    std.text.from_utf8_lossy(v.view_of()[0..n])
+}
+
+priv fn result_err_text(res: u64) -> str needs { Sys } {
+    let buf: Vec<u8> = Vec.filled(TEXT_PROBE, 0u8)
+    let n = Sys.result_error(res, mut buf.slice_mut(0, TEXT_PROBE))
+    if n == 0u64 { return "" }
+    if n <= TEXT_PROBE { return utf8(buf, n) }
+    let big: Vec<u8> = Vec.filled(n, 0u8)
+    let _ = Sys.result_error(res, mut big.slice_mut(0, n))
+    utf8(big, n)
+}
+
+priv fn prepare_err_text(stmt: u64) -> str needs { Sys } {
+    let buf: Vec<u8> = Vec.filled(TEXT_PROBE, 0u8)
+    let n = Sys.prepare_error(stmt, mut buf.slice_mut(0, TEXT_PROBE))
+    if n == 0u64 { return "" }
+    if n <= TEXT_PROBE { return utf8(buf, n) }
+    let big: Vec<u8> = Vec.filled(n, 0u8)
+    let _ = Sys.prepare_error(stmt, mut big.slice_mut(0, n))
+    utf8(big, n)
+}
+
+priv fn appender_err_text(app: u64) -> str needs { Sys } {
+    let buf: Vec<u8> = Vec.filled(TEXT_PROBE, 0u8)
+    let n = Sys.appender_error(app, mut buf.slice_mut(0, TEXT_PROBE))
+    if n == 0u64 { return "" }
+    if n <= TEXT_PROBE { return utf8(buf, n) }
+    let big: Vec<u8> = Vec.filled(n, 0u8)
+    let _ = Sys.appender_error(app, mut big.slice_mut(0, n))
+    utf8(big, n)
+}
+
+priv fn col_name(res: u64, col: u64) -> str needs { Sys } {
+    let buf: Vec<u8> = Vec.filled(TEXT_PROBE, 0u8)
+    let n = Sys.column_name(res, col, mut buf.slice_mut(0, TEXT_PROBE))
+    if n == 0u64 { return "" }
+    if n <= TEXT_PROBE { return utf8(buf, n) }
+    let big: Vec<u8> = Vec.filled(n, 0u8)
+    let _ = Sys.column_name(res, col, mut big.slice_mut(0, n))
+    utf8(big, n)
+}
+
+priv fn cell_text(res: u64, col: u64, row: u64) -> str needs { Sys } {
+    let buf: Vec<u8> = Vec.filled(TEXT_PROBE, 0u8)
+    let n = Sys.value_text(res, col, row, mut buf.slice_mut(0, TEXT_PROBE))
+    if n == 0u64 { return "" }
+    if n <= TEXT_PROBE { return utf8(buf, n) }
+    let big: Vec<u8> = Vec.filled(n, 0u8)
+    let _ = Sys.value_text(res, col, row, mut big.slice_mut(0, n))
+    utf8(big, n)
+}
+
+priv fn cell_bytes(res: u64, col: u64, row: u64) -> Vec<u8> needs { Sys } {
+    let buf: Vec<u8> = Vec.filled(TEXT_PROBE, 0u8)
+    let n = Sys.value_blob(res, col, row, mut buf.slice_mut(0, TEXT_PROBE))
+    if n == 0u64 { return Vec.new<u8>() }
+    if n <= TEXT_PROBE {
+        buf.truncate(n)
+        return buf
+    }
+    let big: Vec<u8> = Vec.filled(n, 0u8)
+    let _ = Sys.value_blob(res, col, row, mut big.slice_mut(0, n))
+    big
+}
+
+/// One result cell read out of a live `res` handle, already NULL-checked by the caller.
+priv fn cell_val(res: u64, col: u64, row: u64, ty: i32) -> sql.Val needs { Sys } {
+    match ty {
+        T_BOOLEAN => .Bool(Sys.value_bool(res, col, row) == 1i32),
+        T_TINYINT | T_SMALLINT | T_INTEGER | T_BIGINT => .Int(Sys.value_int64(res, col, row)),
+        T_UTINYINT | T_USMALLINT | T_UINTEGER | T_UBIGINT => {
+            let v = Sys.value_uint64(res, col, row)
+            if v <= 9223372036854775807u64 { .Int(v.to_i64()) } else { .Text("$v") }
+        }
+        T_FLOAT | T_DOUBLE | T_DECIMAL => .Real(Sys.value_double(res, col, row)),
+        T_TIMESTAMP | T_TIMESTAMP_S | T_TIMESTAMP_MS | T_TIMESTAMP_NS | T_TIMESTAMP_TZ | T_TIMESTAMP_TZ_NS =>
+            .Int(Sys.value_timestamp_micros(res, col, row)),
+        T_DATE => .Int(Sys.value_date_days(res, col, row).to_i64()),
+        T_TIME | T_TIME_TZ | T_TIME_NS => .Int(Sys.value_time_micros(res, col, row)),
+        T_BLOB => .Bytes(cell_bytes(res, col, row)),
+        T_HUGEINT | T_UHUGEINT => {
+            let lower: u64 = 0u64
+            let upper: i64 = 0i64
+            Sys.value_hugeint(res, col, row, mut lower, mut upper)
+            if upper == 0i64 && lower <= 9223372036854775807u64 {
+                .Int(lower.to_i64())
+            } else {
+                .Text(cell_text(res, col, row))
+            }
+        }
+        _ => .Text(cell_text(res, col, row)),
+    }
+}
+
+/// Materialize a whole result into owned `sql.Rows`, then release the C handle.
+priv fn read_result(res: u64) -> sql.Rows needs { Sys } {
+    let cols = Sys.column_count(res)
+    let nrows = Sys.row_count(res)
+    let columns: Vec<str> = Vec.with_capacity<str>(cols)
+    let tys: Vec<i32> = Vec.with_capacity<i32>(cols)
+    for c in 0u64..cols {
+        columns.push(col_name(res, c))
+        tys.push(Sys.column_type(res, c))
+    }
+    let items: Vec<sql.Record> = Vec.with_capacity<sql.Record>(nrows)
+    for r in 0u64..nrows {
+        let vals: Vec<sql.Val> = Vec.with_capacity<sql.Val>(cols)
+        for c in 0u64..cols {
+            if Sys.value_is_null(res, c, r) == 1i32 {
+                vals.push(.Null)
+            } else {
+                vals.push(cell_val(res, c, r, tys[c]))
+            }
+        }
+        items.push(sql.Record { vals: move vals })
+    }
+    Sys.result_destroy(res)
+    sql.Rows { columns: move columns, items: move items }
+}
+
+/// Run `sql` and materialize the result, converting engine errors into `Error`.
+priv fn query_res(conn: u64, s: str) -> sql.Rows needs { Sys } fails { Error } {
+    let res: u64 = 0u64
+    let rc = Sys.query(conn, s, mut res)
+    if rc != 0i32 {
+        let e = error_of(Sys.result_error_type(res), move result_err_text(res))
+        Sys.result_destroy(res)
+        fail e
+    }
+    read_result(res)
+}
+
+/// A live DuckDB database: one `duckdb_database` plus its primary `duckdb_connection`.
+/// `close` consumes it; `libduckdb` frees everything still attached.
+pub linear struct Database {
+    priv db: u64
+    priv conn: u64
+}
+
+/// `duckdb_library_version()`, e.g. `"v1.4.4"`.
+pub fn version() -> str needs { Sys } {
+    let buf: Vec<u8> = Vec.filled(64, 0u8)
+    let n = Sys.library_version(mut buf.slice_mut(0, 64u64))
+    utf8(buf, n)
+}
+
+/// Open (creating when absent) the database file at `path`, or `":memory:"` for a
+/// transient in-memory database. Fails `Error.Open` with the engine's text.
+pub fn Database.open(path: str) -> Database needs { Sys } fails { Error } {
+    open_at(path, 0i32)?
+}
+
+/// Open `path` with `access_mode=read_only`; the file must already exist.
+pub fn Database.open_read_only(path: str) -> Database needs { Sys } fails { Error } {
+    open_at(path, 1i32)?
+}
+
+/// A fresh in-memory database (equivalent to `Database.open(":memory:")`).
+pub fn Database.memory() -> Database needs { Sys } fails { Error } {
+    open_at(":memory:", 0i32)?
+}
+
+priv fn open_at(path: str, read_only: i32) -> Database needs { Sys } fails { Error } {
+    let buf: Vec<u8> = Vec.filled(TEXT_PROBE, 0u8)
+    let handle: u64 = 0u64
+    let n = Sys.open(path, read_only, mut buf.slice_mut(0, TEXT_PROBE), mut handle)
+    if n != 0i64 {
+        let take = if n.to_u64() <= TEXT_PROBE { n.to_u64() } else { TEXT_PROBE }
+        let msg = utf8(buf, take)
+        let m: str = if msg.len() == 0u64 { "duckdb: open failed" } else { move msg }
+        fail .Open { message: move m }
+    }
+    let conn: u64 = 0u64
+    if Sys.connect(handle, mut conn) != 0i32 {
+        Sys.close(handle)
+        fail .Open { message: "duckdb: connect failed" }
+    }
+    Database { db: handle, conn }
+}
+
+/// Release the database and its connection.
+pub fn Database.close(move db: Database) needs { Sys } {
+    let Database { db: handle, conn } = db
+    Sys.disconnect(conn)
+    Sys.close(handle)
+}
+
+/// Execute every statement in `sql` (multiple `;`-separated statements allowed).
+/// Returns the total rows changed by INSERT/UPDATE/DELETE statements. Fails with the
+/// first statement's error, typed by `duckdb_error_type`.
+pub fn Database.exec(mut db: Database, s: str) -> i64 needs { Sys } fails { Error } {
+    let buf: Vec<u8> = Vec.filled(4096u64, 0u8)
+    let ty: i32 = 0i32
+    let needed: u64 = 0u64
+    let n = Sys.exec(db.conn, s, mut buf.slice_mut(0, 4096u64), mut ty, mut needed)
+    if n < 0i64 {
+        let take = if needed <= 4096u64 { needed } else { 4096u64 }
+        let msg = utf8(buf, take)
+        let m: str = if msg.len() == 0u64 { "duckdb: exec failed" } else { move msg }
+        fail error_of(ty, move m)
+    }
+    n
+}
+
+/// Execute `s` expecting rows; materializes them into `sql.Rows`.
+pub fn Database.query(mut db: Database, s: str) -> sql.Rows needs { Sys } fails { Error } {
+    query_res(db.conn, s)?
+}
+
+/// Execute `s` expecting at most the rows-changed count (INSERT/UPDATE/DELETE/DDL);
+/// the engine's `rows_changed` result is returned.
+pub fn Database.exec_rows(mut db: Database, s: str) -> i64 needs { Sys } fails { Error } {
+    let res: u64 = 0u64
+    let rc = Sys.query(db.conn, s, mut res)
+    if rc != 0i32 {
+        let e = error_of(Sys.result_error_type(res), move result_err_text(res))
+        Sys.result_destroy(res)
+        fail e
+    }
+    let changed = Sys.rows_changed(res)
+    Sys.result_destroy(res)
+    changed.to_i64()
+}
+
+/// Decode every row of `s` into `T`, matching `T.columns()` to result columns by name
+/// (any order, extras ignored; a missing or duplicated requested column fails
+/// `Error.Decode`). Same contract as `sql.query_as`.
+pub fn Database.query_as<T: sql.Row>(mut db: Database, s: str) -> Vec<T> needs { Sys } fails { Error } {
+    let rows = query_res(db.conn, s)?
+    decode_all<T>(move rows)?
+}
+
+/// Decode exactly one row into `T`; `NotFound` on 0 rows, `Decode` on more than one.
+pub fn Database.query_one_as<T: sql.Row>(mut db: Database, s: str) -> T needs { Sys } fails { Error } {
+    let rows = query_res(db.conn, s)?
+    if rows.items.len() == 0u64 { fail .NotFound { message: "query_one_as: 0 rows" } }
+    if rows.items.len() != 1u64 { fail .Decode { message: "query_one_as: ${rows.items.len()} rows" } }
+    let v = decode_all<T>(move rows)?
+    for t in move v { return t }
+    fail .Internal { message: "query_one_as: unreachable" }
+}
+
+/// Decode at most one row: `None` on 0 rows, `Decode` on more than one.
+pub fn Database.query_opt_as<T: sql.Row>(mut db: Database, s: str) -> Option<T> needs { Sys } fails { Error } {
+    let rows = query_res(db.conn, s)?
+    if rows.items.len() == 0u64 { return .None }
+    if rows.items.len() != 1u64 { fail .Decode { message: "query_opt_as: ${rows.items.len()} rows" } }
+    let v = decode_all<T>(move rows)?
+    for t in move v { return .Some(t) }
+    .None
+}
+
+priv fn decode_all<T: sql.Row>(move rows: sql.Rows) -> Vec<T> fails { Error } {
+    let out: Vec<T> = Vec.with_capacity<T>(rows.items.len())
+    if rows.items.len() == 0u64 { return out }
+    let map = try { sql.resolve_columns(T.columns().view_of(), rows.columns.view_of())? } catch { e =>
+        fail sql_err(e, "column resolution")
+    }
+    for rec in move rows.items {
+        out.push(try { T.from_indexed(rec, map.view_of())? } catch { e => fail sql_err(e, "row decode") })
+    }
+    out
+}
+
+/// Prepare `s` (one statement). `?`/`?N` positional and `$name`/`$N` DuckDB placeholders
+/// are supported; bind values 1..`Statement.param_count` before `query`/`exec`.
+pub fn Database.prepare(mut db: Database, s: str) -> Statement needs { Sys } fails { Error } {
+    let stmt: u64 = 0u64
+    let rc = Sys.prepare(db.conn, s, mut stmt)
+    if rc != 0i32 || stmt == 0u64 {
+        let msg = if stmt == 0u64 { "duckdb: prepare failed" } else { prepare_err_text(stmt) }
+        if stmt != 0u64 { Sys.prepare_destroy(stmt) }
+        fail .Sql { message: msg }
+    }
+    Statement { stmt }
+}
+
+/// `BEGIN TRANSACTION`. Fails `Error.Transaction` on misuse (e.g. nested begin).
+pub fn Database.begin(mut db: Database) needs { Sys } fails { Error } {
+    tx_stmt(db, "BEGIN TRANSACTION")?
+}
+
+/// `BEGIN TRANSACTION` with DuckDB `READ ONLY` semantics.
+pub fn Database.begin_read_only(mut db: Database) needs { Sys } fails { Error } {
+    tx_stmt(db, "BEGIN TRANSACTION READ ONLY")?
+}
+
+/// `COMMIT` the open transaction.
+pub fn Database.commit(mut db: Database) needs { Sys } fails { Error } {
+    tx_stmt(db, "COMMIT")?
+}
+
+/// `ROLLBACK` the open transaction.
+pub fn Database.rollback(mut db: Database) needs { Sys } fails { Error } {
+    tx_stmt(db, "ROLLBACK")?
+}
+
+priv fn tx_stmt(db: Database, s: str) needs { Sys } fails { Error } {
+    let res: u64 = 0u64
+    if Sys.query(db.conn, s, mut res) != 0i32 {
+        let e = error_of(Sys.result_error_type(res), move result_err_text(res))
+        Sys.result_destroy(res)
+        let mapped = match e {
+            .Internal { message } => Error.Transaction { message },
+            other => other,
+        }
+        fail mapped
+    }
+    Sys.result_destroy(res)
+}
+
+/// Open a `duckdb_appender_*` bulk writer on `table` in `schema` (`None` = default schema).
+/// The table must already exist; appended values land in declaration order.
+pub fn Database.appender(mut db: Database, schema: Option<str>, table: str) -> Appender needs { Sys } fails { Error } {
+    let schema_bytes: [u8] = match schema {
+        .Some(s) => s,
+        .None => "",
+    }
+    let app: u64 = 0u64
+    if Sys.appender_create(db.conn, schema_bytes, table, mut app) != 0i32 {
+        fail .Append { message: "duckdb: could not create appender for `$table`" }
+    }
+    Appender { app }
+}
+
+/// A prepared statement owned by its `Database`; `finish` consumes and destroys it.
+pub linear struct Statement {
+    priv stmt: u64
+}
+
+/// Number of bind parameters (`?`/`$N` placeholders) in the statement.
+pub fn Statement.param_count(st: Statement) -> u64 needs { Sys } {
+    Sys.nparams(st.stmt)
+}
+
+/// `DUCKDB_TYPE` id expected for parameter `idx` (`0` = unknown / any type accepted).
+pub fn Statement.param_type(st: Statement, idx: u64) -> i32 needs { Sys } {
+    Sys.param_type(st.stmt, idx)
+}
+
+/// `duckdb_statement_type` id of the prepared statement.
+pub fn Statement.statement_type(st: Statement) -> i32 needs { Sys } {
+    Sys.statement_type(st.stmt)
+}
+
+/// Destroy the statement without executing.
+pub fn Statement.finish(move st: Statement) needs { Sys } {
+    let Statement { stmt } = st
+    Sys.prepare_destroy(stmt)
+}
+
+priv fn bind_rc(st: Statement, rc: i32, what: str, idx: u64) needs { Sys } fails { Error } {
+    if rc == 2i32 { fail .Parameter { message: "duckdb: bind $what at index $idx on dead statement" } }
+    if rc != 0i32 {
+        let msg = prepare_err_text(st.stmt)
+        fail .Parameter { message: "duckdb: bind $what at index $idx failed: $msg" }
+    }
+}
+
+/// Bind `NULL` at 1-based `idx`.
+pub fn Statement.bind_null(mut st: Statement, idx: u64) needs { Sys } fails { Error } {
+    bind_rc(st, Sys.bind_null(st.stmt, idx), "null", idx)?
+}
+
+/// Bind `v` (BOOLEAN) at 1-based `idx`.
+pub fn Statement.bind_bool(mut st: Statement, idx: u64, v: bool) needs { Sys } fails { Error } {
+    bind_rc(st, Sys.bind_bool(st.stmt, idx, if v { 1i32 } else { 0i32 }), "bool", idx)?
+}
+
+/// Bind `v` (signed integer) at 1-based `idx`.
+pub fn Statement.bind_int(mut st: Statement, idx: u64, v: i64) needs { Sys } fails { Error } {
+    bind_rc(st, Sys.bind_int64(st.stmt, idx, v), "int", idx)?
+}
+
+/// Bind `v` (unsigned integer) at 1-based `idx`.
+pub fn Statement.bind_uint(mut st: Statement, idx: u64, v: u64) needs { Sys } fails { Error } {
+    bind_rc(st, Sys.bind_uint64(st.stmt, idx, v), "uint", idx)?
+}
+
+/// Bind `v` (DOUBLE) at 1-based `idx`.
+pub fn Statement.bind_float(mut st: Statement, idx: u64, v: f64) needs { Sys } fails { Error } {
+    bind_rc(st, Sys.bind_double(st.stmt, idx, v), "float", idx)?
+}
+
+/// Bind `v` (VARCHAR, may contain NUL bytes) at 1-based `idx`.
+pub fn Statement.bind_text(mut st: Statement, idx: u64, v: str) needs { Sys } fails { Error } {
+    bind_rc(st, Sys.bind_text(st.stmt, idx, v), "text", idx)?
+}
+
+/// Bind `v` (BLOB) at 1-based `idx`.
+pub fn Statement.bind_blob(mut st: Statement, idx: u64, v: [u8]) needs { Sys } fails { Error } {
+    bind_rc(st, Sys.bind_blob(st.stmt, idx, v), "blob", idx)?
+}
+
+/// Bind `v` (TIMESTAMP, microseconds since epoch) at 1-based `idx`.
+pub fn Statement.bind_timestamp(mut st: Statement, idx: u64, micros: i64) needs { Sys } fails { Error } {
+    bind_rc(st, Sys.bind_timestamp(st.stmt, idx, micros), "timestamp", idx)?
+}
+
+/// Bind `v` (DATE, days since epoch) at 1-based `idx`.
+pub fn Statement.bind_date(mut st: Statement, idx: u64, days: i32) needs { Sys } fails { Error } {
+    bind_rc(st, Sys.bind_date(st.stmt, idx, days), "date", idx)?
+}
+
+/// Bind `v` (TIME, microseconds since midnight) at 1-based `idx`.
+pub fn Statement.bind_time(mut st: Statement, idx: u64, micros: i64) needs { Sys } fails { Error } {
+    bind_rc(st, Sys.bind_time(st.stmt, idx, micros), "time", idx)?
+}
+
+/// Bind `v` (INTERVAL) at 1-based `idx`.
+pub fn Statement.bind_interval(mut st: Statement, idx: u64, months: i32, days: i32, micros: i64) needs { Sys } fails { Error } {
+    bind_rc(st, Sys.bind_interval(st.stmt, idx, months, days, micros), "interval", idx)?
+}
+
+/// Bind `v` at 1-based `idx`, dispatching on the `sql.Val` variant. `Val.Ext` is rejected
+/// (`Error.Parameter`); unsigned values overflowing `i64` bind as text.
+pub fn Statement.bind(mut st: Statement, idx: u64, v: sql.Val) needs { Sys } fails { Error } {
+    match v {
+        .Null => st.bind_null(idx)?,
+        .Bool(b) => st.bind_bool(idx, b)?,
+        .Int(i) => st.bind_int(idx, i)?,
+        .Real(f) => st.bind_float(idx, f)?,
+        .Text(t) => st.bind_text(idx, t)?,
+        .Bytes(b) => st.bind_blob(idx, b.view_of())?,
+        .Ext { .. } => fail .Parameter { message: "duckdb: sql.Val.Ext is not supported by bind" },
+    }
+}
+
+/// Bind every value of `params` in order, starting at index 1.
+pub fn Statement.bind_all(mut st: Statement, params: [sql.Val]) needs { Sys } fails { Error } {
+    for i in 0u64..params.len() {
+        st.bind(i + 1u64, params[i])?
+    }
+}
+
+/// Execute the statement and materialize its rows.
+pub fn Statement.query(mut st: Statement) -> sql.Rows needs { Sys } fails { Error } {
+    let res: u64 = 0u64
+    if Sys.execute(st.stmt, mut res) != 0i32 {
+        let e = error_of(Sys.result_error_type(res), move result_err_text(res))
+        Sys.result_destroy(res)
+        fail e
+    }
+    read_result(res)
+}
+
+/// Execute the statement expecting `rows_changed` (INSERT/UPDATE/DELETE/DDL).
+pub fn Statement.exec(mut st: Statement) -> i64 needs { Sys } fails { Error } {
+    let res: u64 = 0u64
+    if Sys.execute(st.stmt, mut res) != 0i32 {
+        let e = error_of(Sys.result_error_type(res), move result_err_text(res))
+        Sys.result_destroy(res)
+        fail e
+    }
+    let changed = Sys.rows_changed(res)
+    Sys.result_destroy(res)
+    changed.to_i64()
+}
+
+/// A `duckdb_appender_*` bulk writer for one table. Rows stream in column order via
+/// `begin_row`, `append_*`, `end_row`; `close` flushes and destroys.
+///
+/// Appenders bypass SQL parsing entirely — this is the fast path for append-heavy
+/// recording data (usage archives, OpenTelemetry spans).
+pub linear struct Appender {
+    priv app: u64
+}
+
+/// Fetch the appender's current error as a typed `Error` (`Append` when the engine
+/// reports no specific type).
+priv fn app_err(app: u64) -> Error needs { Sys } {
+    let msg = appender_err_text(app)
+    match error_of(Sys.appender_error_type(app), move msg) {
+        .Internal { message } => .Append { message: if message.len() == 0u64 { "duckdb: append failed" } else { move message } },
+        other => other,
+    }
+}
+
+priv fn append_rc(app: u64, rc: i32, what: str) needs { Sys } fails { Error } {
+    if rc == 2i32 { fail .Append { message: "duckdb: append $what on dead appender" } }
+    if rc != 0i32 { fail app_err(app) }
+}
+
+/// Begin a new row; must be paired with `end_row` after one value per column.
+pub fn Appender.begin_row(mut a: Appender) needs { Sys } fails { Error } {
+    append_rc(a.app, Sys.appender_begin_row(a.app), "begin_row")?
+}
+
+/// Finish the current row.
+pub fn Appender.end_row(mut a: Appender) needs { Sys } fails { Error } {
+    append_rc(a.app, Sys.appender_end_row(a.app), "end_row")?
+}
+
+/// Append `NULL` to the current column.
+pub fn Appender.append_null(mut a: Appender) needs { Sys } fails { Error } {
+    append_rc(a.app, Sys.append_null(a.app), "null")?
+}
+
+/// Append `v` (BOOLEAN).
+pub fn Appender.append_bool(mut a: Appender, v: bool) needs { Sys } fails { Error } {
+    append_rc(a.app, Sys.append_bool(a.app, if v { 1i32 } else { 0i32 }), "bool")?
+}
+
+/// Append `v` (signed integer).
+pub fn Appender.append_int(mut a: Appender, v: i64) needs { Sys } fails { Error } {
+    append_rc(a.app, Sys.append_int64(a.app, v), "int")?
+}
+
+/// Append `v` (unsigned integer).
+pub fn Appender.append_uint(mut a: Appender, v: u64) needs { Sys } fails { Error } {
+    append_rc(a.app, Sys.append_uint64(a.app, v), "uint")?
+}
+
+/// Append `v` (DOUBLE).
+pub fn Appender.append_float(mut a: Appender, v: f64) needs { Sys } fails { Error } {
+    append_rc(a.app, Sys.append_double(a.app, v), "float")?
+}
+
+/// Append `v` (VARCHAR, may contain NUL bytes).
+pub fn Appender.append_text(mut a: Appender, v: str) needs { Sys } fails { Error } {
+    append_rc(a.app, Sys.append_text(a.app, v), "text")?
+}
+
+/// Append `v` (BLOB).
+pub fn Appender.append_blob(mut a: Appender, v: [u8]) needs { Sys } fails { Error } {
+    append_rc(a.app, Sys.append_blob(a.app, v), "blob")?
+}
+
+/// Append `v` (TIMESTAMP, microseconds since epoch).
+pub fn Appender.append_timestamp(mut a: Appender, micros: i64) needs { Sys } fails { Error } {
+    append_rc(a.app, Sys.append_timestamp(a.app, micros), "timestamp")?
+}
+
+/// Append `v` (DATE, days since epoch).
+pub fn Appender.append_date(mut a: Appender, days: i32) needs { Sys } fails { Error } {
+    append_rc(a.app, Sys.append_date(a.app, days), "date")?
+}
+
+/// Append `v` (TIME, microseconds since midnight).
+pub fn Appender.append_time(mut a: Appender, micros: i64) needs { Sys } fails { Error } {
+    append_rc(a.app, Sys.append_time(a.app, micros), "time")?
+}
+
+/// Append `v` (INTERVAL).
+pub fn Appender.append_interval(mut a: Appender, months: i32, days: i32, micros: i64) needs { Sys } fails { Error } {
+    append_rc(a.app, Sys.append_interval(a.app, months, days, micros), "interval")?
+}
+
+/// Append the column's declared default value. Foldable defaults such as
+/// `CURRENT_TIMESTAMP` work; non-foldable ones like `nextval` fail — leave
+/// those columns to the engine with `add_column` instead.
+pub fn Appender.append_default(mut a: Appender) needs { Sys } fails { Error } {
+    append_rc(a.app, Sys.append_default(a.app), "default")?
+}
+
+/// Cells the appender expects per row (virtual/generated columns excluded).
+pub fn Appender.column_count(mut a: Appender) -> i64 needs { Sys } {
+    Sys.appender_column_count(a.app).to_i64()
+}
+
+/// `duckdb_type` id of the appender column at `col` (`0` = invalid).
+pub fn Appender.column_type(mut a: Appender, col: i64) -> i32 needs { Sys } {
+    if col < 0i64 { return 0i32 }
+    Sys.appender_column_type(a.app, col.to_u64())
+}
+
+/// Restrict the appender to `name`; call once per column for a subset append.
+/// Columns never added receive their declared defaults — `nextval`,
+/// `CURRENT_TIMESTAMP`, and generated expressions — on every row.
+pub fn Appender.add_column(mut a: Appender, name: str) needs { Sys } fails { Error } {
+    append_rc(a.app, Sys.appender_add_column(a.app, name), "add_column `$name`")?
+}
+
+/// Back to appending every non-generated column in declaration order.
+pub fn Appender.clear_columns(mut a: Appender) needs { Sys } fails { Error } {
+    append_rc(a.app, Sys.appender_clear_columns(a.app), "clear_columns")?
+}
+
+/// Append `v`, dispatching on the `sql.Val` variant. `Val.Ext` is rejected.
+pub fn Appender.append(mut a: Appender, v: sql.Val) needs { Sys } fails { Error } {
+    match v {
+        .Null => a.append_null()?,
+        .Bool(b) => a.append_bool(b)?,
+        .Int(i) => a.append_int(i)?,
+        .Real(f) => a.append_float(f)?,
+        .Text(t) => a.append_text(t)?,
+        .Bytes(b) => a.append_blob(b.view_of())?,
+        .Ext { .. } => fail .Append { message: "duckdb: sql.Val.Ext is not supported by append" },
+    }
+}
+
+/// Append one whole row (`begin_row`, one `append` per `vals`, `end_row`).
+/// `vals.len()` must equal the table's column count.
+pub fn Appender.row(mut a: Appender, vals: [sql.Val]) needs { Sys } fails { Error } {
+    a.begin_row()?
+    for v in vals {
+        a.append(v)?
+    }
+    a.end_row()?
+}
+
+/// Flush buffered rows to the table now (the appender stays usable).
+pub fn Appender.flush(mut a: Appender) needs { Sys } fails { Error } {
+    append_rc(a.app, Sys.appender_flush(a.app), "flush")?
+}
+
+/// Flush, close, and destroy the appender. Fails `Error.Append` (or the engine's
+/// typed error) when the final flush hits a constraint; the handle is destroyed either way.
+pub fn Appender.close(move a: Appender) needs { Sys } fails { Error } {
+    let Appender { app } = a
+    let close_rc = Sys.appender_close(app)
+    let e = if close_rc != 0i32 { app_err(app) } else { Error.Append { message: "" } }
+    let destroy_rc = Sys.appender_destroy(app)
+    if close_rc != 0i32 {
+        fail e
+    }
+    if destroy_rc != 0i32 {
+        fail .Append { message: "duckdb: appender destroy failed" }
+    }
+}

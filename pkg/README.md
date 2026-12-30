@@ -37,6 +37,7 @@ Gzip, Deflate and Zstandard are in `std.compress`.
 ## Databases
 
 - `bsqlite`, `bsqlite.cabi`: reads and writes SQLite 3 files, also from C and WebAssembly
+- `duckdb`: embedded columnar SQL with native bulk append and typed row decoding
 - `kv`: an embedded key-value store
 - `pg`: a PostgreSQL client
 - `redis` (early): a Redis client

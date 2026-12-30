@@ -1,0 +1,414 @@
+/// Tests for `pkg/duckdb`: in-memory and file-backed open/exec/query, the appender bulk
+/// path (including a timed 100,000-row append), `query_as` decoding, prepared-statement
+/// binds, transactions, and typed error cases.
+namespace duckdb
+
+@derive(Eq, Show, sql.Row)
+priv struct Todo {
+    priv id: i64,
+    priv title: str,
+    priv done: bool,
+}
+
+priv fn appender_fill(mut a: Appender, n: u64) needs { Sys } fails { Error } {
+    for i in 0u64..n {
+        a.begin_row()?
+        a.append_int(i.to_i64())?
+        a.append_text("r$i")?
+        a.append_float(i.to_i64().to_f64() * 0.5)?
+        a.end_row()?
+    }
+}
+
+priv fn appender_fill_spans(mut a: Appender, n: u64) needs { Sys } fails { Error } {
+    for i in 0u64..n {
+        a.begin_row()?
+        a.append_int(i.to_i64())?
+        a.append_text("cmd.run")?
+        a.append_int(1700000000000000i64 + i.to_i64())?
+        a.append_int(1500i64)?
+        a.append_text("{\"tool\":\"rg\"}")?
+        a.end_row()?
+    }
+}
+
+test "library version is non-empty" {
+    provide { duckdb.Sys } {
+        assert version().len() > 0u64
+    }
+}
+
+test "memory: exec DDL and DML, query returns typed rows" {
+    provide { duckdb.Sys } {
+        let db = Database.memory()?
+        defer Database.close(move db)
+        let _ = db.exec("CREATE TABLE t(id INTEGER, name VARCHAR, flag BOOLEAN, score DOUBLE)")?
+        let changed = db.exec("INSERT INTO t VALUES (1, 'a', true, 1.5), (2, 'b', false, 2.5)")?
+        assert changed == 2i64
+        let rows = db.query("SELECT id, name, flag, score, NULL AS note FROM t ORDER BY id")?
+        assert rows.columns.len() == 5u64
+        assert rows.items.len() == 2u64
+        let r0 = rows.items[0]
+        assert r0.vals[0] is .Int(1i64)
+        assert r0.vals[1] is .Text("a")
+        assert r0.vals[2] is .Bool(true)
+        assert r0.vals[3] is .Real(_)
+        assert r0.vals[4] is .Null
+    }
+}
+
+test "memory: exec runs multi-statement scripts" {
+    provide { duckdb.Sys } {
+        let db = Database.memory()?
+        defer Database.close(move db)
+        let _ = db.exec("CREATE TABLE m(v INTEGER); INSERT INTO m VALUES (1); INSERT INTO m VALUES (2);")?
+        let rows = db.query("SELECT count(*) FROM m")?
+        assert rows.items[0].vals[0] is .Int(2i64)
+    }
+}
+
+test "file-backed: append, close, reopen, read back" {
+    provide { duckdb.Sys, std.sys.SystemFs, std.sys.SystemEnv } {
+            let dir = std.r#test.TempDir.with_prefix("duckdb-file")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.r#test.TempDir.join(dir, "data.db")?
+        {
+            let db = Database.open(path)?
+            defer Database.close(move db)
+            let _ = db.exec("CREATE TABLE ev(id INTEGER, label VARCHAR)")?
+            let _ = db.exec("INSERT INTO ev VALUES (1, 'x'), (2, 'y'), (3, 'z')")?
+        }
+        {
+            let db = Database.open(path)?
+            defer Database.close(move db)
+            let rows = db.query("SELECT id, label FROM ev ORDER BY id")?
+            assert rows.items.len() == 3u64
+            assert rows.items[2].vals[0] is .Int(3i64)
+            assert rows.items[2].vals[1] is .Text("z")
+        }
+        {
+            let db = Database.open_read_only(path)?
+            defer Database.close(move db)
+            let rows = db.query("SELECT count(*) FROM ev")?
+            assert rows.items[0].vals[0] is .Int(3i64)
+        }
+    }
+}
+
+test "prepared statement: typed binds and repeated exec" {
+    provide { duckdb.Sys } {
+        let db = Database.memory()?
+        defer Database.close(move db)
+        let _ = db.exec("CREATE TABLE p(id INTEGER, name VARCHAR, score DOUBLE, tag VARCHAR)")?
+        let ins = db.prepare("INSERT INTO p VALUES (?, ?, ?, ?)")?
+        defer Statement.finish(move ins)
+        assert ins.param_count() == 4u64
+        for i in 0u64..5u64 {
+            ins.bind(1u64, .Int(i.to_i64() + 1i64))?
+            ins.bind_text(2u64, "row$i")?
+            ins.bind_float(3u64, 0.5)?
+            ins.bind_null(4u64)?
+            let n = ins.exec()?
+            assert n == 1i64
+        }
+        let rows = db.query("SELECT id, name FROM p ORDER BY id")?
+        assert rows.items.len() == 5u64
+        assert rows.items[4].vals[1] is .Text("row4")
+    }
+}
+
+test "prepared statement: timestamp and date binds" {
+    provide { duckdb.Sys } {
+        let db = Database.memory()?
+        defer Database.close(move db)
+        let _ = db.exec("CREATE TABLE t(ts TIMESTAMP, d DATE, tm TIME)")?
+        let ins = db.prepare("INSERT INTO t VALUES (?, ?, ?)")?
+        defer Statement.finish(move ins)
+        ins.bind_timestamp(1u64, 1700000000000000i64)?
+        ins.bind_date(2u64, 19723i32)?
+        ins.bind_time(3u64, 3600000000i64)?
+        let _ = ins.exec()?
+        let rows = db.query("SELECT ts, d, tm FROM t")?
+        let r0 = rows.items[0]
+        assert r0.vals[0] is .Int(1700000000000000i64)
+        assert r0.vals[1] is .Int(19723i64)
+        assert r0.vals[2] is .Int(3600000000i64)
+    }
+}
+
+test "appender: bulk rows land in the table" {
+    provide { duckdb.Sys } {
+        let db = Database.memory()?
+        defer Database.close(move db)
+        let _ = db.exec("CREATE TABLE a(id INTEGER, label VARCHAR, score DOUBLE)")?
+        let app = db.appender(.None, "a")?
+        let filled: Result<(), Error> = try { appender_fill(mut app, 1000u64)?; .Ok(()) } catch { e => .Err(e) }
+        Appender.close(move app)?
+        match filled {
+            .Err(_) => assert false,
+            .Ok(_) => {},
+        }
+        let rows = db.query("SELECT count(*), sum(id) FROM a")?
+        assert rows.items[0].vals[0] is .Int(1000i64)
+        assert rows.items[0].vals[1] is .Int(499500i64)
+    }
+}
+
+test "appender: timed 100k-row append to a file" {
+    provide { duckdb.Sys, std.sys.SystemFs, std.sys.SystemEnv } {
+            let dir = std.r#test.TempDir.with_prefix("duckdb-append100k")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.r#test.TempDir.join(dir, "big.db")?
+        let db = Database.open(path)?
+        defer Database.close(move db)
+        let _ = db.exec("CREATE TABLE spans(id BIGINT, name VARCHAR, start_us BIGINT, dur_us BIGINT, attrs VARCHAR)")?
+        let t0 = std.perf.now_ns()
+        let app = db.appender(.None, "spans")?
+        let filled: Result<(), Error> = try { appender_fill_spans(mut app, 100000u64)?; .Ok(()) } catch { e => .Err(e) }
+        Appender.close(move app)?
+        match filled {
+            .Err(_) => assert false,
+            .Ok(_) => {},
+        }
+        let ns = std.perf.now_ns() - t0
+        let rows = db.query("SELECT count(*) FROM spans")?
+        assert rows.items[0].vals[0] is .Int(100000i64)
+        // Reported for the receipts doc; keep a generous ceiling so machines don't flake.
+        assert ns < 60000000000u64
+    }
+}
+
+test "query_as decodes rows by column name" {
+    provide { duckdb.Sys } {
+        let db = Database.memory()?
+        defer Database.close(move db)
+        let _ = db.exec("CREATE TABLE todo(id INTEGER, title VARCHAR, done BOOLEAN)")?
+        let _ = db.exec("INSERT INTO todo VALUES (1, 'ship', true), (2, 'rest', false)")?
+        let todos = db.query_as<Todo>("SELECT done, id, title, 'extra' AS other FROM todo ORDER BY id")?
+        assert todos.len() == 2u64
+        assert todos[0].id == 1i64
+        assert todos[0].title == "ship"
+        assert todos[0].done
+        assert todos[1].id == 2i64
+        let one = db.query_one_as<Todo>("SELECT id, title, done FROM todo WHERE id = 2")?
+        assert one.title == "rest"
+        let none = db.query_opt_as<Todo>("SELECT id, title, done FROM todo WHERE id = 99")?
+        assert none is .None
+    }
+}
+
+test "query_as fails Decode on a missing column" {
+    provide { duckdb.Sys } {
+        let db = Database.memory()?
+        defer Database.close(move db)
+        let _ = db.exec("CREATE TABLE t(id INTEGER, title VARCHAR)")?
+        let _ = db.exec("INSERT INTO t VALUES (1, 'x')")?
+        let bad: Result<Vec<Todo>, Error> = try { .Ok(db.query_as<Todo>("SELECT id, title FROM t")?) } catch { e => .Err(e) }
+        match bad {
+            .Err(e) => assert e is .Decode { .. },
+            .Ok(_) => assert false,
+        }
+    }
+}
+
+test "errors: sql failure, missing table, constraint, transaction, open" {
+    provide { duckdb.Sys } {
+        let db = Database.memory()?
+        defer Database.close(move db)
+        let e1: Result<i64, Error> = try { .Ok(db.exec("SELEC nonsense")?) } catch { e => .Err(e) }
+        match e1 {
+            .Err(e) => assert e is .Sql { .. },
+            .Ok(_) => assert false,
+        }
+        let e2: Result<sql.Rows, Error> = try { .Ok(db.query("SELECT * FROM nonexistent")?) } catch { e => .Err(e) }
+        match e2 {
+            .Err(e) => assert e is .NotFound { .. } || e is .Sql { .. } || e is .Internal { .. },
+            .Ok(_) => assert false,
+        }
+        let _ = db.exec("CREATE TABLE u(id INTEGER PRIMARY KEY)")?
+        let _ = db.exec("INSERT INTO u VALUES (1)")?
+        let e3: Result<i64, Error> = try { .Ok(db.exec("INSERT INTO u VALUES (1)")?) } catch { e => .Err(e) }
+        match e3 {
+            .Err(e) => assert e is .Constraint { .. },
+            .Ok(_) => assert false,
+        }
+        db.begin()?
+        let e4: Result<(), Error> = try { .Ok(db.begin()?) } catch { e => .Err(e) }
+        match e4 {
+            .Err(e) => assert e is .Transaction { .. },
+            .Ok(_) => assert false,
+        }
+        db.rollback()?
+        let e5: Result<(), Error> = try { let opened = Database.open_read_only("/nonexistent-dir-xyz/no.db")?; Database.close(move opened); .Ok(()) } catch { e => .Err(e) }
+        match e5 {
+            .Err(e) => assert e is .Open { .. },
+            .Ok(_) => assert false,
+        }
+    }
+}
+
+test "errors: prepare failure and bad bind index" {
+    provide { duckdb.Sys } {
+        let db = Database.memory()?
+        defer Database.close(move db)
+        let e1: Result<(), Error> = try { let st = db.prepare("SELCT wrong (")?; Statement.finish(move st); .Ok(()) } catch { e => .Err(e) }
+        match e1 {
+            .Err(e) => assert e is .Sql { .. },
+            .Ok(_) => assert false,
+        }
+        let st = db.prepare("SELECT ?")?
+        defer Statement.finish(move st)
+        let e2: Result<(), Error> = try { .Ok(st.bind_int(5u64, 1i64)?) } catch { e => .Err(e) }
+        match e2 {
+            .Err(e) => assert e is .Parameter { .. },
+            .Ok(_) => assert false,
+        }
+    }
+}
+
+@derive(Eq, Show, sql.Row)
+priv struct UsageSpan {
+    priv day: i64,
+    priv ingested_at: i64,
+    priv total_tokens: i64,
+    priv in_orca: bool,
+    priv trace_flags: i64,
+    priv start_time_unix_nano: i64,
+    priv duration_ns: i64,
+    priv attributes: str,
+}
+
+priv fn append_usage(mut a: Appender) needs { Sys } fails { Error } {
+    for column in ["timezone", "record_kind", "day", "total_tokens", "source",
+                   "trace_id", "span_id", "in_orca", "ingested_at"] {
+        a.add_column(column)?
+    }
+    for tokens in [5000000000i64, 4000000000i64] {
+        a.begin_row()?
+        a.append_text("UTC")?
+        a.append_text("day_total")?
+        a.append_date(19723i32)?
+        a.append_int(tokens)?
+        a.append_text("fixture")?
+        a.append_text("0123456789abcdef0123456789abcdef")?
+        a.append_text("1122334455667788")?
+        a.append_bool(true)?
+        a.append_timestamp(1700000000000000i64)?
+        a.end_row()?
+    }
+}
+
+priv fn otel_span_columns(mut a: Appender) needs { Sys } fails { Error } {
+    for col in ["trace_id", "span_id", "parent_span_id", "name", "kind",
+                "start_time_unix_nano", "end_time_unix_nano", "status_code",
+                "status_message", "service_name", "service_version", "session_id",
+                "gen_ai_system", "gen_ai_request_model",
+                "gen_ai_usage_input_tokens", "gen_ai_usage_output_tokens",
+                "attributes", "events", "links"] {
+        a.add_column(col)?
+    }
+}
+
+priv fn otel_bad_columns(mut a: Appender) needs { Sys } fails { Error } {
+    for col in ["trace_id", "span_id", "name", "kind",
+                "start_time_unix_nano", "end_time_unix_nano", "service_name"] {
+        a.add_column(col)?
+    }
+    a.row([.Text("aa"), .Text("bb"), .Text("x"), .Text("BOGUS"),
+           .Int(1i64), .Int(2i64), .Text("svc")])?
+}
+
+test "Nina usage schema supports bulk append and typed reads" {
+    provide { duckdb.Sys, std.sys.SystemFs } {
+        let db = Database.memory()?
+        defer Database.close(move db)
+        // Exact tools/memex-usage/duckdb_schema.sql from dsa
+        // commit 01e136f268efbd381ad429c54a8fadd8b4ae729d.
+        let schema = std.sys.Fs.read_text("pkg/duckdb/fixtures/duckdb_schema.sql")?
+        let _ = db.exec(schema)?
+        let _ = db.exec(schema)?
+        let usage = db.appender(.None, "claude_archive")?
+        let filled = try append_usage(mut usage)
+        Appender.close(move usage)?
+        filled?
+        let _ = db.exec("""
+            INSERT INTO codex_archive(timezone, record_kind, day, total_tokens, source)
+                VALUES ('UTC', 'day_total', DATE '2024-01-01', 42, 'fixture');
+            INSERT INTO devin_history(archive_version, source_archive, day, slice_kind, slice_key, calls)
+                VALUES (2, 'fixture', DATE '2024-01-01', 'day_total', 'all', 3);
+            INSERT INTO devin_sessions(source_archive, session_id, request_id, event_ts_sec, day, model, billing_tier)
+                VALUES ('fixture', 'session', 'request', 1700000000.25, DATE '2024-01-01', 'model', 'tier');
+            INSERT INTO archive_watermarks(provider, archive_name, schema_version, source_path, source_size_bytes,
+                source_sha256, record_count, total_tokens, high_water_row_id)
+                VALUES ('devin', 'fixture', 1, '/fixture', 200, 'fixture', 2, 42, 7000000000);
+            """)?
+        let views = db.query("""
+            SELECT (SELECT count(*) FROM v_claude_days_latest),
+                   (SELECT total_tokens FROM v_codex_days_latest),
+                   (SELECT archive_version FROM v_devin_days_merged),
+                   (SELECT event_ts_sec FROM v_devin_sessions_dedup),
+                   (SELECT high_water_row_id FROM v_archive_watermarks_latest)
+            """)?
+        assert views.items[0].vals == [.Int(1i64), .Int(42i64), .Int(2i64), .Real(1700000000.25), .Int(7000000000i64)]
+        // A command wrapper supplies only the columns it knows; add_column leaves
+        // ingest_id (nextval), ingested_at (CURRENT_TIMESTAMP), trace_flags,
+        // duration_ns (generated), and the rest to the engine.
+        let app = db.appender(.None, "otel_spans")?
+        assert app.column_count() == 28i64
+        let fill: Result<(), Error> = try {
+            otel_span_columns(mut app)?
+            for span_id in ["1122334455667788", "8877665544332211"] {
+                app.row([.Text("0123456789abcdef0123456789abcdef"), .Text(span_id.clone()), .Null,
+                         .Text("lina test"), .Text("CLIENT"),
+                         .Int(1766016000000000000i64), .Int(1766016000001500000i64),
+                         .Text("OK"), .Null,
+                         .Text("lina.cli"), .Text("0.1.0"), .Text("sess-42"),
+                         .Null, .Null, .Null, .Null,
+                         .Text("{\"openinference.span.kind\":\"CHAIN\"}"),
+                         .Text("[{\"name\":\"cmd_start\"}]"), .Null])?
+            }
+            .Ok(())
+        } catch { e => .Err(e) }
+        Appender.close(move app)?
+        match fill {
+            .Err(_) => assert false,
+            .Ok(_) => {},
+        }
+        let rows = db.query("SELECT ingest_id, ingested_at IS NOT NULL, trace_flags, trace_state IS NULL, kind, duration_ns, status_code, attributes, events, session_id, resource_attributes IS NULL FROM otel_spans ORDER BY ingest_id")?
+        assert rows.items.len() == 2u64
+        let r = rows.items[0].vals
+        assert r[0] is .Int(7i64)
+        assert r[1] is .Bool(true)
+        assert r[2] is .Int(1i64)
+        assert r[3] is .Bool(true)
+        assert r[4] is .Text("CLIENT")
+        assert r[5] is .Int(1500000i64)
+        assert r[6] is .Text("OK")
+        assert r[7] is .Text("{\"openinference.span.kind\":\"CHAIN\"}")
+        assert r[8] is .Text("[{\"name\":\"cmd_start\"}]")
+        assert r[9] is .Text("sess-42")
+        assert r[10] is .Bool(true)
+
+        let joined = db.query_as<UsageSpan>("""
+            SELECT u.day, u.ingested_at, u.total_tokens, u.in_orca, s.trace_flags,
+                   s.start_time_unix_nano, s.duration_ns, s.attributes
+            FROM v_claude_days_latest u JOIN otel_spans s USING (trace_id, span_id)
+            """)?
+        assert joined == [UsageSpan {
+            day: 19723i64,
+            ingested_at: 1700000000000000i64,
+            total_tokens: 5000000000i64,
+            in_orca: true,
+            trace_flags: 1i64,
+            start_time_unix_nano: 1766016000000000000i64,
+            duration_ns: 1500000i64,
+            attributes: "{\"openinference.span.kind\":\"CHAIN\"}",
+        }]
+
+        // A second appender writing a bad `kind` trips the CHECK constraint.
+        let app2 = db.appender(.None, "otel_spans")?
+        let row_bad: Result<(), Error> = try { otel_bad_columns(mut app2)?; .Ok(()) } catch { e => .Err(e) }
+        let close_bad: Result<(), Error> = try { Appender.close(move app2)?; .Ok(()) } catch { e => .Err(e) }
+        assert row_bad is .Err(_) || close_bad is .Err(_)
+    }
+}
