@@ -1,0 +1,90 @@
+// tool_ergonomics.lina (the wishlist's demo 09) — Build receipt and artifact probe tool:
+// typed CLI subcommands/flags (`Path`, enums, units), `Path` files, `process::output`,
+// typed `Sqlite::query_as<T>`, `json` encode/decode, loopback `http` serving + typed fetch, and `defer` cleanup.
+
+use std::{Path, cli, http, json, process};
+
+enum OutFormat { Json, Compact }
+
+enum Subcmd {
+    Record { target: str, cmd: str, args: [str] = [] },
+    Report { min_code: int = 0 },
+}
+
+struct ToolArgs {
+    workspace: Path @help("Scratch directory for receipts and SQLite store"),
+    format: OutFormat = OutFormat::Json @short("f"),
+    timeout: s = 5.0s,
+    action: Subcmd,
+}
+
+struct RunRow {
+    target: str,
+    code: int,
+    stdout: str,
+    digest: str,
+}
+
+struct PublishedReport {
+    host_kernel: str,
+    total_runs: int,
+    rows: [RunRow],
+}
+
+fn init_db(db_file: Path) -> Sqlite! {
+    let db = Sqlite::open_rw(db_file)?
+    db.exec_batch("CREATE TABLE IF NOT EXISTS runs (target TEXT PRIMARY KEY, code INT NOT NULL, stdout TEXT NOT NULL, digest TEXT NOT NULL)")?
+    db
+}
+
+fn record_target(db: Sqlite, root: Path, target: str, cmd: str, args: [str]) -> RunRow! {
+    let out = process::output(cmd, args)?
+    let clean = out.stdout.trim()
+    let log_file = root / f"{target}.log"
+    log_file.write_text(clean)?
+    let digest = log_file.sha256()?
+    let _ = db.exec("INSERT OR REPLACE INTO runs VALUES (?, ?, ?, ?)", (target, out.code, clean, digest))?
+    RunRow { target, code: out.code, stdout: clean, digest }
+}
+
+fn publish_and_fetch(root: Path, db: Sqlite, min_code: int, timeout: s) -> PublishedReport! {
+    let uname = process::output("uname", ["-s"])?.stdout.trim()
+    let rows = db.query_as<RunRow>(
+        "SELECT target, code, stdout, digest FROM runs WHERE code >= ? ORDER BY target",
+        (min_code,),
+    )?
+    let report = PublishedReport { host_kernel: uname, total_runs: rows.len(), rows }
+    let report_path = root / "report.json"
+    report_path.write_text(json::encode(report)?)?
+
+    let srv = http::serve_dir(root, port = 0, headers = ["X-Tool: lina-probe"])?
+    defer http::stop(srv)!
+    let fetched = http::get_json<PublishedReport>(f"{srv.url}/report.json", timeout = timeout)?
+    let hits = http::served(srv, true)
+    check hits.len() == 1 && hits[0].status == 200
+    fetched
+}
+
+check {
+    let tmp = Path::mkdtemp("lina-tool-wish-")!
+    defer tmp.remove()!
+    let parsed = cli::parse<ToolArgs>([
+        "--workspace", tmp.to_string(),
+        "-f", "Json",
+        "--timeout", "3s",
+        "record", "--target", "smoke", "--cmd", "/bin/echo", "--args", "green-build",
+    ])!
+    let db = init_db(parsed.workspace / "runs.sqlite")!
+    defer db.close()
+    check cli::parse<ToolArgs>(cli::to_args(parsed))!.timeout == 3s
+    match parsed.action {
+        Record { target, cmd, args } => {
+            let r = record_target(db, parsed.workspace, target, cmd, args)!
+            check r.code == 0 && r.stdout == "green-build" && r.digest.len() == 64
+        }
+        Report { .. } => { check false }
+    }
+    let _ = record_target(db, parsed.workspace, "lint", "/usr/bin/true", [])!
+    let got = publish_and_fetch(parsed.workspace, db, 0, parsed.timeout)!
+    got.total_runs == 2 && got.rows[0].target == "lint" && got.rows[1].stdout == "green-build" && got.host_kernel.len() > 0
+}

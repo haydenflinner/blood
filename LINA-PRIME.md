@@ -158,6 +158,12 @@ State on 2026-12-28 (run `lina test lina/examples` for the live answer):
   on the built-in `Clock` and `Random`, so a `check` can pin the time and
   the seed. A handler is passed as a hidden generic parameter, the same
   way top-level state is, so calls are direct and nothing is shared.
+  A function that installs a handler for its callback says so after the
+  parameter (`fn under(run: () -> int needs { Clock })`), and a closure
+  given there may use the pact with no handler around it; a function and
+  a closure that share one lent handler need nothing written, the
+  function hands it over for each call (`lina/examples/callback_needs.lina`).
+  A closure kept as a value cannot use a handler from outside it.
 - **A second engine.** `lina/vm` (built by a separate agent on this
   frontend) checks a source and runs it on a register tape in 0.19 ms
   natively and 12 ms cold in a browser, for the subset it supports; see
@@ -327,7 +333,13 @@ Language:
   raises `http::HttpError` (`Status { url, status, body }`, `Connect`, `Tls`,
   `Timeout`, `Invalid`, `Server`, `Other`), so a caller writes
   `IoError::NotFound { path, .. } => ..` instead of `e.contains(..)`;
-  `json::decode` and `cli::parse` still raise `str`; a `str`
+  `json::decode` raises `json::DecodeError` (`Syntax`, `MissingField { path,
+  field }`, `WrongType { path, expected }`, `UnknownVariant { path, name }`,
+  `Refinement { path }`, each with its `message`; `path` has no leading `.`)
+  and checks each `where` refinement of the target type, so a `Port` of 99999
+  or an empty `NonEmpty` fails as `Refinement` instead of decoding (`--vm`
+  refuses a decode of a refined type; the TypeScript generator refuses a
+  pattern on `json::DecodeError`). `cli::parse` still raises `str`; a `str`
   method on a typed error is refused with that hint, and `f"{e}"` still gives
   the old message. Because a
   raised template is rendered to `str` where raised, `e is Template` and

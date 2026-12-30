@@ -21,6 +21,8 @@ pub struct FieldInfo {
     pub name: str
     pub ty: Ty
     pub has_default: bool
+    /// Default expression (`ExprId.raw`), if declared.
+    pub default: Option<u32> = .None
 }
 
 pub struct StructInfo {
@@ -186,6 +188,8 @@ pub enum Builtin {
     FsExists
     /// `x.to_str()`: formats any value as a `str`.
     ToStr
+    /// `r.ok()`: converts `T!` into `T?`, dropping the raise payload.
+    ResultOk
     /// `fs::cwd()`: returns the current working directory (`str!`).
     FsCwd
     /// `fs::list_dir(path)`: lists entries directly inside `path` (`[str]!`).
@@ -283,8 +287,14 @@ pub struct Checked {
     pub inline_closures: Vec<InlineClosureInfo> = []
     /// Units written in source order `(dim, text, scale)` for display selection (`lina.echo.unit`).
     pub written_units: Vec<(Dim, str, f64)> = []
+    /// Exact integer quantity literals folded at compile time (`ExprId.raw -> count_or_base`).
+    pub folded_int_lits: Map<u32, i64> = Map.new()
+    /// Exact decimal quantity literals folded at compile time (`ExprId.raw -> decimal_text`).
+    pub folded_float_lits: Map<u32, str> = Map.new()
     /// Explicit type arguments to emit at generic call sites where Blood cannot infer them.
     pub call_type_args: Map<u32, Vec<Ty>> = Map.new()
+    /// Resolved type arguments for every generic function call site (`ExprId.raw` -> args).
+    pub resolved_type_args: Map<u32, Vec<Ty>> = Map.new()
     /// Generic-to-generic call edges for transitive bound propagation.
     pub bound_edges: Vec<BoundEdge> = []
     /// Local slots of function-typed parameters on generic functions (second-class callbacks).
@@ -360,6 +370,8 @@ pub struct Checked {
     pub narrow_reads: Map<u32, str> = Map.new()
     /// Top-level `let (a, b) = ...` statements mapped to `(first_global_idx, count)`.
     pub letpat_globals: Map<u32, (u32, u32)> = Map.new()
+    /// Local `let pat = ...` statements (`StmtId.raw`) mapped to the local slots they bind.
+    pub let_pat_slots: Map<u32, Vec<u32>> = Map.new()
     /// Narrowed local/field reads emitted as `lina.rt.unwrap_some(...)` instead of shadowing.
     pub narrow_unwraps: Map<u32, bool> = Map.new()
     /// Narrow condition/flip/exit ids whose emitted Blood must use `.Some(_)` / `.None` without shadowing.
@@ -419,6 +431,18 @@ pub struct Checked {
     pub effect_calls: Map<u32, EffectCallInfo> = Map.new()
     /// Hidden effect handler argument sources for calls to functions with `needs { ... }`.
     pub call_effect_args: Map<u32, Vec<EffectArgSource>> = Map.new()
+    /// By callback parameter slot: the pacts whose handler the function gives the callback at
+    /// each call, in the order they lead the callback's arguments (after any hubs).
+    pub cb_fx: Map<u32, Vec<u32>> = Map.new()
+    /// Parallel to `cb_fx`: true when a closure given to the parameter changes the handler.
+    pub cb_fx_mut: Map<u32, Vec<bool>> = Map.new()
+    /// By call through a callback parameter (`ExprId.raw`): where each handler of `cb_fx` comes from.
+    pub cb_call_fx: Map<u32, Vec<EffectArgSource>> = Map.new()
+    /// By argument that gives a callback parameter on (`ExprId.raw`): where each handler of the
+    /// given-on parameter comes from (`.Param` when the receiving parameter hands it).
+    pub cb_forward_fx: Map<u32, Vec<EffectArgSource>> = Map.new()
+    /// By pact: true when some callback is handed its handler, so the pact lowers to a closed enum.
+    pub cb_fx_pacts: Vec<bool> = []
     /// True per function that reads the built-in `Clock` effect (directly or transitively).
     pub fn_uses_clock: Vec<bool> = []
     /// True per function that reads the built-in `Random` effect (directly or transitively).
@@ -437,6 +461,12 @@ pub struct Checked {
     pub json_decode_tys: Map<u32, Ty> = Map.new()
     /// Target struct sites for typed `cli::parse` / `cli::parse_or_exit` (`ExprId.raw -> CliParseSite`).
     pub cli_parse_tys: Map<u32, CliParseSite> = Map.new()
+    /// Field plans of typed CLI target structs, flattened structs included (struct index -> plan).
+    pub cli_plans: Map<u32, CliPlan> = Map.new()
+    /// Field plans of subcommand variants (`cli_variant_key(enum, variant)` -> plan).
+    pub cli_variant_plans: Map<u64, CliPlan> = Map.new()
+    /// Typed SQLite reads (`db.query_as<Row>(..)`, `ExprId.raw -> SqlRowSite`).
+    pub sql_row_sites: Map<u32, SqlRowSite> = Map.new()
     /// True per struct whose fields transitively hold a function type mentioning a type parameter.
     pub fn_generic_structs: Vec<bool> = []
     /// True per enum whose variants transitively hold a function type mentioning a type parameter.
@@ -553,6 +583,10 @@ priv struct GenericJsonCall {
 pub struct CliParseSite {
     pub struct_idx: u32
     pub is_exit: bool
+    /// True when some field of the target reads the environment (`@env`).
+    pub needs_env: bool = false
+    /// True for `cli::to_args(value)`, which renders a value back into words.
+    pub to_args: bool = false
 }
 
 priv struct Local {
@@ -607,6 +641,8 @@ priv struct Checker {
     escaping_generic_params: Vec<Vec<bool>> = []
     /// Struct indices of `space` declarations with at least one invalid (non-`Opp`) field.
     priv bad_spaces: Set<u32> = Set.new()
+    /// Literal quantity sites keyed by `(span.start, span.end)` for exact step-slot diagnostics.
+    priv quantity_lit_spans: Map<(u32, u32), QuantityLitSite> = Map.new()
     /// Top-level `let` statement ids in the current function whose unannotated binding is returned.
     ret_hint_stmts: Vec<u32> = []
     /// Active `where` facts known to hold inside the function currently being checked.
@@ -675,6 +711,31 @@ priv struct Checker {
     fn_local_ranges: Vec<(u32, u32)> = []
     /// Call edges to functions with `needs { ... }` for propagating `inout self` mutability.
     effect_edges: Vec<EffectEdge> = []
+    /// The pacts written as `needs { .. }` after a function-typed parameter, by
+    /// `(function, parameter index)`.
+    cb_fx_declared: Map<(u32, u32), Vec<u32>> = Map.new()
+    /// The pacts whose handler the closures given to a callback parameter change, by
+    /// `(function, parameter index)`.
+    cb_fx_mut: Map<(u32, u32), Vec<u32>> = Map.new()
+    /// How many of `active_effects` were in force where the innermost closure kept as a
+    /// value begins; that closure cannot use them.
+    fx_closure_floor: u64 = 0
+    /// The pacts whose handler the closures given to a callback parameter use at all.
+    cb_fx_read: Map<(u32, u32), Vec<u32>> = Map.new()
+    /// The pacts each callback parameter hands to its callback, settled after checking.
+    cb_fx_handed: Map<(u32, u32), Vec<u32>> = Map.new()
+    /// Handlers in force where a closure is written, kept for closures whose callback
+    /// parameter turns out not to hand that pact.
+    cb_lex: Vec<CbSupplier> = []
+    /// Uses of handlers that a callback parameter may hand, settled after checking.
+    cb_uses: Vec<CbUse> = []
+    /// Calls through function-typed parameters, settled after checking.
+    cb_calls: Vec<CbCall> = []
+    /// Callback parameters given on as arguments, settled after checking.
+    cb_forwards: Vec<CbForward> = []
+    /// The parameter `(function, parameter index)` that the callback argument being checked
+    /// is given to.
+    cb_arg_to: Option<(u32, u32)> = .None
     /// Stack of active `with Clock = Clock::fixed(...)` binding slot ids.
     active_clock: Vec<u32> = []
     /// Stack of active `with Random = Random::seeded(...)` binding slot ids.
@@ -914,7 +975,11 @@ priv fn build_decl_checker(m: lina.syntax.Module) -> Checker {
                 let ty = resolve_type(mut c, m, f.ty)
                 c.allow_generic_fn = prev_allow
                 check_no_span(mut c, f.span, ty, "stored in a struct field")
-                fields.push(FieldInfo { name: f.name.clone(), ty, has_default: f.default is .Some(_) })
+                let def_raw: Option<u32> = match f.default {
+                    .Some(d) => .Some(d.raw)
+                    .None => .None
+                }
+                fields.push(FieldInfo { name: f.name.clone(), ty, has_default: f.default is .Some(_), default: def_raw })
             }
             c.type_params = saved_tp
             c.self_ty = saved_self
@@ -966,6 +1031,7 @@ priv fn build_decl_checker(m: lina.syntax.Module) -> Checker {
                 let (eff_pacts, eff_muts) = resolve_fn_effect_needs(mut c, def)
                 c.out.fn_effect_needs.push(eff_pacts)
                 c.out.fn_effect_mut.push(eff_muts)
+                resolve_param_effect_needs(mut c, def, fn_idx)
                 c.out.fn_uses_clock.push(false)
                 c.out.fn_uses_random.push(false)
                 continue
@@ -1071,6 +1137,7 @@ priv fn build_decl_checker(m: lina.syntax.Module) -> Checker {
             let (eff_pacts, eff_muts) = resolve_fn_effect_needs(mut c, def)
             c.out.fn_effect_needs.push(eff_pacts)
             c.out.fn_effect_mut.push(eff_muts)
+            resolve_param_effect_needs(mut c, def, fn_idx)
             c.out.fn_uses_clock.push(false)
             c.out.fn_uses_random.push(false)
         }
@@ -1150,6 +1217,7 @@ priv fn check_bodies_pass(mut c: Checker, m: lina.syntax.Module) {
                             c.out.globals.push(GlobalInfo { name: lname, ty, is_const: false })
                             note_global_def(mut c, g_idx, m.stmt(s).span)
                         }
+                        let _ = c.out.let_pat_slots.remove(s.raw)
                         c.locals.truncate(mark)
                         c.out.letpat_globals.insert(s.raw, (first, count))
                     }
@@ -1259,7 +1327,7 @@ priv fn check_bodies_pass(mut c: Checker, m: lina.syntax.Module) {
             for k in 0..c.out.fns[next_fn].params.len() {
                 let name = c.out.fns[next_fn].params[k].name.clone()
                 let ty = c.out.fns[next_fn].params[k].ty.clone()
-                let slot = bind(mut c, name, ty.clone(), true)
+                let slot = bind(mut c, name.clone(), ty.clone(), true)
                 c.out.locals[slot].inout = c.out.fns[next_fn].params[k].inout
                 if k < def.params.len() { note_local_def(mut c, slot, def.params[k].span) }
                 c.out.fns[next_fn].params[k].slot = slot
@@ -1269,6 +1337,10 @@ priv fn check_bodies_pass(mut c: Checker, m: lina.syntax.Module) {
                 if (c.out.fns[next_fn].type_params.len() > 0 && ty is .Fn { .. } && has_param(ty) && !c.out.fns[next_fn].params[k].inout && !is_escaping_generic_param(c, next_fn.to_u32(), k))
                     || (ty is .Fn { .. } && is_call_only_param(c, next_fn.to_u32(), k)) {
                     c.out.callback_params.push(slot)
+                } else if c.cb_fx_declared.lookup((next_fn.to_u32(), k.to_u32())) is .Some(_) {
+                    let at = if k < def.params.len() { def.params[k].span } else { def.span }
+                    report(mut c, at, "`needs` after parameter `$name` is for a callback that is only called or given on: `$name` is stored, returned or not a function")
+                    let _ = c.cb_fx_declared.remove((next_fn.to_u32(), k.to_u32()))
                 }
             }
             c.ret = c.out.fns[next_fn].ret.clone()

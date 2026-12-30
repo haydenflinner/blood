@@ -73,6 +73,12 @@ priv struct ActiveEffect {
     with_site: Option<(u32, u64)> = .None
     /// Variable name for refusal diagnostics when neither `lent` nor `owned`.
     place_name: Option<str> = .None
+    /// When a callback parameter hands this handler to the closure being checked,
+    /// `(function, parameter index)` of that parameter.
+    cb_site: Option<(u32, u32)> = .None
+    /// For a `cb_site` handler that is not written on the parameter: index in
+    /// `Checker.cb_lex` of the handler in force where the closure is written.
+    cb_lex: Option<u32> = .None
     span: lina.syntax.Span
 }
 
@@ -81,8 +87,8 @@ priv struct ActiveEffect {
 priv struct EffectEdge {
     callee: u32
     need_idx: u64
-    fn_need: Option<(u32, u64)> = .None
-    with_site: Option<(u32, u64)> = .None
+    /// The handler the call passes for that need.
+    supplier: CbSupplier
 }
 
 /// Records one call edge for transitive propagation of built-in `Clock` and `Random`.
@@ -180,24 +186,19 @@ priv fn find_active_effect(c: Checker, p_idx: u32) -> Option<u64> {
     .None
 }
 
+/// Refuses a use of the handler at `ae_idx` by `what` from inside a closure that is kept as
+/// a value (bound to a name, stored or returned) when the handler was put in force outside
+/// that closure: the closure may be called after the handler is gone, and it runs as a
+/// function of its own that is not given the handler.
+priv fn refuse_kept_closure_effect(mut c: Checker, at: lina.syntax.Span, ae_idx: u64, what: str) {
+    if ae_idx >= c.fx_closure_floor { return }
+    let pname = c.out.pacts[c.active_effects[ae_idx].pact].name.clone()
+    report(mut c, at, "`$what` needs `$pname`, and this closure is kept as a value, so it cannot use the `$pname` handler in force around it: put `with $pname = handler { .. }` inside the closure, or pass the closure straight to a parameter that only calls it")
+}
+
 /// Marks the active effect handler at index `ae_idx` as requiring mutable (`inout self`) access.
 priv fn mark_active_effect_mut(mut c: Checker, ae_idx: u64) {
-    let fn_need = c.active_effects[ae_idx].fn_need
-    let with_site = c.active_effects[ae_idx].with_site
-    if fn_need is .Some((f_idx, k)) {
-        let fi = f_idx.to_u64()
-        if fi < c.out.fn_effect_mut.len() && k < c.out.fn_effect_mut[fi].len() {
-            c.out.fn_effect_mut[fi][k] = true
-        }
-    }
-    if with_site is .Some((we, bi)) {
-        if c.out.with_bindings.lookup(we) is .Some(list) {
-            if bi < list.len() {
-                list[bi].mut_used = true
-                c.out.with_bindings.insert(we, move list)
-            }
-        }
-    }
+    let _ = mark_supplier_mut(mut c, supplier_of(c, ae_idx))
 }
 
 /// Returns the refusal message for calling `callee_name` when pact `pact_name` has no handler in scope.
@@ -228,14 +229,11 @@ priv fn check_call_effects(mut c: Checker, at: lina.syntax.Span, id: lina.syntax
     for k in 0..c.out.fn_effect_needs[ci].len() {
         let p_idx = c.out.fn_effect_needs[ci][k]
         if find_active_effect(c, p_idx) is .Some(ae_idx) {
-            let ae = c.active_effects[ae_idx]
-            args.push(ae.source)
-            c.effect_edges.push(EffectEdge {
-                callee
-                need_idx: k
-                fn_need: ae.fn_need
-                with_site: ae.with_site
-            })
+            refuse_kept_closure_effect(mut c, at, ae_idx, callee_name)
+            let supplier = supplier_of(c, ae_idx)
+            note_cb_use(mut c, ae_idx, id.raw, .Some(args.len()))
+            args.push(supplier.source)
+            c.effect_edges.push(EffectEdge { callee, need_idx: k, supplier })
         } else {
             let pact_name = c.out.pacts[p_idx].name.clone()
             report(mut c, at, missing_effect_msg(c, callee_name, pact_name))
@@ -273,6 +271,7 @@ priv fn try_effect_path_call(
         report(mut c, at, msg)
         return .Some(.Error)
     }
+    refuse_kept_closure_effect(mut c, at, ae_idx, "$owner::$name")
     let ae_source = c.active_effects[ae_idx].source
     let ae_lent = c.active_effects[ae_idx].lent
     let ae_owned = c.active_effects[ae_idx].owned
@@ -300,6 +299,7 @@ priv fn try_effect_path_call(
         source: ae_source
         is_mut: msig.self_inout
     })
+    note_cb_use(mut c, ae_idx, id.raw, .None)
     .Some(subst_pact_ty(msig.ret, self_ty, [], []))
 }
 
@@ -328,6 +328,27 @@ priv fn check_with(
     for bi in 0..bindings.len() {
         let b = bindings[bi]
         let p_opt = find_pact(c, b.name)
+        if p_opt is .None && b.name == "Random" && m.expr(b.value).kind is .Unary { op: .Borrow, operand } {
+            // `with Random = &h` lends an `explore::Replay`: the region's random draws take
+            // their values from `h`, and `h` keeps what it saw when the region ends.
+            let hty = infer(mut c, m, operand, .None)
+            if !is_replay_handler(c, hty) || !(m.expr(operand).kind is .Name(_)) {
+                report(mut c, b.span, "expected `Random::seeded(seed)`, or `&h` for a local `h` that is an `explore::Replay`, as the `Random` handler")
+            }
+            c.with_seq += 1
+            let slot_id = c.with_seq
+            infos.push(WithBindingInfo {
+                pact: 0
+                builtin_fx: .Some(.Random)
+                slot_id
+                lent: true
+                place_expr: operand.raw
+                span: b.span
+            })
+            c.active_random.push(slot_id)
+            pushed_random += 1
+            continue
+        }
         if p_opt is .None && (b.name == "Clock" || b.name == "Random") {
             let bfx: BuiltinFx = if b.name == "Clock" { .Clock } else { .Random }
             let want_builtin: Builtin = if bfx == .Clock { .ClockFixed } else { .RandomSeeded }
@@ -538,24 +559,11 @@ priv fn finalize_effects(mut c: Checker) {
             let ci = edge.callee.to_u64()
             if ci >= c.out.fn_effect_mut.len() || edge.need_idx >= c.out.fn_effect_mut[ci].len() { continue }
             if !c.out.fn_effect_mut[ci][edge.need_idx] { continue }
-            if edge.fn_need is .Some((cf, ck)) {
-                let cfi = cf.to_u64()
-                if cfi < c.out.fn_effect_mut.len() && ck < c.out.fn_effect_mut[cfi].len() && !c.out.fn_effect_mut[cfi][ck] {
-                    c.out.fn_effect_mut[cfi][ck] = true
-                    changed = true
-                }
-            }
-            if edge.with_site is .Some((we, bi)) {
-                if c.out.with_bindings.lookup(we) is .Some(list) {
-                    if bi < list.len() && !list[bi].mut_used {
-                        list[bi].mut_used = true
-                        c.out.with_bindings.insert(we, move list)
-                        changed = true
-                    }
-                }
-            }
+            if mark_supplier_mut(mut c, edge.supplier) { changed = true }
         }
+        if grow_callback_muts(mut c) { changed = true }
     }
+    resolve_callback_effects(mut c)
     // Check copied (non-lent, non-owned) `with` bindings that transitively call `inout self`.
     // Deduplicate against direct `P::method()` refusals by only checking `with_bindings` whose
     // `mut_used` was set by transitive edges (or when `with_site` is not lent/owned).
@@ -591,4 +599,9 @@ priv fn finalize_effects(mut c: Checker) {
 /// Helper: span of an expression id in `m`.
 priv fn expr_span_of(m: lina.syntax.Module, raw: u32) -> lina.syntax.Span {
     m.expr(lina.syntax.ExprId { raw }).span
+}
+
+/// True for `explore::Replay`, the handler `with Random = &h` lends to random draws.
+pub fn is_replay_handler(c: Checker, t: Ty) -> bool {
+    c.out.unwrap_refined(t) is .Struct(si) && c.out.structs[si].name == "explore::Replay"
 }

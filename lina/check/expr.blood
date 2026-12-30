@@ -263,6 +263,14 @@ priv fn check_method_on_ty(
     if (name == "round" || name == "floor" || name == "ceil") && args.len() == 1 {
         if check_round_to_step(mut c, m, at, id, recv, c.out.unwrap_refined(r), name, args[0].value) is .Some(t) { return t }
     }
+    if c.out.unwrap_refined(r) is .Fallible(inner) && name == "ok" {
+        c.out.target[id.raw] = .Builtin(.ResultOk)
+        if args.len() != 0 {
+            report(mut c, at, "`ok` takes 0 argument(s), found ${args.len()}")
+            for a in args { let _ = infer(mut c, m, a.value, .None) }
+        }
+        return if inner is .Nullable(_) { inner.clone() } else { .Nullable(inner.clone()) }
+    }
     if member_of(c.out.unwrap_refined(r), name) is .Some(mem) && !mem.property {
         let rbase = c.out.unwrap_refined(r)
         if name == "index_of" && args.len() == 1 && rbase is .List(elem) {
@@ -383,10 +391,28 @@ priv fn infer_kind(mut c: Checker, m: lina.syntax.Module, id: lina.syntax.ExprId
         .Quantity { number, unit } => {
             let n = infer(mut c, m, number, .None)
             if c.out.parse_unit_expr_in(unit) is .Some(u) {
+                if (u.dim.step == 0 || n is .Int) && expr_exact_dec(m, number) is .Some(ndec) {
+                    c.quantity_lit_spans.insert((at.start, at.end), QuantityLitSite {
+                        number: ndec.clone()
+                        unit: u
+                        unit_text: unit.clone()
+                    })
+                    if unwrap_step_slot_hint(c.out, hint) is .Some(dw) && u.dim.step != dw.step {
+                        if try_fold_quantity_into_step(c.out, ndec, u, dw) is .Some((out_dim, count_i64)) {
+                            record_unit(mut c, move unit.clone(), u.dim, u.scale)
+                            c.out.folded_int_lits.insert(id.raw, count_i64)
+                            c.out.target[id.raw] = .Unit(1.0)
+                            return Ty.int_number(out_dim)
+                        }
+                    }
+                }
                 record_unit(mut c, move unit.clone(), u.dim, u.scale)
                 if u.dim.step != 0 {
                     // `lina.unit.int-scaled`: the literal is a whole count of the unit itself.
                     if n is .Int {
+                        if m.expr(number).kind is .Int(iv) {
+                            c.out.folded_int_lits.insert(id.raw, iv)
+                        }
                         c.out.target[id.raw] = .Unit(1.0)
                         return Ty.int_number(u.dim)
                     }
@@ -396,10 +422,16 @@ priv fn infer_kind(mut c: Checker, m: lina.syntax.Module, id: lina.syntax.ExprId
                     return .Error
                 }
                 if u.kind == .Integer && n is .Int {
+                    if fold_quantity_exact(m, number, u, .FloatLit) is .Some(.Int(iv)) {
+                        c.out.folded_int_lits.insert(id.raw, iv)
+                    }
                     c.out.target[id.raw] = .Unit(u.scale)
                     return Ty.int_number(u.dim)
                 }
                 widen(mut c, number, n)
+                if fold_quantity_exact(m, number, u, .FloatLit) is .Some(.Decimal(dec)) {
+                    c.out.folded_float_lits.insert(id.raw, dec)
+                }
                 c.out.target[id.raw] = .Unit(u.scale)
                 return Ty.number(u.dim)
             }
@@ -457,6 +489,9 @@ priv fn infer_kind(mut c: Checker, m: lina.syntax.Module, id: lina.syntax.ExprId
                             c.closure_inout_captures.push((c.frames[fk].closure, slot, at))
                         }
                     }
+                }
+                if c.cb_arg_expr == .Some(id.raw) {
+                    note_callback_forward(mut c, id, slot, c.cb_arg_to, at)
                 }
                 if is_callback_param(c.out, slot) && c.cb_allow_expr != .Some(id.raw) {
                     report(mut c, at, "`$n` is a generic function parameter, so it can only be called or passed to another callback parameter — it cannot be stored or returned")
@@ -736,11 +771,30 @@ priv fn infer_kind(mut c: Checker, m: lina.syntax.Module, id: lina.syntax.ExprId
                 }
                 return if targs.len() > 0 { subst_ty(sub.ret, targs) } else { sub.ret.clone() }
             }
+            if b is .List(inner) {
+                let prev_a = c.in_assign_target
+                c.in_assign_target = false
+                let idx_ty = infer(mut c, m, index, .None)
+                c.in_assign_target = prev_a
+                if idx_ty is .List(elem_ty) && c.out.unwrap_refined(elem_ty) is .Int {
+                    if c.in_assign_target {
+                        report(mut c, at, "gather indexing `xs[ids]` cannot be assigned into yet")
+                    }
+                    return .List(inner.clone())
+                }
+                if !(idx_ty is .Error) {
+                    if fits_out(c.out, idx_ty, .Int) is .Some(co) {
+                        c.out.coerce[index.raw] = co
+                    } else {
+                        report_mismatch(mut c, m.expr(index).span, idx_ty, .Int)
+                    }
+                }
+                return inner.clone()
+            }
             let prev_a = c.in_assign_target
             c.in_assign_target = false
             expect(mut c, m, index, .Int)
             c.in_assign_target = prev_a
-            if b is .List(inner) { return inner.clone() }
             if b is .Span(inner) { return inner.clone() }
             if b is .Simd(shape) { return shape.elem() }
             if b is .Str { return .Str }
@@ -865,6 +919,17 @@ priv fn infer_kind(mut c: Checker, m: lina.syntax.Module, id: lina.syntax.ExprId
             }
             if infer_neg_lit_with_hint(mut c, m, at, operand, hint) is .Some(nt) { return nt }
             let t = c.out.unwrap_refined(infer(mut c, m, operand, hint))
+            if m.expr(operand).kind is .Quantity { .. } {
+                let op_sp = m.expr(operand).span
+                if c.quantity_lit_spans.get_view((op_sp.start, op_sp.end)) is .Some(site) {
+                    let neg_site = QuantityLitSite {
+                        number: site.number.negated()
+                        unit: site.unit
+                        unit_text: site.unit_text.clone()
+                    }
+                    c.quantity_lit_spans.insert((at.start, at.end), neg_site)
+                }
+            }
             if number_dim(t) is .Some(_) || t is .Num(_) || t is .Error { return t }
             if try_inherent_unary_op(mut c, m, at, id, operand, t, "neg") is .Some(it) {
                 return it
@@ -1268,6 +1333,7 @@ priv fn infer_kind(mut c: Checker, m: lina.syntax.Module, id: lina.syntax.ExprId
                 for a in args { let _ = infer(mut c, m, a.value, .None) }
                 return .Error
             }
+            if try_check_sql_query_as(mut c, m, at, id, recv, r, name, args, explicit) is .Some(st) { return st }
             check_method_on_ty(mut c, m, at, id, recv, r, name, args, hint, explicit)
         }
         .NamedOp { op, .. } => {
@@ -1528,6 +1594,7 @@ priv fn infer_call_expr(
                 c.out.target[id.raw] = .CallValue
                 c.fn_type_call_sites.push((id.raw, callee.raw, at))
                 if c.out.target[callee.raw] is .Local(slot) {
+                    note_callback_call(mut c, id, slot, at)
                     if c.closure_of_local.lookup(slot) is .Some(ck) {
                         let prev_calls = c.closure_local_calls.lookup(slot) ?? 0u32
                         c.closure_local_calls.insert(slot, prev_calls + 1u32)

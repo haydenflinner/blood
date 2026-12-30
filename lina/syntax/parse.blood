@@ -35,6 +35,7 @@ pub fn parse_with_decls(src: str, move extra_decls: MacroDecls) -> Module fails 
     let origins = expanded.origins.clone()
     let p = Parser { src: src.clone(), toks: expanded.toks, synth_texts: expanded.synth_texts, macro_origins: expanded.origins }
     p.m.file_allows = parse_file_allows(src)
+    p.rewrite_shadowed_op_words()
     while !p.at(.Eof) {
         if p.eat(.Semi) { continue }
         let before = p.pos
@@ -159,6 +160,44 @@ priv fn Parser.expect(mut p: Parser, kind: TokKind, what: str) -> Tok fails { Er
         fail Error { at: p.peek().span, message: "expected $what" }
     }
     p.bump()
+}
+
+/// Per `lina.op.shadow`: when a page declares a top-level `fn not`, `fn and`, or `fn or`,
+/// treat that word as an ordinary identifier on that page (leaving `not in`, `&&`, `||`, and `¬` untouched).
+priv fn Parser.rewrite_shadowed_op_words(mut p: Parser) {
+    let depth: u64 = 0
+    let shadows_not = false
+    let shadows_and = false
+    let shadows_or = false
+    for i in 0..p.toks.len() {
+        let k = p.toks[i].kind
+        if k == .LBrace {
+            depth += 1
+        } else if k == .RBrace && depth > 0 {
+            depth -= 1
+        } else if depth == 0 && k == .KwFn {
+            let j = p.next_non_doc(i + 1)
+            if j < p.toks.len() {
+                let jk = p.toks[j].kind
+                if jk == .KwNot && p.text(p.toks[j]) == "not" { shadows_not = true }
+                else if jk == .AmpAmp && p.text(p.toks[j]) == "and" { shadows_and = true }
+                else if jk == .PipePipe && p.text(p.toks[j]) == "or" { shadows_or = true }
+            }
+        }
+    }
+    if !shadows_not && !shadows_and && !shadows_or { return }
+    for i in 0..p.toks.len() {
+        let k = p.toks[i].kind
+        if shadows_not && k == .KwNot && p.text(p.toks[i]) == "not" {
+            let next = p.next_non_doc(i + 1)
+            if next < p.toks.len() && p.toks[next].kind == .KwIn { continue }
+            p.toks[i].kind = .Ident
+        } else if shadows_and && k == .AmpAmp && p.text(p.toks[i]) == "and" {
+            p.toks[i].kind = .Ident
+        } else if shadows_or && k == .PipePipe && p.text(p.toks[i]) == "or" {
+            p.toks[i].kind = .Ident
+        }
+    }
 }
 
 priv fn Parser.text(p: Parser, t: Tok) -> str {
@@ -1535,8 +1574,9 @@ priv fn Parser.parse_params(mut p: Parser) -> Vec<Param> fails { Error } {
         } else {
             .None
         }
+        let needs: Vec<str> = if p.at_word("needs") && p.peek_at(1).kind == .LBrace { p.parse_needs_clause()? } else { [] }
         let default: Option<ExprId> = if !rest && p.eat(.Eq) { .Some(p.parse_expr(false)?) } else { .None }
-        params.push(Param { name: pname, ty, inout, span: pt.span, default, rest, optional })
+        params.push(Param { name: pname, ty, inout, span: pt.span, default, rest, optional, needs })
     }
     let _ = p.expect(.RParen, "`)` to close the parameters")?
     params
@@ -2387,6 +2427,21 @@ priv fn assign_op(kind: TokKind) -> Option<Option<BinOp>> {
 
 priv fn Parser.parse_stmt(mut p: Parser) -> StmtId fails { Error } {
     let t = p.peek()
+    // `defer` is a word, not a keyword: only `defer` followed on the same line by a name or a
+    // block starts a deferred statement, so `defer` stays usable as a name.
+    if p.at_word("defer") && !p.peek_at(1).newline_before && (p.peek_at(1).kind == .Ident || p.peek_at(1).kind == .KwSelf || p.peek_at(1).kind == .LBrace) {
+        let kw = p.bump()
+        let e = if p.at(.LBrace) {
+            let b = p.parse_block()?
+            let bspan = p.m.block(b).span
+            p.add_expr(.Block(b), bspan)
+        } else {
+            p.parse_expr(false)?
+        }
+        let id = p.add_stmt(.Defer(e), kw.span.join(p.expr_span(e)))
+        p.end_stmt()?
+        return id
+    }
     match t.kind {
         .KwLet => {
             let _ = p.bump()
@@ -3536,10 +3591,13 @@ priv fn Parser.parse_number(mut p: Parser) -> ExprId fails { Error } {
             let v = std.num.parse_f64(digits) catch {
                 std.Malformed { .. } => fail Error { at: full, message: "this is not a number" }
             }
-            return p.add_expr(.Float(v), full)
+            let id = p.add_expr(.Float(v), full)
+            p.m.num_literals.insert(id.raw, digits)
+            return id
         }
     }
     let number = if t.kind == .Int {
+        let dec_text: Option<str> = .None
         let v: i64 = if raw.starts_with("0x") || raw.starts_with("0X") {
             let digits = ""
             for i in 2..raw.len() {
@@ -3573,12 +3631,18 @@ priv fn Parser.parse_number(mut p: Parser) -> ExprId fails { Error } {
                 let b = raw.byte(i)
                 if b != '_' && b != ',' { digits.push(raw[i..i + 1]) }
             }
-            std.num.parse_i64(digits) catch {
+            let parsed = std.num.parse_i64(digits) catch {
                 std.Malformed { .. } => fail Error { at: t.span, message: "this is not a whole number" }
                 std.Overflow { .. } => fail Error { at: t.span, message: "this number does not fit in 64 bits" }
             }
+            dec_text = .Some(digits)
+            parsed
         }
-        p.add_expr(.Int(v), t.span)
+        let id = p.add_expr(.Int(v), t.span)
+        if dec_text is .Some(dt) {
+            p.m.num_literals.insert(id.raw, dt)
+        }
+        id
     } else {
         let digits = ""
         for i in 0..raw.len() {
@@ -3588,7 +3652,9 @@ priv fn Parser.parse_number(mut p: Parser) -> ExprId fails { Error } {
         let v = std.num.parse_f64(digits) catch {
             std.Malformed { .. } => fail Error { at: t.span, message: "this is not a number" }
         }
-        p.add_expr(.Float(v), t.span)
+        let id = p.add_expr(.Float(v), t.span)
+        p.m.num_literals.insert(id.raw, digits)
+        id
     }
     let unit = p.peek()
     if unit.kind == .Ident && unit.glued {

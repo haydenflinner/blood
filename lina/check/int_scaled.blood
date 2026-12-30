@@ -7,6 +7,115 @@ namespace lina.check
 // else meets it in base units (`t.to(s)`, `t * 1kW`, `t + 0.5s`). A float never becomes a
 // count by itself: `v.round(ms)`, `v.floor(ms)` and `v.ceil(ms)` say how to drop the rest.
 
+/// Exact decimal literal quantity recorded at its source span for integer-scaled slot checks.
+priv struct QuantityLitSite {
+    priv number: ExactDec
+    priv unit: Unit
+    priv unit_text: str
+}
+
+/// Unwraps `Nullable`, `Fallible`, and `Refined` wrappers on `want` to find an integer-scaled
+/// target dimension (`dw.step != 0`), if any.
+priv fn unwrap_step_slot_ty(out: Checked, want: Ty) -> Option<Dim> {
+    let cur = want.clone()
+    for _ in 0..8 {
+        match cur {
+            .Refined(r) => cur = out.refined[r].root.clone()
+            .Nullable(i) => cur = i.clone()
+            .Fallible(i) => cur = i.clone()
+            .IntQuantity(dw) if dw.step != 0 => return .Some(dw)
+            _ => return .None
+        }
+    }
+    .None
+}
+
+priv fn unwrap_step_slot_hint(out: Checked, hint: Option<Ty>) -> Option<Dim> {
+    let .Some(start) = hint else { return .None }
+    unwrap_step_slot_ty(out, start)
+}
+
+priv fn step_unit_of_dim(user_units: [(str, Unit)], dw: Dim) -> Option<Unit> {
+    if dw.step == 0 { return .None }
+    let idx = (dw.step - 1).to_u64()
+    if idx < user_units.len() { .Some(user_units[idx].1) } else { .None }
+}
+
+/// Converts an exact decimal quantity literal `(num_dec, u)` into an integer-scaled target `dw`
+/// when the quotient `(num_dec * u) / step_unit` is an exact 64-bit integer (`1.5s` into `ms` -> `1500`).
+priv fn try_fold_quantity_into_step(out: Checked, num_dec: ExactDec, u: Unit, dw: Dim) -> Option<(Dim, i64)> {
+    if dw.step == 0 || u.dim.step == dw.step || u.dim.is_integer() { return .None }
+    let ug = u.dim.unstep()
+    let wg = dw.unstep()
+    if !Dim.agree(ug, wg) || Dim.sign_opposed(ug, wg) || Dim.signed_into_extent(wg, ug) {
+        return .None
+    }
+    let .Some(step_unit) = step_unit_of_dim(out.user_units, dw) else { return .None }
+    let .Some(u_scale) = u.exact_scale() else { return .None }
+    let .Some(step_scale) = step_unit.exact_scale() else { return .None }
+    let .Some(ratio) = ExactScale.div(u_scale, step_scale) else { return .None }
+    let .Some(count_dec) = ExactDec.scale_exact(num_dec, ratio) else { return .None }
+    let .Some(count_i64) = count_dec.to_i64() else { return .None }
+    let out_dim = ug
+    out_dim.step = dw.step
+    .Some((out_dim, count_i64))
+}
+
+/// True when the expression at `at` is a quantity literal that converts into `want` with no remainder.
+priv fn literal_fits_step_slot(c: Checker, at: lina.syntax.Span, want: Ty) -> bool {
+    let .Some(dw) = unwrap_step_slot_ty(c.out, want) else { return false }
+    let .Some(site) = c.quantity_lit_spans.get_view((at.start, at.end)) else { return false }
+    try_fold_quantity_into_step(c.out, site.number, site.unit, dw).is_some()
+}
+
+priv fn truncated_int_text(d: ExactDec) -> Option<str> {
+    if d.digits.is_empty() { return .None }
+    if d.exp10 >= 0 { return .Some(d.format(.Bare)) }
+    let frac = (0i64 - d.exp10.to_i64()).to_u64()
+    if d.digits.len() <= frac { return .None }
+    let out = if d.sign == .Neg { "-" } else { "" }
+    let k = d.digits.len()
+    while k > frac {
+        k -= 1
+        out.push_byte(('0' + d.digits[k]) & 127)
+    }
+    .Some(out)
+}
+
+/// Explains why a quantity literal at `at` cannot convert into integer-scaled slot `want`,
+/// naming both fixes: writing a whole number of the step unit or using a float unit.
+priv fn step_literal_mismatch_hint(c: Checker, at: lina.syntax.Span, got: Ty, want: Ty) -> Option<str> {
+    let .Some(dw) = unwrap_step_slot_ty(c.out, want) else { return .None }
+    let .Some(dg) = dim_of_any(got) else { return .None }
+    let ug = dg.unstep()
+    let wg = dw.unstep()
+    if !Dim.agree(ug, wg) || Dim.sign_opposed(ug, wg) || Dim.signed_into_extent(wg, ug) {
+        return .None
+    }
+    let .Some(site) = c.quantity_lit_spans.get_view((at.start, at.end)) else { return .None }
+    let name = step_name_in(c.out.user_units, dw) ?? ""
+    let float_unit = wg.name()
+    let written = "${site.number.format(.Bare)}${site.unit_text}"
+    if step_unit_of_dim(c.out.user_units, dw) is .Some(step_unit) {
+        if site.unit.exact_scale() is .Some(us) && step_unit.exact_scale() is .Some(ss) {
+            if ExactScale.div(us, ss) is .Some(ratio) {
+                if ExactDec.scale_exact(site.number, ratio) is .Some(count_dec) {
+                    if count_dec.exp10 >= 0 {
+                        return .Some(" (`$written` overflows a 64-bit `$name` count: write a smaller whole number of `$name`, or use a float unit such as `$float_unit`)")
+                    }
+                    let count_str = count_dec.format(.Bare)
+                    let example = match truncated_int_text(count_dec) {
+                        .Some(t) => "$t$name"
+                        .None => "1$name"
+                    }
+                    return .Some(" (`$written` is `$count_str$name`, not a whole number of `$name`: write a whole number of `$name` such as `$example`, or use a float unit such as `$float_unit`)")
+                }
+            }
+        }
+    }
+    .Some(" (`$written` is not a whole number of `$name`: write a whole number of `$name` such as `1$name`, or use a float unit such as `$float_unit`)")
+}
+
 /// How a count of an integer-scaled unit fits a slot it is not already: exactly into a finer
 /// count of the same dimension, or into a float slot of its dimension in base units.
 priv fn step_fit(out: Checked, from: Ty, to: Ty) -> Option<Coercion> {

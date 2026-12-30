@@ -1,0 +1,1495 @@
+namespace lina.core
+
+/// Program site where `verify` detected a structural or type disagreement.
+@derive(Copy, Eq, Show)
+pub enum FaultSite {
+    ProgramTop
+    Struct(StructId)
+    Enum(EnumId)
+    Fn(FnId)
+    Global(GlobalId)
+    Check(u32)
+    Node(NodeId)
+    Stmt(FnId)
+}
+
+/// One verification fault in a `Program`, naming the offending site and what disagrees.
+@derive(Eq, Show)
+pub struct Fault {
+    pub site: FaultSite
+    pub message: str
+    pub span: lina.syntax.Span
+}
+
+priv struct VerifyLoop {
+    priv is_while: bool
+    priv loop_ty: Ty
+}
+
+priv struct VerifyCtx {
+    priv bound_locals: Set<u32> = Set.new()
+    priv in_fn: Option<FnId> = .None
+    priv fn_ret: Option<Ty> = .None
+    priv loops: Vec<VerifyLoop> = []
+    priv try_depth: u32 = 0
+    priv faults: Vec<Fault> = []
+}
+
+priv fn push_fault(mut ctx: VerifyCtx, site: FaultSite, span: lina.syntax.Span, move message: str) {
+    ctx.faults.push(Fault { site, message, span })
+}
+
+/// True when a value of type `got` satisfies a slot expecting `want` (ignoring unit dimensions
+/// on `Int` and `Float`, and permitting `.Never`).
+priv fn fits_slot(got: Ty, want: Ty) -> bool {
+    (got is .Never) || got.same_repr(want)
+}
+
+priv fn is_numeric_ty(t: Ty) -> bool {
+    match t {
+        .Int(_) | .Float(_) | .Num(_) => true
+        _ => false
+    }
+}
+
+priv fn is_int_ty(t: Ty) -> bool {
+    match t {
+        .Int(_) => true
+        .Num(n) => n.is_int()
+        _ => false
+    }
+}
+
+priv fn is_approx_ty(t: Ty) -> bool {
+    is_numeric_ty(t) || (t is .Percent)
+}
+
+priv fn is_ord_ty(t: Ty) -> bool {
+    match t {
+        .Unit | .Dict { .. } | .Set(_) | .Fn { .. } | .Span(_) | .Simd(_) => false
+        _ => true
+    }
+}
+
+priv fn is_eq_ty(t: Ty) -> bool {
+    match t {
+        .Fn { .. } | .Span(_) | .Simd(_) => false
+        _ => true
+    }
+}
+
+priv fn simd_lane_ty(shape: lina.check.SimdShape) -> Ty {
+    match shape {
+        .F64x2 => .Float(.None)
+        .F32x4 => .Num(.F32)
+        .I32x4 => .Num(.I32)
+        .U32x4 => .Num(.U32)
+        .U64x2 => .Num(.U64)
+        .I16x8 => .Num(.I16)
+        .I8x16 => .Num(.I8)
+        .U8x16 => .Num(.U8)
+        .Boolx2 | .Boolx4 | .Boolx8 | .Boolx16 => .Bool
+    }
+}
+
+priv fn verify_ty_well_formed(
+    p: Program,
+    mut ctx: VerifyCtx,
+    site: FaultSite,
+    span: lina.syntax.Span,
+    t: Ty,
+    type_param_count: u32,
+    allow_surface: bool,
+) {
+    match t {
+        .Surface => {
+            if !allow_surface {
+                push_fault(mut ctx, site, span, "Ty.Surface is only legal on Surface escape nodes")
+            }
+        }
+        .Nullable(inner) | .Fallible(inner) | .List(inner) | .Set(inner) | .Span(inner) | .Id(inner) => {
+            verify_ty_well_formed(p, mut ctx, site, span, inner, type_param_count, allow_surface)
+        }
+        .Dict { key, value } => {
+            verify_ty_well_formed(p, mut ctx, site, span, key, type_param_count, allow_surface)
+            verify_ty_well_formed(p, mut ctx, site, span, value, type_param_count, allow_surface)
+        }
+        .Tuple(elems) => {
+            for el in elems {
+                verify_ty_well_formed(p, mut ctx, site, span, el, type_param_count, allow_surface)
+            }
+        }
+        .Struct { id, args } => {
+            if id.raw.to_u64() >= p.structs.len() {
+                push_fault(mut ctx, site, span, "StructId(${id.raw}) out of bounds (${p.structs.len()} structs)")
+                return
+            }
+            let want = p.struct_decl(id).type_params.len()
+            if args.len() != want {
+                push_fault(mut ctx, site, span, "Struct(${p.struct_decl(id).name}) expects $want type argument(s), got ${args.len()}")
+            }
+            for a in args {
+                verify_ty_well_formed(p, mut ctx, site, span, a, type_param_count, allow_surface)
+            }
+        }
+        .Enum { id, args } => {
+            if id.raw.to_u64() >= p.enums.len() {
+                push_fault(mut ctx, site, span, "EnumId(${id.raw}) out of bounds (${p.enums.len()} enums)")
+                return
+            }
+            let want = p.enum_decl(id).type_params.len()
+            if args.len() != want {
+                push_fault(mut ctx, site, span, "Enum(${p.enum_decl(id).name}) expects $want type argument(s), got ${args.len()}")
+            }
+            for a in args {
+                verify_ty_well_formed(p, mut ctx, site, span, a, type_param_count, allow_surface)
+            }
+        }
+        .Fn { params, ret } => {
+            for pt in params {
+                verify_ty_well_formed(p, mut ctx, site, span, pt, type_param_count, allow_surface)
+            }
+            verify_ty_well_formed(p, mut ctx, site, span, ret, type_param_count, allow_surface)
+        }
+        .Param { id, name } => {
+            if id >= type_param_count {
+                push_fault(mut ctx, site, span, "type parameter `$name` (id $id) out of bounds ($type_param_count in scope)")
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn node_has_surface(p: Program, id: NodeId) -> bool {
+    if id.raw.to_u64() >= p.nodes.len() { return false }
+    match p.node(id).kind {
+        .Surface(_) => true
+        .Block(b) => block_has_surface(p, b)
+        .If { cond, then_branch, else_branch } => {
+            node_has_surface(p, cond)
+                || block_has_surface(p, then_branch)
+                || (else_branch is .Some(en) && node_has_surface(p, en))
+        }
+        .Switch { scrutinee, arms, fallback } => {
+            if node_has_surface(p, scrutinee) { return true }
+            for arm in arms {
+                if arm.guard is .Some(g) && node_has_surface(p, g) { return true }
+                if node_has_surface(p, arm.body) { return true }
+            }
+            fallback is .Some(fb) && node_has_surface(p, fb)
+        }
+        .Loop { kind, body } => {
+            (kind is .While(c) && node_has_surface(p, c)) || block_has_surface(p, body)
+        }
+        .Try { body, handler, .. } => node_has_surface(p, body) || node_has_surface(p, handler)
+        _ => false
+    }
+}
+
+priv fn block_has_surface(p: Program, b: Block) -> bool {
+    for s in b.stmts {
+        match s {
+            .Surface { .. } => return true
+            .Let { value, .. } | .Assign { value, .. } => {
+                if node_has_surface(p, value) { return true }
+            }
+            .Expr(n) => {
+                if node_has_surface(p, n) { return true }
+            }
+        }
+    }
+    b.tail is .Some(t) && node_has_surface(p, t)
+}
+
+priv fn verify_stmt_diverges(p: Program, s: Stmt) -> bool {
+    match s {
+        .Let { value, .. } | .Assign { value, .. } => {
+            value.raw.to_u64() < p.nodes.len() && (p.node(value).ty is .Never)
+        }
+        .Expr(n) => n.raw.to_u64() < p.nodes.len() && (p.node(n).ty is .Never)
+        .Surface { .. } => false
+    }
+}
+
+priv fn verify_block_diverges(p: Program, b: Block) -> bool {
+    for s in b.stmts {
+        if verify_stmt_diverges(p, s) { return true }
+    }
+    b.tail is .Some(t) && t.raw.to_u64() < p.nodes.len() && (p.node(t).ty is .Never)
+}
+
+/// Verifies `place` and returns its projected slot `Ty` when valid.
+priv fn verify_place(
+    p: Program,
+    mut ctx: VerifyCtx,
+    site: FaultSite,
+    place: Place,
+    is_write: bool,
+    is_inout: bool,
+) -> Option<Ty> {
+    let cur_ty: Ty = match place.root {
+        .Local(lid) => {
+            if lid.raw.to_u64() >= p.locals.len() {
+                push_fault(mut ctx, site, place.span, "Place: LocalId(${lid.raw}) out of bounds (${p.locals.len()} locals)")
+                return .None
+            }
+            if !ctx.bound_locals.contains(lid.raw) {
+                let lname = p.local(lid).name.clone()
+                push_fault(mut ctx, site, place.span, "Place: local ${lid.raw} (`$lname`) used before binding")
+                return .None
+            }
+            p.local(lid).ty.clone()
+        }
+        .Global(gid) => {
+            if gid.raw.to_u64() >= p.globals.len() {
+                push_fault(mut ctx, site, place.span, "Place: GlobalId(${gid.raw}) out of bounds (${p.globals.len()} globals)")
+                return .None
+            }
+            let g = p.global(gid)
+            if (is_write || is_inout) && g.kind == .Const {
+                push_fault(mut ctx, site, place.span, "Place: cannot mutate const global `${g.name}`")
+            }
+            g.ty.clone()
+        }
+    }
+
+    for step in place.steps {
+        match step {
+            .Field(fi) => {
+                match cur_ty.clone() {
+                    .Struct { id: sid, args } => {
+                        if sid.raw.to_u64() >= p.structs.len() {
+                            push_fault(mut ctx, site, place.span, "Place.Field: StructId(${sid.raw}) out of bounds")
+                            return .None
+                        }
+                        let sdecl = p.struct_decl(sid)
+                        if args.len() != sdecl.type_params.len() {
+                            push_fault(mut ctx, site, place.span, "Place.Field: struct `${sdecl.name}` type arg count mismatch")
+                            return .None
+                        }
+                        if fi.to_u64() >= sdecl.fields.len() {
+                            push_fault(mut ctx, site, place.span, "Place.Field: field index $fi out of bounds on `${sdecl.name}` (${sdecl.fields.len()} fields)")
+                            return .None
+                        }
+                        cur_ty = subst_ty(sdecl.fields[fi].ty, args)
+                    }
+                    .Tuple(elems) => {
+                        if fi.to_u64() >= elems.len() {
+                            push_fault(mut ctx, site, place.span, "Place.Field: tuple index $fi out of bounds (${elems.len()} elements)")
+                            return .None
+                        }
+                        cur_ty = elems[fi].clone()
+                    }
+                    _ => {
+                        push_fault(mut ctx, site, place.span, "Place.Field: projection on non-struct/non-tuple type $cur_ty")
+                        return .None
+                    }
+                }
+            }
+            .Index(idx_n) => {
+                let .Some(ity) = verify_node(p, mut ctx, idx_n) else { return .None }
+                if !fits_slot(ity, .Int(.None)) {
+                    push_fault(mut ctx, site, place.span, "Place.Index: index node ${idx_n.raw} has type $ity, expected Int")
+                }
+                match cur_ty.clone() {
+                    .List(elem) | .Span(elem) => cur_ty = elem.clone()
+                    _ => {
+                        push_fault(mut ctx, site, place.span, "Place.Index: element projection on non-list/non-span type $cur_ty")
+                        return .None
+                    }
+                }
+            }
+            .DictKey(key_n) => {
+                let .Some(kty) = verify_node(p, mut ctx, key_n) else { return .None }
+                if !is_write {
+                    push_fault(mut ctx, site, place.span, "Place.DictKey: dictionary key projection is valid only as an assignment target")
+                }
+                if is_inout {
+                    push_fault(mut ctx, site, place.span, "Place.DictKey: dictionary entry cannot be passed as inout")
+                }
+                match cur_ty.clone() {
+                    .Dict { key, value } => {
+                        if !fits_slot(kty, key) {
+                            push_fault(mut ctx, site, place.span, "Place.DictKey: key node ${key_n.raw} has type $kty, expected $key")
+                        }
+                        cur_ty = value.clone()
+                    }
+                    _ => {
+                        push_fault(mut ctx, site, place.span, "Place.DictKey: key projection on non-dict type $cur_ty")
+                        return .None
+                    }
+                }
+            }
+            .Subscript { args, .. } => {
+                for a in args {
+                    let _ = verify_node(p, mut ctx, a)
+                }
+            }
+        }
+    }
+    .Some(cur_ty)
+}
+
+/// Verifies `b` in a nested lexical scope and checks that its produced value agrees with `want`
+/// when `want` is `.Some(expected_ty)`.
+priv fn verify_block(
+    p: Program,
+    mut ctx: VerifyCtx,
+    site: FaultSite,
+    b: Block,
+    want: Option<Ty>,
+) {
+    let added: Vec<u32> = []
+    let stmt_site: FaultSite = match ctx.in_fn {
+        .Some(fid) => .Stmt(fid)
+        .None => site
+    }
+    for s in b.stmts {
+        match s {
+            .Let { local, value, span } => {
+                let v_opt = verify_node(p, mut ctx, value)
+                if local.raw.to_u64() >= p.locals.len() {
+                    push_fault(mut ctx, stmt_site, span, "Stmt.Let: LocalId(${local.raw}) out of bounds (${p.locals.len()} locals)")
+                } else {
+                    let lty = p.local(local).ty.clone()
+                    if v_opt is .Some(vty) && !fits_slot(vty, lty) {
+                        push_fault(mut ctx, stmt_site, span, "Stmt.Let: local `${p.local(local).name}` expects $lty, initializer node ${value.raw} has type $vty")
+                    }
+                    if ctx.bound_locals.insert(local.raw) {
+                        added.push(local.raw)
+                    }
+                }
+            }
+            .Assign { target, value, span } => {
+                let pl_opt = verify_place(p, mut ctx, stmt_site, target, true, false)
+                let v_opt = verify_node(p, mut ctx, value)
+                if pl_opt is .Some(pty) && v_opt is .Some(vty) && !fits_slot(vty, pty) {
+                    push_fault(mut ctx, stmt_site, span, "Stmt.Assign: place has type $pty, value node ${value.raw} has type $vty")
+                }
+            }
+            .Expr(n) => {
+                let _ = verify_node(p, mut ctx, n)
+            }
+            .Surface { binds, span, .. } => {
+                for lid in binds {
+                    if lid.raw.to_u64() >= p.locals.len() {
+                        push_fault(mut ctx, stmt_site, span, "Stmt.Surface: bound LocalId(${lid.raw}) out of bounds")
+                    } else if ctx.bound_locals.insert(lid.raw) {
+                        added.push(lid.raw)
+                    }
+                }
+            }
+        }
+    }
+
+    if b.tail is .Some(tid) {
+        let t_opt = verify_node(p, mut ctx, tid)
+        if want is .Some(wty) && t_opt is .Some(tty) && !fits_slot(tty, wty) {
+            push_fault(mut ctx, site, b.span, "Block: tail node ${tid.raw} has type $tty, expected $wty")
+        }
+    } else if want is .Some(wty) {
+        if !(wty is .Unit) && !verify_block_diverges(p, b) && !block_has_surface(p, b) {
+            push_fault(mut ctx, site, b.span, "Block: has no tail expression (Unit), expected $wty")
+        }
+    }
+
+    for slot in added {
+        let _ = ctx.bound_locals.remove(slot)
+    }
+}
+
+priv fn verify_prim(
+    p: Program,
+    mut ctx: VerifyCtx,
+    id: NodeId,
+    op: PrimOp,
+    args: [NodeId],
+    nty: Ty,
+    span: lina.syntax.Span,
+) {
+    let site = FaultSite.Node(id)
+    let is_unary = match op {
+        .Neg | .Not | .BitNot => true
+        _ => false
+    }
+    if is_unary {
+        if args.len() != 1 {
+            push_fault(mut ctx, site, span, "Prim($op): unary operator expects 1 operand, got ${args.len()}")
+            for a in args { let _ = verify_node(p, mut ctx, a) }
+            return
+        }
+        let .Some(t0) = verify_node(p, mut ctx, args[0]) else { return }
+        match op {
+            .Neg => {
+                if !(t0 is .Never) {
+                    if !is_numeric_ty(t0) {
+                        push_fault(mut ctx, site, span, "Prim(Neg): operand has non-numeric type $t0")
+                    } else if !nty.same_repr(t0) {
+                        push_fault(mut ctx, site, span, "Prim(Neg): result type $nty disagrees with operand type $t0")
+                    }
+                } else if !is_numeric_ty(nty) && !(nty is .Never) {
+                    push_fault(mut ctx, site, span, "Prim(Neg): invalid result type $nty")
+                }
+            }
+            .Not => {
+                if !fits_slot(t0, .Bool) {
+                    push_fault(mut ctx, site, span, "Prim(Not): operand has type $t0, expected Bool")
+                }
+                if nty != .Bool {
+                    push_fault(mut ctx, site, span, "Prim(Not): result type is $nty, expected Bool")
+                }
+            }
+            .BitNot => {
+                if !(t0 is .Never) {
+                    if !is_int_ty(t0) {
+                        push_fault(mut ctx, site, span, "Prim(BitNot): operand has non-integer type $t0")
+                    } else if !nty.same_repr(t0) {
+                        push_fault(mut ctx, site, span, "Prim(BitNot): result type $nty disagrees with operand type $t0")
+                    }
+                } else if !is_int_ty(nty) && !(nty is .Never) {
+                    push_fault(mut ctx, site, span, "Prim(BitNot): invalid result type $nty")
+                }
+            }
+            _ => {}
+        }
+        return
+    }
+
+    if args.len() != 2 {
+        push_fault(mut ctx, site, span, "Prim($op): binary operator expects 2 operands, got ${args.len()}")
+        for a in args { let _ = verify_node(p, mut ctx, a) }
+        return
+    }
+    let l_opt = verify_node(p, mut ctx, args[0])
+    let r_opt = verify_node(p, mut ctx, args[1])
+    let .Some(tl) = l_opt else { return }
+    let .Some(tr) = r_opt else { return }
+
+    match op {
+        .And | .Or => {
+            if !fits_slot(tl, .Bool) {
+                push_fault(mut ctx, site, span, "Prim($op): left operand has type $tl, expected Bool")
+            }
+            if !fits_slot(tr, .Bool) {
+                push_fault(mut ctx, site, span, "Prim($op): right operand has type $tr, expected Bool")
+            }
+            if nty != .Bool {
+                push_fault(mut ctx, site, span, "Prim($op): result type is $nty, expected Bool")
+            }
+        }
+        .Add | .Sub | .Mul | .Div | .Rem => {
+            if !(tl is .Never) && !is_numeric_ty(tl) {
+                push_fault(mut ctx, site, span, "Prim($op): left operand has non-numeric type $tl")
+            }
+            if !(tr is .Never) && !is_numeric_ty(tr) {
+                push_fault(mut ctx, site, span, "Prim($op): right operand has non-numeric type $tr")
+            }
+            if !(tl is .Never) && !(tr is .Never) && !tl.same_repr(tr) {
+                push_fault(mut ctx, site, span, "Prim($op): operand types $tl and $tr disagree")
+            }
+            let sample = if !(tl is .Never) { tl } else { tr }
+            if !(sample is .Never) && !nty.same_repr(sample) {
+                push_fault(mut ctx, site, span, "Prim($op): result type $nty disagrees with operand type $sample")
+            }
+        }
+        .Pow => {
+            let l_ok = (tl is .Never) || (tl is .Int(_)) || (tl is .Float(_))
+            let r_ok = (tr is .Never) || (tr is .Int(_)) || (tr is .Float(_))
+            if !l_ok {
+                push_fault(mut ctx, site, span, "Prim(Pow): left operand has invalid type $tl")
+            }
+            if !r_ok {
+                push_fault(mut ctx, site, span, "Prim(Pow): right operand has invalid type $tr")
+            }
+            if !(tl is .Never) && !(tr is .Never) && !tl.same_repr(tr) {
+                push_fault(mut ctx, site, span, "Prim(Pow): operand types $tl and $tr disagree")
+            }
+            let sample = if !(tl is .Never) { tl } else { tr }
+            if !(sample is .Never) && !nty.same_repr(sample) {
+                push_fault(mut ctx, site, span, "Prim(Pow): result type $nty disagrees with operand type $sample")
+            }
+        }
+        .IntDiv | .FloorDiv | .BitAnd | .BitOr | .BitXor | .Shl | .Shr => {
+            if !(tl is .Never) && !is_int_ty(tl) {
+                push_fault(mut ctx, site, span, "Prim($op): left operand has non-integer type $tl")
+            }
+            if !(tr is .Never) && !is_int_ty(tr) {
+                push_fault(mut ctx, site, span, "Prim($op): right operand has non-integer type $tr")
+            }
+            if !(tl is .Never) && !(tr is .Never) && !tl.same_repr(tr) {
+                push_fault(mut ctx, site, span, "Prim($op): operand types $tl and $tr disagree")
+            }
+            let sample = if !(tl is .Never) { tl } else { tr }
+            if !(sample is .Never) && !nty.same_repr(sample) {
+                push_fault(mut ctx, site, span, "Prim($op): result type $nty disagrees with operand type $sample")
+            }
+        }
+        .Approx => {
+            if !(tl is .Never) && !is_approx_ty(tl) {
+                push_fault(mut ctx, site, span, "Prim(Approx): left operand has non-numeric type $tl")
+            }
+            if !(tr is .Never) && !is_approx_ty(tr) {
+                push_fault(mut ctx, site, span, "Prim(Approx): right operand has non-numeric type $tr")
+            }
+            if !(tl is .Never) && !(tr is .Never) && !tl.same_repr(tr) {
+                push_fault(mut ctx, site, span, "Prim(Approx): operand types $tl and $tr disagree")
+            }
+            if nty != .Bool {
+                push_fault(mut ctx, site, span, "Prim(Approx): result type is $nty, expected Bool")
+            }
+        }
+        .Lt | .Le | .Gt | .Ge => {
+            if !(tl is .Never) && !is_ord_ty(tl) {
+                push_fault(mut ctx, site, span, "Prim($op): left operand type $tl is not orderable")
+            }
+            if !(tr is .Never) && !is_ord_ty(tr) {
+                push_fault(mut ctx, site, span, "Prim($op): right operand type $tr is not orderable")
+            }
+            if !(tl is .Never) && !(tr is .Never) && !tl.same_repr(tr) {
+                push_fault(mut ctx, site, span, "Prim($op): operand types $tl and $tr disagree")
+            }
+            if nty != .Bool {
+                push_fault(mut ctx, site, span, "Prim($op): result type is $nty, expected Bool")
+            }
+        }
+        .Eq | .Ne => {
+            if !(tl is .Never) && !is_eq_ty(tl) {
+                push_fault(mut ctx, site, span, "Prim($op): left operand type $tl does not support equality")
+            }
+            if !(tr is .Never) && !is_eq_ty(tr) {
+                push_fault(mut ctx, site, span, "Prim($op): right operand type $tr does not support equality")
+            }
+            if !(tl is .Never) && !(tr is .Never) && !tl.same_repr(tr) {
+                push_fault(mut ctx, site, span, "Prim($op): operand types $tl and $tr disagree")
+            }
+            if nty != .Bool {
+                push_fault(mut ctx, site, span, "Prim($op): result type is $nty, expected Bool")
+            }
+        }
+        .Neg | .Not | .BitNot => {}
+    }
+}
+
+priv fn verify_call_args_unchecked(
+    p: Program,
+    mut ctx: VerifyCtx,
+    site: FaultSite,
+    args: [CallArg],
+) {
+    for a in args {
+        match a {
+            .ByValue(n) => { let _ = verify_node(p, mut ctx, n) }
+            .Inout(pl) => { let _ = verify_place(p, mut ctx, site, pl, true, true) }
+        }
+    }
+}
+
+/// Verifies expression node `id` and returns its `Ty` when `id` is in bounds.
+priv fn verify_node(p: Program, mut ctx: VerifyCtx, id: NodeId) -> Option<Ty> {
+    if id.raw.to_u64() >= p.nodes.len() {
+        let zero = lina.syntax.Span { start: 0, end: 0 }
+        push_fault(mut ctx, .Node(id), zero, "NodeId(${id.raw}) out of bounds (${p.nodes.len()} nodes)")
+        return .None
+    }
+    let site = FaultSite.Node(id)
+    let sp = p.node(id).span
+    let nty = p.node(id).ty.clone()
+    let is_surface = p.node(id).kind is .Surface(_)
+    if !is_surface && ty_has_surface(nty) {
+        push_fault(mut ctx, site, sp, "Node(${id.raw}): non-Surface node carries escape type $nty")
+    }
+
+    match p.node(id).kind {
+        .UnitLit => {
+            if nty != .Unit {
+                push_fault(mut ctx, site, sp, "UnitLit: has type $nty, expected Unit")
+            }
+        }
+        .Bool(_) => {
+            if nty != .Bool {
+                push_fault(mut ctx, site, sp, "Bool: has type $nty, expected Bool")
+            }
+        }
+        .Int(_) => {
+            if !(nty is .Int(_)) {
+                push_fault(mut ctx, site, sp, "Int: has type $nty, expected Int")
+            }
+        }
+        .Float(_) => {
+            if !(nty is .Float(_)) {
+                push_fault(mut ctx, site, sp, "Float: has type $nty, expected Float")
+            }
+        }
+        .Num(lit) => {
+            let expected = Ty.Num(lit.num_ty())
+            if nty != expected {
+                push_fault(mut ctx, site, sp, "Num: literal has type $nty, expected $expected")
+            }
+        }
+        .Str(_) => {
+            if nty != .Str {
+                push_fault(mut ctx, site, sp, "Str: has type $nty, expected Str")
+            }
+        }
+        .Null => {
+            if !(nty is .Nullable(_)) {
+                push_fault(mut ctx, site, sp, "Null: has type $nty, expected Nullable")
+            }
+        }
+        .Use { place, .. } => {
+            if verify_place(p, mut ctx, site, place, false, false) is .Some(pty) {
+                if !nty.same_repr(pty) {
+                    push_fault(mut ctx, site, sp, "Use: node has type $nty, place has type $pty")
+                }
+            }
+        }
+        .Call { callee, type_args, args } => {
+            if callee.raw.to_u64() >= p.fns.len() {
+                push_fault(mut ctx, site, sp, "Call: FnId(${callee.raw}) out of bounds (${p.fns.len()} fns)")
+                verify_call_args_unchecked(p, mut ctx, site, args)
+                return .Some(nty)
+            }
+            let fdecl = p.fn_decl(callee)
+            if type_args.len() != fdecl.type_params.len() {
+                push_fault(mut ctx, site, sp, "Call(${fdecl.name}): expects ${fdecl.type_params.len()} type argument(s), got ${type_args.len()}")
+            }
+            if args.len() != fdecl.params.len() {
+                push_fault(mut ctx, site, sp, "Call(${fdecl.name}): expects ${fdecl.params.len()} argument(s), got ${args.len()}")
+                verify_call_args_unchecked(p, mut ctx, site, args)
+            } else {
+                for i in 0..args.len() {
+                    let param = fdecl.params[i]
+                    let p_ty = subst_ty(param.ty, type_args)
+                    match (args[i], param.convention) {
+                        (.ByValue(an), .ByValue) => {
+                            if verify_node(p, mut ctx, an) is .Some(aty) && !fits_slot(aty, p_ty) {
+                                push_fault(mut ctx, site, sp, "Call(${fdecl.name}): arg $i has type $aty, expected $p_ty")
+                            }
+                        }
+                        (.Inout(pl), .Inout) => {
+                            if verify_place(p, mut ctx, site, pl, true, true) is .Some(pty) {
+                                let ok_span = match (p_ty.clone(), pty.clone()) {
+                                    (.Span(se), .List(le)) => le.same_repr(se)
+                                    _ => false
+                                }
+                                if !pty.same_repr(p_ty) && !ok_span {
+                                    push_fault(mut ctx, site, sp, "Call(${fdecl.name}): inout arg $i place has type $pty, expected $p_ty")
+                                }
+                            }
+                        }
+                        (.ByValue(an), .Inout) => {
+                            let _ = verify_node(p, mut ctx, an)
+                            push_fault(mut ctx, site, sp, "Call(${fdecl.name}): arg $i passed ByValue to Inout parameter `${param.name}`")
+                        }
+                        (.Inout(pl), .ByValue) => {
+                            let _ = verify_place(p, mut ctx, site, pl, true, true)
+                            push_fault(mut ctx, site, sp, "Call(${fdecl.name}): arg $i passed Inout to ByValue parameter `${param.name}`")
+                        }
+                    }
+                }
+            }
+            let expected_ret = subst_ty(fdecl.ret, type_args)
+            if !nty.same_repr(expected_ret) {
+                push_fault(mut ctx, site, sp, "Call(${fdecl.name}): return type is $nty, expected $expected_ret")
+            }
+        }
+        .PactCall { args, .. } => {
+            verify_call_args_unchecked(p, mut ctx, site, args)
+        }
+        .HostCall { args, .. } => {
+            verify_call_args_unchecked(p, mut ctx, site, args)
+        }
+        .CallClosure { callee, args } => {
+            let callee_ty_opt: Option<Ty> = match callee {
+                .Value(cn) => verify_node(p, mut ctx, cn)
+                .MutPlace(pl) => verify_place(p, mut ctx, site, pl, true, false)
+            }
+            let arg_tys: Vec<Option<Ty>> = []
+            for a in args {
+                arg_tys.push(verify_node(p, mut ctx, a))
+            }
+            if callee_ty_opt is .Some(cty) && !(cty is .Never) {
+                match cty {
+                    .Fn { params, ret } => {
+                        if params.len() != args.len() {
+                            push_fault(mut ctx, site, sp, "CallClosure: closure expects ${params.len()} argument(s), got ${args.len()}")
+                        } else {
+                            for i in 0..args.len() {
+                                if arg_tys[i] is .Some(aty) && !fits_slot(aty, params[i]) {
+                                    push_fault(mut ctx, site, sp, "CallClosure: arg $i has type $aty, expected ${params[i]}")
+                                }
+                            }
+                        }
+                        if !nty.same_repr(ret) {
+                            push_fault(mut ctx, site, sp, "CallClosure: return type is $nty, expected $ret")
+                        }
+                    }
+                    _ => push_fault(mut ctx, site, sp, "CallClosure: callee has non-function type $cty")
+                }
+            }
+        }
+        .Prim { op, args } => verify_prim(p, mut ctx, id, op, args, nty, sp)
+        .Concat(parts) => {
+            let valid_out = (nty is .Str) || (nty is .List(_))
+            if !valid_out {
+                push_fault(mut ctx, site, sp, "Concat: result type $nty must be Str or List")
+            }
+            for part in parts {
+                if verify_node(p, mut ctx, part) is .Some(pty) && valid_out && !fits_slot(pty, nty) {
+                    push_fault(mut ctx, site, sp, "Concat: part node ${part.raw} has type $pty, expected $nty")
+                }
+            }
+        }
+        .Show(inner) => {
+            let _ = verify_node(p, mut ctx, inner)
+            if nty != .Str {
+                push_fault(mut ctx, site, sp, "Show: result type is $nty, expected Str")
+            }
+        }
+        .Format { value, .. } => {
+            let _ = verify_node(p, mut ctx, value)
+            if nty != .Str {
+                push_fault(mut ctx, site, sp, "Format: result type is $nty, expected Str")
+            }
+        }
+        .MakeStruct { struct_id, type_args, fields } => {
+            if struct_id.raw.to_u64() >= p.structs.len() {
+                push_fault(mut ctx, site, sp, "MakeStruct: StructId(${struct_id.raw}) out of bounds")
+                for f in fields { let _ = verify_node(p, mut ctx, f) }
+                return .Some(nty)
+            }
+            let sdecl = p.struct_decl(struct_id)
+            if type_args.len() != sdecl.type_params.len() {
+                push_fault(mut ctx, site, sp, "MakeStruct(${sdecl.name}): expects ${sdecl.type_params.len()} type argument(s), got ${type_args.len()}")
+            }
+            if fields.len() != sdecl.fields.len() {
+                push_fault(mut ctx, site, sp, "MakeStruct(${sdecl.name}): expects ${sdecl.fields.len()} field(s), got ${fields.len()}")
+                for f in fields { let _ = verify_node(p, mut ctx, f) }
+            } else {
+                for i in 0..fields.len() {
+                    let f_ty = subst_ty(sdecl.fields[i].ty, type_args)
+                    if verify_node(p, mut ctx, fields[i]) is .Some(vty) && !fits_slot(vty, f_ty) {
+                        push_fault(mut ctx, site, sp, "MakeStruct(${sdecl.name}): field `${sdecl.fields[i].name}` expects $f_ty, got $vty")
+                    }
+                }
+            }
+            let expected = Ty.Struct { id: struct_id, args: type_args.clone() }
+            if !nty.same_repr(expected) {
+                push_fault(mut ctx, site, sp, "MakeStruct(${sdecl.name}): node type is $nty, expected $expected")
+            }
+        }
+        .MakeEnum { variant, type_args, fields } => {
+            if variant.enum_id.raw.to_u64() >= p.enums.len() {
+                push_fault(mut ctx, site, sp, "MakeEnum: EnumId(${variant.enum_id.raw}) out of bounds")
+                for f in fields { let _ = verify_node(p, mut ctx, f) }
+                return .Some(nty)
+            }
+            let edecl = p.enum_decl(variant.enum_id)
+            if variant.variant.to_u64() >= edecl.variants.len() {
+                push_fault(mut ctx, site, sp, "MakeEnum(${edecl.name}): variant index ${variant.variant} out of bounds")
+                for f in fields { let _ = verify_node(p, mut ctx, f) }
+                return .Some(nty)
+            }
+            if type_args.len() != edecl.type_params.len() {
+                push_fault(mut ctx, site, sp, "MakeEnum(${edecl.name}): expects ${edecl.type_params.len()} type argument(s), got ${type_args.len()}")
+            }
+            let vdecl = edecl.variants[variant.variant]
+            if fields.len() != vdecl.fields.len() {
+                push_fault(mut ctx, site, sp, "MakeEnum(${edecl.name}::${vdecl.name}): expects ${vdecl.fields.len()} field(s), got ${fields.len()}")
+                for f in fields { let _ = verify_node(p, mut ctx, f) }
+            } else {
+                for i in 0..fields.len() {
+                    let f_ty = subst_ty(vdecl.fields[i].ty, type_args)
+                    if verify_node(p, mut ctx, fields[i]) is .Some(vty) && !fits_slot(vty, f_ty) {
+                        push_fault(mut ctx, site, sp, "MakeEnum(${edecl.name}::${vdecl.name}): field $i expects $f_ty, got $vty")
+                    }
+                }
+            }
+            let expected = Ty.Enum { id: variant.enum_id, args: type_args.clone() }
+            if !nty.same_repr(expected) {
+                push_fault(mut ctx, site, sp, "MakeEnum(${edecl.name}): node type is $nty, expected $expected")
+            }
+        }
+        .MakeList(items) => {
+            if nty is .List(elem_ty) {
+                for item in items {
+                    if verify_node(p, mut ctx, item) is .Some(ity) && !fits_slot(ity, elem_ty) {
+                        push_fault(mut ctx, site, sp, "MakeList: item node ${item.raw} has type $ity, expected $elem_ty")
+                    }
+                }
+            } else {
+                push_fault(mut ctx, site, sp, "MakeList: node type is $nty, expected List")
+                for item in items { let _ = verify_node(p, mut ctx, item) }
+            }
+        }
+        .MakeDict(entries) => {
+            if nty is .Dict { key: k_ty, value: v_ty } {
+                for (kn, vn) in entries {
+                    if verify_node(p, mut ctx, kn) is .Some(kty) && !fits_slot(kty, k_ty) {
+                        push_fault(mut ctx, site, sp, "MakeDict: key node ${kn.raw} has type $kty, expected $k_ty")
+                    }
+                    if verify_node(p, mut ctx, vn) is .Some(vty) && !fits_slot(vty, v_ty) {
+                        push_fault(mut ctx, site, sp, "MakeDict: value node ${vn.raw} has type $vty, expected $v_ty")
+                    }
+                }
+            } else {
+                push_fault(mut ctx, site, sp, "MakeDict: node type is $nty, expected Dict")
+                for (kn, vn) in entries {
+                    let _ = verify_node(p, mut ctx, kn)
+                    let _ = verify_node(p, mut ctx, vn)
+                }
+            }
+        }
+        .MakeSet(items) => {
+            if nty is .Set(elem_ty) {
+                for item in items {
+                    if verify_node(p, mut ctx, item) is .Some(ity) && !fits_slot(ity, elem_ty) {
+                        push_fault(mut ctx, site, sp, "MakeSet: item node ${item.raw} has type $ity, expected $elem_ty")
+                    }
+                }
+            } else {
+                push_fault(mut ctx, site, sp, "MakeSet: node type is $nty, expected Set")
+                for item in items { let _ = verify_node(p, mut ctx, item) }
+            }
+        }
+        .MakeTuple(elems) => {
+            if nty is .Tuple(tys) {
+                if tys.len() != elems.len() {
+                    push_fault(mut ctx, site, sp, "MakeTuple: tuple type has ${tys.len()} element(s), literal has ${elems.len()}")
+                    for el in elems { let _ = verify_node(p, mut ctx, el) }
+                } else {
+                    for i in 0..elems.len() {
+                        if verify_node(p, mut ctx, elems[i]) is .Some(ety) && !fits_slot(ety, tys[i]) {
+                            push_fault(mut ctx, site, sp, "MakeTuple: element $i has type $ety, expected ${tys[i]}")
+                        }
+                    }
+                }
+            } else {
+                push_fault(mut ctx, site, sp, "MakeTuple: node type is $nty, expected Tuple")
+                for el in elems { let _ = verify_node(p, mut ctx, el) }
+            }
+        }
+        .MakeClosure { body, captures, .. } => {
+            if body.raw.to_u64() >= p.fns.len() {
+                push_fault(mut ctx, site, sp, "MakeClosure: body FnId(${body.raw}) out of bounds")
+            }
+            for cap in captures {
+                if cap.local.raw.to_u64() >= p.locals.len() {
+                    push_fault(mut ctx, site, sp, "MakeClosure: captured LocalId(${cap.local.raw}) out of bounds")
+                } else if !ctx.bound_locals.contains(cap.local.raw) {
+                    push_fault(mut ctx, site, sp, "MakeClosure: captured local ${cap.local.raw} used before binding")
+                }
+            }
+            if !(nty is .Fn { .. }) {
+                push_fault(mut ctx, site, sp, "MakeClosure: node type is $nty, expected Fn")
+            }
+        }
+        .Field { base, index } => {
+            if verify_node(p, mut ctx, base) is .Some(bty) && !(bty is .Never) {
+                match bty {
+                    .Struct { id: sid, args } => {
+                        if sid.raw.to_u64() >= p.structs.len() {
+                            push_fault(mut ctx, site, sp, "Field: StructId(${sid.raw}) out of bounds")
+                        } else {
+                            let sdecl = p.struct_decl(sid)
+                            if args.len() != sdecl.type_params.len() {
+                                push_fault(mut ctx, site, sp, "Field: struct `${sdecl.name}` type arg count mismatch")
+                            } else if index.to_u64() >= sdecl.fields.len() {
+                                push_fault(mut ctx, site, sp, "Field: index $index out of bounds on `${sdecl.name}` (${sdecl.fields.len()} fields)")
+                            } else {
+                                let fty = subst_ty(sdecl.fields[index].ty, args)
+                                if !nty.same_repr(fty) {
+                                    push_fault(mut ctx, site, sp, "Field: node type $nty disagrees with field `${sdecl.fields[index].name}` type $fty")
+                                }
+                            }
+                        }
+                    }
+                    .Tuple(elems) => {
+                        if index.to_u64() >= elems.len() {
+                            push_fault(mut ctx, site, sp, "Field: tuple index $index out of bounds (${elems.len()} elements)")
+                        } else if !nty.same_repr(elems[index]) {
+                            push_fault(mut ctx, site, sp, "Field: node type $nty disagrees with tuple element type ${elems[index]}")
+                        }
+                    }
+                    _ => push_fault(mut ctx, site, sp, "Field: base node ${base.raw} has non-struct/non-tuple type $bty")
+                }
+            }
+        }
+        .Index { base, index } => {
+            let b_opt = verify_node(p, mut ctx, base)
+            let i_opt = verify_node(p, mut ctx, index)
+            if b_opt is .Some(bty) && i_opt is .Some(ity) && !(bty is .Never) {
+                match bty {
+                    .List(elem) | .Span(elem) => {
+                        if !fits_slot(ity, .Int(.None)) {
+                            push_fault(mut ctx, site, sp, "Index: list/span index has type $ity, expected Int")
+                        }
+                        if !nty.same_repr(elem) {
+                            push_fault(mut ctx, site, sp, "Index: result type $nty disagrees with element type $elem")
+                        }
+                    }
+                    .Str => {
+                        if !fits_slot(ity, .Int(.None)) {
+                            push_fault(mut ctx, site, sp, "Index: string index has type $ity, expected Int")
+                        }
+                        if nty != .Str {
+                            push_fault(mut ctx, site, sp, "Index: string index result type is $nty, expected Str")
+                        }
+                    }
+                    .Simd(shape) => {
+                        if !fits_slot(ity, .Int(.None)) {
+                            push_fault(mut ctx, site, sp, "Index: SIMD lane index has type $ity, expected Int")
+                        }
+                        let lane = simd_lane_ty(shape)
+                        if !nty.same_repr(lane) {
+                            push_fault(mut ctx, site, sp, "Index: SIMD lane result type $nty disagrees with $lane")
+                        }
+                    }
+                    .Dict { key, value } => {
+                        if !fits_slot(ity, key) {
+                            push_fault(mut ctx, site, sp, "Index: dict key has type $ity, expected $key")
+                        }
+                        let expected_read: Ty = if value is .Nullable(_) { value.clone() } else { .Nullable(value.clone()) }
+                        if !nty.same_repr(expected_read) {
+                            push_fault(mut ctx, site, sp, "Index: dict read result type $nty disagrees with $expected_read")
+                        }
+                    }
+                    _ => push_fault(mut ctx, site, sp, "Index: base node ${base.raw} has non-indexable type $bty")
+                }
+            }
+        }
+        .IntToFloat(inner) => {
+            if verify_node(p, mut ctx, inner) is .Some(ity) && !fits_slot(ity, .Int(.None)) {
+                push_fault(mut ctx, site, sp, "IntToFloat: inner node ${inner.raw} has type $ity, expected Int")
+            }
+            if !(nty is .Float(_)) {
+                push_fault(mut ctx, site, sp, "IntToFloat: result type is $nty, expected Float")
+            }
+        }
+        .Some(inner) => {
+            let i_opt = verify_node(p, mut ctx, inner)
+            if nty is .Nullable(want_inner) {
+                if i_opt is .Some(ity) && !fits_slot(ity, want_inner) {
+                    push_fault(mut ctx, site, sp, "Some: inner node ${inner.raw} has type $ity, expected $want_inner")
+                }
+            } else {
+                push_fault(mut ctx, site, sp, "Some: result type is $nty, expected Nullable")
+            }
+        }
+        .Ok(inner) => {
+            let i_opt = verify_node(p, mut ctx, inner)
+            if nty is .Fallible(want_inner) {
+                if i_opt is .Some(ity) && !fits_slot(ity, want_inner) {
+                    push_fault(mut ctx, site, sp, "Ok: inner node ${inner.raw} has type $ity, expected $want_inner")
+                }
+            } else {
+                push_fault(mut ctx, site, sp, "Ok: result type is $nty, expected Fallible")
+            }
+        }
+        .OkSome(inner) => {
+            let i_opt = verify_node(p, mut ctx, inner)
+            if nty is .Fallible(.Nullable(want_inner)) {
+                if i_opt is .Some(ity) && !(ity is .Never) {
+                    if ity is .Fallible(got_inner) {
+                        if !got_inner.same_repr(want_inner) {
+                            push_fault(mut ctx, site, sp, "OkSome: inner payload $got_inner disagrees with $want_inner")
+                        }
+                    } else {
+                        push_fault(mut ctx, site, sp, "OkSome: inner node ${inner.raw} has type $ity, expected Fallible($want_inner)")
+                    }
+                }
+            } else {
+                push_fault(mut ctx, site, sp, "OkSome: result type is $nty, expected Fallible(Nullable(_))")
+            }
+        }
+        .PathToStr(inner) => {
+            if verify_node(p, mut ctx, inner) is .Some(ity) && !(ity is .Never) {
+                let ok_struct = match ity {
+                    .Struct { id: sid, args } => sid.raw.to_u64() < p.structs.len() && args.len() == 0
+                    _ => false
+                }
+                if !ok_struct {
+                    push_fault(mut ctx, site, sp, "PathToStr: inner node ${inner.raw} has type $ity, expected Path struct")
+                }
+            }
+            if nty != .Str {
+                push_fault(mut ctx, site, sp, "PathToStr: result type is $nty, expected Str")
+            }
+        }
+        .ListToBytes { expr, bytes_struct } => {
+            if bytes_struct.raw.to_u64() >= p.structs.len() {
+                push_fault(mut ctx, site, sp, "ListToBytes: StructId(${bytes_struct.raw}) out of bounds")
+            }
+            if verify_node(p, mut ctx, expr) is .Some(ety) && !fits_slot(ety, .List(.Int(.None))) {
+                push_fault(mut ctx, site, sp, "ListToBytes: inner node ${expr.raw} has type $ety, expected [Int]")
+            }
+            let expected = Ty.Struct { id: bytes_struct, args: [] }
+            if nty != expected {
+                push_fault(mut ctx, site, sp, "ListToBytes: result type is $nty, expected $expected")
+            }
+        }
+        .ListToSpan(inner) => {
+            let i_opt = verify_node(p, mut ctx, inner)
+            if nty is .Span(se) {
+                if i_opt is .Some(ity) && !fits_slot(ity, .List(se.clone())) {
+                    push_fault(mut ctx, site, sp, "ListToSpan: inner node ${inner.raw} has type $ity, expected [${se}]")
+                }
+            } else {
+                push_fault(mut ctx, site, sp, "ListToSpan: result type is $nty, expected Span")
+            }
+        }
+        .FnOk(inner) => {
+            let i_opt = verify_node(p, mut ctx, inner)
+            if nty is .Fn { params: wp, ret: .Fallible(wr) } {
+                if i_opt is .Some(ity) && !(ity is .Never) {
+                    match ity {
+                        .Fn { params: ip, ret: ir } => {
+                            if ip.len() != wp.len() {
+                                push_fault(mut ctx, site, sp, "FnOk: inner fn has ${ip.len()} parameter(s), expected ${wp.len()}")
+                            } else {
+                                for k in 0..wp.len() {
+                                    if !ip[k].same_repr(wp[k]) {
+                                        push_fault(mut ctx, site, sp, "FnOk: parameter $k type ${ip[k]} disagrees with ${wp[k]}")
+                                    }
+                                }
+                            }
+                            if !ir.same_repr(wr) {
+                                push_fault(mut ctx, site, sp, "FnOk: inner return type $ir disagrees with $wr")
+                            }
+                        }
+                        _ => push_fault(mut ctx, site, sp, "FnOk: inner node ${inner.raw} has non-function type $ity")
+                    }
+                }
+            } else {
+                push_fault(mut ctx, site, sp, "FnOk: result type is $nty, expected Fn returning Fallible")
+            }
+        }
+        .Block(blk) => {
+            let want_opt: Option<Ty> = if nty is .Never {
+                if !verify_block_diverges(p, blk) && !block_has_surface(p, blk) {
+                    push_fault(mut ctx, site, sp, "Block: typed Never but block does not diverge")
+                }
+                .None
+            } else {
+                .Some(nty.clone())
+            }
+            verify_block(p, mut ctx, site, blk, want_opt)
+        }
+        .If { cond, then_branch, else_branch } => {
+            if verify_node(p, mut ctx, cond) is .Some(cty) && !fits_slot(cty, .Bool) {
+                push_fault(mut ctx, site, sp, "If: condition node ${cond.raw} has type $cty, expected Bool")
+            }
+            if else_branch is .Some(en) {
+                let b_want: Option<Ty> = if nty is .Never { .None } else { .Some(nty.clone()) }
+                verify_block(p, mut ctx, site, then_branch, b_want)
+                let e_opt = verify_node(p, mut ctx, en)
+                if nty is .Never {
+                    let then_div = verify_block_diverges(p, then_branch) || block_has_surface(p, then_branch)
+                    let else_div = (e_opt is .Some(ety) && (ety is .Never)) || node_has_surface(p, en)
+                    if !then_div || !else_div {
+                        push_fault(mut ctx, site, sp, "If: typed Never but not all branches diverge")
+                    }
+                } else if e_opt is .Some(ety) && !fits_slot(ety, nty) {
+                    push_fault(mut ctx, site, sp, "If: else branch node ${en.raw} has type $ety, expected $nty")
+                }
+            } else {
+                verify_block(p, mut ctx, site, then_branch, .Some(.Unit))
+                if nty != .Unit {
+                    push_fault(mut ctx, site, sp, "If: without else branch must have type Unit, got $nty")
+                }
+            }
+        }
+        .Switch { scrutinee, arms, fallback } => {
+            let s_opt = verify_node(p, mut ctx, scrutinee)
+            for arm in arms {
+                let added: Vec<u32> = []
+                if s_opt is .Some(sty) {
+                    match arm.pat {
+                        .Variant { variant, binds } => {
+                            if variant.enum_id.raw.to_u64() >= p.enums.len() {
+                                push_fault(mut ctx, site, arm.span, "Switch: EnumId(${variant.enum_id.raw}) out of bounds")
+                            } else {
+                                let edecl = p.enum_decl(variant.enum_id)
+                                if variant.variant.to_u64() >= edecl.variants.len() {
+                                    push_fault(mut ctx, site, arm.span, "Switch: variant ${variant.variant} out of bounds on `${edecl.name}`")
+                                } else if !(sty is .Never) {
+                                    if sty is .Enum { id: eid, args: eargs } && eid == variant.enum_id {
+                                        let vdecl = edecl.variants[variant.variant]
+                                        for (fi, lid) in binds {
+                                            if fi.to_u64() >= vdecl.fields.len() {
+                                                push_fault(mut ctx, site, arm.span, "Switch: variant bind field $fi out of bounds")
+                                            } else if lid.raw.to_u64() >= p.locals.len() {
+                                                push_fault(mut ctx, site, arm.span, "Switch: bound LocalId(${lid.raw}) out of bounds")
+                                            } else {
+                                                let fty = subst_ty(vdecl.fields[fi].ty, eargs)
+                                                if !p.local(lid).ty.same_repr(fty) {
+                                                    push_fault(mut ctx, site, arm.span, "Switch: binder `${p.local(lid).name}` has type ${p.local(lid).ty}, expected $fty")
+                                                }
+                                                if ctx.bound_locals.insert(lid.raw) { added.push(lid.raw) }
+                                            }
+                                        }
+                                    } else {
+                                        push_fault(mut ctx, site, arm.span, "Switch: variant pattern for `${edecl.name}` does not match scrutinee $sty")
+                                    }
+                                }
+                            }
+                        }
+                        .Some(lid) => {
+                            if lid.raw.to_u64() >= p.locals.len() {
+                                push_fault(mut ctx, site, arm.span, "Switch: Some binder LocalId(${lid.raw}) out of bounds")
+                            } else {
+                                if !(sty is .Never) {
+                                    if sty is .Nullable(inner) {
+                                        if !p.local(lid).ty.same_repr(inner) {
+                                            push_fault(mut ctx, site, arm.span, "Switch: Some binder has type ${p.local(lid).ty}, expected $inner")
+                                        }
+                                    } else {
+                                        push_fault(mut ctx, site, arm.span, "Switch: Some pattern requires Nullable scrutinee, got $sty")
+                                    }
+                                }
+                                if ctx.bound_locals.insert(lid.raw) { added.push(lid.raw) }
+                            }
+                        }
+                        .Null => {
+                            if !(sty is .Never) && !(sty is .Nullable(_)) {
+                                push_fault(mut ctx, site, arm.span, "Switch: Null pattern requires Nullable scrutinee, got $sty")
+                            }
+                        }
+                        .Bool(_) => {
+                            if !fits_slot(sty, .Bool) {
+                                push_fault(mut ctx, site, arm.span, "Switch: Bool pattern requires Bool scrutinee, got $sty")
+                            }
+                        }
+                        .Int(_) => {
+                            if !fits_slot(sty, .Int(.None)) {
+                                push_fault(mut ctx, site, arm.span, "Switch: Int pattern requires Int scrutinee, got $sty")
+                            }
+                        }
+                        .Str(_) => {
+                            if !fits_slot(sty, .Str) {
+                                push_fault(mut ctx, site, arm.span, "Switch: Str pattern requires Str scrutinee, got $sty")
+                            }
+                        }
+                    }
+                }
+                if arm.guard is .Some(g) {
+                    if verify_node(p, mut ctx, g) is .Some(gty) && !fits_slot(gty, .Bool) {
+                        push_fault(mut ctx, site, arm.span, "Switch: guard node ${g.raw} has type $gty, expected Bool")
+                    }
+                }
+                if verify_node(p, mut ctx, arm.body) is .Some(aty) && !fits_slot(aty, nty) {
+                    push_fault(mut ctx, site, arm.span, "Switch: arm body node ${arm.body.raw} has type $aty, expected $nty")
+                }
+                for slot in added { let _ = ctx.bound_locals.remove(slot) }
+            }
+            if fallback is .Some(fb) {
+                if verify_node(p, mut ctx, fb) is .Some(fty) && !fits_slot(fty, nty) {
+                    push_fault(mut ctx, site, sp, "Switch: fallback node ${fb.raw} has type $fty, expected $nty")
+                }
+            }
+        }
+        .Loop { kind, body } => {
+            match kind {
+                .While(cond) => {
+                    if verify_node(p, mut ctx, cond) is .Some(cty) && !fits_slot(cty, .Bool) {
+                        push_fault(mut ctx, site, sp, "Loop(While): condition node ${cond.raw} has type $cty, expected Bool")
+                    }
+                    if nty != .Unit {
+                        push_fault(mut ctx, site, sp, "Loop(While): loop type must be Unit, got $nty")
+                    }
+                    ctx.loops.push(VerifyLoop { is_while: true, loop_ty: .Unit })
+                    verify_block(p, mut ctx, site, body, .Some(.Unit))
+                    ctx.loops.truncate(ctx.loops.len() - 1)
+                }
+                .Infinite => {
+                    ctx.loops.push(VerifyLoop { is_while: false, loop_ty: nty.clone() })
+                    verify_block(p, mut ctx, site, body, .Some(.Unit))
+                    ctx.loops.truncate(ctx.loops.len() - 1)
+                }
+            }
+        }
+        .Break(val) => {
+            if nty != .Never {
+                push_fault(mut ctx, site, sp, "Break: node type must be Never, got $nty")
+            }
+            if ctx.loops.len() == 0 {
+                if val is .Some(vn) { let _ = verify_node(p, mut ctx, vn) }
+                push_fault(mut ctx, site, sp, "Break: used outside of any enclosing Loop")
+            } else {
+                let top = ctx.loops[ctx.loops.len() - 1]
+                let is_while = top.is_while
+                let expected = top.loop_ty.clone()
+                if is_while {
+                    if val is .Some(vn) {
+                        let _ = verify_node(p, mut ctx, vn)
+                        push_fault(mut ctx, site, sp, "Break: while-loop Break cannot carry a value")
+                    }
+                } else if val is .Some(vn) {
+                    if verify_node(p, mut ctx, vn) is .Some(vty) && !fits_slot(vty, expected) {
+                        push_fault(mut ctx, site, sp, "Break: value node ${vn.raw} has type $vty, enclosing Loop expects $expected")
+                    }
+                } else if expected != .Unit {
+                    push_fault(mut ctx, site, sp, "Break: valueless Break inside Loop of type $expected")
+                }
+            }
+        }
+        .Continue => {
+            if nty != .Never {
+                push_fault(mut ctx, site, sp, "Continue: node type must be Never, got $nty")
+            }
+            if ctx.loops.len() == 0 {
+                push_fault(mut ctx, site, sp, "Continue: used outside of any enclosing Loop")
+            }
+        }
+        .Return(val) => {
+            if nty != .Never {
+                push_fault(mut ctx, site, sp, "Return: node type must be Never, got $nty")
+            }
+            if ctx.fn_ret is .Some(fret_view) {
+                let fret = fret_view.clone()
+                if val is .Some(vn) {
+                    if verify_node(p, mut ctx, vn) is .Some(vty) && !fits_slot(vty, fret) {
+                        push_fault(mut ctx, site, sp, "Return: value node ${vn.raw} has type $vty, enclosing fn expects $fret")
+                    }
+                } else if fret != .Unit {
+                    push_fault(mut ctx, site, sp, "Return: bare Return inside fn returning $fret")
+                }
+            } else {
+                if val is .Some(vn) { let _ = verify_node(p, mut ctx, vn) }
+                push_fault(mut ctx, site, sp, "Return: used outside of any function body")
+            }
+        }
+        .Raise { variant, args } => {
+            if nty != .Never {
+                push_fault(mut ctx, site, sp, "Raise: node type must be Never, got $nty")
+            }
+            if variant.enum_id.raw.to_u64() >= p.enums.len() {
+                push_fault(mut ctx, site, sp, "Raise: EnumId(${variant.enum_id.raw}) out of bounds")
+                for a in args { let _ = verify_node(p, mut ctx, a) }
+            } else {
+                let edecl = p.enum_decl(variant.enum_id)
+                if variant.variant.to_u64() >= edecl.variants.len() {
+                    push_fault(mut ctx, site, sp, "Raise: variant ${variant.variant} out of bounds on `${edecl.name}`")
+                    for a in args { let _ = verify_node(p, mut ctx, a) }
+                } else {
+                    let vdecl = edecl.variants[variant.variant]
+                    if args.len() != vdecl.fields.len() {
+                        push_fault(mut ctx, site, sp, "Raise(${edecl.name}::${vdecl.name}): expects ${vdecl.fields.len()} arg(s), got ${args.len()}")
+                        for a in args { let _ = verify_node(p, mut ctx, a) }
+                    } else {
+                        for i in 0..args.len() {
+                            if verify_node(p, mut ctx, args[i]) is .Some(aty) && !fits_slot(aty, vdecl.fields[i].ty) {
+                                push_fault(mut ctx, site, sp, "Raise(${edecl.name}::${vdecl.name}): arg $i has type $aty, expected ${vdecl.fields[i].ty}")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        .Bail { value, kind } => {
+            let v_opt = verify_node(p, mut ctx, value)
+            match kind {
+                .Null => {
+                    if v_opt is .Some(vty) && !(vty is .Never) {
+                        if vty is .Nullable(inner) {
+                            if !nty.same_repr(inner) {
+                                push_fault(mut ctx, site, sp, "Bail(Null): result type $nty disagrees with payload $inner")
+                            }
+                        } else {
+                            push_fault(mut ctx, site, sp, "Bail(Null): operand has type $vty, expected Nullable")
+                        }
+                    }
+                    if !(ctx.fn_ret is .Some(.Nullable(_))) {
+                        push_fault(mut ctx, site, sp, "Bail(Null): enclosing function does not have a Nullable return type")
+                    }
+                }
+                .Error => {
+                    if v_opt is .Some(vty) && !(vty is .Never) {
+                        if vty is .Fallible(inner) {
+                            if !nty.same_repr(inner) {
+                                push_fault(mut ctx, site, sp, "Bail(Error): result type $nty disagrees with payload $inner")
+                            }
+                        } else {
+                            push_fault(mut ctx, site, sp, "Bail(Error): operand has type $vty, expected Fallible")
+                        }
+                    }
+                    let ok_ctx = ctx.try_depth > 0 || (ctx.fn_ret is .Some(.Fallible(_)))
+                    if !ok_ctx {
+                        push_fault(mut ctx, site, sp, "Bail(Error): requires Fallible return type or enclosing Try")
+                    }
+                }
+                .State(lid) => {
+                    if lid.raw.to_u64() >= p.locals.len() {
+                        push_fault(mut ctx, site, sp, "Bail(State): LocalId(${lid.raw}) out of bounds")
+                    } else {
+                        if !ctx.bound_locals.contains(lid.raw) {
+                            push_fault(mut ctx, site, sp, "Bail(State): state local ${lid.raw} is not bound")
+                        }
+                        if ctx.fn_ret is .Some(fret) && !p.local(lid).ty.same_repr(fret) {
+                            push_fault(mut ctx, site, sp, "Bail(State): state local has type ${p.local(lid).ty}, fn returns $fret")
+                        }
+                    }
+                    if v_opt is .Some(vty) && !(vty is .Never) {
+                        match vty {
+                            .Nullable(inner) | .Fallible(inner) => {
+                                if !nty.same_repr(inner) {
+                                    push_fault(mut ctx, site, sp, "Bail(State): result type $nty disagrees with payload $inner")
+                                }
+                            }
+                            _ => push_fault(mut ctx, site, sp, "Bail(State): operand has type $vty, expected Nullable or Fallible")
+                        }
+                    }
+                }
+            }
+        }
+        .Try { body, binder, handler } => {
+            ctx.try_depth += 1
+            let b_opt = verify_node(p, mut ctx, body)
+            ctx.try_depth -= 1
+            if b_opt is .Some(bty) && !(bty is .Never) {
+                let b_ok = fits_slot(bty, nty) || (bty is .Fallible(bi) && fits_slot(bi, nty))
+                if !b_ok {
+                    push_fault(mut ctx, site, sp, "Try: body has type $bty, expected $nty")
+                }
+            }
+            let added = false
+            if binder.raw.to_u64() >= p.locals.len() {
+                push_fault(mut ctx, site, sp, "Try: binder LocalId(${binder.raw}) out of bounds")
+            } else {
+                added = ctx.bound_locals.insert(binder.raw)
+            }
+            if verify_node(p, mut ctx, handler) is .Some(hty) && !fits_slot(hty, nty) {
+                push_fault(mut ctx, site, sp, "Try: handler has type $hty, expected $nty")
+            }
+            if added { let _ = ctx.bound_locals.remove(binder.raw) }
+        }
+        .Check(cond) => {
+            if verify_node(p, mut ctx, cond) is .Some(cty) && !fits_slot(cty, .Bool) {
+                push_fault(mut ctx, site, sp, "Check: condition node ${cond.raw} has type $cty, expected Bool")
+            }
+            if nty != .Unit {
+                push_fault(mut ctx, site, sp, "Check: node type must be Unit, got $nty")
+            }
+        }
+        .Surface(_) => {}
+    }
+
+    .Some(nty)
+}
+
+/// Verifies type agreement, place validity, local bound-before-use, coercion types, and
+/// declaration invariants across `p`. Returns an empty list when `p` is well-formed.
+pub fn verify(p: Program) -> Vec<Fault> {
+    let zero_span = lina.syntax.Span { start: 0, end: 0 }
+    let ctx = VerifyCtx {}
+
+    if p.top.raw.to_u64() >= p.fns.len() {
+        push_fault(mut ctx, .ProgramTop, zero_span, "Program.top FnId(${p.top.raw}) out of bounds (${p.fns.len()} fns)")
+    }
+
+    for si in 0..p.structs.len() {
+        let sid = StructId { raw: si.to_u32() }
+        let sdecl = p.structs[si]
+        let tpc = sdecl.type_params.len().to_u32()
+        for fd in sdecl.fields {
+            verify_ty_well_formed(p, mut ctx, .Struct(sid), zero_span, fd.ty, tpc, true)
+        }
+    }
+
+    for ei in 0..p.enums.len() {
+        let eid = EnumId { raw: ei.to_u32() }
+        let edecl = p.enums[ei]
+        let tpc = edecl.type_params.len().to_u32()
+        for v in edecl.variants {
+            for fd in v.fields {
+                verify_ty_well_formed(p, mut ctx, .Enum(eid), zero_span, fd.ty, tpc, true)
+            }
+        }
+    }
+
+    for gi in 0..p.globals.len() {
+        let gid = GlobalId { raw: gi.to_u32() }
+        let g = p.globals[gi]
+        verify_ty_well_formed(p, mut ctx, .Global(gid), g.span, g.ty, 0, true)
+        if g.init is .Some(init_n) {
+            ctx.bound_locals.clear()
+            ctx.in_fn = .None
+            ctx.fn_ret = .None
+            ctx.loops.clear()
+            ctx.try_depth = 0
+            if verify_node(p, mut ctx, init_n) is .Some(ity) && !fits_slot(ity, g.ty) {
+                push_fault(mut ctx, .Global(gid), g.span, "Global(${g.name}): initializer node ${init_n.raw} has type $ity, expected ${g.ty}")
+            }
+        }
+    }
+
+    for fi in 0..p.fns.len() {
+        let fid = FnId { raw: fi.to_u32() }
+        let f = p.fns[fi]
+        let fsite = FaultSite.Fn(fid)
+        let tpc = f.type_params.len().to_u32()
+        verify_ty_well_formed(p, mut ctx, fsite, f.span, f.ret, tpc, true)
+
+        if f.error_set.len() > 0 && !(f.ret is .Fallible(_)) {
+            push_fault(mut ctx, fsite, f.span, "Fn(${f.name}): non-empty error_set requires Fallible return type, got ${f.ret}")
+        }
+        for vref in f.error_set {
+            if vref.enum_id.raw.to_u64() >= p.enums.len() {
+                push_fault(mut ctx, fsite, f.span, "Fn(${f.name}): error_set EnumId(${vref.enum_id.raw}) out of bounds")
+            } else if vref.variant.to_u64() >= p.enums[vref.enum_id.raw].variants.len() {
+                push_fault(mut ctx, fsite, f.span, "Fn(${f.name}): error_set variant ${vref.variant} out of bounds")
+            }
+        }
+
+        ctx.bound_locals.clear()
+        ctx.in_fn = .Some(fid)
+        ctx.fn_ret = .Some(f.ret.clone())
+        ctx.loops.clear()
+        ctx.try_depth = 0
+
+        for param in f.params {
+            verify_ty_well_formed(p, mut ctx, fsite, f.span, param.ty, tpc, true)
+            if param.local.raw.to_u64() >= p.locals.len() {
+                push_fault(mut ctx, fsite, f.span, "Fn(${f.name}): parameter `${param.name}` LocalId(${param.local.raw}) out of bounds")
+            } else {
+                let loc = p.local(param.local)
+                if !loc.ty.same_repr(param.ty) {
+                    push_fault(mut ctx, fsite, f.span, "Fn(${f.name}): parameter `${param.name}` type ${param.ty} disagrees with Local type ${loc.ty}")
+                }
+                if loc.convention != param.convention {
+                    push_fault(mut ctx, fsite, f.span, "Fn(${f.name}): parameter `${param.name}` convention ${param.convention} disagrees with Local convention ${loc.convention}")
+                }
+                if !ctx.bound_locals.insert(param.local.raw) {
+                    push_fault(mut ctx, fsite, f.span, "Fn(${f.name}): duplicate parameter LocalId(${param.local.raw})")
+                }
+            }
+        }
+
+        if f.body is .Block(blk) {
+            let b_want: Option<Ty> = if f.ret is .Never {
+                if !verify_block_diverges(p, blk) && !block_has_surface(p, blk) {
+                    push_fault(mut ctx, fsite, f.span, "Fn(${f.name}): returns Never but body does not diverge")
+                }
+                .None
+            } else {
+                .Some(f.ret.clone())
+            }
+            verify_block(p, mut ctx, fsite, blk, b_want)
+        }
+    }
+
+    for ci in 0..p.checks.len() {
+        let chk = p.checks[ci]
+        let csite = FaultSite.Check(ci.to_u32())
+        ctx.bound_locals.clear()
+        ctx.in_fn = .None
+        ctx.fn_ret = .None
+        ctx.loops.clear()
+        ctx.try_depth = 0
+        if verify_node(p, mut ctx, chk.cond) is .Some(cty) && !fits_slot(cty, .Bool) {
+            push_fault(mut ctx, csite, chk.span, "Check($ci): condition node ${chk.cond.raw} has type $cty, expected Bool")
+        }
+    }
+
+    ctx.faults
+}

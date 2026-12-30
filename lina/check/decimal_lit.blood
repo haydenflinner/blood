@@ -1,0 +1,615 @@
+namespace lina.check
+
+/// Sign of an `ExactDec` value (zero always carries `.Pos`).
+@derive(Copy, Eq, Show)
+pub enum ExactSign {
+    Pos
+    Neg
+}
+
+/// How `ExactDec.format` renders whole-number values.
+@derive(Copy, Eq, Show)
+pub enum DecimalForm {
+    /// Minimal decimal text (`"140"`, `"2.55"`, `"0"`), for JS/TS emission and diagnostics.
+    Bare
+    /// Always includes a decimal point (`"140.0"`, `"2.55"`, `"0.0"`), for Blood `f64` literals.
+    FloatLit
+}
+
+/// Result of folding a quantity literal into coherent base units.
+pub enum FoldedQuantity {
+    Int(i64)
+    Decimal(str)
+    Float(f64)
+}
+
+/// Exact non-negative rational unit scale `(num / den) * 2^exp2 * 10^exp10`.
+/// Normalized so `gcd(num, den) == 1`, `num` is odd (when non-zero), and `gcd(den, 10) == 1`.
+@derive(Copy, Eq, Show)
+pub struct ExactScale {
+    pub num: u64
+    pub den: u64 = 1
+    pub exp10: i32 = 0
+    pub exp2: i32 = 0
+}
+
+/// Arbitrary-precision decimal value `(-1)^sign * (sum digits[i] * 10^i) * 10^exp10`.
+/// `digits` is least-significant base-10 digit first, normalized with no leading or trailing zeros;
+/// zero has `sign == .Pos`, `digits == []`, and `exp10 == 0`.
+@derive(Eq, Show)
+pub struct ExactDec {
+    pub sign: ExactSign = .Pos
+    pub digits: Vec<u8> = []
+    pub exp10: i32 = 0
+}
+
+priv const MAX_DEC_EXP: i64 = 1_000_000
+priv const ROUND_SIG_DIGITS: u64 = 40
+priv const MAX_DIV_STEPS: u64 = 450
+
+priv fn gcd_u64(a: u64, b: u64) -> u64 {
+    let x = a
+    let y = b
+    while y != 0 {
+        let r = x % y
+        x = y
+        y = r
+    }
+    x
+}
+
+pub fn ExactScale.from_parts(num: u64, den: u64, exp10: i32, exp2: i32) -> Option<ExactScale> {
+    if den == 0 { return .None }
+    if num == 0 { return .Some(ExactScale { num: 0, den: 1, exp10: 0, exp2: 0 }) }
+    let n = num
+    let d = den
+    let e10 = exp10.to_i64()
+    let e2 = exp2.to_i64()
+    let g = gcd_u64(n, d)
+    n /= g
+    d /= g
+    while n % 10 == 0 {
+        n /= 10
+        e10 += 1
+    }
+    while d % 10 == 0 {
+        d /= 10
+        e10 -= 1
+    }
+    while (n & 1) == 0 {
+        n >>= 1
+        e2 += 1
+    }
+    while (d & 1) == 0 {
+        d >>= 1
+        e2 -= 1
+    }
+    while d % 5 == 0 {
+        d /= 5
+        e2 += 1
+        e10 -= 1
+    }
+    while n % 5 == 0 && e2 > 0 {
+        n /= 5
+        e2 -= 1
+        e10 += 1
+    }
+    if e10 < -MAX_DEC_EXP || e10 > MAX_DEC_EXP || e2 < -MAX_DEC_EXP || e2 > MAX_DEC_EXP {
+        return .None
+    }
+    .Some(ExactScale { num: n, den: d, exp10: e10.to_i32(), exp2: e2.to_i32() })
+}
+
+pub fn ExactScale.one() -> ExactScale {
+    ExactScale { num: 1, den: 1, exp10: 0, exp2: 0 }
+}
+
+pub fn ExactScale.pow10(exp10: i32) -> ExactScale {
+    ExactScale { num: 1, den: 1, exp10, exp2: 0 }
+}
+
+pub fn ExactScale.pow2(exp2: i32) -> ExactScale {
+    ExactScale { num: 1, den: 1, exp10: 0, exp2 }
+}
+
+pub fn ExactScale.dec(num: u64, exp10: i32) -> ExactScale {
+    ExactScale.from_parts(num, 1, exp10, 0) ?? ExactScale { num, den: 1, exp10, exp2: 0 }
+}
+
+pub fn ExactScale.ratio(num: u64, den: u64) -> ExactScale {
+    ExactScale.from_parts(num, den, 0, 0) ?? ExactScale { num, den, exp10: 0, exp2: 0 }
+}
+
+pub fn ExactScale.mul(a: ExactScale, b: ExactScale) -> Option<ExactScale> {
+    if a.den == 0 || b.den == 0 { return .None }
+    if a.num == 0 || b.num == 0 { return .Some(ExactScale { num: 0, den: 1, exp10: 0, exp2: 0 }) }
+    let g1 = gcd_u64(a.num, b.den)
+    let g2 = gcd_u64(b.num, a.den)
+    let n1 = a.num / g1
+    let d2 = b.den / g1
+    let n2 = b.num / g2
+    let d1 = a.den / g2
+    if n1 > std.u64.MAX / n2 { return .None }
+    if d1 > std.u64.MAX / d2 { return .None }
+    let e10 = a.exp10.to_i64() + b.exp10.to_i64()
+    let e2 = a.exp2.to_i64() + b.exp2.to_i64()
+    if e10 < -MAX_DEC_EXP || e10 > MAX_DEC_EXP || e2 < -MAX_DEC_EXP || e2 > MAX_DEC_EXP {
+        return .None
+    }
+    ExactScale.from_parts(n1 * n2, d1 * d2, e10.to_i32(), e2.to_i32())
+}
+
+pub fn ExactScale.div(a: ExactScale, b: ExactScale) -> Option<ExactScale> {
+    if a.den == 0 || b.den == 0 || b.num == 0 { return .None }
+    let inv_e10 = 0i64 - b.exp10.to_i64()
+    let inv_e2 = 0i64 - b.exp2.to_i64()
+    if inv_e10 < -MAX_DEC_EXP || inv_e10 > MAX_DEC_EXP || inv_e2 < -MAX_DEC_EXP || inv_e2 > MAX_DEC_EXP {
+        return .None
+    }
+    let .Some(inv) = ExactScale.from_parts(b.den, b.num, inv_e10.to_i32(), inv_e2.to_i32()) else {
+        return .None
+    }
+    ExactScale.mul(a, inv)
+}
+
+pub fn ExactScale.powi(base: ExactScale, exp: i32) -> Option<ExactScale> {
+    if base.den == 0 { return .None }
+    if exp == 0 { return .Some(ExactScale.one()) }
+    if base.num == 0 {
+        return if exp < 0 { .None } else { .Some(ExactScale { num: 0, den: 1, exp10: 0, exp2: 0 }) }
+    }
+    let neg = exp < 0
+    let rem: u32 = if neg { (0i64 - exp.to_i64()).to_u32() } else { exp.to_u32() }
+    let acc = ExactScale.one()
+    let cur = base
+    while rem > 0 {
+        if (rem & 1) != 0 {
+            let .Some(next_acc) = ExactScale.mul(acc, cur) else { return .None }
+            acc = next_acc
+        }
+        rem >>= 1
+        if rem > 0 {
+            let .Some(next_cur) = ExactScale.mul(cur, cur) else { return .None }
+            cur = next_cur
+        }
+    }
+    if neg { ExactScale.div(ExactScale.one(), acc) } else { .Some(acc) }
+}
+
+pub fn ExactScale.from_dec(d: ExactDec) -> Option<ExactScale> {
+    if d.sign == .Neg { return .None }
+    if d.digits.is_empty() { return .Some(ExactScale { num: 0, den: 1, exp10: 0, exp2: 0 }) }
+    let acc: u64 = 0
+    let i = d.digits.len()
+    while i > 0 {
+        i -= 1
+        let dig = d.digits[i].to_u64()
+        if acc > (std.u64.MAX - dig) / 10 { return .None }
+        acc = acc * 10 + dig
+    }
+    ExactScale.from_parts(acc, 1, d.exp10, 0)
+}
+
+pub fn ExactScale.to_f64(s: ExactScale) -> Option<f64> {
+    if s.den == 0 { return .None }
+    if s.num == 0 { return .Some(0.0) }
+    let one = ExactDec.from_i64(1)
+    let .Some(scaled) = ExactDec.scale_for_f64(one, s) else { return .None }
+    let text = scaled.format(.FloatLit)
+    let fv = std.num.parse_f64(text) catch {
+        std.Malformed { .. } => return .None
+    }
+    .Some(fv)
+}
+
+priv fn normalize_lsd(sign: ExactSign, digits: [u8], exp10: i64) -> Option<ExactDec> {
+    let hi = digits.len()
+    while hi > 0 && digits[hi - 1] == 0 {
+        hi -= 1
+    }
+    if hi == 0 {
+        return .Some(ExactDec {})
+    }
+    let lo: u64 = 0
+    while lo < hi && digits[lo] == 0 {
+        lo += 1
+    }
+    let adj = exp10 + lo.to_i64()
+    if adj < -MAX_DEC_EXP || adj > MAX_DEC_EXP {
+        return .None
+    }
+    let out: Vec<u8> = Vec.with_capacity(hi - lo)
+    for i in lo..hi {
+        out.push(digits[i])
+    }
+    .Some(ExactDec { sign, digits: out, exp10: adj.to_i32() })
+}
+
+pub fn ExactDec.is_zero(d: ExactDec) -> bool {
+    d.digits.is_empty()
+}
+
+pub fn ExactDec.negated(d: ExactDec) -> ExactDec {
+    if d.digits.is_empty() {
+        ExactDec {}
+    } else {
+        let flipped: ExactSign = if d.sign == .Neg { .Pos } else { .Neg }
+        ExactDec { sign: flipped, digits: d.digits.clone(), exp10: d.exp10 }
+    }
+}
+
+pub fn ExactDec.from_u64_exp(val: u64, sign: ExactSign, exp10: i32) -> Option<ExactDec> {
+    if val == 0 { return .Some(ExactDec {}) }
+    let digits: Vec<u8> = []
+    let rem = val
+    while rem > 0 {
+        digits.push((rem % 10).to_u8())
+        rem /= 10
+    }
+    normalize_lsd(sign, digits, exp10.to_i64())
+}
+
+pub fn ExactDec.from_i64(val: i64) -> ExactDec {
+    if val == 0 { return ExactDec {} }
+    let sign: ExactSign = if val < 0 { .Neg } else { .Pos }
+    let mag: u64 = if val == std.i64.MIN {
+        std.i64.MAX.to_u64() + 1
+    } else if val < 0 {
+        (0 - val).to_u64()
+    } else {
+        val.to_u64()
+    }
+    ExactDec.from_u64_exp(mag, sign, 0) ?? ExactDec {}
+}
+
+pub fn ExactDec.parse(s: str) -> Option<ExactDec> {
+    if s.is_empty() { return .None }
+    let pos: u64 = 0
+    let sign: ExactSign = .Pos
+    if s.byte(pos) == '-' {
+        sign = .Neg
+        pos += 1
+    } else if s.byte(pos) == '+' {
+        pos += 1
+    }
+    let msd: Vec<u8> = []
+    let frac_digits: i64 = 0
+    let seen_dot = false
+    let seen_digit = false
+    while pos < s.len() {
+        let b = s.byte(pos)
+        if b >= '0' && b <= '9' {
+            seen_digit = true
+            msd.push(b - '0')
+            if seen_dot { frac_digits += 1 }
+            pos += 1
+        } else if b == '.' && !seen_dot {
+            seen_dot = true
+            pos += 1
+        } else if b == '_' || b == ',' {
+            pos += 1
+        } else {
+            break
+        }
+    }
+    if !seen_digit { return .None }
+    let exp_part: i64 = 0
+    if pos < s.len() && (s.byte(pos) == 'e' || s.byte(pos) == 'E') {
+        pos += 1
+        let exp_neg = false
+        if pos < s.len() && s.byte(pos) == '-' {
+            exp_neg = true
+            pos += 1
+        } else if pos < s.len() && s.byte(pos) == '+' {
+            pos += 1
+        }
+        let exp_seen = false
+        while pos < s.len() {
+            let b = s.byte(pos)
+            if b >= '0' && b <= '9' {
+                exp_seen = true
+                exp_part = exp_part * 10 + (b - '0').to_i64()
+                if exp_part > MAX_DEC_EXP { return .None }
+                pos += 1
+            } else if b == '_' {
+                pos += 1
+            } else {
+                return .None
+            }
+        }
+        if !exp_seen { return .None }
+        if exp_neg { exp_part = 0 - exp_part }
+    }
+    if pos != s.len() { return .None }
+    let lsd: Vec<u8> = Vec.with_capacity(msd.len())
+    let k = msd.len()
+    while k > 0 {
+        k -= 1
+        lsd.push(msd[k])
+    }
+    normalize_lsd(sign, lsd, exp_part - frac_digits)
+}
+
+pub fn ExactDec.mul(a: ExactDec, b: ExactDec) -> Option<ExactDec> {
+    if a.digits.is_empty() || b.digits.is_empty() {
+        return .Some(ExactDec {})
+    }
+    let acc: Vec<u32> = Vec.filled(a.digits.len() + b.digits.len() + 1, 0u32)
+    for i in 0..a.digits.len() {
+        let da = a.digits[i].to_u32()
+        for j in 0..b.digits.len() {
+            acc[i + j] += da * b.digits[j].to_u32()
+        }
+    }
+    let out: Vec<u8> = Vec.with_capacity(acc.len())
+    let carry: u32 = 0
+    for k in 0..acc.len() {
+        let sum = acc[k] + carry
+        out.push((sum % 10).to_u8())
+        carry = sum / 10
+    }
+    while carry > 0 {
+        out.push((carry % 10).to_u8())
+        carry /= 10
+    }
+    let sign: ExactSign = if a.sign == b.sign { .Pos } else { .Neg }
+    normalize_lsd(sign, out, a.exp10.to_i64() + b.exp10.to_i64())
+}
+
+priv fn mul_small_digit(d: ExactDec, factor: u8, exp_delta: i64) -> Option<ExactDec> {
+    if d.digits.is_empty() || factor == 0 { return .Some(ExactDec {}) }
+    let out: Vec<u8> = Vec.with_capacity(d.digits.len() + 1)
+    let carry: u32 = 0
+    let f = factor.to_u32()
+    for i in 0..d.digits.len() {
+        let prod = d.digits[i].to_u32() * f + carry
+        out.push((prod % 10).to_u8())
+        carry = prod / 10
+    }
+    while carry > 0 {
+        out.push((carry % 10).to_u8())
+        carry /= 10
+    }
+    normalize_lsd(d.sign, out, d.exp10.to_i64() + exp_delta)
+}
+
+priv fn apply_scale_numerator(d: ExactDec, s: ExactScale) -> Option<ExactDec> {
+    if s.den == 0 { return .None }
+    if d.digits.is_empty() || s.num == 0 { return .Some(ExactDec {}) }
+    let .Some(num_dec) = ExactDec.from_u64_exp(s.num, .Pos, s.exp10) else { return .None }
+    let .Some(prod) = ExactDec.mul(d, num_dec) else { return .None }
+    let cur = prod
+    if s.exp2 > 0 {
+        for _ in 0..s.exp2.to_u64() {
+            let .Some(next) = mul_small_digit(cur, 2, 0) else { return .None }
+            cur = next
+        }
+    } else if s.exp2 < 0 {
+        let count = (0i64 - s.exp2.to_i64()).to_u64()
+        for _ in 0..count {
+            let .Some(next) = mul_small_digit(cur, 5, -1) else { return .None }
+            cur = next
+        }
+    }
+    .Some(cur)
+}
+
+/// Divides `d` by `raw_den`, returning `Some` only when the quotient is an exact finite decimal.
+pub fn ExactDec.div_exact_u64(d: ExactDec, raw_den: u64) -> Option<ExactDec> {
+    if raw_den == 0 { return .None }
+    if d.digits.is_empty() { return .Some(ExactDec {}) }
+    let cur = ExactDec { sign: d.sign, digits: d.digits.clone(), exp10: d.exp10 }
+    let den = raw_den
+    while den % 10 == 0 {
+        den /= 10
+        let e = cur.exp10.to_i64() - 1
+        if e < -MAX_DEC_EXP { return .None }
+        cur.exp10 = e.to_i32()
+    }
+    while (den & 1) == 0 {
+        den >>= 1
+        let .Some(next) = mul_small_digit(cur, 5, -1) else { return .None }
+        cur = next
+    }
+    while den % 5 == 0 {
+        den /= 5
+        let .Some(next) = mul_small_digit(cur, 2, -1) else { return .None }
+        cur = next
+    }
+    if den == 1 { return .Some(cur) }
+    if den > std.u64.MAX / 10 { return .None }
+    let rem: u64 = 0
+    let q_msd: Vec<u8> = Vec.with_capacity(cur.digits.len())
+    let k = cur.digits.len()
+    while k > 0 {
+        k -= 1
+        let step = rem * 10 + cur.digits[k].to_u64()
+        q_msd.push((step / den).to_u8())
+        rem = step % den
+    }
+    if rem != 0 { return .None }
+    let q_lsd: Vec<u8> = Vec.with_capacity(q_msd.len())
+    let m = q_msd.len()
+    while m > 0 {
+        m -= 1
+        q_lsd.push(q_msd[m])
+    }
+    normalize_lsd(cur.sign, q_lsd, cur.exp10.to_i64())
+}
+
+/// Multiplies `d` by `s`, returning `Some` only when the result is an exact finite decimal.
+pub fn ExactDec.scale_exact(d: ExactDec, s: ExactScale) -> Option<ExactDec> {
+    let .Some(num_scaled) = apply_scale_numerator(d, s) else { return .None }
+    ExactDec.div_exact_u64(num_scaled, s.den)
+}
+
+/// Divides `d` by `s`, returning `Some` only when the quotient is an exact finite decimal.
+pub fn ExactDec.div_scale_exact(d: ExactDec, s: ExactScale) -> Option<ExactDec> {
+    let .Some(inv) = ExactScale.div(ExactScale.one(), s) else { return .None }
+    ExactDec.scale_exact(d, inv)
+}
+
+/// Multiplies `d` by `s` for IEEE-754 `f64` rounding: returns the exact finite decimal when one
+/// exists, or expands long division past 40 significant decimal digits (plus a sticky digit) so
+/// parsing the decimal text rounds once to the nearest `f64`.
+pub fn ExactDec.scale_for_f64(d: ExactDec, s: ExactScale) -> Option<ExactDec> {
+    let .Some(cur) = apply_scale_numerator(d, s) else { return .None }
+    if cur.digits.is_empty() { return .Some(ExactDec {}) }
+    if ExactDec.div_exact_u64(cur, s.den) is .Some(exact) {
+        return .Some(exact)
+    }
+    let den = s.den
+    if den == 0 || den > std.u64.MAX / 10 { return .None }
+    let rem: u64 = 0
+    let q_msd: Vec<u8> = []
+    let sig_count: u64 = 0
+    let k = cur.digits.len()
+    while k > 0 {
+        k -= 1
+        let step = rem * 10 + cur.digits[k].to_u64()
+        let dig = (step / den).to_u8()
+        rem = step % den
+        if dig != 0 || sig_count > 0 {
+            q_msd.push(dig)
+            sig_count += 1
+        }
+    }
+    let exp10 = cur.exp10.to_i64()
+    let extra_steps: u64 = 0
+    while rem != 0 && sig_count < ROUND_SIG_DIGITS && extra_steps < MAX_DIV_STEPS {
+        let step = rem * 10
+        let dig = (step / den).to_u8()
+        rem = step % den
+        exp10 -= 1
+        extra_steps += 1
+        if dig != 0 || sig_count > 0 {
+            q_msd.push(dig)
+            sig_count += 1
+        }
+    }
+    if rem != 0 {
+        let sticky: u8 = if rem >= den - rem { 6u8 } else { 1u8 }
+        q_msd.push(sticky)
+        exp10 -= 1
+    }
+    let q_lsd: Vec<u8> = Vec.with_capacity(q_msd.len())
+    let m = q_msd.len()
+    while m > 0 {
+        m -= 1
+        q_lsd.push(q_msd[m])
+    }
+    normalize_lsd(cur.sign, q_lsd, exp10)
+}
+
+pub fn ExactDec.to_i64(d: ExactDec) -> Option<i64> {
+    if d.digits.is_empty() { return .Some(0) }
+    if d.exp10 < 0 { return .None }
+    let zeros = d.exp10.to_u64()
+    if d.digits.len() + zeros > 19 { return .None }
+    let limit: u64 = if d.sign == .Neg {
+        std.i64.MAX.to_u64() + 1
+    } else {
+        std.i64.MAX.to_u64()
+    }
+    let mag: u64 = 0
+    let k = d.digits.len()
+    while k > 0 {
+        k -= 1
+        let dig = d.digits[k].to_u64()
+        if mag > (limit - dig) / 10 { return .None }
+        mag = mag * 10 + dig
+    }
+    for _ in 0..zeros {
+        if mag > limit / 10 { return .None }
+        mag *= 10
+    }
+    if d.sign == .Neg {
+        if mag == std.i64.MAX.to_u64() + 1 {
+            .Some(std.i64.MIN)
+        } else {
+            .Some(0 - mag.to_i64())
+        }
+    } else {
+        .Some(mag.to_i64())
+    }
+}
+
+pub fn ExactDec.format(d: ExactDec, form: DecimalForm) -> str {
+    if d.digits.is_empty() {
+        return if form == .FloatLit { "0.0" } else { "0" }
+    }
+    let out = if d.sign == .Neg { "-" } else { "" }
+    let len = d.digits.len()
+    let e = d.exp10.to_i64()
+    let sci_exp = e + len.to_i64() - 1
+    if e > 30 || sci_exp < -30 {
+        out.push_byte(('0' + d.digits[len - 1]) & 127)
+        if len > 1 {
+            out.push(".")
+            let k = len - 1
+            while k > 0 {
+                k -= 1
+                out.push_byte(('0' + d.digits[k]) & 127)
+            }
+        } else if form == .FloatLit {
+            out.push(".0")
+        }
+        out.push("e")
+        std.text.push_i64(mut out, sci_exp)
+        return out
+    }
+    if e >= 0 {
+        let k = len
+        while k > 0 {
+            k -= 1
+            out.push_byte(('0' + d.digits[k]) & 127)
+        }
+        for _ in 0..e.to_u64() {
+            out.push("0")
+        }
+        if form == .FloatLit {
+            out.push(".0")
+        }
+        return out
+    }
+    let frac = (0 - e).to_u64()
+    if len > frac {
+        let k = len
+        while k > frac {
+            k -= 1
+            out.push_byte(('0' + d.digits[k]) & 127)
+        }
+        out.push(".")
+        let f = frac
+        while f > 0 {
+            f -= 1
+            out.push_byte(('0' + d.digits[f]) & 127)
+        }
+        return out
+    }
+    out.push("0.")
+    for _ in 0..(frac - len) {
+        out.push("0")
+    }
+    let f = len
+    while f > 0 {
+        f -= 1
+        out.push_byte(('0' + d.digits[f]) & 127)
+    }
+    out
+}
+
+/// Extracts the exact decimal value of a numeric literal AST node (`number`), if literal.
+pub fn expr_exact_dec(m: lina.syntax.Module, number: lina.syntax.ExprId) -> Option<ExactDec> {
+    if m.num_literals.get_view(number.raw) is .Some(raw_text) {
+        return ExactDec.parse(raw_text)
+    }
+    match m.expr(number).kind {
+        .Int(v) => .Some(ExactDec.from_i64(v))
+        .Unary { op: .Neg, operand } => match expr_exact_dec(m, operand) {
+            .Some(inner) => .Some(inner.negated())
+            .None => .None
+        }
+        _ => .None
+    }
+}

@@ -16,6 +16,64 @@ priv fn callback_hub_names(c: lina.check.Checked, slot: u32) -> Vec<str> {
     out
 }
 
+/// One effect handler a function hands to a callback parameter.
+@derive(Copy)
+priv struct CbFx {
+    pact: u32
+    /// True when a closure given to the parameter changes the handler.
+    is_mut: bool
+}
+
+/// The effect handlers a function hands to its callback parameter `slot` at each call, in
+/// the order they follow the hubs in the callback's arguments. A handed handler travels as
+/// the closed enum of its pact (`LinaPact_<P>`), named `lina_fx_<pact>` in the closure.
+priv fn callback_fx(c: lina.check.Checked, slot: u32) -> Vec<CbFx> {
+    let out: Vec<CbFx> = []
+    let pacts: Vec<u32> = c.cb_fx.lookup(slot) ?? []
+    let muts: Vec<bool> = c.cb_fx_mut.lookup(slot) ?? []
+    for i in 0..pacts.len() {
+        out.push(CbFx { pact: pacts[i], is_mut: i < muts.len() && muts[i] })
+    }
+    out
+}
+
+/// Every hidden leading parameter of callback `slot` by name: its hubs, then its handlers.
+priv fn callback_lead_names(c: lina.check.Checked, slot: u32) -> Vec<str> {
+    let out = callback_hub_names(c, slot)
+    for fx in callback_fx(c, slot) { out.push("lina_fx_${fx.pact}") }
+    out
+}
+
+/// The leading parameters of callback `slot` passed on under their own names, for a closure
+/// that took exactly those: `mut lina_hub, mut lina_fx_3, lina_fx_5`.
+priv fn callback_lead_args(c: lina.check.Checked, slot: u32) -> str {
+    let s = hub_args_text(callback_hub_names(c, slot))
+    for fx in callback_fx(c, slot) {
+        if s.len() > 0 { s.push(", ") }
+        if fx.is_mut { s.push("mut ") }
+        s.push("lina_fx_${fx.pact}")
+    }
+    s
+}
+
+/// The handlers owed to callback `slot` as arguments, each from its source in `srcs` (from
+/// `Checked.cb_call_fx` or `Checked.cb_forward_fx`).
+priv fn callback_fx_args(mut o: Out, m: lina.syntax.Module, c: lina.check.Checked, slot: u32, srcs: [lina.check.EffectArgSource], depth: u64) -> str {
+    let s = ""
+    let fx = callback_fx(c, slot)
+    for i in 0..fx.len() {
+        if i >= srcs.len() { break }
+        if s.len() > 0 { s.push(", ") }
+        s.push(effect_source_text(mut o, m, c, srcs[i], fx[i].is_mut, depth))
+    }
+    s
+}
+
+/// True when callbacks `a` and `b` take the same hidden leading parameters.
+priv fn same_callback_leads(c: lina.check.Checked, a: u32, b: u32) -> bool {
+    hub_params_text(callback_hub_names(c, a)) == hub_params_text(callback_hub_names(c, b)) && callback_lead_args(c, a) == callback_lead_args(c, b)
+}
+
 /// The Blood type of the hub that emitted code calls `name`.
 priv fn hub_ty_text(name: str) -> str {
     match name {
@@ -49,15 +107,21 @@ priv fn hub_args_text(names: [str]) -> str {
 }
 
 /// The Blood type of callback parameter `slot`, whose Lina type is `t`: the second-class
-/// closure type of `t`, led by each hub the function hands to the callback. `names` comes
-/// from `callback_hub_names`; `c` resolves the types in `t`.
-priv fn callback_param_ty_text(c: lina.check.Checked, names: [str], t: lina.check.Ty) -> str {
-    if names.len() == 0 { return callback_ty_text(c, t) }
+/// closure type of `t`, led by each hub and then each handler the function hands to the
+/// callback. `names` comes from `callback_hub_names` and `fx` from `callback_fx`; `c`
+/// resolves the types in `t`.
+priv fn callback_param_ty_text(c: lina.check.Checked, names: [str], fx: [CbFx], t: lina.check.Ty) -> str {
+    if names.len() == 0 && fx.len() == 0 { return callback_ty_text(c, t) }
     let .Fn { params, ret, .. } = t else { return ty_text(c, t) }
     let s = "("
     for n in names {
         if s.len() > 1 { s.push(", ") }
         s.push("mut ${hub_ty_text(n)}")
+    }
+    for h in fx {
+        if s.len() > 1 { s.push(", ") }
+        if h.is_mut { s.push("mut ") }
+        s.push(cap_pact_enum_name(c, h.pact))
     }
     for i in 0..params.len() {
         s.push(", ")
@@ -82,17 +146,24 @@ priv fn with_hub_params(text: str, names: [str]) -> str {
     if rest.starts_with(" =>") { "{ $lead$rest" } else { "{ $lead, $rest" }
 }
 
-/// Callback parameter `slot` handed on as an argument to a parameter that is handed the
-/// hubs `want`. With the same hubs on both sides the name goes as it is; otherwise a closure
-/// takes what the receiver hands over and calls `slot` with the hubs it is owed, which the
-/// enclosing function holds. `wrap_ok` wraps the result for a fallible receiver.
-priv fn forwarded_callback_text(c: lina.check.Checked, arg: lina.syntax.ExprId, slot: u32, want: [str], wrap_ok: bool) -> str {
+/// Callback parameter `slot` handed on as argument `arg` to callback parameter `to` of the
+/// called function, or to a builtin that hands its callback nothing (`to` is `.None`). With
+/// the same hubs and handlers on both sides the name goes as it is; otherwise a closure
+/// takes what the receiver hands over and calls `slot` with what it is owed: what the
+/// receiver handed when it hands that too, and otherwise what is in force in the enclosing
+/// function. `wrap_ok` wraps the result for a fallible receiver.
+priv fn forwarded_callback_text(mut o: Out, m: lina.syntax.Module, c: lina.check.Checked, arg: lina.syntax.ExprId, slot: u32, to: Option<u32>, wrap_ok: bool, depth: u64) -> str {
     let cb = ident(c.locals[slot].name)
-    let own = callback_hub_names(c, slot)
-    let same = own.len() == want.len() && hub_params_text(own) == hub_params_text(want)
+    let want: Vec<str> = if to is .Some(t) { callback_lead_names(c, t) } else { [] }
+    let same = if to is .Some(t) { same_callback_leads(c, slot, t) } else { callback_lead_names(c, slot).len() == 0 }
     if same && !wrap_ok { return cb }
     let head = hub_params_text(want)
-    let call = hub_args_text(own)
+    let call = hub_args_text(callback_hub_names(c, slot))
+    let fx_call = callback_fx_args(mut o, m, c, slot, c.cb_forward_fx.lookup(arg.raw) ?? [], depth)
+    if fx_call.len() > 0 {
+        if call.len() > 0 { call.push(", ") }
+        call.push(fx_call)
+    }
     if c.expr_ty[arg.raw] is .Fn { params: p_tys, .. } {
         for i in 0..p_tys.len() {
             if head.len() > 0 { head.push(", ") }
@@ -111,9 +182,9 @@ priv fn forwarded_callback_text(c: lina.check.Checked, arg: lina.syntax.ExprId, 
 
 /// The argument `arg` for callback parameter `slot` of the called function.
 priv fn callback_arg_text(mut o: Out, m: lina.syntax.Module, c: lina.check.Checked, arg: lina.syntax.ExprId, slot: u32, depth: u64) -> str {
-    let want = callback_hub_names(c, slot)
-    if c.target[arg.raw] is .Local(src) && lina.check.is_callback_param(c, src) {
-        return forwarded_callback_text(c, arg, src, want, c.coerce[arg.raw] is .FnOkWrap(_))
+    let want = callback_lead_names(c, slot)
+    if c.target[arg.raw] is .Local(src) && lina.check.is_callback_param(c, src) && o.spec_cbs.lookup(src) is .None {
+        return forwarded_callback_text(mut o, m, c, arg, src, .Some(slot), c.coerce[arg.raw] is .FnOkWrap(_), depth)
     }
     let text = hof_fn_text(mut o, m, c, arg, false, depth)
     with_hub_params(text, want)

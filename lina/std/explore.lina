@@ -229,6 +229,11 @@ fn rng_bounded(state: int, limit: int) -> int {
     pos % limit
 }
 
+/// The state `search` compares in place of `s`: `key(s)` when a key is given, else `s` itself.
+fn project<S>(s: S, key: ((S) -> S)?) -> S {
+    if let k? = key { k(s) } else { s }
+}
+
 @scans
 fn has_state<S>(seen: [S], target: S) -> bool {
     for s in seen {
@@ -346,6 +351,11 @@ fn reconstruct<A>(parents: [int], via: [A], leaf: int) -> [A] {
 /// followed by `walks` deterministic random walks of up to `walk_len` steps seeded
 /// with `seed`. Returns `null` when every reached state satisfies `invariant`, or a
 /// `Finding` with the shrunk action list, state trace, counts, and `lx1` replay token.
+///
+/// `key`, when given, is what search compares in place of each state, so states with equal
+/// keys are explored once: return a copy with what cannot change the future cleared (a growing
+/// log) or interchangeable parts put in one order (worker ids). Steps and `invariant` still see
+/// the whole state, so a key must keep every field that decides them.
 fn search<S, A>(
     start: S,
     actions: (S) -> [A],
@@ -358,6 +368,7 @@ fn search<S, A>(
     walk_len: int = 20,
     scenario: str = "default",
     program: str = "model",
+    key: ((S) -> S)? = null,
 ) -> Finding<S, A>? {
     if !invariant(start) {
         let empty_a: [A] = []
@@ -375,6 +386,7 @@ fn search<S, A>(
         }
     }
     let seen: [S] = [start]
+    let keys: [S] = [project(start, key)]
     let depths: [int] = [0]
     let parents: [int] = [-1]
     let dummy_seed = actions(start)
@@ -393,13 +405,15 @@ fn search<S, A>(
         let choices = actions(cur)
         for a in choices {
             let next = step(cur, a)
-            if has_state(seen, next) { continue }
+            let next_key = project(next, key)
+            if has_state(keys, next_key) { continue }
             if bfs_states >= budget {
                 hit_budget = true
                 break
             }
             let next_idx = seen.len()
             seen.add(next)
+            keys.add(next_key)
             depths.add(depth + 1)
             parents.add(idx)
             via.add(a)
@@ -435,8 +449,9 @@ fn search<S, A>(
             let a = choices[pick]
             let next = step(cur, a)
             path.add(a)
-            if !has_state(seen, next) {
-                seen.add(next)
+            let next_key = project(next, key)
+            if !has_state(keys, next_key) {
+                keys.add(next_key)
                 walk_states += 1
                 if !invariant(next) {
                     let shrunk = shrink_trace(start, path, actions, step, invariant)
@@ -472,8 +487,9 @@ fn holds<S, A>(
     walks: int = 0,
     seed: int = 1,
     walk_len: int = 20,
+    key: ((S) -> S)? = null,
 ) -> bool {
-    search(start, actions, step, invariant, budget, max_depth, walks, seed, walk_len) == null
+    search(start, actions, step, invariant, budget, max_depth, walks, seed, walk_len, "default", "model", key) == null
 }
 
 fn parse_nonneg_int(s: str) -> int? {
@@ -525,7 +541,157 @@ fn replay<S, A>(
     }
 }
 
+
+// ── exploring the choices a program makes ─────────────────────────────────
+//
+// `choices` explores programs written as ordinary code instead of `(S, A) -> S` machines:
+// the program takes each decision (which packet arrives, whether a call fails, how long a
+// wait lasts) from a `Replay` handler, and `choices` runs it again and again, each time with
+// a different prefix of decisions. Nothing is stored between runs; a run is named by the
+// decisions it took, and the `lx1` token of a finding records those decisions.
+
+/// A handler that takes the program's decisions from `picks` and records how many options
+/// each decision had. A decision past the end of `picks` takes option 0.
+struct Replay {
+    picks: [int],
+    at: int,
+    sizes: [int],
+}
+
+impl Replay {
+    /// A handler that follows `picks`.
+    fn new(picks: [int]) -> Replay { Replay { picks: picks, at: 0, sizes: [] } }
+
+    /// The option a decision among `n` options takes: the next pick, or 0 past the picks.
+    fn next(inout self, n: int) -> int {
+        let want = if self.at < self.picks.len() { self.picks[self.at] } else { 0 }
+        self.at += 1
+        self.sizes.add(n)
+        if want >= 0 && want < n { want } else { 0 }
+    }
+
+    /// The outcome of the run this handler drove: `ok` is whether the invariant held.
+    fn outcome(self, ok: bool) -> ChoiceRun { ChoiceRun { ok: ok, sizes: self.sizes } }
+}
+
+/// What one run under `Replay` saw: whether the invariant held, and how many options each
+/// decision offered, in order.
+struct ChoiceRun {
+    ok: bool,
+    sizes: [int],
+}
+
+/// A run of `choices` whose invariant failed: the decisions it took, shrunk, and their token.
+struct ChoiceFinding {
+    scenario: str,
+    picks: [int],
+    runs: int,
+    token: str,
+}
+
+/// `picks` padded with option 0 to `n` decisions.
+fn padded(picks: [int], n: int) -> [int] {
+    let out: [int] = []
+    for i in 0..n { out.add(if i < picks.len() { picks[i] } else { 0 }) }
+    out
+}
+
+/// `picks` without its trailing zeros, which `Replay` takes anyway.
+fn trimmed(picks: [int]) -> [int] {
+    let n = picks.len()
+    while n > 0 && picks[n - 1] == 0 { n -= 1 }
+    let out: [int] = []
+    for i in 0..n { out.add(picks[i]) }
+    out
+}
+
+/// The smallest picks, by count of nonzero decisions and then by value, that still fail.
+fn shrink_picks(run: ([int]) -> ChoiceRun, picks: [int]) -> [int] {
+    let cur = trimmed(picks)
+    let changed = true
+    while changed {
+        changed = false
+        for i in 0..cur.len() {
+            let k = cur.len() - 1 - i
+            let v = 0
+            while v < cur[k] {
+                let cand = cur
+                cand[k] = v
+                cand = trimmed(cand)
+                if !run(cand).ok {
+                    cur = cand
+                    changed = true
+                    break
+                }
+                v += 1
+            }
+            if changed { break }
+        }
+    }
+    cur
+}
+
+/// Explores the decisions a program takes, fewest changed decisions first: `run(picks)` runs
+/// the program under `Replay::new(picks)` and returns `handler.outcome(invariant)`. Each
+/// sequence of decisions up to `max_depth` runs once, until `budget` runs. Returns `null` when
+/// every run held, or the shrunk decisions of a failing run with their `lx1` token.
+fn choices(
+    run: ([int]) -> ChoiceRun,
+    budget: int = 10000,
+    max_depth: int = 16,
+    scenario: str = "default",
+    program: str = "model",
+) -> ChoiceFinding? {
+    let queue: [[int]] = [[]]
+    let head = 0
+    let runs = 0
+    while head < queue.len() && runs < budget {
+        let prefix = queue[head]
+        head += 1
+        let got = run(prefix)
+        runs += 1
+        if !got.ok {
+            let shrunk = shrink_picks(run, prefix)
+            let steps: [str] = []
+            for p in shrunk { steps.add(f"{p}") }
+            return ChoiceFinding {
+                scenario: scenario,
+                picks: shrunk,
+                runs: runs,
+                token: encode_token(program, scenario, "choices", steps),
+            }
+        }
+        let full = padded(prefix, got.sizes.len())
+        let limit = if got.sizes.len() < max_depth { got.sizes.len() } else { max_depth }
+        for i in prefix.len()..limit {
+            for v in 1..got.sizes[i] {
+                let next: [int] = []
+                for j in 0..i { next.add(full[j]) }
+                next.add(v)
+                queue.add(next)
+            }
+        }
+    }
+    null
+}
+
+/// Runs the decisions of `token` again; returns the finding when the invariant still fails,
+/// or `null` when it holds or the token is for another program or scenario kind.
+fn replay_choices(run: ([int]) -> ChoiceRun, token: str, program: str = "model") -> ChoiceFinding? {
+    let tok = decode_token(token)? else { return null }
+    if tok.program != program_tag(program) || tok.meta != "choices" { return null }
+    let picks: [int] = []
+    for s in tok.steps {
+        let v = parse_nonneg_int(s)? else { return null }
+        picks.add(v)
+    }
+    if run(picks).ok { return null }
+    ChoiceFinding { scenario: tok.scenario, picks: picks, runs: 1, token: token }
+}
+
+
 // ── checks ────────────────────────────────────────────────────────────────
+
 
 enum TestStep { IncA, IncB, Noop }
 
@@ -561,3 +727,58 @@ check replayed != null
 check (replayed?.actions.len() ?? 0) == 5
 check replay(TestPair { a: 0, b: 0 }, test_actions, test_step, |m| true, found?.token ?? "", "pair") == null
 check replay(TestPair { a: 0, b: 0 }, test_actions, test_step, test_inv, found?.token ?? "", "other") == null
+
+// Choices: a log of three writes, each of which the network may hold back (pick 1) until the
+// writes that were not held have landed.
+fn delayed_log(inout h: Replay) -> [str] {
+    let log: [str] = []
+    let held: [str] = []
+    for w in ["a é", "b 漢", "c 🦀👩‍👩‍👧"] {
+        if h.next(2) == 1 { held.add(w) } else { log.add(w) }
+    }
+    log.extend(held)
+    log
+}
+
+fn ordered_run(picks: [int]) -> ChoiceRun {
+    let h = Replay::new(picks)
+    let log = delayed_log(&h)
+    h.outcome(log[0] == "a é")
+}
+
+let choice_found = choices(ordered_run, scenario = "delay", program = "log")
+check choice_found != null
+check choice_found?.picks == [1]
+check (choice_found?.runs ?? 0) <= 4
+check (choice_found?.token ?? "").starts_with("lx1.")
+check replay_choices(ordered_run, choice_found?.token ?? "", program = "log")?.picks == [1]
+check replay_choices(ordered_run, choice_found?.token ?? "", program = "other") == null
+check choices(|p| { let h = Replay::new(p); let log = delayed_log(&h); h.outcome(log.len() == 3) }) == null
+check padded([2], 3) == [2, 0, 0] && trimmed([0, 1, 0, 0]) == [0, 1]
+let exact = choices(|p| { let h = Replay::new(p); let log = delayed_log(&h); h.outcome(log != ["b 漢", "a é", "c 🦀👩‍👩‍👧"]) })
+check exact?.picks == [1, 0, 1]
+
+// A key that clears a log no step reads explores each counter value once.
+struct TestLogged { a: int, b: int, log: [str] }
+
+fn logged_actions(_m: TestLogged) -> [TestStep] { [TestStep::IncA, TestStep::IncB, TestStep::Noop] }
+
+fn logged_step(m: TestLogged, s: TestStep) -> TestLogged {
+    match s {
+        IncA => { if m.a < 4 { m.a += 1 }; m.log.add("a é") }
+        IncB => { if m.b < 4 { m.b += 1 }; m.log.add("b 漢🦀👩‍👩‍👧") }
+        Noop => {}
+    }
+    m
+}
+
+let logged_start = TestLogged { a: 0, b: 0, log: [] }
+let forget_log = |m: TestLogged| { m.log = []; m }
+let plain_found = search(logged_start, logged_actions, logged_step, |m| m.a + m.b < 4, 10000, 6)
+let keyed_found = search(logged_start, logged_actions, logged_step, |m| m.a + m.b < 4, 10000, 6, key = forget_log)
+check plain_found != null && keyed_found != null
+check (keyed_found?.bfs_states ?? 0) < (plain_found?.bfs_states ?? 0)
+check (keyed_found?.bfs_states ?? 0) <= 15
+check (keyed_found?.actions.len() ?? 0) == 4
+check keyed_found?.states[4].log.len() == 4
+check holds(logged_start, logged_actions, logged_step, |m| m.a <= 4 && m.b <= 4, 10000, 12, key = forget_log)

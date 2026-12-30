@@ -1,0 +1,127 @@
+namespace lina.elab
+
+// Typed SQLite reads: `db.query_as<Row>(sql, params)` runs `db.query(sql, params)` and
+// decodes every row into `Row` by column name; `query_one_as` does the same for `query_one`.
+// Each row struct gets one `lina_sql_row_<struct>` decoder; a column that is missing, `NULL`
+// for a non-null field, or of the wrong storage class fails the read with the column, the
+// field and the fix.
+
+/// The index of `std::sqlite`'s `SqlValue` enum, when the program uses it.
+priv fn sql_value_enum(c: lina.check.Checked) -> Option<u32> {
+    for i in 0..c.enums.len() {
+        let n = c.enums[i].name
+        if n == "SqlValue" || n.ends_with("::SqlValue") { return .Some(i.to_u32()) }
+    }
+    .None
+}
+
+/// A Blood expression of field type `t` from the owned `SqlValue` `cell`; a cell that does
+/// not fit returns `Result.Err` naming the column and the field.
+priv fn sql_cell_conv(c: lina.check.Checked, sv: str, t: lina.check.Ty, col: str, field: str) -> str {
+    let u = c.unwrap_refined(t)
+    let ecol = escaped(col)
+    let efield = escaped(field)
+    if u is .Nullable(inner) {
+        return "match lina_cell {\n            $sv.Null => Option.None\n            _ => Option.Some(${sql_cell_conv(c, sv, inner, col, field)})\n        }"
+    }
+    let bad = "return Result.Err(\"query_as: column `$ecol` holds $${lina_sql_kind(lina_cell)}, but `$efield` is ${escaped(c.show_ty(t))}\")"
+    let null_arm = "$sv.Null => return Result.Err(\"query_as: column `$ecol` is NULL, but `$efield` is ${escaped(c.show_ty(t))}; make the field `${escaped(c.show_ty(t))}?`\")"
+    let .Some(v) = c.cli_value(u) else { return "{ $bad }" }
+    match v {
+        .Str => "match lina_cell {\n            $sv.Text(lina_s) => lina_s.clone()\n            $null_arm\n            _ => $bad\n        }"
+        .Int => "match lina_cell {\n            $sv.Int(lina_n) => lina_n\n            $null_arm\n            _ => $bad\n        }"
+        .Float | .Quantity(_) => "match lina_cell {\n            $sv.Float(lina_x) => lina_x\n            $sv.Int(lina_n) => lina_n.to_f64()\n            $null_arm\n            _ => $bad\n        }"
+        .Bool => "match lina_cell {\n            $sv.Int(lina_n) if lina_n == 0i64 || lina_n == 1i64 => lina_n == 1i64\n            $null_arm\n            _ => $bad\n        }"
+        .Path(si) => {
+            let made = if is_newtype(c, si) { "lina_s.clone()" } else { "${ident(c.structs[si].name)} { raw: lina_s.clone() }" }
+            "match lina_cell {\n            $sv.Text(lina_s) => $made\n            $null_arm\n            _ => $bad\n        }"
+        }
+        .Choice(ei) => {
+            let ename = ident(c.enums[ei].name)
+            let names: Vec<str> = []
+            let s = "match lina_cell {\n            $sv.Text(lina_s) => "
+            for var in c.enums[ei].variants {
+                s.push("if lina_s == \"${escaped(var.name)}\" { $ename.${ident(var.name)} } else ")
+                names.push(var.name.clone())
+            }
+            s.push("{\n                return Result.Err(\"query_as: column `$ecol` holds `$${lina_s}`, which is no variant of `$efield` (expected ${escaped(std.text.join(names, ", "))})\")\n            }\n")
+            s.push("            $null_arm\n            _ => $bad\n        }")
+            s
+        }
+    }
+}
+
+priv fn sql_row_fn(c: lina.check.Checked, sv: str, si: u32) -> str {
+    let sty = ty_text(c, .Struct(si))
+    let sname = c.structs[si].name
+    let s = "priv fn lina_sql_row_$si(row: std.OrderedMap<str, $sv>) -> Result<$sty, str> {\n"
+    let parts: Vec<str> = []
+    for k in 0..c.structs[si].fields.len() {
+        let f = c.structs[si].fields[k]
+        let col = escaped(f.name)
+        s.push("    let lina_f$k: ${ty_text(c, c.unwrap_refined(f.ty))} = {\n")
+        s.push("        let .Some(lina_cell) = row.get_cloned(\"$col\") else {\n")
+        s.push("            let lina_cols: str = std.text.join(row.keys(), \", \")\n")
+        s.push("            return Result.Err(\"query_as: no column `$col` for field `${escaped(sname)}.$col`; the query gives $${lina_cols}\")\n        }\n")
+        s.push("        ${sql_cell_conv(c, sv, f.ty, f.name, "$sname.${f.name}")}\n    }\n")
+        parts.push("${ident(f.name)}: lina_f$k")
+    }
+    s.push("    Result.Ok($sty { ${std.text.join(parts, ", ")} })\n}\n\n")
+    s
+}
+
+priv fn emit_sql_row_helpers(c: lina.check.Checked) -> str {
+    if c.sql_row_sites.len() == 0 { return "" }
+    let .Some(ei) = sql_value_enum(c) else { return "" }
+    let sv = ident(c.enums[ei].name)
+    let rows: Vec<u32> = []
+    let ones: Vec<u32> = []
+    let all: Vec<u32> = []
+    for k in c.sql_row_sites.keys_view() {
+        let .Some(site) = c.sql_row_sites.lookup(k) else { continue }
+        let si = site.struct_idx
+        if !all.contains(si) { all.push(si) }
+        if site.one {
+            if !ones.contains(si) { ones.push(si) }
+        } else if !rows.contains(si) {
+            rows.push(si)
+        }
+    }
+    let out = "priv fn lina_sql_kind(v: $sv) -> str {\n    match v {\n        $sv.Null => \"NULL\"\n        $sv.Int(_) => \"an INTEGER\"\n        $sv.Float(_) => \"a REAL\"\n        $sv.Text(_) => \"TEXT\"\n        $sv.Blob(_) => \"a BLOB\"\n    }\n}\n\n"
+    let map_ty = "std.OrderedMap<str, $sv>"
+    for si in all { out.push(sql_row_fn(c, sv, si)) }
+    for si in rows {
+        let sty = ty_text(c, .Struct(si))
+        out.push("priv fn lina_sql_rows_$si(rows: Result<Vec<$map_ty>, LinaError>) -> Result<Vec<$sty>, LinaError> {\n")
+        out.push("    let raw = match rows {\n        .Ok(r) => r\n        .Err(e) => return Result.Err(e.clone())\n    }\n")
+        out.push("    let out: Vec<$sty> = []\n")
+        out.push("    for i in 0..raw.len() {\n        match lina_sql_row_$si(raw[i]) {\n            .Ok(v) => out.push(v)\n            .Err(e) => return Result.Err(LinaError.Text(\"$${e} (row $${i})\"))\n        }\n    }\n")
+        out.push("    Result.Ok(out)\n}\n\n")
+    }
+    for si in ones {
+        let sty = ty_text(c, .Struct(si))
+        out.push("priv fn lina_sql_one_$si(row: Result<Option<$map_ty>, LinaError>) -> Result<Option<$sty>, LinaError> {\n")
+        out.push("    match row {\n        .Ok(.Some(r)) => match lina_sql_row_$si(r) {\n            .Ok(v) => Result.Ok(Option.Some(v))\n            .Err(e) => Result.Err(LinaError.Text(e))\n        }\n        .Ok(.None) => Result.Ok(Option.None)\n        .Err(e) => Result.Err(e.clone())\n    }\n}\n\n")
+    }
+    out
+}
+
+/// The text of a typed SQLite read `id`: the plain `query` / `query_one` call, decoded.
+priv fn sql_rows_call_text(
+    mut o: Out,
+    m: lina.syntax.Module,
+    c: lina.check.Checked,
+    id: lina.syntax.ExprId,
+    recv: lina.syntax.ExprId,
+    name: str,
+    args: [lina.syntax.Arg],
+    depth: u64,
+) -> Option<str> {
+    let .Some(site) = c.sql_row_sites.lookup(id.raw) else { return .None }
+    let inner = emit_method_call(mut o, m, c, id, recv, name, args, depth)
+    if site.one {
+        .Some("lina_sql_one_${site.struct_idx}($inner)")
+    } else {
+        .Some("lina_sql_rows_${site.struct_idx}($inner)")
+    }
+}

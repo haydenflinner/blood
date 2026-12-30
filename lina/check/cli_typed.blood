@@ -10,92 +10,6 @@ pub fn cli_flag_name(field_name: str) -> str {
     out
 }
 
-/// Converts a variant name like `AddFrom` into kebab-case `add-from` (matching old Lina).
-pub fn cli_kebab_name(name: str) -> str {
-    let out = ""
-    let n = name.len()
-    for i in 0..n {
-        let b = name.byte(i)
-        if b == '_' {
-            out.push("-")
-        } else if b >= 'A' && b <= 'Z' {
-            let need_dash = i > 0 && {
-                let prev = name.byte(i - 1)
-                let prev_low = (prev >= 'a' && prev <= 'z') || (prev >= '0' && prev <= '9')
-                let next_low = i + 1 < n && name.byte(i + 1) >= 'a' && name.byte(i + 1) <= 'z'
-                prev_low || (prev >= 'A' && prev <= 'Z' && next_low)
-            }
-            if need_dash { out.push("-") }
-            let lo = b + 32u8
-            let buf: Vec<u8> = [lo]
-            out.push(std.text.from_utf8_lossy(buf))
-        } else {
-            out.push(name[i..i + 1])
-        }
-    }
-    out
-}
-
-priv fn find_cli_struct_def(m: lina.syntax.Module, name: str) -> Option<lina.syntax.StructDef> {
-    for item in m.items {
-        if item is .Struct(def) && def.name == name {
-            return .Some(def.clone())
-        }
-    }
-    .None
-}
-
-priv fn find_cli_enum_def(m: lina.syntax.Module, name: str) -> Option<lina.syntax.EnumDef> {
-    for item in m.items {
-        if item is .Enum(def) && def.name == name {
-            return .Some(def.clone())
-        }
-    }
-    .None
-}
-
-priv fn is_cli_scalar_ty(c: Checker, t: Ty) -> bool {
-    let u = c.out.unwrap_refined(t)
-    if u is .Bool || u is .Str || u is .Int || u is .Float { return true }
-    if u is .Enum(ei) && enum_is_data_free(c.out.enums[ei]) { return true }
-    false
-}
-
-priv fn is_cli_subcmd_enum(c: Checker, ty: Ty) -> Option<u32> {
-    let u = c.out.unwrap_refined(ty)
-    if u is .Enum(ei) && !enum_is_data_free(c.out.enums[ei]) {
-        return .Some(ei)
-    }
-    .None
-}
-
-priv fn check_cli_field_ty(mut c: Checker, at: lina.syntax.Span, fname: str, ty: Ty) {
-    let u = c.out.unwrap_refined(ty)
-    if is_cli_scalar_ty(c, u) { return }
-    if u is .Nullable(inner) && is_cli_scalar_ty(c, inner) { return }
-    if u is .List(elem) && is_cli_scalar_ty(c, elem) { return }
-    let shown = c.out.show_ty(ty)
-    report(mut c, at, "CLI flag field `$fname` has unsupported type `$shown` (expected `bool`, `str`, `int`, `float`, `T?`, or `[T]`)")
-}
-
-priv fn check_cli_subcmd_enum(mut c: Checker, m: lina.syntax.Module, at: lina.syntax.Span, fname: str, ei: u32) {
-    let einfo = c.out.enums[ei]
-    let ename = einfo.name.clone()
-    if find_cli_enum_def(m, ename).is_none() {
-        report(mut c, at, "CLI subcommand field `$fname` cannot inspect enum `$ename`")
-        return
-    }
-    for v in einfo.variants {
-        if v.payload.len() > 0 {
-            report(mut c, at, "CLI subcommand variant `${v.name}` has positional payload; use named struct fields instead")
-            continue
-        }
-        for vf in v.fields {
-            check_cli_field_ty(mut c, at, vf.name, vf.ty)
-        }
-    }
-}
-
 priv fn resolve_cli_target_struct(
     mut c: Checker,
     at: lina.syntax.Span,
@@ -130,20 +44,22 @@ priv fn cli_callee_name(m: lina.syntax.Module, callee: lina.syntax.ExprId) -> Op
     let ck = m.expr(callee).kind
     match ck {
         .Path { owner, name } => {
-            if owner == "cli" && (name == "parse_or_exit" || name == "parse") { .Some(name.clone()) } else { .None }
+            if owner == "cli" && (name == "parse_or_exit" || name == "parse" || name == "to_args") { .Some(name.clone()) } else { .None }
         }
         .Name(n) => {
             if n == "cli::parse_or_exit" { .Some("parse_or_exit") }
             else if n == "cli::parse" { .Some("parse") }
+            else if n == "cli::to_args" { .Some("to_args") }
             else { .None }
         }
         _ => .None
     }
 }
 
-/// Checks typed `cli::parse_or_exit(prog, about, argv)` (3 args) and `cli::parse(argv)` (1 arg)
-/// when the expected type (or explicit `<Args>`) is a user struct.
-/// Returns `.None` for the 2-argument `(Spec, argv)` forms so `lina/std/cli.lina` handles them.
+/// Checks typed `cli::parse_or_exit(prog, about, argv)` (3 args), `cli::parse(argv)` (1 arg) and
+/// `cli::to_args(value)` when the expected type (or explicit `<Args>`) is a user struct, and plans
+/// the target's fields (`Checked.cli_plans`). Returns `.None` for the 2-argument `(Spec, argv)`
+/// forms so `lina/std/cli.lina` handles them.
 priv fn try_check_cli_call(
     mut c: Checker,
     m: lina.syntax.Module,
@@ -154,6 +70,7 @@ priv fn try_check_cli_call(
     explicit: [Ty],
     hint: Option<Ty>,
 ) -> Option<Ty> {
+    if name == "to_args" { return check_cli_to_args(mut c, m, at, id, args, explicit) }
     let is_exit = if name == "parse_or_exit" {
         true
     } else if name == "parse" {
@@ -169,24 +86,7 @@ priv fn try_check_cli_call(
     let .Some(si) = resolve_cli_target_struct(mut c, at, name, explicit, hint, is_exit) else {
         return if explicit.len() > 0 { .Some(.Error) } else { .None }
     }
-    let sname = c.out.structs[si].name.clone()
-    let has_def = find_cli_struct_def(m, sname).is_some()
-    if !has_def {
-        report(mut c, at, "`cli::$name` cannot inspect struct `$sname`")
-    }
-    let subcmd_count: u64 = 0
-    for f in c.out.structs[si].fields {
-        if is_cli_subcmd_enum(c, f.ty) is .Some(ei) {
-            subcmd_count += 1
-            if subcmd_count > 1 {
-                report(mut c, at, "multiple subcommands at one level")
-            } else {
-                check_cli_subcmd_enum(mut c, m, at, f.name, ei)
-            }
-        } else {
-            check_cli_field_ty(mut c, at, f.name, f.ty)
-        }
-    }
+    let needs_env = cli_plan_struct(mut c, m, at, si, name)
     if is_exit {
         if args.len() > 0 { expect(mut c, m, args[0].value, .Str) }
         if args.len() > 1 { expect(mut c, m, args[1].value, .Str) }
@@ -194,6 +94,42 @@ priv fn try_check_cli_call(
     } else {
         if args.len() > 0 { expect(mut c, m, args[0].value, .List(.Str)) }
     }
-    c.out.cli_parse_tys.insert(id.raw, CliParseSite { struct_idx: si, is_exit })
+    c.out.cli_parse_tys.insert(id.raw, CliParseSite { struct_idx: si, is_exit, needs_env })
     if is_exit { .Some(.Struct(si)) } else { .Some(.Fallible(.Struct(si))) }
+}
+
+/// Checks `cli::to_args(value)`: the words that `cli::parse` reads back into an equal value.
+priv fn check_cli_to_args(
+    mut c: Checker,
+    m: lina.syntax.Module,
+    at: lina.syntax.Span,
+    id: lina.syntax.ExprId,
+    args: [lina.syntax.Arg],
+    explicit: [Ty],
+) -> Option<Ty> {
+    if args.len() != 1 {
+        report(mut c, at, "`cli::to_args` takes 1 argument, found ${args.len()}")
+        for a in args { let _ = infer(mut c, m, a.value, .None) }
+        return .Some(.Error)
+    }
+    let hint: Option<Ty> = if explicit.len() == 1 { .Some(explicit[0].clone()) } else { .None }
+    if explicit.len() > 1 {
+        report(mut c, at, "`cli::to_args` takes at most 1 type argument, found ${explicit.len()}")
+    }
+    let t = if hint is .Some(h) {
+        expect(mut c, m, args[0].value, h)
+        h.clone()
+    } else {
+        infer(mut c, m, args[0].value, .None)
+    }
+    if t is .Error { return .Some(.Error) }
+    let u = c.out.unwrap_refined(t)
+    let .Struct(si) = u else {
+        let shown = c.out.show_ty(t)
+        report(mut c, at, "`cli::to_args` renders a struct that `cli::parse` reads, found `$shown`")
+        return .Some(.Error)
+    }
+    let _ = cli_plan_struct(mut c, m, at, si, "to_args")
+    c.out.cli_parse_tys.insert(id.raw, CliParseSite { struct_idx: si, is_exit: false, to_args: true })
+    .Some(.List(.Str))
 }

@@ -1,0 +1,188 @@
+namespace lina.cli
+
+// `lina migrate` rewrites for the `std::http` API change: `http::reply_bytes` became
+// `http::reply`, every `timeout_ms: int?` argument became `timeout: s?`, and
+// `HttpRequest.read_ms: int` became `read: s`. Rewrites keep the program's meaning;
+// an argument whose type cannot be read is left alone with a warning.
+
+/// The positional slot the old `timeout_ms` argument held in std::http function `name`.
+priv fn http_timeout_slot(name: str) -> Option<u64> {
+    if name == "get" || name == "get_text" || name == "get_bytes" { return .Some(2) }
+    if name == "post" { return .Some(3) }
+    if name == "request" || name == "request_bytes" { return .Some(4) }
+    if name == "accept" { return .Some(1) }
+    .None
+}
+
+/// The std::http function a callee names: `http::get` stays a path when the loader does not
+/// know the name (`reply_bytes`) and becomes the name `http::get` when it does.
+priv fn http_callee_name(kind: lina.syntax.ExprKind) -> Option<str> {
+    match kind {
+        .Path { owner, name } => if owner == "http" { .Some(name.clone()) } else { .None }
+        .Name(n) => if n.starts_with("http::") && n.len() > 6 { .Some(n[6..n.len()].clone()) } else { .None }
+        _ => .None
+    }
+}
+
+/// What becomes of one old `timeout_ms` argument.
+priv enum MsRewrite {
+    /// Leave the text as it is (`null`).
+    Keep
+    /// Replace the argument with this text.
+    Text(str)
+    /// The argument's type is not a number of milliseconds; leave it and warn.
+    Unknown(str)
+}
+
+/// True when `kind` binds tighter than `* 1ms` and `?.in(ms)`, so it needs no parentheses.
+priv fn http_postfix_safe(kind: lina.syntax.ExprKind) -> bool {
+    match kind {
+        .Name(_) | .Path { .. } | .Field { .. } | .Index { .. } | .Call { .. } | .MethodCall { .. } | .GenericCall { .. } => true
+        _ => false
+    }
+}
+
+/// The decimal digits of `n >= 0`, in groups of three joined by `_` from five digits on
+/// (`1234`, `12_345`).
+priv fn underscore_groups(n: i64) -> str {
+    let s = "$n"
+    if s.len() < 5 { return s }
+    let out = ""
+    for i in 0..s.len() {
+        if i > 0 && (s.len() - i) % 3 == 0 { out.push("_") }
+        out.push(s[i..i + 1])
+    }
+    out
+}
+
+/// `n >= 0` milliseconds in the coarsest unit where the value is a short exact decimal:
+/// whole minutes as `min`, seconds with at most two decimals as `s`, else `ms`.
+priv fn ms_literal_text(n: i64) -> str {
+    if n < 0 { return "${n}ms" }
+    if n == 0 { return "0s" }
+    if n % 60000 == 0 { return "${underscore_groups(n / 60000)}min" }
+    if n % 10 != 0 { return "${underscore_groups(n)}ms" }
+    let whole = underscore_groups(n / 1000)
+    let frac = n % 1000
+    if frac == 0 { return "${whole}s" }
+    let digits = if frac % 100 == 0 { "${frac / 100}" } else if frac < 100 { "0${frac / 10}" } else { "${frac / 10}" }
+    "${whole}.${digits}s"
+}
+
+/// The text a `timeout_ms` argument `id` (written as `text`) becomes as a `timeout` in `s`.
+priv fn http_ms_rewrite(m: lina.syntax.Module, checked: lina.check.Checked, id: lina.syntax.ExprId, text: str) -> MsRewrite {
+    let kind = m.expr(id).kind
+    if kind is .Int(n) { return .Text(ms_literal_text(n)) }
+    if kind is .Null || kind is .Quantity { .. } { return .Keep }
+    let wrapped = if http_postfix_safe(kind) { text.clone() } else { "($text)" }
+    let ty = checked.unwrap_refined(checked.expr_ty[id.raw])
+    // Already a duration (an earlier pass, or code written for the new API).
+    let base = if ty is .Nullable(inner) { checked.unwrap_refined(inner) } else { ty.clone() }
+    if base is .Quantity(_) { return .Keep }
+    let number = base is .Int || base is .Float
+    // `x * 1ms` and not `x.in(ms)`: a local named `ms` would hide the unit in `.in(ms)`.
+    if number && !(ty is .Nullable(_)) { return .Text("$wrapped * 1ms") }
+    if number { return .Text("$wrapped?.in(ms)") }
+    .Unknown(checked.show_ty(ty))
+}
+
+/// The byte offset where `timeout_ms` starts in `text`, when the named argument whose value
+/// starts at `value_start` is spelled `timeout_ms = value`.
+priv fn http_named_ms_start(text: str, value_start: u64) -> Option<u64> {
+    let j = value_start
+    while j > 0 && (text.byte(j - 1) == ' ' || text.byte(j - 1) == '\t') { j -= 1 }
+    if j == 0 || text.byte(j - 1) != '=' { return .None }
+    j -= 1
+    while j > 0 && (text.byte(j - 1) == ' ' || text.byte(j - 1) == '\t') { j -= 1 }
+    if j < 10 || text[j - 10..j] != "timeout_ms" { return .None }
+    .Some(j - 10)
+}
+
+/// Queues one replacement of `[start, end)` in the file of `loc`.
+priv fn http_push_edit(mut buckets: Vec<FileEditBucket>, mut idx_map: Map<str, u64>, loc: lina.load.SourceLocation, start: u32, end: u32, rep: str) {
+    let bi = ensure_bucket(mut buckets, mut idx_map, loc.file, loc.text)
+    if !has_edit(buckets[bi].edits, start, end, rep) {
+        buckets[bi].edits.push(TextEdit { start, end, replacement: rep.clone() })
+        buckets[bi].calls_rewritten += 1
+    }
+}
+
+/// Rewrites one old `timeout_ms` argument `arg`; `fname` names the call in a warning.
+priv fn http_rewrite_ms_arg(
+    m: lina.syntax.Module,
+    checked: lina.check.Checked,
+    sm: lina.load.SourceMap,
+    arg: lina.syntax.Arg,
+    fname: str,
+    mut buckets: Vec<FileEditBucket>,
+    mut idx_map: Map<str, u64>,
+    mut warnings: Vec<str>,
+) {
+    let loc = sm.locate(m.expr(arg.value).span)
+    let s = loc.span.start.to_u64()
+    let e = loc.span.end.to_u64()
+    let named_at: Option<u64> = if arg.name is .Some(_) { http_named_ms_start(loc.text, s) } else { .None }
+    if arg.name is .Some(_) && named_at.is_none() { return }
+    match http_ms_rewrite(m, checked, arg.value, loc.text[s..e]) {
+        .Keep => {}
+        .Text(t) => http_push_edit(mut buckets, mut idx_map, loc, loc.span.start, loc.span.end, t)
+        .Unknown(shown) => {
+            let line = span_range(loc.text, loc.span).line
+            warnings.push("${loc.file}:$line: the timeout of `http::$fname` has type `$shown`, not a number of milliseconds; write it as `timeout` in `s` (such as `5s`), left unchanged")
+            return
+        }
+    }
+    if named_at is .Some(at) {
+        http_push_edit(mut buckets, mut idx_map, loc, at.to_u32(), (at + 10).to_u32(), "timeout")
+    }
+}
+
+/// Queues the std::http rewrites (`reply_bytes`, `timeout_ms`, `read_ms`) of every file
+/// outside `skip_dir`.
+priv fn collect_http_api_rewrites(
+    m: lina.syntax.Module,
+    checked: lina.check.Checked,
+    sm: lina.load.SourceMap,
+    skip_dir: Option<str>,
+    mut buckets: Vec<FileEditBucket>,
+    mut idx_map: Map<str, u64>,
+    mut warnings: Vec<str>,
+) {
+    for i in 0..m.exprs.len() {
+        let ex = m.exprs[i]
+        if in_macro_origin(m.macro_origins, ex.span) { continue }
+        match ex.kind {
+            .Call { callee, args } => {
+                let .Some(name) = http_callee_name(m.expr(callee).kind) else { continue }
+                let cloc = sm.locate(m.expr(callee).span)
+                if should_skip_file(cloc.file, skip_dir) { continue }
+                if name == "reply_bytes" {
+                    http_push_edit(mut buckets, mut idx_map, cloc, cloc.span.start, cloc.span.end, "http::reply")
+                    continue
+                }
+                let .Some(slot) = http_timeout_slot(name) else { continue }
+                let positional: u64 = 0
+                for a in args {
+                    if a.name is .Some(an) {
+                        if an == "timeout_ms" { http_rewrite_ms_arg(m, checked, sm, a, name, mut buckets, mut idx_map, mut warnings) }
+                        continue
+                    }
+                    if positional == slot { http_rewrite_ms_arg(m, checked, sm, a, name, mut buckets, mut idx_map, mut warnings) }
+                    positional += 1
+                }
+            }
+            .Field { base, name } if name == "read_ms" => {
+                let bty = checked.unwrap_refined(checked.expr_ty[base.raw])
+                let .Struct(si) = bty else { continue }
+                let sname = checked.structs[si].name
+                if sname != "HttpRequest" && !sname.ends_with("::HttpRequest") { continue }
+                let loc = sm.locate(ex.span)
+                if should_skip_file(loc.file, skip_dir) { continue }
+                let e = loc.span.end.to_u64()
+                if e < 7 || loc.text[e - 7..e] != "read_ms" { continue }
+                http_push_edit(mut buckets, mut idx_map, loc, (e - 7).to_u32(), loc.span.end, "read.to(ms).to_int()")
+            }
+            _ => {}
+        }
+    }
+}
