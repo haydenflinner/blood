@@ -8,12 +8,21 @@ const run = load(bytes);
 for (const [name, count] of [
     ["geometric_dot", 3], ["approx_records", 4], ["space_defaults", 5],
     ["interval_quotient", 12], ["bag_union", 3],
+    ["dict_equality", 13], ["arc_trig", 8],
 ]) {
     const source = readFileSync(new URL(`../examples/${name}.lina`, import.meta.url), "utf8");
     const result = run.report(source);
     assert.equal(result.ok, true, JSON.stringify(result));
     assert.equal(result.checks_passed, count, JSON.stringify(result));
 }
+
+const uuid = run.report(`
+    use std::Uuid;
+    let id = Uuid::parse("017f22e2-79b0-7cc3-98c4-dc0c0c07398f")!
+    check id.to_ulid().len() == 26
+    check Uuid::from_ulid(id.to_ulid())! == id
+`);
+assert.deepEqual([uuid.ok, uuid.checks_passed], [true, 2], JSON.stringify(uuid));
 
 const hooks = [];
 const decoder = new TextDecoder();
