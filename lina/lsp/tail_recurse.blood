@@ -1,0 +1,1609 @@
+namespace lina.lsp
+
+priv const RECUR_ENUM_PRELUDE: str = """
+enum Recur<S, R> {
+    Next(S),
+    Done(R),
+}
+"""
+
+priv const TAIL_RECURSE_FN_PRELUDE: str = """
+fn tail_recurse<S, R>(seed: S, step: (S) -> Recur<S, R>) -> R {
+    let state = seed
+    while true {
+        match step(state) {
+            Recur::Next(next) => {
+                state = next
+            }
+            Recur::Done(result) => {
+                return result
+            }
+        }
+    }
+    panic("tail_recurse: unreachable")
+}
+"""
+
+/// Plan produced by `loop_to_tail_recurse`: byte-offset text edits, rewrite kind
+/// (`"while"` or `"tail-fn"`), loop-carried state variables, outer invariants, and summary.
+@derive(Eq, Show)
+pub struct TailRecursePlan {
+    pub edits: Vec<TextEdit>
+    pub kind: str
+    pub state_vars: Vec<str>
+    pub invariants: Vec<str>
+    pub summary: str
+}
+
+/// Converts a `TailRecursePlan` into the shared `RefactorPlan` edit list.
+pub fn TailRecursePlan.to_plan(p: TailRecursePlan) -> RefactorPlan {
+    RefactorPlan {
+        title: p.summary.clone()
+        edits: p.edits.clone()
+    }
+}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum TailVarKey {
+    Local(u32)
+    Global(u32)
+}
+
+priv struct TailStateVar {
+    priv decl_start: u32
+    priv key: TailVarKey
+    priv name: str
+    priv ty: str
+}
+
+priv struct TailReadVar {
+    priv decl_start: u32
+    priv key: TailVarKey
+    priv name: str
+}
+
+@derive(Copy)
+priv struct WhileTarget {
+    priv span: lina.syntax.Span
+    priv cond: lina.syntax.ExprId
+    priv body: lina.syntax.BlockId
+}
+
+priv enum TailLeaf {
+    SelfCall { span: lina.syntax.Span, callee_raw: u32, args: Vec<lina.syntax.Span> }
+    Done { span: lina.syntax.Span }
+}
+
+priv struct WhileScan {
+    priv w_span: lina.syntax.Span
+    priv writes: Vec<TailStateVar>
+    priv reads: Vec<TailReadVar>
+    priv has_unsupported_cf: bool
+    priv has_field_write: bool
+}
+
+priv fn module_has_recur_and_tail_recurse(m: lina.syntax.Module) -> (bool, bool) {
+    let has_recur = false
+    let has_tail = false
+    for item in m.items {
+        match item {
+            .Enum(ed) if ed.name == "Recur" => { has_recur = true }
+            .Fn(fd) if fd.owner is .None && fd.pact is .None && fd.name == "tail_recurse" => {
+                has_tail = true
+            }
+            _ => {}
+        }
+    }
+    (has_recur, has_tail)
+}
+
+/// Parses and checks `source`, appending a local `Recur` / `tail_recurse` prelude at the end
+/// when `source` does not declare them so byte offsets inside `0..=source.len()` stay exact.
+priv fn load_checked_with_recur(source: str) -> (lina.syntax.Module, lina.check.Checked) fails { RefactorError } {
+    let parsed = try lina.syntax.parse(source)
+    let m0 = match move parsed {
+        .Err(e) => fail RefactorError { message: e.message }
+        .Ok(m) => move m
+    }
+    let (has_recur, has_tail) = module_has_recur_and_tail_recurse(m0)
+    let m = if has_recur && has_tail {
+        move m0
+    } else {
+        let aug = source.clone()
+        aug.push("\n\n")
+        if !has_recur {
+            aug.push(RECUR_ENUM_PRELUDE)
+            aug.push("\n")
+        }
+        if !has_tail {
+            aug.push(TAIL_RECURSE_FN_PRELUDE)
+            aug.push("\n")
+        }
+        let parsed_aug = try lina.syntax.parse(aug)
+        match move parsed_aug {
+            .Err(e) => fail RefactorError { message: e.message }
+            .Ok(ma) => move ma
+        }
+    }
+    let checked = lina.check.check(m)
+    if checked.diags.len() > 0 {
+        let msg = "${checked.diags.len()} error(s): "
+        for i in 0..checked.diags.len() {
+            if i > 0 { msg.push("; ") }
+            msg.push(checked.diags[i].message)
+        }
+        fail RefactorError { message: msg }
+    }
+    (move m, move checked)
+}
+
+priv fn tuple_or_single(items: Vec<str>) -> str {
+    if items.len() == 1 {
+        items[0].clone()
+    } else {
+        "(${std.text.join(items, ", ")})"
+    }
+}
+
+priv fn trim_span_text(source: str, sp: lina.syntax.Span) -> str {
+    let (lo, hi) = trim_span(source, sp.start.to_u64(), sp.end.to_u64())
+    source[lo..hi].clone()
+}
+
+priv fn block_inner(source: str, block_span: lina.syntax.Span) -> Option<str> {
+    let lo = if block_span.start.to_u64() <= source.len() { block_span.start.to_u64() } else { source.len() }
+    let hi = if block_span.end.to_u64() <= source.len() { block_span.end.to_u64() } else { source.len() }
+    if lo >= hi { return .None }
+    let open = find_byte_in(source, lo, hi, '{')?
+    let close = rfind_byte(source, lo, hi, '}')?
+    if close <= open { return .None }
+    .Some(source[open + 1..close].clone())
+}
+
+priv fn count_leading_ws(line: str) -> u64 {
+    let i: u64 = 0
+    while i < line.len() && (line.byte(i) == ' ' || line.byte(i) == '\t') {
+        i += 1
+    }
+    i
+}
+
+priv fn reindent_lines(text: str, target_indent: str) -> str {
+    let lines = text.lines()
+    let min_indent: u64 = std.u64.MAX
+    for l in lines {
+        if !l.trim().is_empty() {
+            let ws = count_leading_ws(l)
+            if ws < min_indent { min_indent = ws }
+        }
+    }
+    if min_indent == std.u64.MAX { min_indent = 0 }
+    let out: Vec<str> = []
+    for l in lines {
+        if l.trim().is_empty() { continue }
+        let ws = count_leading_ws(l)
+        let cut = if min_indent <= ws { min_indent } else { ws }
+        let row = target_indent.clone()
+        row.push(l[cut..l.len()])
+        out.push(move row)
+    }
+    std.text.join(out, "\n")
+}
+
+priv fn pat_binds_name(pat: lina.syntax.Pat, want: str) -> bool {
+    match pat {
+        .Bind { name, .. } | .Optional { name, .. } => name == want
+        .TypedBind { name, .. } => name != "_" && name == want
+        .Variant { args, .. } | .Tuple { elems: args, .. } => {
+            for a in args {
+                if pat_binds_name(a, want) { return true }
+            }
+            false
+        }
+        .List { elems, rest, .. } => {
+            for el in elems {
+                if pat_binds_name(el, want) { return true }
+            }
+            if rest is .Some(r) && r != "_" && r == want { return true }
+            false
+        }
+        .Struct { fields, .. } => {
+            for f in fields {
+                if f.pat is .Some(sub) {
+                    if pat_binds_name(sub, want) { return true }
+                } else if f.name == want {
+                    return true
+                }
+            }
+            false
+        }
+        .Or { alts, .. } => {
+            for alt in alts {
+                if pat_binds_name(alt, want) { return true }
+            }
+            false
+        }
+        _ => false
+    }
+}
+
+priv fn span_inside(inner: lina.syntax.Span, outer: lina.syntax.Span) -> bool {
+    inner.start >= outer.start && inner.end <= outer.end
+}
+
+/// Resolves the declaration span for a `Pat`-bound local `slot` when `c.def_span` has no entry.
+priv fn fallback_local_decl_span(
+    m: lina.syntax.Module,
+    c: lina.check.Checked,
+    slot: u32,
+    use_sp: lina.syntax.Span,
+) -> Option<lina.syntax.Span> {
+    if slot.to_u64() >= c.locals.len() { return .None }
+    let want = c.locals[slot].name
+    let best: Option<lina.syntax.Span> = .None
+    let best_scope_len: u32 = std.u32.MAX
+
+    // Check blocks containing `LetPat` before `use_sp`.
+    for bi in 0..m.blocks.len() {
+        let b = m.blocks[bi]
+        if !span_inside(use_sp, b.span) { continue }
+        let scope_len = b.span.end - b.span.start
+        for sid in b.stmts {
+            let st = m.stmt(sid)
+            if st.span.end <= use_sp.start {
+                if st.kind is .LetPat { pat, .. } && pat_binds_name(pat, want) {
+                    if scope_len <= best_scope_len {
+                        best_scope_len = scope_len
+                        best = .Some(st.span)
+                    }
+                }
+            }
+        }
+    }
+
+    // Check `WhileLet` statements and `IfLet` / `WhileLet` / `Match` / `Catch` expressions.
+    for si in 0..m.stmts.len() {
+        let st = m.stmts[si]
+        if st.kind is .WhileLet { pat, body, .. } {
+            let bsp = m.block(body).span
+            if span_inside(use_sp, bsp) && pat_binds_name(pat, want) {
+                let slen = bsp.end - bsp.start
+                if slen < best_scope_len {
+                    best_scope_len = slen
+                    best = .Some(st.span)
+                }
+            }
+        }
+    }
+    for ei in 0..m.exprs.len() {
+        let ex = m.exprs[ei]
+        match ex.kind {
+            .IfLet { pat, then, .. } => {
+                let tsp = m.block(then).span
+                if span_inside(use_sp, tsp) && pat_binds_name(pat, want) {
+                    let slen = tsp.end - tsp.start
+                    if slen < best_scope_len {
+                        best_scope_len = slen
+                        best = .Some(ex.span)
+                    }
+                }
+            }
+            .WhileLet { pat, body, .. } => {
+                let bsp = m.block(body).span
+                if span_inside(use_sp, bsp) && pat_binds_name(pat, want) {
+                    let slen = bsp.end - bsp.start
+                    if slen < best_scope_len {
+                        best_scope_len = slen
+                        best = .Some(ex.span)
+                    }
+                }
+            }
+            .Match { arms, .. } => {
+                for arm in arms {
+                    if span_inside(use_sp, arm.span) && pat_binds_name(arm.pat, want) {
+                        let slen = arm.span.end - arm.span.start
+                        if slen < best_scope_len {
+                            best_scope_len = slen
+                            best = .Some(arm.span)
+                        }
+                    }
+                }
+            }
+            .Catch { binder: .Some(bname), handler, .. } if bname == want => {
+                let hsp = m.expr(handler).span
+                if span_inside(use_sp, hsp) {
+                    let slen = hsp.end - hsp.start
+                    if slen < best_scope_len {
+                        best_scope_len = slen
+                        best = .Some(hsp)
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    best
+}
+
+/// If `expr_raw` references a local or mutable top-level `let` declared outside `w_span`,
+/// returns `(decl_start, key, name, ty_syntax)`.
+priv fn resolve_outer_var(
+    m: lina.syntax.Module,
+    c: lina.check.Checked,
+    w_span: lina.syntax.Span,
+    expr_raw: u32,
+) -> Option<(u32, TailVarKey, str, str)> {
+    if expr_raw.to_u64() >= m.exprs.len() || expr_raw.to_u64() >= c.target.len() {
+        return .None
+    }
+    let use_sp = m.exprs[expr_raw].span
+    match c.target[expr_raw] {
+        .Local(slot) => {
+            if slot.to_u64() >= c.locals.len() { return .None }
+            let dsp_opt: Option<lina.syntax.Span> = match c.def_span.lookup(expr_raw) {
+                .Some(sp) => .Some(sp)
+                .None => fallback_local_decl_span(m, c, slot, use_sp)
+            }
+            let .Some(dsp) = dsp_opt else { return .None }
+            if span_inside(dsp, w_span) { return .None }
+            let info = c.locals[slot]
+            .Some((dsp.start, .Local(slot), info.name.clone(), ty_syntax(c, info.ty)))
+        }
+        .Global(g) => {
+            if g.to_u64() >= c.globals.len() { return .None }
+            let ginfo = c.globals[g]
+            if ginfo.is_const { return .None }
+            let .Some(dsp) = c.def_span.lookup(expr_raw) else { return .None }
+            if span_inside(dsp, w_span) { return .None }
+            .Some((dsp.start, .Global(g), ginfo.name.clone(), ty_syntax(c, ginfo.ty)))
+        }
+        _ => .None
+    }
+}
+
+priv fn has_state_write(writes: [TailStateVar], key: TailVarKey) -> bool {
+    for w in writes {
+        if w.key == key { return true }
+    }
+    false
+}
+
+priv fn has_read_var(reads: [TailReadVar], key: TailVarKey) -> bool {
+    for r in reads {
+        if r.key == key { return true }
+    }
+    false
+}
+
+priv fn record_target_write(
+    m: lina.syntax.Module,
+    c: lina.check.Checked,
+    target_raw: u32,
+    mut scan: WhileScan,
+) {
+    let .Some(root) = write_root_expr(m, target_raw) else { return }
+    let .Some((decl_start, key, name, ty)) = resolve_outer_var(m, c, scan.w_span, root) else {
+        return
+    }
+    if !(m.exprs[target_raw].kind is .Name(_)) {
+        scan.has_field_write = true
+    }
+    if !has_state_write(scan.writes, key) {
+        scan.writes.push(TailStateVar { decl_start, key, name, ty })
+    }
+}
+
+priv fn scan_while_expr(
+    m: lina.syntax.Module,
+    c: lina.check.Checked,
+    id: u32,
+    mut scan: WhileScan,
+) {
+    if id.to_u64() >= m.exprs.len() { return }
+    let ex = m.exprs[id]
+    match ex.kind {
+        .Break(v) | .Return(v) => {
+            scan.has_unsupported_cf = true
+            if v is .Some(val) {
+                scan_while_expr(m, c, val.raw, mut scan)
+            }
+            return
+        }
+        .Continue => {
+            scan.has_unsupported_cf = true
+            return
+        }
+        .Name(_) => {
+            if resolve_outer_var(m, c, scan.w_span, id) is .Some((decl_start, key, name, _)) {
+                if !has_read_var(scan.reads, key) {
+                    scan.reads.push(TailReadVar { decl_start, key, name })
+                }
+            }
+            return
+        }
+        .Unary { op: .Borrow, operand } => {
+            record_target_write(m, c, operand.raw, mut scan)
+            scan_while_expr(m, c, operand.raw, mut scan)
+            return
+        }
+        _ => {}
+    }
+    match ex.kind {
+        .Quantity { number, .. } => scan_while_expr(m, c, number.raw, mut scan)
+        .Field { base, .. } | .OptionalField { base, .. } => scan_while_expr(m, c, base.raw, mut scan)
+        .Index { base, index } | .OptionalIndex { base, index } => {
+            scan_while_expr(m, c, base.raw, mut scan)
+            scan_while_expr(m, c, index.raw, mut scan)
+        }
+        .Call { callee, args } | .GenericCall { callee, args, .. } | .OptionalCall { callee, args } => {
+            scan_while_expr(m, c, callee.raw, mut scan)
+            for a in args { scan_while_expr(m, c, a.value.raw, mut scan) }
+        }
+        .MethodCall { recv, args, .. } | .GenericMethodCall { recv, args, .. } => {
+            scan_while_expr(m, c, recv.raw, mut scan)
+            for a in args { scan_while_expr(m, c, a.value.raw, mut scan) }
+        }
+        .Unary { operand, .. } | .Try(operand) | .Unwrap(operand) | .Raise(operand)
+        | .Collect(operand) | .Is { value: operand, .. } | .PostfixGlyph { operand, .. }
+        | .PrefixGlyph { operand, .. } | .Norm(operand) | .Await(operand) => {
+            scan_while_expr(m, c, operand.raw, mut scan)
+        }
+        .Binary { lhs, rhs, .. } | .NamedOp { lhs, rhs, .. } => {
+            scan_while_expr(m, c, lhs.raw, mut scan)
+            scan_while_expr(m, c, rhs.raw, mut scan)
+        }
+        .ChainCmp { first, steps } => {
+            scan_while_expr(m, c, first.raw, mut scan)
+            for st in steps { scan_while_expr(m, c, st.rhs.raw, mut scan) }
+        }
+        .If { cond, then, otherwise } => {
+            scan_while_expr(m, c, cond.raw, mut scan)
+            scan_while_block(m, c, then, mut scan)
+            if otherwise is .Some(o) { scan_while_expr(m, c, o.raw, mut scan) }
+        }
+        .IfLet { value, then, otherwise, .. } => {
+            scan_while_expr(m, c, value.raw, mut scan)
+            scan_while_block(m, c, then, mut scan)
+            if otherwise is .Some(o) { scan_while_expr(m, c, o.raw, mut scan) }
+        }
+        .WhileLet { value, body, .. } | .While { cond: value, body } => {
+            scan_while_expr(m, c, value.raw, mut scan)
+            scan_while_block(m, c, body, mut scan)
+        }
+        .For { iter, guard, body, .. } => {
+            scan_while_expr(m, c, iter.raw, mut scan)
+            if guard is .Some(g) { scan_while_expr(m, c, g.raw, mut scan) }
+            scan_while_expr(m, c, body.raw, mut scan)
+        }
+        .Block(b) | .Loop(b) => scan_while_block(m, c, b, mut scan)
+        .With { bindings, body } => {
+            for wb in bindings { scan_while_expr(m, c, wb.value.raw, mut scan) }
+            scan_while_block(m, c, body, mut scan)
+        }
+        .Catch { body, handler, .. } | .Absolve { body, handler } => {
+            scan_while_expr(m, c, body.raw, mut scan)
+            scan_while_expr(m, c, handler.raw, mut scan)
+        }
+        .Lambda { body, .. } | .TypedLambda { body, .. } => {
+            scan_while_expr(m, c, body.raw, mut scan)
+        }
+        .Match { scrutinee, arms, .. } => {
+            scan_while_expr(m, c, scrutinee.raw, mut scan)
+            for arm in arms {
+                if arm.guard is .Some(g) { scan_while_expr(m, c, g.raw, mut scan) }
+                scan_while_expr(m, c, arm.body.raw, mut scan)
+            }
+        }
+        .ListLit(es) | .Tuple(es) | .SetLit(es) => {
+            for e in es { scan_while_expr(m, c, e.raw, mut scan) }
+        }
+        .StructLit { fields, base, .. } | .PathStructLit { fields, base, .. } => {
+            for f in fields { scan_while_expr(m, c, f.value.raw, mut scan) }
+            if base is .Some(b) { scan_while_expr(m, c, b.raw, mut scan) }
+        }
+        .MapLit(entries) => {
+            for en in entries {
+                scan_while_expr(m, c, en.key.raw, mut scan)
+                scan_while_expr(m, c, en.value.raw, mut scan)
+            }
+        }
+        .Range { start, end, .. } => {
+            if start is .Some(x) { scan_while_expr(m, c, x.raw, mut scan) }
+            if end is .Some(y) { scan_while_expr(m, c, y.raw, mut scan) }
+        }
+        .FStr(parts) => {
+            for p in parts {
+                match p {
+                    .Hole(e) => scan_while_expr(m, c, e.raw, mut scan)
+                    .HoleSpec { expr, .. } => scan_while_expr(m, c, expr.raw, mut scan)
+                    .Text(_) => {}
+                }
+            }
+        }
+        .TStr { holes, .. } => {
+            for h in holes { scan_while_expr(m, c, h.expr.raw, mut scan) }
+        }
+        _ => {}
+    }
+}
+
+priv fn scan_while_stmt(
+    m: lina.syntax.Module,
+    c: lina.check.Checked,
+    sid: u32,
+    mut scan: WhileScan,
+) {
+    if sid.to_u64() >= m.stmts.len() { return }
+    match m.stmts[sid].kind {
+        .Let { value, otherwise, .. } | .LetPat { value, otherwise, .. } => {
+            scan_while_expr(m, c, value.raw, mut scan)
+            if otherwise is .Some(b) { scan_while_block(m, c, b, mut scan) }
+        }
+        .Assign { target, value, .. } => {
+            record_target_write(m, c, target.raw, mut scan)
+            scan_while_expr(m, c, target.raw, mut scan)
+            scan_while_expr(m, c, value.raw, mut scan)
+        }
+        .Expr(e) | .Check(e) | .Collect(e) | .Raise(e) | .Defer(e) => {
+            scan_while_expr(m, c, e.raw, mut scan)
+        }
+        .Return(v) | .Break(v) => {
+            scan.has_unsupported_cf = true
+            if v is .Some(e) { scan_while_expr(m, c, e.raw, mut scan) }
+        }
+        .Continue => {
+            scan.has_unsupported_cf = true
+        }
+        .Yield(e) => {
+            scan.has_unsupported_cf = true
+            scan_while_expr(m, c, e.raw, mut scan)
+        }
+        .While { cond, body } | .WhileLet { value: cond, body, .. } => {
+            scan_while_expr(m, c, cond.raw, mut scan)
+            scan_while_block(m, c, body, mut scan)
+        }
+        .For { iter, guard, body, .. } => {
+            scan_while_expr(m, c, iter.raw, mut scan)
+            if guard is .Some(g) { scan_while_expr(m, c, g.raw, mut scan) }
+            scan_while_block(m, c, body, mut scan)
+        }
+        .ForCollect { iter, guard, body, .. } => {
+            scan_while_expr(m, c, iter.raw, mut scan)
+            if guard is .Some(g) { scan_while_expr(m, c, g.raw, mut scan) }
+            scan_while_expr(m, c, body.raw, mut scan)
+        }
+        .Loop(b) => scan_while_block(m, c, b, mut scan)
+        _ => {}
+    }
+}
+
+priv fn scan_while_block(
+    m: lina.syntax.Module,
+    c: lina.check.Checked,
+    bid: lina.syntax.BlockId,
+    mut scan: WhileScan,
+) {
+    let b = m.block(bid)
+    for sid in b.stmts {
+        scan_while_stmt(m, c, sid.raw, mut scan)
+    }
+    if b.tail is .Some(t) {
+        scan_while_expr(m, c, t.raw, mut scan)
+    }
+}
+
+priv fn while_state_and_invariants(
+    m: lina.syntax.Module,
+    c: lina.check.Checked,
+    w: WhileTarget,
+) -> (Vec<TailStateVar>, Vec<str>) fails { RefactorError } {
+    let scan = WhileScan {
+        w_span: w.span
+        writes: []
+        reads: []
+        has_unsupported_cf: false
+        has_field_write: false
+    }
+    scan_while_expr(m, c, w.cond.raw, mut scan)
+    scan_while_block(m, c, w.body, mut scan)
+    if scan.has_unsupported_cf {
+        fail RefactorError { message: "loop contains `break`, `continue`, or `return`" }
+    }
+    if scan.has_field_write {
+        fail RefactorError { message: "loop mutates a field/index directly; rebind the whole value first" }
+    }
+    scan.writes.sort_by { a, b =>
+        if a.decl_start < b.decl_start {
+            .Less
+        } else if a.decl_start > b.decl_start {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+    scan.reads.sort_by { a, b =>
+        if a.decl_start < b.decl_start {
+            .Less
+        } else if a.decl_start > b.decl_start {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+    let write_keys: Set<TailVarKey> = Set.new()
+    for wr in scan.writes {
+        let _ = write_keys.insert(wr.key)
+    }
+    let invariants: Vec<str> = []
+    for rd in move scan.reads {
+        if !write_keys.contains(rd.key) {
+            invariants.push(move rd.name)
+        }
+    }
+    (move scan.writes, move invariants)
+}
+
+priv fn stmt_matches_while(m: lina.syntax.Module, sid: lina.syntax.StmtId, w_span: lina.syntax.Span) -> bool {
+    let st = m.stmt(sid)
+    if st.span == w_span && st.kind is .While { .. } {
+        return true
+    }
+    if st.kind is .Expr(eid) && m.expr(eid).span == w_span && m.expr(eid).kind is .While { .. } {
+        return true
+    }
+    false
+}
+
+/// True when `sv` may be read after `w_span` completes (either after `w_span.end`,
+/// on a subsequent iteration of an enclosing outer loop, or via `inout` / global state).
+priv fn is_live_after_while(
+    m: lina.syntax.Module,
+    c: lina.check.Checked,
+    w_span: lina.syntax.Span,
+    sv: TailStateVar,
+) -> bool {
+    match sv.key {
+        .Global(_) => true
+        .Local(slot) => {
+            if slot.to_u64() < c.locals.len() && c.locals[slot].inout {
+                return true
+            }
+            let outer_loop_lo = w_span.end
+            for si in 0..m.stmts.len() {
+                let st = m.stmts[si]
+                let is_loop = match st.kind {
+                    .While { .. } | .WhileLet { .. } | .For { .. } | .Loop(_) => true
+                    _ => false
+                }
+                if is_loop && st.span.start < w_span.start && w_span.end <= st.span.end && sv.decl_start < st.span.start {
+                    if st.span.start < outer_loop_lo {
+                        outer_loop_lo = st.span.start
+                    }
+                }
+            }
+            for ei in 0..m.exprs.len() {
+                let ex = m.exprs[ei]
+                let is_loop = match ex.kind {
+                    .While { .. } | .WhileLet { .. } | .For { .. } | .Loop(_) => true
+                    _ => false
+                }
+                if is_loop && ex.span.start < w_span.start && w_span.end <= ex.span.end && sv.decl_start < ex.span.start {
+                    if ex.span.start < outer_loop_lo {
+                        outer_loop_lo = ex.span.start
+                    }
+                }
+            }
+            for ei in 0..m.exprs.len() {
+                if ei >= c.target.len() { break }
+                let sp = m.exprs[ei].span
+                if span_inside(sp, w_span) { continue }
+                if sp.start >= outer_loop_lo {
+                    if c.target[ei] is .Local(s) && s == slot {
+                        return true
+                    }
+                }
+            }
+            false
+        }
+    }
+}
+
+priv fn while_summary(state_names: Vec<str>, invariants: Vec<str>) -> str {
+    let out = "while → tail_recurse · state: ${std.text.join(state_names, ", ")}"
+    if !invariants.is_empty() {
+        out.push(" · invariant: ${std.text.join(invariants, ", ")}")
+    }
+    out
+}
+
+priv struct WhileCallSpec {
+    priv seed_expr: str
+    priv state_pat: str
+    priv cond: str
+    priv done_expr: str
+    priv body_indented: str
+    priv pad: str
+    priv ip: str
+    priv ret_ann: Option<str>
+}
+
+priv fn build_while_call_text(spec: WhileCallSpec) -> str {
+    let body_part = if spec.body_indented.is_empty() { "" } else { "${spec.body_indented}\n" }
+    let head = match spec.ret_ann {
+        .Some(ann) => "tail_recurse(${spec.seed_expr}, |__st| -> $ann {"
+        .None => "tail_recurse(${spec.seed_expr}, |__st| {"
+    }
+    "$head\n${spec.ip}let ${spec.state_pat} = __st;\n${spec.ip}if !(${spec.cond}) {\n${spec.ip}    return Recur::Done(${spec.done_expr});\n${spec.ip}}\n$body_part${spec.ip}Recur::Next(${spec.state_pat})\n${spec.pad}})"
+}
+
+priv fn plan_while_to_tail_recurse(
+    source: str,
+    m: lina.syntax.Module,
+    c: lina.check.Checked,
+    w: WhileTarget,
+    enclosing_bid: Option<lina.syntax.BlockId>,
+) -> Option<TailRecursePlan> fails { RefactorError } {
+    let (state, invariants) = while_state_and_invariants(m, c, w)?
+    if state.is_empty() {
+        return .None
+    }
+    let cond = trim_span_text(source, m.expr(w.cond).span)
+    let .Some(body_raw) = block_inner(source, m.block(w.body).span) else {
+        return .None
+    }
+    let state_names: Vec<str> = []
+    let state_tys: Vec<str> = []
+    let state_keys: Set<TailVarKey> = Set.new()
+    for sv in state {
+        state_names.push(sv.name.clone())
+        state_tys.push(sv.ty.clone())
+        let _ = state_keys.insert(sv.key)
+    }
+    let state_pat = tuple_or_single(state_names)
+    let state_ty_text = tuple_or_single(state_tys)
+    let has_unknown_state_ty = state_ty_text.contains("?")
+
+    // Fast-path: enclosing block is `[let s_i = init_i..., while cond { ... }]` yielding `ret_expr`.
+    if enclosing_bid is .Some(bid) {
+        let blk = m.block(bid)
+        if blk.tail is .Some(ret_expr) && blk.stmts.len() == state.len() + 1 {
+            let last_idx = blk.stmts.len() - 1
+            if stmt_matches_while(m, blk.stmts[last_idx], w.span) {
+                let init_map: Map<TailVarKey, str> = Map.new()
+                let all_simple = for i in 0..last_idx {
+                    let sid = blk.stmts[i]
+                    let st = m.stmt(sid)
+                    if st.kind is .Let { ty: .None, value, unwrap: false, otherwise: .None, .. } {
+                        if sid.raw.to_u64() < c.let_slot.len() && c.let_slot[sid.raw] is .Some(slot) {
+                            let key = TailVarKey.Local(slot)
+                            if state_keys.contains(key) && !init_map.contains(key) {
+                                init_map.insert(key, trim_span_text(source, m.expr(value).span))
+                                continue
+                            }
+                        }
+                    }
+                    break false
+                } else {
+                    true
+                }
+                if all_simple && init_map.len() == state.len() {
+                    let seeds: Vec<str> = []
+                    for sv in state {
+                        if init_map.lookup(sv.key) is .Some(rhs) {
+                            seeds.push(move rhs)
+                        }
+                    }
+                    if seeds.len() == state.len() {
+                        let seed_expr = tuple_or_single(seeds)
+                        let ret_text = trim_span_text(source, m.expr(ret_expr).span)
+                        let start = m.stmt(blk.stmts[0]).span.start.to_u64()
+                        let end = m.expr(ret_expr).span.end.to_u64()
+                        let pad = indent_of(source, start)
+                        let ip = "$pad    "
+                        let body_indented = reindent_lines(body_raw, ip)
+                        let plain_rep = build_while_call_text(WhileCallSpec {
+                            seed_expr: seed_expr.clone()
+                            state_pat: state_pat.clone()
+                            cond: cond.clone()
+                            done_expr: ret_text.clone()
+                            body_indented: body_indented.clone()
+                            pad: pad.clone()
+                            ip: ip.clone()
+                            ret_ann: .None
+                        })
+                        let plain_edits: Vec<TextEdit> = [TextEdit { start, end, text: plain_rep }]
+                        if (try load_checked_with_recur(apply_edits(source, plain_edits))).is_ok() {
+                            let summary = while_summary(state_names, invariants)
+                            return .Some(TailRecursePlan {
+                                edits: plain_edits
+                                kind: "while"
+                                state_vars: state_names
+                                invariants
+                                summary
+                            })
+                        }
+                        if !has_unknown_state_ty && ret_expr.raw.to_u64() < c.expr_ty.len() {
+                            let ret_ty_text = ty_syntax(c, c.expr_ty[ret_expr.raw])
+                            if !ret_ty_text.contains("?") {
+                                let ann_rep = build_while_call_text(WhileCallSpec {
+                                    seed_expr: seed_expr.clone()
+                                    state_pat: state_pat.clone()
+                                    cond: cond.clone()
+                                    done_expr: ret_text
+                                    body_indented: body_indented.clone()
+                                    pad: pad.clone()
+                                    ip: ip.clone()
+                                    ret_ann: .Some("Recur<$state_ty_text, $ret_ty_text>")
+                                })
+                                let ann_edits: Vec<TextEdit> = [TextEdit { start, end, text: ann_rep }]
+                                if (try load_checked_with_recur(apply_edits(source, ann_edits))).is_ok() {
+                                    let summary = while_summary(state_names, invariants)
+                                    return .Some(TailRecursePlan {
+                                        edits: ann_edits
+                                        kind: "while"
+                                        state_vars: state_names
+                                        invariants
+                                        summary
+                                    })
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // General form: replace only the `while` loop itself and write back state vars.
+    let w_start = w.span.start.to_u64()
+    let w_end = w.span.end.to_u64()
+    let pad = indent_of(source, w_start)
+    let ip = "$pad    "
+    let body_indented = reindent_lines(body_raw, ip)
+    let call = build_while_call_text(WhileCallSpec {
+        seed_expr: state_pat.clone()
+        state_pat: state_pat.clone()
+        cond
+        done_expr: state_pat
+        body_indented
+        pad: pad.clone()
+        ip
+        ret_ann: .None
+    })
+
+    let candidates: Vec<str> = []
+    if state_names.len() == 1 {
+        candidates.push("${state_names[0]} = $call;")
+        if !is_live_after_while(m, c, w.span, state[0]) {
+            candidates.push("let _ = $call;")
+            if !has_unknown_state_ty {
+                candidates.push("let _: $state_ty_text = $call;")
+            }
+        }
+    } else {
+        let all_tmps: Vec<str> = []
+        let all_assigns: Vec<str> = []
+        let live_tmps: Vec<str> = []
+        let live_assigns: Vec<str> = []
+        let has_dead = false
+        for i in 0..state_names.len() {
+            let tmp = "__r$i"
+            all_assigns.push("$pad${state_names[i]} = $tmp;")
+            all_tmps.push(tmp.clone())
+            if is_live_after_while(m, c, w.span, state[i]) {
+                live_assigns.push("$pad${state_names[i]} = $tmp;")
+                live_tmps.push(move tmp)
+            } else {
+                has_dead = true
+                live_tmps.push("_")
+            }
+        }
+        let all_tuple = std.text.join(all_tmps, ", ")
+        let all_assign_text = std.text.join(all_assigns, "\n")
+        candidates.push("let ($all_tuple) = $call;\n$all_assign_text")
+        if !has_unknown_state_ty {
+            candidates.push("let ($all_tuple): $state_ty_text = $call;\n$all_assign_text")
+        }
+        if has_dead {
+            let live_tuple = std.text.join(live_tmps, ", ")
+            let suffix = if live_assigns.is_empty() {
+                ""
+            } else {
+                "\n${std.text.join(live_assigns, "\n")}"
+            }
+            candidates.push("let ($live_tuple) = $call;$suffix")
+            if !has_unknown_state_ty {
+                candidates.push("let ($live_tuple): $state_ty_text = $call;$suffix")
+            }
+        }
+    }
+
+    let last_err = ""
+    for rep in move candidates {
+        let edits: Vec<TextEdit> = [TextEdit { start: w_start, end: w_end, text: rep }]
+        match (try load_checked_with_recur(apply_edits(source, edits))) {
+            .Ok(_) => {
+                let summary = while_summary(state_names, invariants)
+                return .Some(TailRecursePlan {
+                    edits
+                    kind: "while"
+                    state_vars: state_names
+                    invariants
+                    summary
+                })
+            }
+            .Err(err) => {
+                last_err = err.message
+            }
+        }
+    }
+    fail RefactorError { message: "rewritten loop failed typecheck: $last_err" }
+}
+
+priv fn collect_fn_refs_in_expr(
+    m: lina.syntax.Module,
+    c: lina.check.Checked,
+    f_idx: u32,
+    id: u32,
+    mut out: Vec<u32>,
+) {
+    if id.to_u64() >= m.exprs.len() { return }
+    let ex = m.exprs[id]
+    if ex.kind is .Name(_) || ex.kind is .Path { .. } {
+        if id.to_u64() < c.target.len() {
+            let hits = match c.target[id] {
+                .Fn(tf) => tf == f_idx
+                .Closure(ck) => ck.to_u64() < c.closures.len() && c.closures[ck].named == .Some(f_idx)
+                _ => false
+            }
+            if hits {
+                out.push(id)
+            }
+        }
+        return
+    }
+    match ex.kind {
+        .Quantity { number, .. } => collect_fn_refs_in_expr(m, c, f_idx, number.raw, mut out)
+        .Field { base, .. } | .OptionalField { base, .. } => collect_fn_refs_in_expr(m, c, f_idx, base.raw, mut out)
+        .Index { base, index } | .OptionalIndex { base, index } => {
+            collect_fn_refs_in_expr(m, c, f_idx, base.raw, mut out)
+            collect_fn_refs_in_expr(m, c, f_idx, index.raw, mut out)
+        }
+        .Call { callee, args } | .GenericCall { callee, args, .. } | .OptionalCall { callee, args } => {
+            collect_fn_refs_in_expr(m, c, f_idx, callee.raw, mut out)
+            for a in args { collect_fn_refs_in_expr(m, c, f_idx, a.value.raw, mut out) }
+        }
+        .MethodCall { recv, args, .. } | .GenericMethodCall { recv, args, .. } => {
+            if id.to_u64() < c.target.len() && c.target[id] is .Fn(tf) && tf == f_idx {
+                out.push(id)
+            }
+            collect_fn_refs_in_expr(m, c, f_idx, recv.raw, mut out)
+            for a in args { collect_fn_refs_in_expr(m, c, f_idx, a.value.raw, mut out) }
+        }
+        .Unary { operand, .. } | .Try(operand) | .Unwrap(operand) | .Raise(operand)
+        | .Collect(operand) | .Is { value: operand, .. } | .PostfixGlyph { operand, .. }
+        | .PrefixGlyph { operand, .. } | .Norm(operand) | .Await(operand) => {
+            collect_fn_refs_in_expr(m, c, f_idx, operand.raw, mut out)
+        }
+        .Binary { lhs, rhs, .. } | .NamedOp { lhs, rhs, .. } => {
+            collect_fn_refs_in_expr(m, c, f_idx, lhs.raw, mut out)
+            collect_fn_refs_in_expr(m, c, f_idx, rhs.raw, mut out)
+        }
+        .ChainCmp { first, steps } => {
+            collect_fn_refs_in_expr(m, c, f_idx, first.raw, mut out)
+            for st in steps { collect_fn_refs_in_expr(m, c, f_idx, st.rhs.raw, mut out) }
+        }
+        .If { cond, then, otherwise } => {
+            collect_fn_refs_in_expr(m, c, f_idx, cond.raw, mut out)
+            collect_fn_refs_in_block(m, c, f_idx, then, mut out)
+            if otherwise is .Some(o) { collect_fn_refs_in_expr(m, c, f_idx, o.raw, mut out) }
+        }
+        .IfLet { value, then, otherwise, .. } => {
+            collect_fn_refs_in_expr(m, c, f_idx, value.raw, mut out)
+            collect_fn_refs_in_block(m, c, f_idx, then, mut out)
+            if otherwise is .Some(o) { collect_fn_refs_in_expr(m, c, f_idx, o.raw, mut out) }
+        }
+        .WhileLet { value, body, .. } | .While { cond: value, body } => {
+            collect_fn_refs_in_expr(m, c, f_idx, value.raw, mut out)
+            collect_fn_refs_in_block(m, c, f_idx, body, mut out)
+        }
+        .For { iter, guard, body, .. } => {
+            collect_fn_refs_in_expr(m, c, f_idx, iter.raw, mut out)
+            if guard is .Some(g) { collect_fn_refs_in_expr(m, c, f_idx, g.raw, mut out) }
+            collect_fn_refs_in_expr(m, c, f_idx, body.raw, mut out)
+        }
+        .Block(b) | .Loop(b) => collect_fn_refs_in_block(m, c, f_idx, b, mut out)
+        .With { bindings, body } => {
+            for wb in bindings { collect_fn_refs_in_expr(m, c, f_idx, wb.value.raw, mut out) }
+            collect_fn_refs_in_block(m, c, f_idx, body, mut out)
+        }
+        .Catch { body, handler, .. } | .Absolve { body, handler } => {
+            collect_fn_refs_in_expr(m, c, f_idx, body.raw, mut out)
+            collect_fn_refs_in_expr(m, c, f_idx, handler.raw, mut out)
+        }
+        .Lambda { body, .. } | .TypedLambda { body, .. } => {
+            collect_fn_refs_in_expr(m, c, f_idx, body.raw, mut out)
+        }
+        .Match { scrutinee, arms, .. } => {
+            collect_fn_refs_in_expr(m, c, f_idx, scrutinee.raw, mut out)
+            for arm in arms {
+                if arm.guard is .Some(g) { collect_fn_refs_in_expr(m, c, f_idx, g.raw, mut out) }
+                collect_fn_refs_in_expr(m, c, f_idx, arm.body.raw, mut out)
+            }
+        }
+        .Return(v) | .Break(v) => {
+            if v is .Some(e) { collect_fn_refs_in_expr(m, c, f_idx, e.raw, mut out) }
+        }
+        .ListLit(es) | .Tuple(es) | .SetLit(es) => {
+            for e in es { collect_fn_refs_in_expr(m, c, f_idx, e.raw, mut out) }
+        }
+        .StructLit { fields, base, .. } | .PathStructLit { fields, base, .. } => {
+            for f in fields { collect_fn_refs_in_expr(m, c, f_idx, f.value.raw, mut out) }
+            if base is .Some(b) { collect_fn_refs_in_expr(m, c, f_idx, b.raw, mut out) }
+        }
+        .MapLit(entries) => {
+            for en in entries {
+                collect_fn_refs_in_expr(m, c, f_idx, en.key.raw, mut out)
+                collect_fn_refs_in_expr(m, c, f_idx, en.value.raw, mut out)
+            }
+        }
+        .Range { start, end, .. } => {
+            if start is .Some(x) { collect_fn_refs_in_expr(m, c, f_idx, x.raw, mut out) }
+            if end is .Some(y) { collect_fn_refs_in_expr(m, c, f_idx, y.raw, mut out) }
+        }
+        .FStr(parts) => {
+            for p in parts {
+                match p {
+                    .Hole(e) => collect_fn_refs_in_expr(m, c, f_idx, e.raw, mut out)
+                    .HoleSpec { expr, .. } => collect_fn_refs_in_expr(m, c, f_idx, expr.raw, mut out)
+                    .Text(_) => {}
+                }
+            }
+        }
+        .TStr { holes, .. } => {
+            for h in holes { collect_fn_refs_in_expr(m, c, f_idx, h.expr.raw, mut out) }
+        }
+        _ => {}
+    }
+}
+
+priv fn collect_fn_refs_in_stmt(
+    m: lina.syntax.Module,
+    c: lina.check.Checked,
+    f_idx: u32,
+    sid: u32,
+    mut out: Vec<u32>,
+) {
+    if sid.to_u64() >= m.stmts.len() { return }
+    match m.stmts[sid].kind {
+        .Let { value, otherwise, .. } | .LetPat { value, otherwise, .. } => {
+            collect_fn_refs_in_expr(m, c, f_idx, value.raw, mut out)
+            if otherwise is .Some(b) { collect_fn_refs_in_block(m, c, f_idx, b, mut out) }
+        }
+        .Assign { target, value, .. } => {
+            collect_fn_refs_in_expr(m, c, f_idx, target.raw, mut out)
+            collect_fn_refs_in_expr(m, c, f_idx, value.raw, mut out)
+        }
+        .Expr(e) | .Check(e) | .Collect(e) | .Raise(e) | .Yield(e) | .Defer(e) => {
+            collect_fn_refs_in_expr(m, c, f_idx, e.raw, mut out)
+        }
+        .Return(v) | .Break(v) => {
+            if v is .Some(e) { collect_fn_refs_in_expr(m, c, f_idx, e.raw, mut out) }
+        }
+        .While { cond, body } | .WhileLet { value: cond, body, .. } => {
+            collect_fn_refs_in_expr(m, c, f_idx, cond.raw, mut out)
+            collect_fn_refs_in_block(m, c, f_idx, body, mut out)
+        }
+        .For { iter, guard, body, .. } => {
+            collect_fn_refs_in_expr(m, c, f_idx, iter.raw, mut out)
+            if guard is .Some(g) { collect_fn_refs_in_expr(m, c, f_idx, g.raw, mut out) }
+            collect_fn_refs_in_block(m, c, f_idx, body, mut out)
+        }
+        .ForCollect { iter, guard, body, .. } => {
+            collect_fn_refs_in_expr(m, c, f_idx, iter.raw, mut out)
+            if guard is .Some(g) { collect_fn_refs_in_expr(m, c, f_idx, g.raw, mut out) }
+            collect_fn_refs_in_expr(m, c, f_idx, body.raw, mut out)
+        }
+        .Loop(b) => collect_fn_refs_in_block(m, c, f_idx, b, mut out)
+        _ => {}
+    }
+}
+
+priv fn collect_fn_refs_in_block(
+    m: lina.syntax.Module,
+    c: lina.check.Checked,
+    f_idx: u32,
+    bid: lina.syntax.BlockId,
+    mut out: Vec<u32>,
+) {
+    let b = m.block(bid)
+    for sid in b.stmts {
+        collect_fn_refs_in_stmt(m, c, f_idx, sid.raw, mut out)
+    }
+    if b.tail is .Some(t) {
+        collect_fn_refs_in_expr(m, c, f_idx, t.raw, mut out)
+    }
+}
+
+priv fn collect_returns_in_expr(
+    m: lina.syntax.Module,
+    c: lina.check.Checked,
+    id: u32,
+    f_idx: u32,
+    arity: u64,
+    mut out: Vec<TailLeaf>,
+) {
+    if id.to_u64() >= m.exprs.len() { return }
+    let ex = m.exprs[id]
+    match ex.kind {
+        .Lambda { .. } | .TypedLambda { .. } => return
+        .Return(v) => {
+            if v is .Some(val) {
+                collect_tail_expr(m, c, val, f_idx, arity, mut out)
+            }
+            return
+        }
+        _ => {}
+    }
+    match ex.kind {
+        .Quantity { number, .. } => collect_returns_in_expr(m, c, number.raw, f_idx, arity, mut out)
+        .Field { base, .. } | .OptionalField { base, .. } => collect_returns_in_expr(m, c, base.raw, f_idx, arity, mut out)
+        .Index { base, index } | .OptionalIndex { base, index } => {
+            collect_returns_in_expr(m, c, base.raw, f_idx, arity, mut out)
+            collect_returns_in_expr(m, c, index.raw, f_idx, arity, mut out)
+        }
+        .Call { callee, args } | .GenericCall { callee, args, .. } | .OptionalCall { callee, args } => {
+            collect_returns_in_expr(m, c, callee.raw, f_idx, arity, mut out)
+            for a in args { collect_returns_in_expr(m, c, a.value.raw, f_idx, arity, mut out) }
+        }
+        .MethodCall { recv, args, .. } | .GenericMethodCall { recv, args, .. } => {
+            collect_returns_in_expr(m, c, recv.raw, f_idx, arity, mut out)
+            for a in args { collect_returns_in_expr(m, c, a.value.raw, f_idx, arity, mut out) }
+        }
+        .Unary { operand, .. } | .Try(operand) | .Unwrap(operand) | .Raise(operand)
+        | .Collect(operand) | .Is { value: operand, .. } | .PostfixGlyph { operand, .. }
+        | .PrefixGlyph { operand, .. } | .Norm(operand) | .Await(operand) => {
+            collect_returns_in_expr(m, c, operand.raw, f_idx, arity, mut out)
+        }
+        .Binary { lhs, rhs, .. } | .NamedOp { lhs, rhs, .. } => {
+            collect_returns_in_expr(m, c, lhs.raw, f_idx, arity, mut out)
+            collect_returns_in_expr(m, c, rhs.raw, f_idx, arity, mut out)
+        }
+        .ChainCmp { first, steps } => {
+            collect_returns_in_expr(m, c, first.raw, f_idx, arity, mut out)
+            for st in steps { collect_returns_in_expr(m, c, st.rhs.raw, f_idx, arity, mut out) }
+        }
+        .If { cond, then, otherwise } => {
+            collect_returns_in_expr(m, c, cond.raw, f_idx, arity, mut out)
+            collect_returns_in_block(m, c, then, f_idx, arity, mut out)
+            if otherwise is .Some(o) { collect_returns_in_expr(m, c, o.raw, f_idx, arity, mut out) }
+        }
+        .IfLet { value, then, otherwise, .. } => {
+            collect_returns_in_expr(m, c, value.raw, f_idx, arity, mut out)
+            collect_returns_in_block(m, c, then, f_idx, arity, mut out)
+            if otherwise is .Some(o) { collect_returns_in_expr(m, c, o.raw, f_idx, arity, mut out) }
+        }
+        .WhileLet { value, body, .. } | .While { cond: value, body } => {
+            collect_returns_in_expr(m, c, value.raw, f_idx, arity, mut out)
+            collect_returns_in_block(m, c, body, f_idx, arity, mut out)
+        }
+        .For { iter, guard, body, .. } => {
+            collect_returns_in_expr(m, c, iter.raw, f_idx, arity, mut out)
+            if guard is .Some(g) { collect_returns_in_expr(m, c, g.raw, f_idx, arity, mut out) }
+            collect_returns_in_expr(m, c, body.raw, f_idx, arity, mut out)
+        }
+        .Block(b) | .Loop(b) => collect_returns_in_block(m, c, b, f_idx, arity, mut out)
+        .With { bindings, body } => {
+            for wb in bindings { collect_returns_in_expr(m, c, wb.value.raw, f_idx, arity, mut out) }
+            collect_returns_in_block(m, c, body, f_idx, arity, mut out)
+        }
+        .Catch { body, handler, .. } | .Absolve { body, handler } => {
+            collect_returns_in_expr(m, c, body.raw, f_idx, arity, mut out)
+            collect_returns_in_expr(m, c, handler.raw, f_idx, arity, mut out)
+        }
+        .Match { scrutinee, arms, .. } => {
+            collect_returns_in_expr(m, c, scrutinee.raw, f_idx, arity, mut out)
+            for arm in arms {
+                if arm.guard is .Some(g) { collect_returns_in_expr(m, c, g.raw, f_idx, arity, mut out) }
+                collect_returns_in_expr(m, c, arm.body.raw, f_idx, arity, mut out)
+            }
+        }
+        .Break(v) => {
+            if v is .Some(e) { collect_returns_in_expr(m, c, e.raw, f_idx, arity, mut out) }
+        }
+        .ListLit(es) | .Tuple(es) | .SetLit(es) => {
+            for e in es { collect_returns_in_expr(m, c, e.raw, f_idx, arity, mut out) }
+        }
+        .StructLit { fields, base, .. } | .PathStructLit { fields, base, .. } => {
+            for f in fields { collect_returns_in_expr(m, c, f.value.raw, f_idx, arity, mut out) }
+            if base is .Some(b) { collect_returns_in_expr(m, c, b.raw, f_idx, arity, mut out) }
+        }
+        .MapLit(entries) => {
+            for en in entries {
+                collect_returns_in_expr(m, c, en.key.raw, f_idx, arity, mut out)
+                collect_returns_in_expr(m, c, en.value.raw, f_idx, arity, mut out)
+            }
+        }
+        .Range { start, end, .. } => {
+            if start is .Some(x) { collect_returns_in_expr(m, c, x.raw, f_idx, arity, mut out) }
+            if end is .Some(y) { collect_returns_in_expr(m, c, y.raw, f_idx, arity, mut out) }
+        }
+        .FStr(parts) => {
+            for p in parts {
+                match p {
+                    .Hole(e) => collect_returns_in_expr(m, c, e.raw, f_idx, arity, mut out)
+                    .HoleSpec { expr, .. } => collect_returns_in_expr(m, c, expr.raw, f_idx, arity, mut out)
+                    .Text(_) => {}
+                }
+            }
+        }
+        .TStr { holes, .. } => {
+            for h in holes { collect_returns_in_expr(m, c, h.expr.raw, f_idx, arity, mut out) }
+        }
+        _ => {}
+    }
+}
+
+priv fn collect_returns_in_stmt(
+    m: lina.syntax.Module,
+    c: lina.check.Checked,
+    sid: u32,
+    f_idx: u32,
+    arity: u64,
+    mut out: Vec<TailLeaf>,
+) {
+    if sid.to_u64() >= m.stmts.len() { return }
+    match m.stmts[sid].kind {
+        .Return(v) => {
+            if v is .Some(val) {
+                collect_tail_expr(m, c, val, f_idx, arity, mut out)
+            }
+        }
+        .Let { value, otherwise, .. } | .LetPat { value, otherwise, .. } => {
+            collect_returns_in_expr(m, c, value.raw, f_idx, arity, mut out)
+            if otherwise is .Some(b) { collect_returns_in_block(m, c, b, f_idx, arity, mut out) }
+        }
+        .Assign { target, value, .. } => {
+            collect_returns_in_expr(m, c, target.raw, f_idx, arity, mut out)
+            collect_returns_in_expr(m, c, value.raw, f_idx, arity, mut out)
+        }
+        .Expr(e) | .Check(e) | .Collect(e) | .Raise(e) | .Yield(e) | .Defer(e) => {
+            collect_returns_in_expr(m, c, e.raw, f_idx, arity, mut out)
+        }
+        .Break(v) => {
+            if v is .Some(e) { collect_returns_in_expr(m, c, e.raw, f_idx, arity, mut out) }
+        }
+        .While { cond, body } | .WhileLet { value: cond, body, .. } => {
+            collect_returns_in_expr(m, c, cond.raw, f_idx, arity, mut out)
+            collect_returns_in_block(m, c, body, f_idx, arity, mut out)
+        }
+        .For { iter, guard, body, .. } => {
+            collect_returns_in_expr(m, c, iter.raw, f_idx, arity, mut out)
+            if guard is .Some(g) { collect_returns_in_expr(m, c, g.raw, f_idx, arity, mut out) }
+            collect_returns_in_block(m, c, body, f_idx, arity, mut out)
+        }
+        .ForCollect { iter, guard, body, .. } => {
+            collect_returns_in_expr(m, c, iter.raw, f_idx, arity, mut out)
+            if guard is .Some(g) { collect_returns_in_expr(m, c, g.raw, f_idx, arity, mut out) }
+            collect_returns_in_expr(m, c, body.raw, f_idx, arity, mut out)
+        }
+        .Loop(b) => collect_returns_in_block(m, c, b, f_idx, arity, mut out)
+        _ => {}
+    }
+}
+
+priv fn collect_returns_in_block(
+    m: lina.syntax.Module,
+    c: lina.check.Checked,
+    bid: lina.syntax.BlockId,
+    f_idx: u32,
+    arity: u64,
+    mut out: Vec<TailLeaf>,
+) {
+    let b = m.block(bid)
+    for sid in b.stmts {
+        collect_returns_in_stmt(m, c, sid.raw, f_idx, arity, mut out)
+    }
+    if b.tail is .Some(t) {
+        collect_returns_in_expr(m, c, t.raw, f_idx, arity, mut out)
+    }
+}
+
+priv fn collect_tail_block(
+    m: lina.syntax.Module,
+    c: lina.check.Checked,
+    bid: lina.syntax.BlockId,
+    f_idx: u32,
+    arity: u64,
+    mut out: Vec<TailLeaf>,
+) {
+    let b = m.block(bid)
+    for sid in b.stmts {
+        collect_returns_in_stmt(m, c, sid.raw, f_idx, arity, mut out)
+    }
+    if b.tail is .Some(y) {
+        collect_tail_expr(m, c, y, f_idx, arity, mut out)
+    }
+}
+
+priv fn collect_tail_expr(
+    m: lina.syntax.Module,
+    c: lina.check.Checked,
+    eid: lina.syntax.ExprId,
+    f_idx: u32,
+    arity: u64,
+    mut out: Vec<TailLeaf>,
+) {
+    let ex = m.expr(eid)
+    match ex.kind {
+        .Block(bid) => collect_tail_block(m, c, bid, f_idx, arity, mut out)
+        .If { then, otherwise, .. } | .IfLet { then, otherwise, .. } => {
+            collect_tail_block(m, c, then, f_idx, arity, mut out)
+            if otherwise is .Some(el) {
+                collect_tail_expr(m, c, el, f_idx, arity, mut out)
+            }
+        }
+        .Match { arms, .. } => {
+            for arm in arms {
+                collect_tail_expr(m, c, arm.body, f_idx, arity, mut out)
+            }
+        }
+        .Return(v) => {
+            if v is .Some(val) {
+                collect_tail_expr(m, c, val, f_idx, arity, mut out)
+            }
+        }
+        .Call { callee, args } | .GenericCall { callee, args, .. } => {
+            if m.expr(callee).kind is .Name(_)
+                && callee.raw.to_u64() < c.target.len()
+                && c.target[callee.raw] is .Fn(tf)
+                && tf == f_idx
+                && args.len() == arity
+            {
+                let positional = true
+                let arg_spans: Vec<lina.syntax.Span> = []
+                for a in args {
+                    if a.name is .Some(_) || a.spread {
+                        positional = false
+                    }
+                    arg_spans.push(m.expr(a.value).span)
+                }
+                if positional {
+                    out.push(.SelfCall {
+                        span: ex.span
+                        callee_raw: callee.raw
+                        args: arg_spans
+                    })
+                    return
+                }
+            }
+            out.push(.Done { span: ex.span })
+        }
+        _ => out.push(.Done { span: ex.span })
+    }
+}
+
+priv fn plan_tail_fn_to_tail_recurse(
+    source: str,
+    m: lina.syntax.Module,
+    c: lina.check.Checked,
+    def: lina.syntax.FnDef,
+    f_idx: u32,
+) -> Option<TailRecursePlan> fails { RefactorError } {
+    if !def.has_body || def.owner is .Some(_) || def.pact is .Some(_) {
+        return .None
+    }
+    if def.params.is_empty() {
+        return .None
+    }
+    let params: Vec<str> = []
+    for p in def.params {
+        if p.name == "self" || p.inout || p.rest {
+            return .None
+        }
+        params.push(p.name.clone())
+    }
+
+    let body_span = m.block(def.body).span
+    let .Some(raw_inner) = block_inner(source, body_span) else {
+        return .None
+    }
+
+    let all_refs: Vec<u32> = []
+    collect_fn_refs_in_block(m, c, f_idx, def.body, mut all_refs)
+    if all_refs.is_empty() {
+        return .None
+    }
+
+    let leaves: Vec<TailLeaf> = []
+    collect_tail_block(m, c, def.body, f_idx, params.len(), mut leaves)
+    let tail_callees: Set<u32> = Set.new()
+    for leaf in leaves {
+        if leaf is .SelfCall { callee_raw, .. } {
+            let _ = tail_callees.insert(callee_raw)
+        }
+    }
+    if tail_callees.len() != all_refs.len() {
+        fail RefactorError { message: "`${def.name}` has a non-tail recursive call; make it tail-recursive first" }
+    }
+    if tail_callees.is_empty() {
+        fail RefactorError { message: "`${def.name}` has no tail-position self-call" }
+    }
+
+    let b_start = body_span.start.to_u64()
+    let b_end = body_span.end.to_u64()
+    let .Some(open_brace) = find_byte_in(source, b_start, b_end, '{') else {
+        return .None
+    }
+    let inner_base = open_brace + 1
+    let inner_edits: Vec<TextEdit> = []
+    for leaf in leaves {
+        match leaf {
+            .SelfCall { span, args, .. } => {
+                let s_lo = span.start.to_u64()
+                let s_hi = span.end.to_u64()
+                if s_lo < inner_base || s_hi < s_lo { return .None }
+                let arg_texts: Vec<str> = []
+                for asp in args {
+                    arg_texts.push(trim_span_text(source, asp))
+                }
+                inner_edits.push(TextEdit {
+                    start: s_lo - inner_base
+                    end: s_hi - inner_base
+                    text: "Recur::Next(${tuple_or_single(arg_texts)})"
+                })
+            }
+            .Done { span } => {
+                let s_lo = span.start.to_u64()
+                let s_hi = span.end.to_u64()
+                if s_lo < inner_base || s_hi < s_lo { return .None }
+                let txt = trim_span_text(source, span)
+                inner_edits.push(TextEdit {
+                    start: s_lo - inner_base
+                    end: s_hi - inner_base
+                    text: "Recur::Done($txt)"
+                })
+            }
+        }
+    }
+
+    let rewritten_inner = apply_edits(raw_inner, inner_edits)
+    let fn_pad = indent_of(source, b_start)
+    let outer_pad = "$fn_pad    "
+    let closure_pad = "$outer_pad    "
+    let body_indented = reindent_lines(rewritten_inner, closure_pad)
+    let body_part = if body_indented.is_empty() { "" } else { "$body_indented\n" }
+    let param_pat = tuple_or_single(params)
+
+    let candidates: Vec<str> = [
+        "{\n${outer_pad}tail_recurse($param_pat, |__st| {\n${closure_pad}let $param_pat = __st;\n$body_part$outer_pad})\n$fn_pad}",
+    ]
+    if f_idx.to_u64() < c.fns.len() {
+        let finfo = c.fns[f_idx]
+        let ptys: Vec<str> = []
+        for pi in finfo.params {
+            ptys.push(ty_syntax(c, pi.ty))
+        }
+        let state_ty_text = tuple_or_single(ptys)
+        let ret_ty_text = ty_syntax(c, finfo.ret)
+        if !state_ty_text.contains("?") && !ret_ty_text.contains("?") {
+            candidates.push(
+                "{\n${outer_pad}tail_recurse($param_pat, |__st| -> Recur<$state_ty_text, $ret_ty_text> {\n${closure_pad}let $param_pat = __st;\n$body_part$outer_pad})\n$fn_pad}",
+            )
+        }
+    }
+
+    let last_err = ""
+    for new_body in move candidates {
+        let edits: Vec<TextEdit> = [TextEdit { start: b_start, end: b_end, text: new_body }]
+        match (try load_checked_with_recur(apply_edits(source, edits))) {
+            .Ok(_) => {
+                let summary = "${def.name} → tail_recurse · state: ${std.text.join(params, ", ")}"
+                return .Some(TailRecursePlan {
+                    edits
+                    kind: "tail-fn"
+                    state_vars: params
+                    invariants: []
+                    summary
+                })
+            }
+            .Err(err) => {
+                last_err = err.message
+            }
+        }
+    }
+    fail RefactorError { message: "rewritten fn failed typecheck: $last_err" }
+}
+
+/// Rewrites a `while` loop or self-tail-recursive `fn` at byte `offset` into structured
+/// `tail_recurse(seed, |__st| ...)` returning `Recur::Next` / `Recur::Done`, verifying every
+/// generated edit with `lina.check.check` (against a local `Recur`/`tail_recurse` prelude when
+/// `source` does not declare them).
+pub fn loop_to_tail_recurse(
+    source: str,
+    offset: u64,
+) -> Option<TailRecursePlan> fails { RefactorError } {
+    let (m, c) = load_checked_with_recur(source)?
+    let src_len = source.len()
+
+    // 1. Pick the innermost `while` loop (statement or expression) covering `offset`.
+    let whiles: Vec<WhileTarget> = []
+    for si in 0..m.stmts.len() {
+        let st = m.stmts[si]
+        if st.span.end.to_u64() <= src_len && st.kind is .While { cond, body } {
+            whiles.push(WhileTarget { span: st.span, cond, body })
+        }
+    }
+    for ei in 0..m.exprs.len() {
+        let ex = m.exprs[ei]
+        if ex.span.end.to_u64() <= src_len && ex.kind is .While { cond, body } {
+            whiles.push(WhileTarget { span: ex.span, cond, body })
+        }
+    }
+
+    let best_while: Option<WhileTarget> = .None
+    let best_w_len: u64 = std.u64.MAX
+    for w in whiles {
+        let s = w.span.start.to_u64()
+        let e = w.span.end.to_u64()
+        if s <= offset && offset <= e && e - s < best_w_len {
+            best_w_len = e - s
+            best_while = .Some(w)
+        }
+    }
+    if best_while is .Some(w) {
+        let enclosing_bid: Option<lina.syntax.BlockId> = .None
+        let best_b_len: u64 = std.u64.MAX
+        for bi in 0..m.blocks.len() {
+            let bsp = m.blocks[bi].span
+            if bsp.end.to_u64() > src_len { continue }
+            if bsp.start <= w.span.start && w.span.end <= bsp.end && bsp != w.span {
+                let blen = (bsp.end - bsp.start).to_u64()
+                if blen < best_b_len {
+                    best_b_len = blen
+                    enclosing_bid = .Some(lina.syntax.BlockId { raw: bi.to_u32() })
+                }
+            }
+        }
+        return plan_while_to_tail_recurse(source, m, c, w, enclosing_bid)?
+    }
+
+    // 2. Otherwise check if `offset` sits inside a `fn`:
+    //    - if the fn is self-tail-recursive, convert it directly;
+    //    - else if the fn body contains a single top-level `while`, convert that `while`.
+    let fn_items = collect_fn_items(m)
+    let best_fn: Option<(u64, u32)> = .None
+    let best_fn_len: u64 = std.u64.MAX
+    for fi in 0..fn_items.len() {
+        let item_idx = fn_items[fi]
+        let .Fn(def) = m.items[item_idx] else { continue }
+        if !def.has_body || def.from_std || def.span.end.to_u64() > src_len { continue }
+        let s = def.span.start.to_u64()
+        let e = def.span.end.to_u64()
+        if s <= offset && offset <= e && e - s < best_fn_len {
+            best_fn_len = e - s
+            best_fn = .Some((item_idx, fi.to_u32()))
+        }
+    }
+    if best_fn is .Some((item_idx, f_idx)) {
+        let .Fn(def) = m.items[item_idx] else { return .None }
+        if plan_tail_fn_to_tail_recurse(source, m, c, def, f_idx)? is .Some(plan) {
+            return .Some(plan)
+        }
+        let b = m.block(def.body)
+        let top_whiles: Vec<WhileTarget> = []
+        for sid in b.stmts {
+            let st = m.stmt(sid)
+            if st.kind is .While { cond, body } {
+                top_whiles.push(WhileTarget { span: st.span, cond, body })
+            } else if st.kind is .Expr(eid) && m.expr(eid).kind is .While { cond, body } {
+                top_whiles.push(WhileTarget { span: m.expr(eid).span, cond, body })
+            }
+        }
+        if top_whiles.len() == 1 {
+            return plan_while_to_tail_recurse(source, m, c, top_whiles[0], .Some(def.body))?
+        }
+    }
+
+    .None
+}
