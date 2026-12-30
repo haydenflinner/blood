@@ -91,6 +91,26 @@ int32_t lina_host_call(
             *resp_tlv_len_out = 9u;
             return 0;
         }
+        if (fn_id == 5u) {
+            return write_tlv_utf8(resp_tlv_out, resp_tlv_cap, resp_tlv_len_out, "a secret of the last call", 0);
+        }
+        if (fn_id == 6u) {
+            // Claims eight bytes of text that it never writes.
+            resp_tlv_out[0] = 0x04u;
+            write_u32_le(resp_tlv_out + 1, 8u);
+            *resp_tlv_len_out = 13u;
+            return 0;
+        }
+        if (fn_id == 7u) {
+            // Longer than the first buffer. The refused try writes to it all the same.
+            uint32_t total = 70005u;
+            *resp_tlv_len_out = total;
+            memset(resp_tlv_out, 'x', resp_tlv_cap < total ? resp_tlv_cap : total);
+            if (resp_tlv_cap < total) return -3;
+            resp_tlv_out[0] = 0x04u;
+            write_u32_le(resp_tlv_out + 1, total - 5u);
+            return 0;
+        }
         return -3;
     }
 
