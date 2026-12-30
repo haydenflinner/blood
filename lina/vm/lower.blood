@@ -744,10 +744,32 @@ priv fn callable_arg(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checke
     (snapshot(mut b, p)?, [])
 }
 
+priv fn local_argument(m: lina.syntax.Module, c: lina.check.Checked, id: lina.syntax.ExprId) -> bool {
+    match m.expr(id).kind {
+        .Name(_) => c.target[id.raw] is .Local(_)
+        .Field { base, .. } => local_argument(m, c, base)
+        .Index { base, index } => c.expr_subscripts.lookup(id.raw).is_none() && local_argument(m, c, base)
+            && (m.expr(index).kind is .Int(_) || c.target[index.raw] is .Local(_))
+        _ => false
+    }
+}
+
 priv fn call(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, target: lina.check.Target, recv: Option<(Place, lina.check.Ty)>, args: [lina.syntax.Arg], at: lina.syntax.Span, call_ret_ty: Option<lina.check.Ty> = .None) -> Place fails { Refusal } {
     let inputs: Vec<Place> = []
     let cb_syncs: Vec<(u64, Vec<(u64, Place)>)> = []
     let callee: Place = Place { start: 0 }
+    let loans: Vec<bool> = []
+    let lend = false
+    if target is .Fn(f) && !c.world.fn_access[f].needs_world() && recv.is_none() && args.len() == c.fns[f].params.len() {
+        lend = true
+        for i in 0..args.len() {
+            if args[i].name.is_some() || !local_argument(m, c, args[i].value)
+                || c.fns[f].params[i].inout || lina.check.is_callback_param(c, c.fns[f].params[i].slot)
+                || lina.check.is_sqlite_coerced_arg(c, f, c.expr_ty[args[i].value.raw], c.fns[f].params[i].ty).is_some() {
+                lend = false
+            }
+        }
+    }
     let skip: u64 = if recv.is_some() && !(target is .CallValue) { 1 } else { 0 }
     if recv is .Some((p, _)) {
         if target is .CallValue { callee = p } else { inputs.push(p) }
@@ -775,6 +797,15 @@ priv fn call(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, targe
             let (p, syncs) = callable_arg(mut b, m, c, arg.value, at)?
             inputs.push(p)
             if !syncs.is_empty() { cb_syncs.push((pos, syncs)) }
+        } else if lend {
+            let first = b.cells
+            let p = expression(mut b, m, c, arg.value, true)?
+            let temporary = p.start >= first
+            if temporary && b.parents.lookup(p.start) is .Some((_, _, pc)) {
+                b.tape[pc].real = true
+            }
+            loans.push(temporary)
+            inputs.push(p)
         } else {
             let p = expression(mut b, m, c, arg.value)?
             inputs.push(snapshot(mut b, p)?)
@@ -884,25 +915,27 @@ priv fn call(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, targe
     let mut_callee = if target is .CallValue && recv is .Some((_, callee_ty)) {
         lina.check.fn_type_is_mut(c, callee_ty)
     } else { false }
-    let res = invoke(mut b, c, target, callee, inputs, mut_callee)?
+    let res = invoke(mut b, c, target, callee, inputs, mut_callee, false, loans)?
     for (pos, syncs) in cb_syncs {
         sync_closure_captures(mut b, inputs[pos], syncs)?
     }
     res
 }
 
-priv fn invoke(mut b: Builder, c: lina.check.Checked, target: lina.check.Target, callee: Place, inputs: [Place], mut_callee: bool = false, mut_receiver: bool = false) -> Place fails { Refusal } {
+priv fn invoke(mut b: Builder, c: lina.check.Checked, target: lina.check.Target, callee: Place, inputs: [Place], mut_callee: bool = false, mut_receiver: bool = false, loans: [bool] = []) -> Place fails { Refusal } {
     let params = reserve(mut b, inputs.len().to_i64())?
     let movable = if target is .Fn(f) { !c.world.fn_access[f].needs_world() } else { false }
     let has_move = false
     for i in 0..inputs.len() {
         let moving = movable && target is .Fn(f) && c.fns[f].params[i].inout
-        put(mut b, .Copy, params.start + i.to_i64(), inputs[i].start, 0, moving)
+        let loan = i < loans.len()
+        let temporary = loan && loans[i]
+        put(mut b, .Copy, params.start + i.to_i64(), inputs[i].start, 0, moving || temporary, if loan { 0 } else { 1 })
         has_move = has_move || moving
     }
     let result = reserve(mut b)?
     let width = b.cells - c.globals.len().to_i64()
-    put(mut b, .Call, result.start, params.start, callee.start, has_move, params.size, width.to_f64())
+    put(mut b, .Call, result.start, params.start, callee.start, has_move || !loans.is_empty(), params.size, width.to_f64())
     if target is .Fn(f) {
         for i in 0..inputs.len() {
             if c.fns[f].params[i].inout || lina.check.is_callback_param(c, c.fns[f].params[i].slot) {
@@ -3353,6 +3386,9 @@ priv fn lower(m: lina.syntax.Module, c: lina.check.Checked, session_mode: bool =
                 if param.inout || lina.check.is_callback_param(c, param.slot) { local_rows = false }
                 let slot = reserve(mut b)?
                 b.locals[param.slot] = .Some(slot)
+                if !param.inout && c.locals[param.slot].mutated {
+                    put(mut b, .Copy, slot.start, slot.start)
+                }
             }
             for clause in c.fn_wheres[f] {
                 b.cur_span = m.expr(clause.expr).span
