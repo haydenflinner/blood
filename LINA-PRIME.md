@@ -164,6 +164,14 @@ State on 2026-12-28 (run `lina test lina/examples` for the live answer):
   a closure that share one lent handler need nothing written, the
   function hands it over for each call (`lina/examples/callback_needs.lina`).
   A closure kept as a value cannot use a handler from outside it.
+- **Grants.** `use "./kit" granting { io, Clock };` limits what a kit's code
+  can do: its functions, closures and macros, and every file it includes.
+  The names are effects (`doc`, `net`, `rng`, `yield`, `io`, `time`,
+  `inference`, `any`, `unaudited`) or pacts the kit can ask its callers
+  for. `granting {}` allows neither. A file gets only what every include path
+  to it allows. A call whose target is not known, such as a function passed as
+  a value, needs `unaudited`. The checker refuses the rest on every route.
+  Without a clause a kit is not limited.
 - **A second engine.** `lina/vm` (built by a separate agent on this
   frontend) checks a source and runs it on a register tape in 0.19 ms
   natively and 12 ms cold in a browser, for the subset it supports; see
