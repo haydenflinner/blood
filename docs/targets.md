@@ -1,8 +1,7 @@
 # Build targets
 
-Pass a short name or an LLVM triple to `--target` on `blood build`, `blood run` or `blood profile`.
-The compiler reads every target from `TARGET_PROFILES` in
-[`compiler/codegen/target_profile.blood`](../compiler/codegen/target_profile.blood).
+Pass a short name or LLVM triple to `--target` on `blood build`, `blood run` or `blood profile`.
+[`TARGET_PROFILES`](../compiler/codegen/target_profile.blood) defines the targets.
 
 ## Supported targets
 
@@ -27,7 +26,8 @@ The compiler reads every target from `TARGET_PROFILES` in
 | `visionos-sim-arm64` | `arm64-apple-xros1.1-simulator` | `staticlib`, `ir` | Cross-compile on macOS (Xcode SDK) |
 | `watchos-arm64` | `arm64-apple-watchos26.0` | `staticlib`, `ir` | Cross-compile on macOS (Xcode SDK; 26.0+ only) |
 | `watchos-sim-arm64` | `arm64-apple-watchos10.4-simulator` | `staticlib`, `ir` | Cross-compile on macOS (Xcode SDK) |
-| `android-arm64` | `aarch64-unknown-linux-android28` | `exe`, `cdylib`, `dylib`, `ir` | Cross-compile (Android NDK API 28+, no `staticlib`) |
+| `android-arm64` | `aarch64-unknown-linux-android28` | `exe`, `cdylib`, `staticlib`, `dylib`, `ir` | Cross-compile (Android NDK API 28+) |
+| `android-x64` | `x86_64-unknown-linux-android28` | `exe`, `cdylib`, `staticlib`, `dylib`, `ir` | Cross-compile (Android NDK API 28+) |
 
 ## Other accepted spellings
 
@@ -38,10 +38,10 @@ The compiler reads every target from `TARGET_PROFILES` in
 
 ## Notes
 
-- `staticlib` works only for arm64 Apple and Linux ELF (glibc/musl) targets.
-- Linux glibc cross-builds: if Clang lacks a sysroot, set `BLOOD_CC` to a wrapper named `clang` or `<triple>-clang` (no `.sh` suffix) passing `--target=<triple> --sysroot=<dir>` (optional `-B<gcc-dir>`).
+- `staticlib` works for arm64 Apple and ELF targets (glibc, musl, and Bionic).
+- Linux glibc: when Clang lacks a sysroot, set `BLOOD_CC` to a `clang` or `<triple>-clang` wrapper that passes `--target=<triple> --sysroot=<dir>` and optionally `-B<gcc-dir>`.
 - Linux musl isolates `c_sources` via `-nostdlibinc -isystem` (`musl-dev`, native musl, or `BLOOD_MUSL_SYSROOT`); `--emit ir` is host-free.
 - Apple app targets (iOS, Mac Catalyst, tvOS, visionOS, watchOS) emit only `staticlib` and `ir`.
 - `dylib` (`--emit dylib`) is a hot-reload image paired with a native `--export-rt` host built by the same Blood version.
 - WebAssembly links (`exe`, `cdylib`; not `ir`) need `wasm32` Clang and `wasm-ld`; on macOS, `brew install llvm lld` or set `BLOOD_CC`/`BLOOD_WASM_LD`.
-- See [`guide/ffi.md`](guide/ffi.md) for C library, Apple SDK and WebAssembly details, and [`windows-bootstrap.md`](windows-bootstrap.md) for Windows builds.
+- See the [FFI guide](guide/ffi.md) and [Windows bootstrap](windows-bootstrap.md).
