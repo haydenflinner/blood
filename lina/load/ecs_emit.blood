@@ -10,7 +10,7 @@ priv fn ecs_wave_literals(groups: [Vec<u64>]) -> str {
     "[${std.text.join(waves, ", ")}]"
 }
 
-priv fn ecs_plan_source(m: lina.syntax.Module, schedule: EcsSchedule, plan: u64, at: lina.syntax.Span, mut layout: EcsLayout) -> str fails { EcsError } {
+priv fn ecs_plan_source(m: lina.syntax.Module, schedule: EcsSchedule, plan: u64, at: lina.syntax.Span, deferred: bool, handled: bool, mut layout: EcsLayout) -> str fails { EcsError } {
     let access: Vec<EcsSystem> = []
     let src = ""
     let n = schedule.entries.len()
@@ -21,14 +21,27 @@ priv fn ecs_plan_source(m: lina.syntax.Module, schedule: EcsSchedule, plan: u64,
         access.push(system)
         src.push(code)
     }
-    let groups = ecs_waves(schedule, access, at)?
     let args: Vec<str> = []
     let flags: Vec<str> = []
     for i in 0..schedule.conditions.len() {
         args.push("flag_$i: bool")
         flags.push("flag_$i")
     }
-    src.push("fn __ecs_plan_$plan(${std.text.join(args, ", ")}) -> Plan! { Plan { id = $plan, flags = [${std.text.join(flags, ", ")}], groups = ${ecs_wave_literals(groups)} } }\n")
+    let params = std.text.join(args, ", ")
+    let graph = ecs_graph(schedule, access, at) catch {
+        e => {
+            if !e.ordering || !(deferred || handled) { fail e }
+            let error = std.json.encode(e.message)
+            let refused = if deferred { "-> Schedule { Schedule { error = $error } }" } else { "-> Plan! { raise $error }" }
+            return "fn __ecs_plan_$plan($params) $refused\nfn __ecs_step_$plan(plan: Plan, world: World) -> StepResult { StepResult { world, report = [] } }\n"
+        }
+    }
+    let groups = graph.waves
+    let nodes = ecs_node_literals(schedule, access)
+    let edges = ecs_edge_literals(graph.edges)
+    let value = "Plan { id = $plan, flags = [${std.text.join(flags, ", ")}], groups = ${ecs_wave_literals(groups)}, nodes = $nodes, edges = $edges }"
+    let signature = if deferred { "-> Schedule { Schedule { plan = $value } }" } else { "-> Plan! { $value }" }
+    src.push("fn __ecs_plan_$plan($params) $signature\n")
     src.push("""
         fn __ecs_step_$plan(plan: Plan, world: World) -> StepResult {
             let w = world
@@ -73,7 +86,14 @@ priv fn ecs_plan_api(layout: EcsLayout, count: u64) -> str {
             entities_matched: int, writes: int, duration_us: int,
         }
         struct StepResult { world: World, report: [Run] }
-        struct Plan { id: int, flags: [bool], groups: [[int]] }
+        struct Plan { id: int, flags: [bool], groups: [[int]], nodes: [EcsNode], edges: [(int, int)] }
+        struct Schedule { plan: Plan? = null, error: str = "" }
+        impl Schedule {
+            fn compile(self) -> Plan! {
+                let plan = self.plan? else { raise self.error }
+                plan
+            }
+        }
         impl World {
             fn run(inout self, plan: Plan) -> [Run] {
                 let result = plan.step(self)
@@ -104,29 +124,36 @@ priv fn ecs_expand(mut m: lina.syntax.Module) -> str fails { EcsError } {
     let plans = ""
     let limit = m.exprs.len()
     let count: u64 = 0
+    let chained: Set<u32> = Set.new()
+    let handled: Set<u32> = Set.new()
+    for expr in m.exprs {
+        if expr.kind is .MethodCall { recv, .. } { let _ = chained.insert(recv.raw) }
+        if expr.kind is .Absolve { body, .. } { let _ = handled.insert(body.raw) }
+    }
     for i in 0..limit {
         let expr = m.exprs[i].clone()
+        let id = lina.syntax.ExprId { raw: i.to_u32() }
+        let builder = id
+        let deferred = true
         if expr.kind is .MethodCall { recv, name: "compile", args } && args.is_empty() {
-            // Other libraries also have compile methods. Only a chain rooted
-            // at the ECS Schedule constructor belongs to this pass.
-            let root = recv
-            while m.expr(root).kind is .MethodCall { recv: next, .. } { root = next }
-            if !(m.expr(root).kind is .Call { callee, .. }
-                && m.expr(callee).kind is .Path { owner, .. }
-                && (owner == "Schedule" || owner == "ecs::Schedule" || owner == "std::ecs::Schedule")) { continue }
-            let schedule = EcsSchedule {}
-            ecs_read_schedule(m, recv, mut schedule)?
-            plans.push(ecs_plan_source(m, schedule, count, expr.span, mut layout)?)
-            let call_args: Vec<lina.syntax.Arg> = []
-            for condition in schedule.conditions { call_args.push(lina.syntax.Arg { name: .None, value: condition }) }
-            let callee = lina.syntax.ExprId { raw: m.exprs.len().to_u32() }
-            m.exprs.push(lina.syntax.Expr { kind: .Name("__ecs_plan_$count"), span: expr.span })
-            m.exprs[i].kind = .Call { callee, args: call_args }
-            count += 1
-        }
+            builder = recv
+            deferred = false
+        } else if chained.contains(id.raw) { continue }
+        // Other libraries also have compile methods. Only a chain rooted
+        // at the ECS Schedule constructor belongs to this pass.
+        if !ecs_builder_chain(m, builder) { continue }
+        let schedule = EcsSchedule {}
+        ecs_read_schedule(m, builder, mut schedule)?
+        plans.push(ecs_plan_source(m, schedule, count, expr.span, deferred, handled.contains(id.raw), mut layout)?)
+        let call_args: Vec<lina.syntax.Arg> = []
+        for condition in schedule.conditions { call_args.push(lina.syntax.Arg { name: .None, value: condition }) }
+        let callee = lina.syntax.ExprId { raw: m.exprs.len().to_u32() }
+        m.exprs.push(lina.syntax.Expr { kind: .Name("__ecs_plan_$count"), span: expr.span })
+        m.exprs[i].kind = .Call { callee, args: call_args }
+        count += 1
     }
     ecs_specialize(mut m, limit, mut layout)?
-    "${ecs_world_source(layout)}${ecs_plan_api(layout, count)}$plans"
+    "${ecs_world_source(layout)}${ecs_plan_api(layout, count)}$plans${ecs_scene_source()}\n"
 }
 
 priv fn lower_ecs(move module: lina.syntax.Module, move map: SourceMap, mut diags: Vec<Diag>) -> (lina.syntax.Module, SourceMap) {
