@@ -1,0 +1,167 @@
+namespace lina.syntax
+
+priv const QUERY_WEIGHT: str = "⟨w⟩"
+
+priv fn query_expr(mut m: Module, move kind: ExprKind, at: Span) -> ExprId {
+    let id = ExprId { raw: m.exprs.len().to_u32() }
+    m.exprs.push(Expr { kind, span: at })
+    id
+}
+
+priv fn query_call(mut m: Module, move owner: str, move name: str, values: [ExprId], at: Span) -> ExprId {
+    let callee = if owner.is_empty() {
+        query_expr(mut m, .Name(name), at)
+    } else { query_expr(mut m, .Path { owner, name }, at) }
+    let args: Vec<Arg> = []
+    for value in values { args.push(Arg { name: .None, value }) }
+    query_expr(mut m, .Call { callee, args }, at)
+}
+
+priv fn query_method(mut m: Module, recv: ExprId, move name: str, values: [ExprId], at: Span) -> ExprId {
+    let args: Vec<Arg> = []
+    for value in values { args.push(Arg { name: .None, value }) }
+    query_expr(mut m, .MethodCall { recv, name, args }, at)
+}
+
+priv fn query_kit(mut m: Module, move name: str, values: [ExprId], at: Span) -> ExprId {
+    query_call(mut m, "std::query", name, values, at)
+}
+
+priv fn query_host(mut m: Module, move name: str, values: [ExprId], at: Span) -> ExprId {
+    query_call(mut m, "std::polars", name, values, at)
+}
+
+priv fn query_checked(mut m: Module, value: ExprId, at: Span) -> ExprId {
+    query_expr(mut m, .Unwrap(value), at)
+}
+
+priv fn query_name(name: str, weighted: bool) -> str {
+    if weighted && name == "w" { QUERY_WEIGHT.clone() } else { name.clone() }
+}
+
+priv fn query_col(mut m: Module, move name: str, at: Span) -> ExprId {
+    let label = query_expr(mut m, .Str(name), at)
+    query_host(mut m, "col", [label], at)
+}
+
+priv fn query_operator(op: BinOp) -> str {
+    match op {
+        .Add => "add"
+        .Sub => "sub"
+        .Mul => "mul"
+        .Div => "div_by"
+        .Eq => "eq"
+        .Ne => "ne"
+        .Lt => "lt"
+        .Le => "le"
+        .Gt => "gt"
+        .Ge => "ge"
+        .And => "and_"
+        .Or => "or_"
+        _ => ""
+    }
+}
+
+priv fn query_aggregate(mut m: Module, name: str, value: ExprId, weighted: bool, at: Span) -> ExprId fails { Error } {
+    if !weighted {
+        let method = if name == "average" { "mean" } else { name.clone() }
+        return query_method(mut m, value, method, [], at)
+    }
+    if name != "sum" && name != "mean" && name != "average" {
+        fail Error { at, message: "weighted query aggregate `$name` has no checked Polars binding" }
+    }
+    let weight = query_col(mut m, QUERY_WEIGHT.clone(), at)
+    let product = query_method(mut m, value, "mul", [weight], at)
+    let total = query_method(mut m, product, "sum", [], at)
+    if name == "sum" { return total }
+    let divisor = query_method(mut m, weight, "sum", [], at)
+    let one = query_expr(mut m, .Float(1.0), at)
+    let float = query_host(mut m, "lit_float", [one], at)
+    let numerator = query_method(mut m, total, "mul", [float], at)
+    query_method(mut m, numerator, "div_by", [divisor], at)
+}
+
+priv fn query_block_value(m: Module, block: BlockId, at: Span) -> ExprId fails { Error } {
+    let body = m.block(block)
+    if body.stmts.is_empty() && body.tail is .Some(value) { return value }
+    fail Error { at, message: "a query conditional branch must produce one column expression" }
+}
+
+/// Reinterprets names in a column expression. Splice arguments retain the ordinary
+/// Lina AST and reach the checker in the enclosing lexical scope.
+priv fn query_column(mut m: Module, id: ExprId, weighted: bool, aggregate: bool) -> ExprId fails { Error } {
+    let at = m.exprs[id.raw].span
+    let kind = m.exprs[id.raw].kind.clone()
+    match move kind {
+        .Name(name) => {
+            let column = query_name(name, weighted)
+            query_col(mut m, column, at)
+        }
+        .Null => query_host(mut m, "lit_null", [], at)
+        .Int(_) | .Float(_) | .Bool(_) | .Str(_) | .Quantity { .. } =>
+            query_call(mut m, "", "__lina_query_literal", [id], at)
+        .Binary { op, lhs, rhs } => {
+            let name = query_operator(op)
+            if name.is_empty() { fail Error { at, message: "this operator has no checked query expression binding" } }
+            let left = query_column(mut m, lhs, weighted, aggregate)?
+            let right = query_column(mut m, rhs, weighted, aggregate)?
+            query_method(mut m, left, name, [right], at)
+        }
+        .Unary { op: .Not, operand } => {
+            let col = query_column(mut m, operand, weighted, aggregate)?
+            let off = query_expr(mut m, .Bool(false), at)
+            let lit = query_host(mut m, "lit_bool", [off], at)
+            query_method(mut m, col, "eq", [lit], at)
+        }
+        .Unary { op: .Neg, operand } => {
+            let col = query_column(mut m, operand, weighted, aggregate)?
+            let minus_one = query_expr(mut m, .Int(-1), at)
+            let lit = query_host(mut m, "lit_int", [minus_one], at)
+            query_method(mut m, col, "mul", [lit], at)
+        }
+        .Block(block) => query_column(mut m, query_block_value(m, block, at)?, weighted, aggregate)?
+        .If { cond, then, otherwise: .Some(otherwise) } => {
+            let predicate = query_column(mut m, cond, weighted, aggregate)?
+            let yes = query_column(mut m, query_block_value(m, then, at)?, weighted, aggregate)?
+            let no = query_column(mut m, otherwise, weighted, aggregate)?
+            query_host(mut m, "when", [predicate, yes, no], at)
+        }
+        .Call { callee, args } => {
+            let .Name(word) = m.expr(callee).kind else {
+                fail Error { at, message: "use `$$expr` for an ordinary Lina call inside a query" }
+            }
+            let name = word.clone()
+            if name == "__lina_query_splice" && args.len() == 1 {
+                return query_call(mut m, "", "__lina_query_literal", [args[0].value], at)
+            }
+            if name == "count" && args.is_empty() {
+                if !aggregate || !weighted { return query_host(mut m, "n", [], at) }
+                let weight = query_col(mut m, QUERY_WEIGHT.clone(), at)
+                return query_method(mut m, weight, "sum", [], at)
+            }
+            if args.len() == 1 && (name == "sum" || name == "mean" || name == "average"
+                || name == "min" || name == "max" || name == "count") {
+                let input = query_column(mut m, args[0].value, weighted, false)?
+                return query_aggregate(mut m, name, input, aggregate && weighted, at)?
+            }
+            fail Error { at, message: "query function `$name` has no checked Polars binding in this clause" }
+        }
+        _ => fail Error { at, message: "expected a query column expression or a `$$expr` splice" }
+    }
+}
+
+/// Extracts join keys without treating either side as a local expression.
+priv fn query_join_keys(m: Module, id: ExprId, mut left: Vec<str>, mut right: Vec<str>) -> bool {
+    match m.expr(id).kind {
+        .Binary { op: .And, lhs, rhs } => query_join_keys(m, lhs, mut left, mut right) && query_join_keys(m, rhs, mut left, mut right)
+        .Binary { op: .Eq, lhs, rhs } => {
+            if m.expr(lhs).kind is .Name(a) && m.expr(rhs).kind is .Name(b) {
+                left.push(a.clone())
+                right.push(b.clone())
+                return true
+            }
+            false
+        }
+        _ => false
+    }
+}
