@@ -49,6 +49,13 @@ for (const [name, n] of [["contextual_decimal", 13], ["decimal_type", 24]]) {
 }
 const exactTs = source.ejectLive("decimal.lina", "pub fn sum(x: dec) -> dec { x + 2.20 }")
 assert.match(exactTs, /__linaDecimal\.add\(x, "2\.20"\)/)
+for (const [name, count] of [["decimal_from_text", 4], ["decimal_from_int", 4], ["decimal_quantities", 9]]) {
+    const result = source.report(example(name))
+    assert.equal(result.ok, true, JSON.stringify(result.diagnostics))
+    assert.equal(result.checks_passed, count)
+}
+assert.equal(source.check("let price: dec<usd> = 1.10lb").ok, false)
+assert.equal(source.check("let price: dec<usd> = 1.10usd\ncheck price + 1.00lb == 2.10usd").ok, false)
 for (const bad of ["let =", "check 2", "check false", "print(1 ~/ 0)", "print([1][-1])"]) {
     assert.equal(source(bad).ok, false)
 }
