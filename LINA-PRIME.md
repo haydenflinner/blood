@@ -309,18 +309,12 @@ boundary takes over the other's piece.
   dependency. `lina-vm` does not bind it: a `lina-vm` that linked
   `libduckdb` would not start on a machine without the library. A program
   that uses it is refused there by name.
-- **Open: on `lina/vm`, a write through a field copies the whole list.**
-  The VM writes in place only into a row that no other value can see, and
-  it knows that only for a row held by one register. `xs[i] = v` and
-  `xs.push(v)` on a local list are in place. `self.cells[i] = v` and
-  `b.items.push(v)` reach the list through a struct, so each write copies
-  the list, and a pass over n cells costs n squared. `std::tui` redraws
-  this way (`Buffer.clear`, `render_view`, `diff_to_ansi`), which is why
-  a 120x34 frame takes hundreds of milliseconds on `liblina_vm.a`. Native
-  builds are not affected. A write-back skips the parent update if its
-  slot already holds the same handle. Field projections and `inout`
-  arguments still need ownership rules. See "Writes in place" in
-  `lina/vm/DESIGN.md`.
+- **The VM can write through a private field in place.** Writes such as
+  `self.cells[i] = v` and `b.items.push(v)` reuse private rows on the
+  path. A shared row still copies on write, preserving earlier snapshots.
+  Direct calls without world access can move `inout` arguments through
+  the call. The JSON run report includes the number of cells copied by
+  copy-on-write stores. See "Writes in place" in `lina/vm/DESIGN.md`.
 
 ## 7a. Differences from Lina on purpose (the list for corpus migration)
 

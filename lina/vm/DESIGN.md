@@ -172,22 +172,24 @@ a copy, call or store publishes its handle. Subsequent writes allocate
 new rows along the modified path. This preserves nested value semantics
 and iteration snapshots.
 
-**Writes in place.** A row is private when exactly one register holds its
-handle and no row does. The first write to a shared row copies it, and the
-copy is private. `share` ends that whenever a list, struct or dictionary
-handle is copied: into another register, into a row, into a call, a return
-or a closure. So a row inside another row is never private, and a write
-through a field (`self.cells[i] = v`) copies the inner list every time.
-A write-back that finds the same handle already in the slot leaves the
-parent unchanged.
-New rows share their aggregate fields at insertion. Reads that copy a
-field out of an existing row share the field they return.
-Making such a path write in place needs all of these to hold: a projection
-for a write must keep the child private only while its parent is;
-write-backs must retire any temporary aliases; an `inout` argument must
-pass as a move;
-and a frame that releases its rows on return must not have written a
-younger handle into an older row.
+**Writes in place.** A private row has one owning handle in a register or
+another row. Copying a handle shares it. This includes all fields inserted
+in newly allocated rows. A transient projection can borrow a row's handle
+as input to the next read step. Copies that outlive the path share their
+result.
+
+Assignments save their keys before evaluating the right-hand side and
+project the write path afterward. Compound assignments also read the old
+value before evaluating the right-hand side. A write projection preserves
+a child's private mark only when its parent is private. A write-back to a
+private parent can move a temporary value into its slot. Persistent loop
+binders still share on write-back. A write-back of the same handle leaves
+the slot alone.
+
+Direct calls with no world access move `inout` parameters into and out of
+the callee. Eligible local arguments to direct calls with no world access
+can lend their value for a read. Parameters marked mutated by the checker
+share at entry, and returning a handle shares it before it escapes.
 
 After a scalar return, a function with no world writes or `inout`
 parameters releases its temporary rows. Top-level checks also reclaim
