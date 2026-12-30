@@ -5,7 +5,10 @@ import { load } from "./runner.mjs";
 // Run beside the native fixtures against the staged Wasm artifact.
 const bytes = readFileSync(process.argv[2]);
 const run = load(bytes);
-for (const [name, count] of [["geometric_dot", 3], ["approx_records", 4]]) {
+for (const [name, count] of [
+    ["geometric_dot", 3], ["approx_records", 4], ["space_defaults", 5],
+    ["interval_quotient", 12], ["bag_union", 3],
+]) {
     const source = readFileSync(new URL(`../examples/${name}.lina`, import.meta.url), "utf8");
     const result = run.report(source);
     assert.equal(result.ok, true, JSON.stringify(result));
@@ -19,7 +22,20 @@ const { exports: vm } = load(bytes, undefined, 1 << 20, (_ctx, module, fn, req, 
     hooks.push(fn);
     const input = new DataView(req.buffer, req.byteOffset, req.byteLength);
     let slot;
-    if (fn === 10 || fn === 15) {
+    let tag = 2;
+    if (fn === 2) {
+        assert.equal(input.getUint32(0, true), 2);
+        tag = 1;
+        slot = 300 + hooks.filter(id => id === 2).length;
+    } else if (fn === 122 || fn === 106) {
+        assert.equal(input.getUint32(0, true), 2);
+        assert.equal(req.length, 18);
+        assert.deepEqual([input.getUint8(4), input.getUint16(5, true)], [6, 1]);
+        assert.deepEqual([input.getUint8(11), input.getUint16(12, true)], [6, 1]);
+        assert.deepEqual([input.getUint32(7, true), input.getUint32(14, true)], [301, 302]);
+        tag = 1;
+        slot = 300 + fn;
+    } else if (fn === 10 || fn === 15) {
         assert.equal(input.getUint32(0, true), 1);
         assert.equal(input.getUint8(4), 4);
         assert.equal(input.getUint32(5, true), req.length - 9);
@@ -37,13 +53,21 @@ const { exports: vm } = load(bytes, undefined, 1 << 20, (_ctx, module, fn, req, 
     }
     const output = new DataView(response.buffer, response.byteOffset, response.byteLength);
     output.setUint8(0, 6);
-    output.setUint16(1, 2, true);
+    output.setUint16(1, tag, true);
     output.setUint32(3, slot, true);
     setLen(7);
     return 0;
 });
 
-const source = new TextEncoder().encode('use std::polars::*;\nlet equal = col("status") == "open"\nlet different = "open" != col("status")');
+const source = new TextEncoder().encode(`
+    use std::polars::*;
+    let equal = col("status") == "open"
+    let different = "open" != col("status")
+    let a = from_json("[]")!
+    let b = from_json("[]")!
+    let joined = a ∪ b
+    let shared = a ∩ b
+`);
 const capacity = 4096;
 const ptr = vm.blood_alloc(source.length, 16) >>> 0;
 const out = vm.blood_alloc(capacity, 16) >>> 0;
@@ -54,10 +78,10 @@ try {
     session = vm.lina_vm_compile(ptr, source.length, 0, out, capacity);
     assert.notEqual(session, 0n, decoder.decode(new Uint8Array(vm.memory.buffer, out, capacity)).split("\0")[0]);
     assert.equal(vm.lina_vm_resume(session, 1n, 0, out, capacity), 0);
-    assert.deepEqual(hooks, [10, 15, 34, 15, 10, 35]);
+    assert.deepEqual(hooks, [10, 15, 34, 15, 10, 35, 2, 2, 122, 106]);
 } finally {
     if (session) vm.lina_vm_free(session);
     vm.blood_free(out, capacity);
     vm.blood_free(ptr, source.length);
 }
-console.log("Dot, record Approx, and Polars string comparisons passed on Wasm");
+console.log("Pact defaults, intervals, bag operators, and existing browser operations passed on Wasm");
