@@ -143,7 +143,7 @@ session(`
 
 console.log("Polars-backed Stream forward difference passed on Wasm");
 
-// `rows()?` decodes into the record type that the function returns.
+// `rows()?` decodes the host's JSON into the record type that the function returns.
 session(`
     use std::polars::*;
     struct Entry { search_value: str, search_rank: int }
@@ -151,12 +151,11 @@ session(`
         let df = from_csv("search_value,search_rank\\nLina,4\\n")?;
         df.rows()?
     }
-    check entries()![0].search_rank == 4
+    let first = entries()![0]
+    check first.search_rank == 4 && first.search_value == "Lina"
 `, [
     [1, handle(1)],
-    [40, Uint8Array.of(7, 1, 0, 0, 0, 8, 2, 0, 0, 0,
-        ...text("search_value"), ...text("Lina"),
-        ...text("search_rank"), 2, 4, 0, 0, 0, 0, 0, 0, 0)],
+    [40, text('[{"search_value":"Lina","search_rank":4}]')],
 ], 1);
 
 console.log("Rows decoded into the record type of the returning function on Wasm");
