@@ -61,12 +61,13 @@ priv struct Builder {
     priv parents: Map<i64, (Place, Place)> = Map.new()
     priv breaks: Vec<u64> = []
     priv continues: Vec<u64> = []
-    priv handlers: Vec<Place> = []
+    priv handlers: Vec<(Place, u64)> = []
     priv failures: Vec<u64> = []
     priv block_scopes: Vec<lina.syntax.Span> = []
     priv loop_results: Vec<Place> = []
     priv collectors: Vec<Place> = []
-    priv loops: u64 = 0
+    priv loop_defer_marks: Vec<u64> = []
+    priv defers: Vec<lina.syntax.ExprId> = []
 }
 
 priv fn trim_attr_quotes(s: str) -> str {
@@ -893,12 +894,33 @@ priv fn invoke(mut b: Builder, c: lina.check.Checked, target: lina.check.Target,
     result
 }
 
-priv fn propagate(mut b: Builder, p: Place) {
+priv fn emit_defers(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, mark: u64) fails { Refusal } {
+    if b.defers.len() <= mark { return }
+    let saved = b.defers.clone()
+    while b.defers.len() > mark {
+        let id = b.defers.pop() ?? fail unsupported(b.cur_span, "defer stack")
+        // A cleanup can contain its own local bindings. Each copy of the
+        // cleanup must resolve those bindings to its own registers.
+        let locals = b.locals.clone()
+        let _ = expression(mut b, m, c, id)?
+        b.locals = locals
+    }
+    b.defers = saved
+}
+
+priv fn return_value(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, p: Place) fails { Refusal } {
+    let value = if b.defers.is_empty() { p } else { snapshot(mut b, p)? }
+    emit_defers(mut b, m, c, 0)?
+    put(mut b, .Return, 0, value.start)
+}
+
+priv fn propagate(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, p: Place) fails { Refusal } {
     if b.handlers.is_empty() {
-        put(mut b, .Return, 0, p.start)
+        return_value(mut b, m, c, p)?
     } else {
-        let d = b.handlers[b.handlers.len() - 1]
-        put(mut b, .Copy, d.start, p.start)
+        let (d, mark) = b.handlers[b.handlers.len() - 1]
+        copy_into(mut b, d, p)?
+        emit_defers(mut b, m, c, mark)?
         let pc = branch(mut b, .Jump)
         b.failures.push(pc)
     }
@@ -1823,7 +1845,7 @@ priv fn optional(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, i
         let ok = branch(mut b, .Jump)
         patch(mut b, done)
         let err = if c.target[step.raw] is .BailErr { p } else { literal(mut b, 0, 0.0, false, 0)? }
-        propagate(mut b, err)
+        propagate(mut b, m, c, err)?
         patch(mut b, ok)
     } else { patch(mut b, done) }
     d
@@ -2512,7 +2534,7 @@ priv fn raw_expr(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, i
                 .BailErr => p
                 _ => fail unsupported(at, "try")
             }
-            propagate(mut b, fallback)
+            propagate(mut b, m, c, fallback)?
             patch(mut b, ok)
             p
         }
@@ -2533,11 +2555,11 @@ priv fn raw_expr(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, i
             }
             let d = reserve(mut b)?
             let mark = b.failures.len()
-            if is_try { b.handlers.push(d) }
+            if is_try { b.handlers.push((d, b.defers.len())) }
             let p = expression(mut b, m, c, body)?
             copy_into(mut b, d, p)?
             if is_try {
-                let _ = b.handlers.pop() ?? d
+                let _ = b.handlers.pop() ?? (d, 0)
                 while b.failures.len() > mark {
                     let pc = b.failures.pop() ?? 0
                     patch(mut b, pc)
@@ -2556,13 +2578,16 @@ priv fn raw_expr(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, i
             d
         }
         .Break(item) => { leave_loop(mut b, m, c, item, at)?; literal(mut b, 0)? }
-        .Continue if b.loops > 0 => { let pc = branch(mut b, .Jump); b.continues.push(pc); literal(mut b, 0)? }
-        .Return(.None) => { let u = literal(mut b, 0)?; put(mut b, .Return, 0, u.start); u }
+        .Continue if !b.loop_defer_marks.is_empty() => {
+            continue_loop(mut b, m, c)?
+            literal(mut b, 0)?
+        }
+        .Return(.None) => { let u = literal(mut b, 0)?; return_value(mut b, m, c, u)?; u }
         .Return(.Some(inner)) | .Raise(inner) => {
             let p = if e.kind is .Raise(_) { raise_error(mut b, m, c, inner)? } else { expression(mut b, m, c, inner)? }
             if e.kind is .Raise(_) {
-                propagate(mut b, p)
-            } else { put(mut b, .Return, 0, p.start) }
+                propagate(mut b, m, c, p)?
+            } else { return_value(mut b, m, c, p)? }
             p
         }
         .For { binders, iter, body, skip_null, guard, is_collect } => {
@@ -2583,6 +2608,7 @@ priv fn raw_expr(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, i
 priv fn block(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, id: lina.syntax.BlockId) -> Option<Place> fails { Refusal } {
     let body = m.block(id)
     b.block_scopes.push(body.span)
+    let mark = b.defers.len()
     let result: Option<Place> = .None
     if body.tail is .None && !body.stmts.is_empty() && m.stmt(body.stmts[body.stmts.len() - 1]).kind is .Loop(loop_body) {
         let last_idx = body.stmts.len() - 1
@@ -2595,6 +2621,11 @@ priv fn block(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, id: 
     } else {
         for s in body.stmts { statement(mut b, m, c, s)? }
         if body.tail is .Some(t) { result = .Some(expression(mut b, m, c, t)?) }
+    }
+    if b.defers.len() > mark {
+        if result is .Some(p) { result = .Some(snapshot(mut b, p)?) }
+        emit_defers(mut b, m, c, mark)?
+        b.defers.truncate(mark)
     }
     let _ = b.block_scopes.pop() ?? body.span
     result
@@ -2662,7 +2693,7 @@ priv fn for_loop(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, i
     }
     let mark = b.breaks.len()
     let next = b.continues.len()
-    b.loops += 1
+    b.loop_defer_marks.push(b.defers.len())
     let one = literal(mut b, 1)?
     let cond = reserve(mut b)?
     let top = b.tape.len().to_i64()
@@ -2777,7 +2808,7 @@ priv fn for_loop(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, i
         let pc = b.breaks.pop() ?? done
         patch(mut b, pc)
     }
-    b.loops -= 1
+    let _ = b.loop_defer_marks.pop() ?? 0
     if body is .Apply(_, _, .FlatMap) { return unary(mut b, .Flatten, result)? }
     result
 }
@@ -2793,7 +2824,7 @@ priv fn while_block(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked
     }
     let mark = b.breaks.len()
     let next = b.continues.len()
-    b.loops += 1
+    b.loop_defer_marks.push(b.defers.len())
     let _ = block(mut b, m, c, body)?
     while b.continues.len() > next {
         let pc = b.continues.pop() ?? 0
@@ -2805,7 +2836,7 @@ priv fn while_block(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked
         let pc = b.breaks.pop() ?? 0
         patch(mut b, pc)
     }
-    b.loops -= 1
+    let _ = b.loop_defer_marks.pop() ?? 0
 }
 
 priv fn repeat_block(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, body: lina.syntax.BlockId) -> Place fails { Refusal } {
@@ -2814,7 +2845,7 @@ priv fn repeat_block(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checke
     let next = b.continues.len()
     let top = b.tape.len().to_i64()
     b.loop_results.push(result)
-    b.loops += 1
+    b.loop_defer_marks.push(b.defers.len())
     let _ = block(mut b, m, c, body)?
     while b.continues.len() > next {
         let pc = b.continues.pop() ?? 0
@@ -2825,7 +2856,7 @@ priv fn repeat_block(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checke
         let pc = b.breaks.pop() ?? 0
         patch(mut b, pc)
     }
-    b.loops -= 1
+    let _ = b.loop_defer_marks.pop() ?? 0
     let _ = b.loop_results.pop() ?? result
     result
 }
@@ -2836,9 +2867,18 @@ priv fn leave_loop(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked,
         let result = b.loop_results[b.loop_results.len() - 1]
         let x = expression(mut b, m, c, id)?
         copy_into(mut b, result, x)?
-    } else if b.loops == 0 { fail unsupported(at, "break outside loop") }
+    } else if b.loop_defer_marks.is_empty() { fail unsupported(at, "break outside loop") }
+    let mark = b.loop_defer_marks[b.loop_defer_marks.len() - 1]
+    emit_defers(mut b, m, c, mark)?
     let pc = branch(mut b, .Jump)
     b.breaks.push(pc)
+}
+
+priv fn continue_loop(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked) fails { Refusal } {
+    let mark = b.loop_defer_marks[b.loop_defer_marks.len() - 1]
+    emit_defers(mut b, m, c, mark)?
+    let pc = branch(mut b, .Jump)
+    b.continues.push(pc)
 }
 
 priv fn statement(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, id: lina.syntax.StmtId) fails { Refusal } {
@@ -2902,7 +2942,10 @@ priv fn statement_inner(mut b: Builder, m: lina.syntax.Module, c: lina.check.Che
             write_back(mut b, p)
         }
         .Expr(e) => { let _ = expression(mut b, m, c, e)? }
-        .Defer(_) => fail unsupported(s.span, "defer")
+        .Defer(e) => {
+            if b.block_scopes.is_empty() { fail unsupported(s.span, "module defer") }
+            b.defers.push(e)
+        }
         .Check(e) => {
             let p = expression(mut b, m, c, e)?
             b.sites.insert(s.span.start, Site { span: m.expr(e).span, owner: b.owner.clone() })
@@ -2913,18 +2956,15 @@ priv fn statement_inner(mut b: Builder, m: lina.syntax.Module, c: lina.check.Che
         }
         .Return(x) => {
             let p = if x is .Some(e) { expression(mut b, m, c, e)? } else { literal(mut b, 0)? }
-            put(mut b, .Return, 0, p.start)
+            return_value(mut b, m, c, p)?
         }
         .Raise(e) => {
             let error = raise_error(mut b, m, c, e)?
-            propagate(mut b, error)
+            propagate(mut b, m, c, error)?
         }
         .Loop(body) => { let _ = repeat_block(mut b, m, c, body)? }
         .Break(item) => leave_loop(mut b, m, c, item, s.span)?
-        .Continue if b.loops > 0 => {
-            let pc = branch(mut b, .Jump)
-            b.continues.push(pc)
-        }
+        .Continue if !b.loop_defer_marks.is_empty() => continue_loop(mut b, m, c)?
         .While { cond, body } => while_block(mut b, m, c, cond, body)?
         .WhileLet { pat, value, body } => while_block(mut b, m, c, value, body, .Some(pat.clone()))?
         .Collect(item) => collect_item(mut b, m, c, item, s.span)?
