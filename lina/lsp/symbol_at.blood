@@ -1,0 +1,1362 @@
+namespace lina.lsp
+
+/// Resolved symbol metadata at a cursor offset, with 0-based line and UTF-16 `character` ranges.
+@derive(std.Json, Eq, Show)
+pub struct SymbolInfo {
+    pub name: str
+    pub kind: str
+    pub ty: str
+    pub declaration: Option<Range>
+    pub occurrences: Vec<Range>
+    pub value: Option<str>
+    pub doc: Option<str>
+}
+
+priv enum SymbolKey {
+    Local(u32)
+    Global(u32)
+    Fn(u32)
+    Struct(u32)
+    Field(u32, u32)
+    Enum(u32)
+    Variant(u32, u32)
+    Pact(str)
+    TypeAlias(str)
+}
+
+priv fn ident_span_exact(src: str, within: lina.syntax.Span, name: str) -> Option<lina.syntax.Span> {
+    if name.is_empty() { return .None }
+    let sp = find_ident_span(src, within, name)
+    let lo = sp.start.to_u64()
+    let hi = sp.end.to_u64()
+    if hi >= lo && hi - lo == name.len() && hi <= src.len() && src[lo..hi] == name {
+        .Some(sp)
+    } else {
+        .None
+    }
+}
+
+priv fn ident_span_after(src: str, within: lina.syntax.Span, after_byte: u32, name: str) -> Option<lina.syntax.Span> {
+    let start = if after_byte > within.start { after_byte } else { within.start }
+    if start >= within.end { return .None }
+    ident_span_exact(src, lina.syntax.Span { start, end: within.end }, name)
+}
+
+priv fn span_hits(sp: lina.syntax.Span, byte_off: u64) -> bool {
+    span_contains(sp, byte_off) || span_touches(sp, byte_off)
+}
+
+priv fn cmp_position(a: Position, b: Position) -> Ordering {
+    if a.line < b.line {
+        .Less
+    } else if a.line > b.line {
+        .Greater
+    } else if a.character < b.character {
+        .Less
+    } else if a.character > b.character {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+priv fn sort_dedup_ranges(move ranges: Vec<Range>) -> Vec<Range> {
+    ranges.sort_by { a, b =>
+        let ord = cmp_position(a.start, b.start)
+        if ord is .Equal { cmp_position(a.end, b.end) } else { ord }
+    }
+    let out: Vec<Range> = []
+    for r in ranges {
+        if out.is_empty() || out[out.len() - 1] != r {
+            out.push(r)
+        }
+    }
+    out
+}
+
+priv fn push_opt_span_range(mut out: Vec<Range>, src: str, sp_opt: Option<lina.syntax.Span>) {
+    if sp_opt is .Some(sp) {
+        out.push(span_to_range(src, sp))
+    }
+}
+
+priv fn clean_doc(doc: Option<str>) -> Option<str> {
+    let .Some(d) = doc else { return .None }
+    let trimmed = d.trim()
+    if trimmed.is_empty() { .None } else { .Some(trimmed) }
+}
+
+priv fn expr_source_text(src: str, m: lina.syntax.Module, id: lina.syntax.ExprId) -> Option<str> {
+    let sp = m.expr(id).span
+    let lo = sp.start.to_u64()
+    let hi = sp.end.to_u64()
+    if hi < lo || hi > src.len() { return .None }
+    let trimmed = src[lo..hi].trim()
+    if trimmed.is_empty() { .None } else { .Some(trimmed) }
+}
+
+priv fn is_literal_expr(m: lina.syntax.Module, id: lina.syntax.ExprId) -> bool {
+    match m.expr(id).kind {
+        .Int(_) | .Float(_) | .Str(_) | .Regex(_) | .Bool(_) | .Null
+        | .IntSuffix { .. } | .FloatSuffix { .. } | .Atom(_) | .Quantity { .. } => true
+        .Unary { op: .Neg, operand } => is_literal_expr(m, operand)
+        _ => false
+    }
+}
+
+priv fn struct_idx_of_ty(c: lina.check.Checked, raw_ty: lina.check.Ty) -> Option<u32> {
+    match c.unwrap_refined(raw_ty) {
+        .Struct(s) | .GenericStruct { idx: s, .. } | .Draft(s) => .Some(s)
+        .Nullable(inner) => struct_idx_of_ty(c, inner)
+        _ => .None
+    }
+}
+
+priv fn is_synthesized_opp_impl(src: str, imp: lina.syntax.PactImplDef) -> bool {
+    imp.pact == "Opp" && ident_span_exact(src, imp.span, "impl") is .None
+}
+
+priv fn is_synthesized_opp_fn(src: str, def: lina.syntax.FnDef) -> bool {
+    def.pact == .Some("Opp") && ident_span_exact(src, def.span, "fn") is .None
+}
+
+priv fn path_owner_and_member_spans(
+    src: str,
+    within: lina.syntax.Span,
+    owner: str,
+    member: str,
+) -> (Option<lina.syntax.Span>, Option<lina.syntax.Span>) {
+    let lo = within.start.to_u64()
+    let hi = if within.end.to_u64() <= src.len() { within.end.to_u64() } else { src.len() }
+    if lo < hi {
+        if (try src.find_from("::", lo)) is .Ok(colon) && colon + 2 <= hi {
+            let owner_sp = ident_span_exact(src, lina.syntax.Span { start: within.start, end: colon.to_u32() }, owner)
+            let member_sp = ident_span_exact(src, lina.syntax.Span { start: (colon + 2).to_u32(), end: within.end }, member)
+            return (owner_sp, member_sp)
+        }
+    }
+    (ident_span_exact(src, within, owner), ident_span_exact(src, within, member))
+}
+
+priv fn find_pat_binder_at(src: str, pat: lina.syntax.Pat, byte_off: u64) -> Option<(str, lina.syntax.Span)> from {} {
+    match pat {
+        .Bind { name, span } | .Optional { name, span } | .TypedBind { name, span, .. } => {
+            let sp = ident_span_exact(src, span, name)?
+            if span_hits(sp, byte_off) { .Some((name.clone(), sp)) } else { .None }
+        }
+        .Tuple { elems, .. } | .List { elems, .. } | .Variant { args: elems, .. } | .Or { alts: elems, .. } => {
+            for el in elems {
+                if find_pat_binder_at(src, el, byte_off) is .Some(found) { return .Some(found) }
+            }
+            .None
+        }
+        .Struct { fields, .. } => {
+            for f in fields {
+                if f.pat is .Some(sub) {
+                    if find_pat_binder_at(src, sub, byte_off) is .Some(found) { return .Some(found) }
+                } else if ident_span_exact(src, f.span, f.name) is .Some(sp) && span_hits(sp, byte_off) {
+                    return .Some((f.name.clone(), sp))
+                }
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+priv fn find_pat_symbol_at(
+    src: str,
+    c: lina.check.Checked,
+    pat: lina.syntax.Pat,
+    byte_off: u64,
+) -> Option<SymbolKey> {
+    match pat {
+        .Path { owner, name, span } => {
+            let (osp, msp) = path_owner_and_member_spans(src, span, owner, name)
+            if osp is .Some(sp) && span_hits(sp, byte_off) {
+                if lookup_enum(c, owner) is .Some(e) { return .Some(.Enum(e)) }
+                if lookup_struct(c, owner) is .Some(s) { return .Some(.Struct(s)) }
+            }
+            if msp is .Some(sp) && span_hits(sp, byte_off) {
+                if lookup_enum(c, owner) is .Some(e) {
+                    for vi in 0..c.enums[e].variants.len() {
+                        if c.enums[e].variants[vi].name == name {
+                            return .Some(.Variant(e, vi.to_u32()))
+                        }
+                    }
+                }
+            }
+            .None
+        }
+        .Variant { owner, name, args, span } => {
+            for a in args {
+                if find_pat_symbol_at(src, c, a, byte_off) is .Some(k) { return .Some(k) }
+            }
+            if owner is .Some(oname) {
+                let (osp, msp) = path_owner_and_member_spans(src, span, oname, name)
+                if osp is .Some(sp) && span_hits(sp, byte_off) {
+                    if lookup_enum(c, oname) is .Some(e) { return .Some(.Enum(e)) }
+                }
+                if msp is .Some(sp) && span_hits(sp, byte_off) {
+                    if lookup_enum(c, oname) is .Some(e) {
+                        for vi in 0..c.enums[e].variants.len() {
+                            if c.enums[e].variants[vi].name == name {
+                                return .Some(.Variant(e, vi.to_u32()))
+                            }
+                        }
+                    }
+                }
+            } else if ident_span_exact(src, span, name) is .Some(sp) && span_hits(sp, byte_off) {
+                for ei in 0..c.enums.len() {
+                    for vi in 0..c.enums[ei].variants.len() {
+                        if c.enums[ei].variants[vi].name == name {
+                            return .Some(.Variant(ei.to_u32(), vi.to_u32()))
+                        }
+                    }
+                }
+            }
+            .None
+        }
+        .Struct { owner, name, fields, span, .. } => {
+            for f in fields {
+                if f.pat is .Some(sub) {
+                    if find_pat_symbol_at(src, c, sub, byte_off) is .Some(k) { return .Some(k) }
+                }
+                if owner is .None {
+                    if lookup_struct(c, name) is .Some(s) {
+                        if ident_span_exact(src, f.span, f.name) is .Some(fsp) && span_hits(fsp, byte_off) {
+                            for fk in 0..c.structs[s].fields.len() {
+                                if c.structs[s].fields[fk].name == f.name {
+                                    return .Some(.Field(s, fk.to_u32()))
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if owner is .Some(oname) {
+                let (osp, msp) = path_owner_and_member_spans(src, span, oname, name)
+                if osp is .Some(sp) && span_hits(sp, byte_off) {
+                    if lookup_enum(c, oname) is .Some(e) { return .Some(.Enum(e)) }
+                }
+                if msp is .Some(sp) && span_hits(sp, byte_off) {
+                    if lookup_enum(c, oname) is .Some(e) {
+                        for vi in 0..c.enums[e].variants.len() {
+                            if c.enums[e].variants[vi].name == name {
+                                return .Some(.Variant(e, vi.to_u32()))
+                            }
+                        }
+                    }
+                }
+            } else if ident_span_exact(src, span, name) is .Some(sp) && span_hits(sp, byte_off) {
+                if lookup_struct(c, name) is .Some(s) { return .Some(.Struct(s)) }
+            }
+            .None
+        }
+        .Tuple { elems, .. } | .List { elems, .. } | .Or { alts: elems, .. } => {
+            for el in elems {
+                if find_pat_symbol_at(src, c, el, byte_off) is .Some(k) { return .Some(k) }
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+priv fn resolve_local_slot_by_binder(
+    src: str,
+    m: lina.syntax.Module,
+    c: lina.check.Checked,
+    binder_name: str,
+    binder_span: lina.syntax.Span,
+    scope_span: lina.syntax.Span,
+) -> Option<u32> {
+    for ei in 0..m.exprs.len() {
+        if c.target[ei] is .Local(slot) && slot.to_u64() < c.locals.len() && c.locals[slot].name == binder_name {
+            if c.def_span.get_cloned(ei.to_u32()) is .Some(dsp) {
+                if ident_span_exact(src, dsp, binder_name) == .Some(binder_span) || dsp == binder_span {
+                    return .Some(slot)
+                }
+            }
+        }
+    }
+    for ei in 0..m.exprs.len() {
+        let esp = m.exprs[ei].span
+        if esp.start >= scope_span.start && esp.end <= scope_span.end {
+            if c.target[ei] is .Local(slot) && slot.to_u64() < c.locals.len() && c.locals[slot].name == binder_name {
+                return .Some(slot)
+            }
+        }
+    }
+    .None
+}
+
+priv fn detect_decl_or_pat_key(
+    src: str,
+    m: lina.syntax.Module,
+    c: lina.check.Checked,
+    byte_off: u64,
+) -> Option<SymbolKey> {
+    let f_idx: u32 = 0
+    for item in m.items {
+        match item {
+            .Struct(def) => {
+                if lookup_struct(c, def.name) is .Some(s) {
+                    if ident_span_exact(src, def.span, def.name) is .Some(sp) && span_hits(sp, byte_off) {
+                        return .Some(.Struct(s))
+                    }
+                    for k in 0..def.fields.len() {
+                        if ident_span_exact(src, def.fields[k].span, def.fields[k].name) is .Some(fsp) && span_hits(fsp, byte_off) {
+                            return .Some(.Field(s, k.to_u32()))
+                        }
+                    }
+                }
+            }
+            .Enum(def) => {
+                if lookup_enum(c, def.name) is .Some(e) {
+                    if ident_span_exact(src, def.span, def.name) is .Some(sp) && span_hits(sp, byte_off) {
+                        return .Some(.Enum(e))
+                    }
+                    for vi in 0..def.variants.len() {
+                        if ident_span_exact(src, def.variants[vi].span, def.variants[vi].name) is .Some(vsp) && span_hits(vsp, byte_off) {
+                            return .Some(.Variant(e, vi.to_u32()))
+                        }
+                    }
+                }
+            }
+            .Fn(def) => {
+                let cur_f = f_idx
+                f_idx += 1
+                if def.from_std || is_synthesized_opp_fn(src, def) { continue }
+                if ident_span_exact(src, def.span, def.name) is .Some(sp) && span_hits(sp, byte_off) {
+                    if cur_f.to_u64() < c.fns.len() { return .Some(.Fn(cur_f)) }
+                }
+                if cur_f.to_u64() < c.fns.len() {
+                    for pk in 0..def.params.len() {
+                        if pk < c.fns[cur_f].params.len() {
+                            if ident_span_exact(src, def.params[pk].span, def.params[pk].name) is .Some(psp) && span_hits(psp, byte_off) {
+                                return .Some(.Local(c.fns[cur_f].params[pk].slot))
+                            }
+                        }
+                    }
+                }
+            }
+            .Const(def) => {
+                if ident_span_exact(src, def.span, def.name) is .Some(sp) && span_hits(sp, byte_off) {
+                    if lookup_global(c, def.name) is .Some(g) {
+                        return .Some(.Global(g))
+                    }
+                }
+            }
+            .Pact(def) => {
+                if ident_span_exact(src, def.span, def.name) is .Some(sp) && span_hits(sp, byte_off) {
+                    return .Some(.Pact(def.name.clone()))
+                }
+            }
+            .TypeAlias(def) => {
+                if ident_span_exact(src, def.span, def.name) is .Some(sp) && span_hits(sp, byte_off) {
+                    return .Some(.TypeAlias(def.name.clone()))
+                }
+            }
+            .PactImpl(imp) => {
+                if !is_synthesized_opp_impl(src, imp) {
+                    if ident_span_exact(src, imp.span, imp.pact) is .Some(psp) && span_hits(psp, byte_off) {
+                        return .Some(.Pact(imp.pact.clone()))
+                    }
+                    if ident_span_exact(src, imp.span, imp.target) is .Some(tsp) && span_hits(tsp, byte_off) {
+                        if lookup_struct(c, imp.target) is .Some(s) { return .Some(.Struct(s)) }
+                        if lookup_enum(c, imp.target) is .Some(e) { return .Some(.Enum(e)) }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    for i in 0..m.stmts.len() {
+        let st = m.stmts[i]
+        match st.kind {
+            .Let { name, value, .. } => {
+                let head_end = m.expr(value).span.start
+                let head_sp = lina.syntax.Span {
+                    start: st.span.start
+                    end: if head_end > st.span.start { head_end } else { st.span.end }
+                }
+                if ident_span_exact(src, head_sp, name) is .Some(sp) && span_hits(sp, byte_off) {
+                    if c.let_slot[i] is .Some(slot) { return .Some(.Local(slot)) }
+                    if lookup_global(c, name) is .Some(g) { return .Some(.Global(g)) }
+                }
+            }
+            .LetPat { pat, .. } => {
+                if find_pat_symbol_at(src, c, pat, byte_off) is .Some(k) { return .Some(k) }
+                if find_pat_binder_at(src, pat, byte_off) is .Some((bname, bsp)) {
+                    if resolve_local_slot_by_binder(src, m, c, bname, bsp, lina.syntax.Span { start: 0, end: src.len().to_u32() }) is .Some(slot) {
+                        return .Some(.Local(slot))
+                    }
+                    if lookup_global(c, bname) is .Some(g) { return .Some(.Global(g)) }
+                }
+            }
+            .WhileLet { pat, body, .. } => {
+                if find_pat_symbol_at(src, c, pat, byte_off) is .Some(k) { return .Some(k) }
+                if find_pat_binder_at(src, pat, byte_off) is .Some((bname, bsp)) {
+                    if resolve_local_slot_by_binder(src, m, c, bname, bsp, m.block(body).span) is .Some(slot) {
+                        return .Some(.Local(slot))
+                    }
+                }
+            }
+            .For { binders, .. } | .ForCollect { binders, .. } => {
+                if c.loop_binders.lookup(st.span.start) is .Some(slots) && slots.len() == binders.len() {
+                    for k in 0..binders.len() {
+                        if ident_span_exact(src, st.span, binders[k]) is .Some(sp) && span_hits(sp, byte_off) {
+                            return .Some(.Local(slots[k]))
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    for ex in m.exprs {
+        match ex.kind {
+            .Match { arms, .. } => {
+                for arm in arms {
+                    if find_pat_symbol_at(src, c, arm.pat, byte_off) is .Some(k) { return .Some(k) }
+                    if find_pat_binder_at(src, arm.pat, byte_off) is .Some((bname, bsp)) {
+                        if resolve_local_slot_by_binder(src, m, c, bname, bsp, arm.span) is .Some(slot) {
+                            return .Some(.Local(slot))
+                        }
+                    }
+                }
+            }
+            .IfLet { pat, then, .. } => {
+                if find_pat_symbol_at(src, c, pat, byte_off) is .Some(k) { return .Some(k) }
+                if find_pat_binder_at(src, pat, byte_off) is .Some((bname, bsp)) {
+                    if resolve_local_slot_by_binder(src, m, c, bname, bsp, m.block(then).span) is .Some(slot) {
+                        return .Some(.Local(slot))
+                    }
+                }
+            }
+            .WhileLet { pat, body, .. } => {
+                if find_pat_symbol_at(src, c, pat, byte_off) is .Some(k) { return .Some(k) }
+                if find_pat_binder_at(src, pat, byte_off) is .Some((bname, bsp)) {
+                    if resolve_local_slot_by_binder(src, m, c, bname, bsp, m.block(body).span) is .Some(slot) {
+                        return .Some(.Local(slot))
+                    }
+                }
+            }
+            .Lambda { params, body, .. } => {
+                let head_sp = lina.syntax.Span { start: ex.span.start, end: m.expr(body).span.start }
+                for pname in params {
+                    if ident_span_exact(src, head_sp, pname) is .Some(psp) && span_hits(psp, byte_off) {
+                        if resolve_local_slot_by_binder(src, m, c, pname, psp, ex.span) is .Some(slot) {
+                            return .Some(.Local(slot))
+                        }
+                    }
+                }
+            }
+            .TypedLambda { params, body, .. } => {
+                for p in params {
+                    if ident_span_exact(src, p.span, p.name) is .Some(psp) && span_hits(psp, byte_off) {
+                        if resolve_local_slot_by_binder(src, m, c, p.name, psp, m.expr(body).span) is .Some(slot) {
+                            return .Some(.Local(slot))
+                        }
+                    }
+                }
+            }
+            .For { binders, .. } => {
+                if c.loop_binders.lookup(ex.span.start) is .Some(slots) && slots.len() == binders.len() {
+                    for k in 0..binders.len() {
+                        if ident_span_exact(src, ex.span, binders[k]) is .Some(sp) && span_hits(sp, byte_off) {
+                            return .Some(.Local(slots[k]))
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    .None
+}
+
+priv fn collect_pat_enum_occurrences(
+    src: str,
+    pat: lina.syntax.Pat,
+    enum_name: str,
+    variant_opt: Option<str>,
+    mut out: Vec<Range>,
+) {
+    match pat {
+        .Path { owner, name, span } => {
+            let (osp, msp) = path_owner_and_member_spans(src, span, owner, name)
+            if variant_opt is .Some(vname) {
+                if owner == enum_name && name == vname {
+                    push_opt_span_range(mut out, src, msp)
+                }
+            } else if owner == enum_name {
+                push_opt_span_range(mut out, src, osp)
+            }
+        }
+        .Variant { owner, name, args, span } => {
+            for a in args {
+                collect_pat_enum_occurrences(src, a, enum_name, variant_opt, mut out)
+            }
+            if owner is .Some(oname) {
+                let (osp, msp) = path_owner_and_member_spans(src, span, oname, name)
+                if variant_opt is .Some(vname) {
+                    if oname == enum_name && name == vname {
+                        push_opt_span_range(mut out, src, msp)
+                    }
+                } else if oname == enum_name {
+                    push_opt_span_range(mut out, src, osp)
+                }
+            } else if variant_opt is .Some(vname) && name == vname {
+                push_opt_span_range(mut out, src, ident_span_exact(src, span, name))
+            }
+        }
+        .Struct { owner, name, fields, span, .. } => {
+            for f in fields {
+                if f.pat is .Some(sub) {
+                    collect_pat_enum_occurrences(src, sub, enum_name, variant_opt, mut out)
+                }
+            }
+            if owner is .Some(oname) {
+                let (osp, msp) = path_owner_and_member_spans(src, span, oname, name)
+                if variant_opt is .Some(vname) {
+                    if oname == enum_name && name == vname {
+                        push_opt_span_range(mut out, src, msp)
+                    }
+                } else if oname == enum_name {
+                    push_opt_span_range(mut out, src, osp)
+                }
+            }
+        }
+        .Tuple { elems, .. } | .List { elems, .. } | .Or { alts: elems, .. } => {
+            for el in elems {
+                collect_pat_enum_occurrences(src, el, enum_name, variant_opt, mut out)
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn collect_all_pat_enum_occurrences(
+    src: str,
+    m: lina.syntax.Module,
+    enum_name: str,
+    variant_opt: Option<str>,
+    mut out: Vec<Range>,
+) {
+    for st in m.stmts {
+        match st.kind {
+            .LetPat { pat, .. } | .WhileLet { pat, .. } => {
+                collect_pat_enum_occurrences(src, pat, enum_name, variant_opt, mut out)
+            }
+            _ => {}
+        }
+    }
+    for ex in m.exprs {
+        match ex.kind {
+            .Match { arms, .. } => {
+                for arm in arms {
+                    collect_pat_enum_occurrences(src, arm.pat, enum_name, variant_opt, mut out)
+                }
+            }
+            .IfLet { pat, .. } | .WhileLet { pat, .. } => {
+                collect_pat_enum_occurrences(src, pat, enum_name, variant_opt, mut out)
+            }
+            _ => {}
+        }
+    }
+}
+
+priv fn collect_type_name_occurrences(src: str, m: lina.syntax.Module, target_name: str, mut out: Vec<Range>) {
+    for te in m.types {
+        match te.kind {
+            .Name(n) if n == target_name => {
+                push_opt_span_range(mut out, src, ident_span_exact(src, te.span, target_name))
+            }
+            .Generic { owner: .None, name, .. } if name == target_name => {
+                push_opt_span_range(mut out, src, ident_span_exact(src, te.span, target_name))
+            }
+            .Generic { owner: .Some(oname), name, .. } => {
+                let (osp, msp) = path_owner_and_member_spans(src, te.span, oname, name)
+                if oname == target_name { push_opt_span_range(mut out, src, osp) }
+                if name == target_name { push_opt_span_range(mut out, src, msp) }
+            }
+            _ => {}
+        }
+    }
+}
+
+priv fn build_local_symbol_info(
+    src: str,
+    m: lina.syntax.Module,
+    c: lina.check.Checked,
+    slot: u32,
+) -> Option<SymbolInfo> {
+    if slot.to_u64() >= c.locals.len() { return .None }
+    let info = c.locals[slot]
+    let name = info.name.clone()
+    let decl_sp: Option<lina.syntax.Span> = .None
+    let val_opt: Option<str> = .None
+
+    let f_idx: u32 = 0
+    for item in m.items {
+        if item is .Fn(def) {
+            let cur_f = f_idx
+            f_idx += 1
+            if def.from_std || is_synthesized_opp_fn(src, def) { continue }
+            if cur_f.to_u64() < c.fns.len() {
+                for pk in 0..def.params.len() {
+                    if pk < c.fns[cur_f].params.len() && c.fns[cur_f].params[pk].slot == slot {
+                        decl_sp = ident_span_exact(src, def.params[pk].span, name)
+                    }
+                }
+            }
+        }
+    }
+
+    if decl_sp is .None {
+        for i in 0..m.stmts.len() {
+            let st = m.stmts[i]
+            match st.kind {
+                .Let { value, unwrap, .. } => {
+                    if c.let_slot[i] == .Some(slot) {
+                        let head_end = m.expr(value).span.start
+                        let head_sp = lina.syntax.Span {
+                            start: st.span.start
+                            end: if head_end > st.span.start { head_end } else { st.span.end }
+                        }
+                        decl_sp = ident_span_exact(src, head_sp, name)
+                        if !unwrap && !info.mutated && is_literal_expr(m, value) {
+                            val_opt = expr_source_text(src, m, value)
+                        }
+                    }
+                }
+                .For { binders, .. } | .ForCollect { binders, .. } => {
+                    if c.loop_binders.lookup(st.span.start) is .Some(slots) && slots.len() == binders.len() {
+                        for k in 0..binders.len() {
+                            if slots[k] == slot {
+                                decl_sp = ident_span_exact(src, st.span, binders[k])
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let occs: Vec<Range> = []
+    for ei in 0..m.exprs.len() {
+        if c.target[ei] is .Local(s) && s == slot {
+            if decl_sp is .None {
+                if c.def_span.get_cloned(ei.to_u32()) is .Some(raw_dsp) {
+                    decl_sp = ident_span_exact(src, raw_dsp, name)
+                }
+            }
+            push_opt_span_range(mut occs, src, ident_span_exact(src, m.exprs[ei].span, name))
+        }
+    }
+    let decl_range: Option<Range> = match decl_sp {
+        .Some(sp) => {
+            let r = span_to_range(src, sp)
+            occs.push(r)
+            .Some(r)
+        }
+        .None => .None
+    }
+
+    .Some(SymbolInfo {
+        name
+        kind: "local"
+        ty: c.show_ty(info.ty)
+        declaration: decl_range
+        occurrences: sort_dedup_ranges(move occs)
+        value: val_opt
+        doc: .None
+    })
+}
+
+priv fn build_global_symbol_info(
+    src: str,
+    m: lina.syntax.Module,
+    c: lina.check.Checked,
+    g: u32,
+) -> Option<SymbolInfo> {
+    if g.to_u64() >= c.globals.len() { return .None }
+    let info = c.globals[g]
+    let name = info.name.clone()
+    let decl_sp: Option<lina.syntax.Span> = .None
+    let val_opt: Option<str> = .None
+    let doc_opt: Option<str> = .None
+
+    for item in m.items {
+        match item {
+            .Const(def) if info.is_const && def.name == name => {
+                decl_sp = ident_span_exact(src, def.span, name)
+                val_opt = expr_source_text(src, m, def.value)
+                doc_opt = clean_doc(def.doc)
+            }
+            .Stmt(sid) if !info.is_const => {
+                let st = m.stmt(sid)
+                if st.kind is .Let { name: lname, value, unwrap, .. } && lname == name {
+                    let head_end = m.expr(value).span.start
+                    let head_sp = lina.syntax.Span {
+                        start: st.span.start
+                        end: if head_end > st.span.start { head_end } else { st.span.end }
+                    }
+                    decl_sp = ident_span_exact(src, head_sp, name)
+                    if !unwrap && !c.has_top_mutation && is_literal_expr(m, value) {
+                        val_opt = expr_source_text(src, m, value)
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let occs: Vec<Range> = []
+    let decl_range: Option<Range> = match decl_sp {
+        .Some(sp) => {
+            let r = span_to_range(src, sp)
+            occs.push(r)
+            .Some(r)
+        }
+        .None => .None
+    }
+    for ei in 0..m.exprs.len() {
+        if c.target[ei] is .Global(gi) && gi == g {
+            push_opt_span_range(mut occs, src, ident_span_exact(src, m.exprs[ei].span, name))
+        }
+    }
+
+    .Some(SymbolInfo {
+        name
+        kind: if info.is_const { "constant" } else { "local" }
+        ty: c.show_ty(info.ty)
+        declaration: decl_range
+        occurrences: sort_dedup_ranges(move occs)
+        value: val_opt
+        doc: doc_opt
+    })
+}
+
+priv fn build_fn_symbol_info(
+    src: str,
+    m: lina.syntax.Module,
+    c: lina.check.Checked,
+    f: u32,
+) -> Option<SymbolInfo> {
+    if f.to_u64() >= c.fns.len() { return .None }
+    let info = c.fns[f]
+    let name = info.name.clone()
+    let decl_sp: Option<lina.syntax.Span> = .None
+    let doc_opt: Option<str> = .None
+
+    let f_idx: u32 = 0
+    for item in m.items {
+        if item is .Fn(def) {
+            if f_idx == f && !def.from_std && !is_synthesized_opp_fn(src, def) {
+                decl_sp = ident_span_exact(src, def.span, name)
+                doc_opt = clean_doc(def.doc)
+            }
+            f_idx += 1
+        }
+    }
+
+    let occs: Vec<Range> = []
+    let decl_range: Option<Range> = match decl_sp {
+        .Some(sp) => {
+            let r = span_to_range(src, sp)
+            occs.push(r)
+            .Some(r)
+        }
+        .None => .None
+    }
+    for ei in 0..m.exprs.len() {
+        let matches_fn = match c.target[ei] {
+            .Fn(fi) => fi == f
+            .Closure(ck) => ck.to_u64() < c.closures.len() && c.closures[ck].named == .Some(f)
+            _ => false
+        }
+        if !matches_fn { continue }
+        let ex = m.exprs[ei]
+        match ex.kind {
+            .Name(n) if n == name => {
+                push_opt_span_range(mut occs, src, ident_span_exact(src, ex.span, name))
+            }
+            .Path { owner, name: mname } if mname == name => {
+                let (_, msp) = path_owner_and_member_spans(src, ex.span, owner, mname)
+                push_opt_span_range(mut occs, src, msp)
+            }
+            .MethodCall { recv, name: mname, .. } | .GenericMethodCall { recv, name: mname, .. } if mname == name => {
+                push_opt_span_range(mut occs, src, ident_span_after(src, ex.span, m.expr(recv).span.end, mname))
+            }
+            _ => {}
+        }
+    }
+
+    .Some(SymbolInfo {
+        name
+        kind: "function"
+        ty: format_fn_sig(c, f)
+        declaration: decl_range
+        occurrences: sort_dedup_ranges(move occs)
+        value: .None
+        doc: doc_opt
+    })
+}
+
+priv fn build_struct_symbol_info(
+    src: str,
+    m: lina.syntax.Module,
+    c: lina.check.Checked,
+    s: u32,
+) -> Option<SymbolInfo> {
+    if s.to_u64() >= c.structs.len() { return .None }
+    let info = c.structs[s]
+    let name = info.name.clone()
+    let decl_sp: Option<lina.syntax.Span> = .None
+    let doc_opt: Option<str> = .None
+
+    let occs: Vec<Range> = []
+    for item in m.items {
+        match item {
+            .Struct(def) if def.name == name => {
+                decl_sp = ident_span_exact(src, def.span, name)
+                doc_opt = clean_doc(def.doc)
+            }
+            .PactImpl(imp) if imp.target == name && !is_synthesized_opp_impl(src, imp) => {
+                push_opt_span_range(mut occs, src, ident_span_exact(src, imp.span, name))
+            }
+            _ => {}
+        }
+    }
+
+    let decl_range: Option<Range> = match decl_sp {
+        .Some(sp) => {
+            let r = span_to_range(src, sp)
+            occs.push(r)
+            .Some(r)
+        }
+        .None => .None
+    }
+
+    collect_type_name_occurrences(src, m, name, mut occs)
+    for ex in m.exprs {
+        match ex.kind {
+            .StructLit { name: sname, .. } if sname == name => {
+                push_opt_span_range(mut occs, src, ident_span_exact(src, ex.span, name))
+            }
+            .Path { owner, name: mname } if owner == name => {
+                let (osp, _) = path_owner_and_member_spans(src, ex.span, owner, mname)
+                push_opt_span_range(mut occs, src, osp)
+            }
+            .PathStructLit { owner, name: mname, .. } if owner == name => {
+                let (osp, _) = path_owner_and_member_spans(src, ex.span, owner, mname)
+                push_opt_span_range(mut occs, src, osp)
+            }
+            _ => {}
+        }
+    }
+
+    .Some(SymbolInfo {
+        name
+        kind: "type"
+        ty: format_struct_sig(c, s)
+        declaration: decl_range
+        occurrences: sort_dedup_ranges(move occs)
+        value: .None
+        doc: doc_opt
+    })
+}
+
+priv fn build_field_symbol_info(
+    src: str,
+    m: lina.syntax.Module,
+    c: lina.check.Checked,
+    s: u32,
+    field_idx: u32,
+) -> Option<SymbolInfo> {
+    if s.to_u64() >= c.structs.len() || field_idx.to_u64() >= c.structs[s].fields.len() {
+        return .None
+    }
+    let owner_name = c.structs[s].name.clone()
+    let finfo = c.structs[s].fields[field_idx]
+    let fname = finfo.name.clone()
+    let decl_sp: Option<lina.syntax.Span> = .None
+    let val_opt: Option<str> = .None
+    let doc_opt: Option<str> = .None
+
+    for item in m.items {
+        if item is .Struct(def) && def.name == owner_name && field_idx.to_u64() < def.fields.len() {
+            let fdef = def.fields[field_idx]
+            decl_sp = ident_span_exact(src, fdef.span, fname)
+            if fdef.default is .Some(did) {
+                val_opt = expr_source_text(src, m, did)
+            }
+            doc_opt = clean_doc(fdef.doc)
+        }
+    }
+
+    let occs: Vec<Range> = []
+    let decl_range: Option<Range> = match decl_sp {
+        .Some(sp) => {
+            let r = span_to_range(src, sp)
+            occs.push(r)
+            .Some(r)
+        }
+        .None => .None
+    }
+
+    for ex in m.exprs {
+        match ex.kind {
+            .StructLit { name, fields, .. } if name == owner_name => {
+                for fi in fields {
+                    if fi.name == fname {
+                        push_opt_span_range(mut occs, src, ident_span_exact(src, fi.span, fname))
+                    }
+                }
+            }
+            .Field { base, name } | .OptionalField { base, name } if name == fname => {
+                if struct_idx_of_ty(c, c.expr_ty[base.raw]) == .Some(s) {
+                    push_opt_span_range(mut occs, src, ident_span_after(src, ex.span, m.expr(base).span.end, fname))
+                }
+            }
+            _ => {}
+        }
+    }
+
+    .Some(SymbolInfo {
+        name: fname
+        kind: "field"
+        ty: c.show_ty(finfo.ty)
+        declaration: decl_range
+        occurrences: sort_dedup_ranges(move occs)
+        value: val_opt
+        doc: doc_opt
+    })
+}
+
+priv fn build_enum_symbol_info(
+    src: str,
+    m: lina.syntax.Module,
+    c: lina.check.Checked,
+    e: u32,
+) -> Option<SymbolInfo> {
+    if e.to_u64() >= c.enums.len() { return .None }
+    let einfo = c.enums[e]
+    let name = einfo.name.clone()
+    let decl_sp: Option<lina.syntax.Span> = .None
+    let doc_opt: Option<str> = .None
+
+    let occs: Vec<Range> = []
+    for item in m.items {
+        match item {
+            .Enum(def) if def.name == name => {
+                decl_sp = ident_span_exact(src, def.span, name)
+                doc_opt = clean_doc(def.doc)
+            }
+            .PactImpl(imp) if imp.target == name && !is_synthesized_opp_impl(src, imp) => {
+                push_opt_span_range(mut occs, src, ident_span_exact(src, imp.span, name))
+            }
+            _ => {}
+        }
+    }
+
+    let decl_range: Option<Range> = match decl_sp {
+        .Some(sp) => {
+            let r = span_to_range(src, sp)
+            occs.push(r)
+            .Some(r)
+        }
+        .None => .None
+    }
+
+    collect_type_name_occurrences(src, m, name, mut occs)
+    collect_all_pat_enum_occurrences(src, m, name, .None, mut occs)
+    for ex in m.exprs {
+        match ex.kind {
+            .Path { owner, name: mname } if owner == name => {
+                let (osp, _) = path_owner_and_member_spans(src, ex.span, owner, mname)
+                push_opt_span_range(mut occs, src, osp)
+            }
+            .PathStructLit { owner, name: mname, .. } if owner == name => {
+                let (osp, _) = path_owner_and_member_spans(src, ex.span, owner, mname)
+                push_opt_span_range(mut occs, src, osp)
+            }
+            _ => {}
+        }
+    }
+
+    .Some(SymbolInfo {
+        name
+        kind: "type"
+        ty: format_enum_sig(c, e)
+        declaration: decl_range
+        occurrences: sort_dedup_ranges(move occs)
+        value: .None
+        doc: doc_opt
+    })
+}
+
+priv fn build_variant_symbol_info(
+    src: str,
+    m: lina.syntax.Module,
+    c: lina.check.Checked,
+    e: u32,
+    v: u32,
+) -> Option<SymbolInfo> {
+    if e.to_u64() >= c.enums.len() || v.to_u64() >= c.enums[e].variants.len() {
+        return .None
+    }
+    let einfo = c.enums[e]
+    let vinfo = einfo.variants[v]
+    let ename = einfo.name.clone()
+    let vname = vinfo.name.clone()
+    let decl_sp: Option<lina.syntax.Span> = .None
+    let doc_opt: Option<str> = .None
+
+    for item in m.items {
+        if item is .Enum(def) && def.name == ename && v.to_u64() < def.variants.len() {
+            let vdef = def.variants[v]
+            decl_sp = ident_span_exact(src, vdef.span, vname)
+            doc_opt = clean_doc(vdef.doc)
+        }
+    }
+
+    let occs: Vec<Range> = []
+    let decl_range: Option<Range> = match decl_sp {
+        .Some(sp) => {
+            let r = span_to_range(src, sp)
+            occs.push(r)
+            .Some(r)
+        }
+        .None => .None
+    }
+
+    collect_all_pat_enum_occurrences(src, m, ename, .Some(vname.clone()), mut occs)
+    for ei in 0..m.exprs.len() {
+        let ex = m.exprs[ei]
+        if c.target[ei] is .Variant(te, tv) && te == e && tv == v {
+            match ex.kind {
+                .Name(n) if n == vname => {
+                    push_opt_span_range(mut occs, src, ident_span_exact(src, ex.span, vname))
+                }
+                .Path { owner, name } if name == vname => {
+                    let (_, msp) = path_owner_and_member_spans(src, ex.span, owner, name)
+                    push_opt_span_range(mut occs, src, msp)
+                }
+                _ => {}
+            }
+        } else if ex.kind is .PathStructLit { owner, name, .. } && owner == ename && name == vname {
+            let (_, msp) = path_owner_and_member_spans(src, ex.span, owner, name)
+            push_opt_span_range(mut occs, src, msp)
+        }
+    }
+
+    .Some(SymbolInfo {
+        name: vname
+        kind: "variant"
+        ty: format_variant_sig(c, e, v)
+        declaration: decl_range
+        occurrences: sort_dedup_ranges(move occs)
+        value: .None
+        doc: doc_opt
+    })
+}
+
+priv fn build_pact_symbol_info(src: str, m: lina.syntax.Module, pname: str) -> Option<SymbolInfo> {
+    let decl_sp: Option<lina.syntax.Span> = .None
+    let doc_opt: Option<str> = .None
+    let occs: Vec<Range> = []
+
+    for item in m.items {
+        match item {
+            .Pact(def) if def.name == pname => {
+                decl_sp = ident_span_exact(src, def.span, pname)
+                doc_opt = clean_doc(def.doc)
+            }
+            .PactImpl(imp) if imp.pact == pname && !is_synthesized_opp_impl(src, imp) => {
+                push_opt_span_range(mut occs, src, ident_span_exact(src, imp.span, pname))
+            }
+            _ => {}
+        }
+    }
+
+    let decl_range: Option<Range> = match decl_sp {
+        .Some(sp) => {
+            let r = span_to_range(src, sp)
+            occs.push(r)
+            .Some(r)
+        }
+        .None => .None
+    }
+    collect_type_name_occurrences(src, m, pname, mut occs)
+
+    .Some(SymbolInfo {
+        name: pname.clone()
+        kind: "pact"
+        ty: "pact $pname"
+        declaration: decl_range
+        occurrences: sort_dedup_ranges(move occs)
+        value: .None
+        doc: doc_opt
+    })
+}
+
+priv fn build_type_alias_symbol_info(
+    src: str,
+    m: lina.syntax.Module,
+    c: lina.check.Checked,
+    aname: str,
+) -> Option<SymbolInfo> {
+    let decl_sp: Option<lina.syntax.Span> = .None
+    let doc_opt: Option<str> = .None
+    let ty_str = "type $aname"
+
+    for item in m.items {
+        if item is .TypeAlias(def) && def.name == aname {
+            decl_sp = ident_span_exact(src, def.span, aname)
+            doc_opt = clean_doc(def.doc)
+            let lo = m.type_expr(def.ty).span.start.to_u64()
+            let hi = m.type_expr(def.ty).span.end.to_u64()
+            if hi >= lo && hi <= src.len() {
+                ty_str = "type $aname = ${src[lo..hi].trim()}"
+            }
+        }
+    }
+    for rinfo in c.refined {
+        if !rinfo.is_inline && rinfo.name == aname {
+            ty_str = "type $aname = ${c.show_ty(rinfo.base)}"
+        }
+    }
+
+    let occs: Vec<Range> = []
+    let decl_range: Option<Range> = match decl_sp {
+        .Some(sp) => {
+            let r = span_to_range(src, sp)
+            occs.push(r)
+            .Some(r)
+        }
+        .None => .None
+    }
+    collect_type_name_occurrences(src, m, aname, mut occs)
+    for ex in m.exprs {
+        if ex.kind is .Path { owner, name } && owner == aname {
+            let (osp, _) = path_owner_and_member_spans(src, ex.span, owner, name)
+            push_opt_span_range(mut occs, src, osp)
+        }
+    }
+
+    .Some(SymbolInfo {
+        name: aname.clone()
+        kind: "type"
+        ty: ty_str
+        declaration: decl_range
+        occurrences: sort_dedup_ranges(move occs)
+        value: .None
+        doc: doc_opt
+    })
+}
+
+priv fn build_symbol_info(
+    src: str,
+    m: lina.syntax.Module,
+    c: lina.check.Checked,
+    key: SymbolKey,
+) -> Option<SymbolInfo> {
+    match key {
+        .Local(slot) => build_local_symbol_info(src, m, c, slot)
+        .Global(g) => build_global_symbol_info(src, m, c, g)
+        .Fn(f) => build_fn_symbol_info(src, m, c, f)
+        .Struct(s) => build_struct_symbol_info(src, m, c, s)
+        .Field(s, fk) => build_field_symbol_info(src, m, c, s, fk)
+        .Enum(e) => build_enum_symbol_info(src, m, c, e)
+        .Variant(e, v) => build_variant_symbol_info(src, m, c, e, v)
+        .Pact(pname) => build_pact_symbol_info(src, m, pname)
+        .TypeAlias(aname) => build_type_alias_symbol_info(src, m, c, aname)
+    }
+}
+
+priv fn has_pact_named(m: lina.syntax.Module, c: lina.check.Checked, name: str) -> bool {
+    for item in m.items {
+        if item is .Pact(def) && def.name == name { return true }
+    }
+    for p in c.pacts {
+        if !p.is_builtin && p.name == name { return true }
+    }
+    name == "Opp"
+}
+
+priv fn has_type_alias_named(m: lina.syntax.Module, name: str) -> bool {
+    for item in m.items {
+        if item is .TypeAlias(def) && def.name == name { return true }
+    }
+    false
+}
+
+/// Resolves the symbol at UTF-8 `byte_off` in `doc`, returning its declaration range, all
+/// same-file occurrence ranges (locals included), type signature, literal/const value, and doc.
+pub fn symbol_at(doc: DocState, byte_off: u64) -> Option<SymbolInfo> {
+    let .Some(m) = doc.module else { return .None }
+    let .Some(c) = doc.checked else { return .None }
+    let src = doc.text
+    let .Some((word, word_sp)) = word_at(src, byte_off) else { return .None }
+    if word.is_empty() || (word.byte(0) >= '0' && word.byte(0) <= '9') {
+        return .None
+    }
+
+    if detect_decl_or_pat_key(src, m, c, byte_off) is .Some(key) {
+        return build_symbol_info(src, m, c, key)
+    }
+
+    if find_type_at(m, byte_off) is .Some(_) {
+        if lookup_struct(c, word) is .Some(s) { return build_symbol_info(src, m, c, .Struct(s)) }
+        if lookup_enum(c, word) is .Some(e) { return build_symbol_info(src, m, c, .Enum(e)) }
+        if has_type_alias_named(m, word) { return build_symbol_info(src, m, c, .TypeAlias(word)) }
+        if has_pact_named(m, c, word) { return build_symbol_info(src, m, c, .Pact(word)) }
+    }
+
+    let id = find_expr_at(m, byte_off)?
+    let ex = m.expr(id)
+
+    match ex.kind {
+        .Path { owner, name } => {
+            let (osp, _) = path_owner_and_member_spans(src, ex.span, owner, name)
+            if osp is .Some(sp) && span_hits(sp, byte_off) {
+                if lookup_struct(c, owner) is .Some(s) { return build_symbol_info(src, m, c, .Struct(s)) }
+                if lookup_enum(c, owner) is .Some(e) { return build_symbol_info(src, m, c, .Enum(e)) }
+                if has_type_alias_named(m, owner) { return build_symbol_info(src, m, c, .TypeAlias(owner.clone())) }
+                if has_pact_named(m, c, owner) { return build_symbol_info(src, m, c, .Pact(owner.clone())) }
+            }
+        }
+        .StructLit { name, fields, .. } => {
+            for fi in fields {
+                if ident_span_exact(src, fi.span, fi.name) is .Some(fsp) && span_hits(fsp, byte_off) {
+                    if lookup_struct(c, name) is .Some(s) {
+                        for fk in 0..c.structs[s].fields.len() {
+                            if c.structs[s].fields[fk].name == fi.name {
+                                return build_symbol_info(src, m, c, .Field(s, fk.to_u32()))
+                            }
+                        }
+                    }
+                }
+            }
+            if word == name {
+                if lookup_struct(c, name) is .Some(s) { return build_symbol_info(src, m, c, .Struct(s)) }
+            }
+        }
+        .PathStructLit { owner, name, .. } => {
+            let (osp, msp) = path_owner_and_member_spans(src, ex.span, owner, name)
+            if osp is .Some(sp) && span_hits(sp, byte_off) {
+                if lookup_enum(c, owner) is .Some(e) { return build_symbol_info(src, m, c, .Enum(e)) }
+            }
+            if msp is .Some(sp) && span_hits(sp, byte_off) {
+                if lookup_enum(c, owner) is .Some(e) {
+                    for vi in 0..c.enums[e].variants.len() {
+                        if c.enums[e].variants[vi].name == name {
+                            return build_symbol_info(src, m, c, .Variant(e, vi.to_u32()))
+                        }
+                    }
+                }
+            }
+        }
+        .Field { base, name } | .OptionalField { base, name } => {
+            if ident_span_after(src, ex.span, m.expr(base).span.end, name) is .Some(fsp) && span_hits(fsp, byte_off) {
+                if struct_idx_of_ty(c, c.expr_ty[base.raw]) is .Some(s) {
+                    for fk in 0..c.structs[s].fields.len() {
+                        if c.structs[s].fields[fk].name == name {
+                            return build_symbol_info(src, m, c, .Field(s, fk.to_u32()))
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+
+    match c.target[id.raw] {
+        .Local(slot) => build_symbol_info(src, m, c, .Local(slot))
+        .Global(g) => build_symbol_info(src, m, c, .Global(g))
+        .Fn(f) => {
+            if word == c.fns[f].name {
+                build_symbol_info(src, m, c, .Fn(f))
+            } else {
+                .None
+            }
+        }
+        .Closure(ck) => {
+            if ck.to_u64() < c.closures.len() && c.closures[ck].named is .Some(f) && word == c.fns[f].name {
+                build_symbol_info(src, m, c, .Fn(f))
+            } else {
+                .None
+            }
+        }
+        .Variant(e, v) => {
+            if e.to_u64() < c.enums.len() && v.to_u64() < c.enums[e].variants.len() && word == c.enums[e].variants[v].name {
+                build_symbol_info(src, m, c, .Variant(e, v))
+            } else {
+                .None
+            }
+        }
+        .Member => {
+            match ex.kind {
+                .MethodCall { recv, name, .. } if word == name => {
+                    let rty = c.expr_ty[recv.raw]
+                    let mem = lina.check.member_of(rty, name)?
+                    let r = span_to_range(src, word_sp)
+                    .Some(SymbolInfo {
+                        name: name.clone()
+                        kind: "function"
+                        ty: format_member_sig(c, rty, mem)
+                        declaration: .None
+                        occurrences: [r]
+                        value: .None
+                        doc: .None
+                    })
+                }
+                .Field { base, name } if word == name => {
+                    let rty = c.expr_ty[base.raw]
+                    let mem = lina.check.member_of(rty, name)?
+                    let r = span_to_range(src, word_sp)
+                    .Some(SymbolInfo {
+                        name: name.clone()
+                        kind: "field"
+                        ty: format_member_sig(c, rty, mem)
+                        declaration: .None
+                        occurrences: [r]
+                        value: .None
+                        doc: .None
+                    })
+                }
+                _ => .None
+            }
+        }
+        .Builtin(b) => {
+            let r = span_to_range(src, word_sp)
+            .Some(SymbolInfo {
+                name: word
+                kind: "function"
+                ty: hover_builtin_text(b)
+                declaration: .None
+                occurrences: [r]
+                value: .None
+                doc: .None
+            })
+        }
+        _ => .None
+    }
+}
+
+/// Parses and type-checks `source`, resolves the symbol at 0-based UTF-16 `utf16_offset`,
+/// and encodes `Option<SymbolInfo>` as JSON (`SymbolInfo` object or `"null"`).
+/// Fails if `source` has a syntax error.
+pub fn symbol_at_json(source: str, utf16_offset: u64) -> str fails { lina.syntax.Error } {
+    let (doc, _) = analyze_doc(source, 0)
+    if doc.parse_err is .Some(err) { fail err.clone() }
+    let byte_off = utf16_offset_to_byte(source, utf16_offset)
+    std.json.encode<Option<SymbolInfo>>(symbol_at(doc, byte_off))
+}

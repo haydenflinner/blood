@@ -1,0 +1,297 @@
+namespace lina.lsp
+
+/// Unit, directional axis, or space annotation for one expression or binding.
+/// `line` is 1-based, `col` is 1-based UTF-16 column, and `len` is UTF-16 code-unit length.
+@derive(std.Json, Eq, Show)
+pub struct DimHint {
+    pub line: u32
+    pub col: u32
+    pub len: u32
+    pub dim: str
+    pub tag: str
+}
+
+priv fn unit_text_of_dim(c: lina.check.Checked, d: lina.check.Dim) -> str {
+    if d.step != 0 {
+        if lina.check.step_name_in(c.user_units, d) is .Some(sname) {
+            return sname
+        }
+    }
+    let b = d.bare()
+    if b.user_id != 0 {
+        return c.describe_dim(b)
+    }
+    if b.is_none() {
+        if d.axes[lina.check.NORM_SNORM] != 0 { return "snorm" }
+        if d.axes[lina.check.NORM_UNORM] != 0 { return "unorm" }
+        return ""
+    }
+    b.name()
+}
+
+priv fn axis_tag_of_dim(c: lina.check.Checked, d: lina.check.Dim) -> str {
+    let sfx = c.axis_suffix(d)
+    if !sfx.is_empty() { return sfx }
+    if d.axes[lina.check.NORM_SNORM] != 0 { return "snorm" }
+    if d.axes[lina.check.NORM_UNORM] != 0 { return "unorm" }
+    ""
+}
+
+priv fn dim_and_tag_of_ty(
+    c: lina.check.Checked,
+    space_structs: Set<u32>,
+    opp_enums: Set<u32>,
+    raw_ty: lina.check.Ty,
+) -> Option<(str, str)> {
+    let ty = c.unwrap_refined(raw_ty)
+    match ty {
+        .Quantity(d) | .IntQuantity(d) => {
+            if d.is_none() { return .None }
+            .Some((unit_text_of_dim(c, d), axis_tag_of_dim(c, d)))
+        }
+        .Struct(s) | .GenericStruct { idx: s, .. } => {
+            if s.to_u64() < c.structs.len() && space_structs.contains(s) {
+                .Some(("", c.structs[s].name.clone()))
+            } else {
+                .None
+            }
+        }
+        .Enum(e) | .EnumVariant(e, _) => {
+            if e.to_u64() < c.enums.len() && opp_enums.contains(e) {
+                .Some(("", c.enums[e].name.clone()))
+            } else {
+                .None
+            }
+        }
+        _ => .None
+    }
+}
+
+priv fn ty_has_axes(c: lina.check.Checked, raw_ty: lina.check.Ty) -> bool {
+    match c.unwrap_refined(raw_ty) {
+        .Quantity(d) | .IntQuantity(d) => d.has_axes()
+        _ => false
+    }
+}
+
+priv fn collect_arg_slot_tys(m: lina.syntax.Module, c: lina.check.Checked) -> Map<u32, lina.check.Ty> {
+    let slot_tys: Map<u32, lina.check.Ty> = Map.new()
+    for ei in 0..m.exprs.len() {
+        let .Fn(fi) = c.target[ei] else { continue }
+        if fi.to_u64() >= c.fns.len() { continue }
+        let finfo = c.fns[fi]
+        let (args, is_method): (Vec<lina.syntax.Arg>, bool) = match m.exprs[ei].kind {
+            .Call { args, .. } | .GenericCall { args, .. } => (args.clone(), false)
+            .MethodCall { args, .. } | .GenericMethodCall { args, .. } => (args.clone(), true)
+            _ => continue
+        }
+        let skip: u64 = if is_method && !finfo.params.is_empty() && finfo.params[0].name == "self" { 1 } else { 0 }
+        let pos = skip
+        for a in args {
+            let p_idx: Option<u64> = if a.name is .Some(aname) {
+                let found: Option<u64> = .None
+                for pk in skip..finfo.params.len() {
+                    if finfo.params[pk].name == aname {
+                        found = .Some(pk)
+                        break
+                    }
+                }
+                found
+            } else if pos < finfo.params.len() {
+                let cur = pos
+                pos += 1
+                .Some(cur)
+            } else {
+                .None
+            }
+            if p_idx is .Some(pk) {
+                let pty = finfo.params[pk].ty.clone()
+                if ty_has_axes(c, pty) && !ty_has_axes(c, c.expr_ty[a.value.raw]) {
+                    slot_tys.insert(a.value.raw, pty)
+                }
+            }
+        }
+    }
+    slot_tys
+}
+
+priv fn make_dim_hint(src: str, sp: lina.syntax.Span, move dim: str, move tag: str) -> DimHint {
+    let pos = byte_to_pos(src, sp.start.to_u64())
+    let u16_lo = byte_offset_to_utf16(src, sp.start.to_u64())
+    let u16_hi = byte_offset_to_utf16(src, sp.end.to_u64())
+    let len_u16 = if u16_hi > u16_lo { (u16_hi - u16_lo).to_u32() } else { 1u32 }
+    DimHint {
+        line: pos.line + 1u32
+        col: pos.character + 1u32
+        len: len_u16
+        dim
+        tag
+    }
+}
+
+priv fn push_binding_dim_hint(
+    mut out: Vec<DimHint>,
+    src: str,
+    c: lina.check.Checked,
+    space_structs: Set<u32>,
+    opp_enums: Set<u32>,
+    within: lina.syntax.Span,
+    name: str,
+    ty: lina.check.Ty,
+) {
+    if name.is_empty() || name == "_" || name == "self" { return }
+    let .Some((dim, tag)) = dim_and_tag_of_ty(c, space_structs, opp_enums, ty) else { return }
+    let sp = find_ident_span(src, within, name)
+    let lo = sp.start.to_u64()
+    let hi = sp.end.to_u64()
+    if hi < lo || hi - lo != name.len() || hi > src.len() || src[lo..hi] != name { return }
+    out.push(make_dim_hint(src, sp, move dim, move tag))
+}
+
+/// Collects `DimHint` entries for every binding and expression in `doc` whose checked type
+/// carries a unit, directional axis, `opp`, or `space`.
+pub fn dims(doc: DocState) -> Vec<DimHint> {
+    let raw: Vec<DimHint> = []
+    let .Some(m) = doc.module else { return raw }
+    let .Some(c) = doc.checked else { return raw }
+    let src = doc.text
+
+    let space_structs: Set<u32> = Set.new()
+    let opp_enums: Set<u32> = Set.new()
+    for (bname, _, _, _, _) in lina.check.builtin_opp_specs() {
+        if lookup_enum(c, bname) is .Some(e) {
+            let _ = opp_enums.insert(e)
+        }
+    }
+    for item in m.items {
+        match item {
+            .Struct(def) if def.is_space => {
+                if lookup_struct(c, def.name) is .Some(s) {
+                    let _ = space_structs.insert(s)
+                }
+            }
+            .PactImpl(imp) if imp.pact == "Opp" => {
+                if lookup_enum(c, imp.target) is .Some(e) {
+                    let _ = opp_enums.insert(e)
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let f_idx: u32 = 0
+    for item in m.items {
+        match item {
+            .Fn(def) => {
+                let cur_f = f_idx
+                f_idx += 1
+                if def.from_std || (def.pact == .Some("Opp") && find_ident_span(src, def.span, "fn") == def.span) {
+                    continue
+                }
+                if cur_f.to_u64() < c.fns.len() {
+                    for pk in 0..def.params.len() {
+                        if pk < c.fns[cur_f].params.len() {
+                            push_binding_dim_hint(
+                                mut raw,
+                                src,
+                                c,
+                                space_structs,
+                                opp_enums,
+                                def.params[pk].span,
+                                def.params[pk].name,
+                                c.fns[cur_f].params[pk].ty,
+                            )
+                        }
+                    }
+                }
+            }
+            .Const(def) => {
+                if lookup_global(c, def.name) is .Some(g) {
+                    push_binding_dim_hint(mut raw, src, c, space_structs, opp_enums, def.span, def.name, c.globals[g].ty)
+                }
+            }
+            _ => {}
+        }
+    }
+
+    for i in 0..m.stmts.len() {
+        let st = m.stmts[i]
+        match st.kind {
+            .Let { name, value, .. } => {
+                let head_end = m.expr(value).span.start
+                let head_sp = lina.syntax.Span {
+                    start: st.span.start
+                    end: if head_end > st.span.start { head_end } else { st.span.end }
+                }
+                if c.let_slot[i] is .Some(slot) && slot.to_u64() < c.locals.len() {
+                    push_binding_dim_hint(mut raw, src, c, space_structs, opp_enums, head_sp, name, c.locals[slot].ty)
+                } else if lookup_global(c, name) is .Some(g) {
+                    push_binding_dim_hint(mut raw, src, c, space_structs, opp_enums, head_sp, name, c.globals[g].ty)
+                }
+            }
+            .For { binders, .. } | .ForCollect { binders, .. } => {
+                if c.loop_binders.lookup(st.span.start) is .Some(slots) && slots.len() == binders.len() {
+                    for k in 0..binders.len() {
+                        let slot = slots[k]
+                        if slot.to_u64() < c.locals.len() {
+                            push_binding_dim_hint(mut raw, src, c, space_structs, opp_enums, st.span, binders[k], c.locals[slot].ty)
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let slot_tys = collect_arg_slot_tys(m, c)
+    for ei in 0..m.exprs.len() {
+        if ei >= c.expr_ty.len() { break }
+        let sp = m.exprs[ei].span
+        if sp.end <= sp.start || sp.end.to_u64() > src.len() { continue }
+        let ty = slot_tys.lookup(ei.to_u32()) ?? c.expr_ty[ei].clone()
+        if dim_and_tag_of_ty(c, space_structs, opp_enums, ty) is .Some((dim, tag)) {
+            raw.push(make_dim_hint(src, sp, move dim, move tag))
+        }
+    }
+
+    raw.sort_by { a, b =>
+        if a.line < b.line {
+            .Less
+        } else if a.line > b.line {
+            .Greater
+        } else if a.col < b.col {
+            .Less
+        } else if a.col > b.col {
+            .Greater
+        } else if a.len < b.len {
+            .Less
+        } else if a.len > b.len {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+
+    let out: Vec<DimHint> = []
+    for h in move raw {
+        if !out.is_empty() {
+            let prev = out[out.len() - 1]
+            if prev.line == h.line && prev.col == h.col && prev.len == h.len {
+                if prev.tag.is_empty() && !h.tag.is_empty() {
+                    out[out.len() - 1] = move h
+                }
+                continue
+            }
+        }
+        out.push(move h)
+    }
+    out
+}
+
+/// Parses and type-checks `source` and encodes its `DimHint` list as JSON.
+/// Fails if `source` has a syntax error.
+pub fn dims_json(source: str) -> str fails { lina.syntax.Error } {
+    let (doc, _) = analyze_doc(source, 0)
+    if doc.parse_err is .Some(err) { fail err.clone() }
+    std.json.encode<Vec<DimHint>>(dims(doc))
+}
