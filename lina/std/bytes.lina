@@ -1,22 +1,20 @@
-// `std::bytes`: an immutable buffer of raw bytes, `Bytes`.
+// `std::bytes`: an immutable `u8`-backed buffer of raw bytes, `Bytes`, plus
+// zero-copy `ByteSlice` cursors, `ByteBuf` builders, and `BytesTree` scatter-gather builders.
 //
-// Reference: `/Users/wow/code/lina/crates/library/src/std_lib/bytes.rs`.
-//
-// Representation choice and cost:
-// `Bytes` wraps `data: [int]`, storing one `i64` per byte (8x the memory of a
-// raw `Vec<u8>` buffer). This matches Lina′'s `str.bytes()` and `str::from_bytes`
-// directly with zero element-conversion overhead and reuses built-in list slicing,
-// indexing, and cloning.
+// Representation:
+// `Bytes` wraps `data: [u8]` (1 byte per byte in AOT `Vec<u8>`, 8x smaller than `[int]`).
+// `from_utf8` and `to_utf8` lower directly through `<<...>>` bit-syntax to avoid
+// intermediate `[int]` conversions in AOT while staying 100% pure Lina in `lina-vm`.
 
 struct Bytes {
-    data: [int],
+    data: [u8],
 }
 
 fn clamp_i(x: int, lo: int, hi: int) -> int {
     if x < lo { lo } else if x > hi { hi } else { x }
 }
 
-fn check_range(data: [int], off: int, width: int, what: str) -> ()! {
+fn check_range(data: [u8], off: int, width: int, what: str) -> ()! {
     if off < 0 || off > data.len() - width {
         raise f"bytes::{what}: offset {off} + {width} is outside a buffer of {data.len()} bytes"
     }
@@ -30,28 +28,53 @@ fn check_u32(v: int, what: str) -> ()! {
 
 // ------------------------------------------------------------ constructors
 
+/// An empty byte buffer.
+fn empty() -> Bytes {
+    Bytes { data: [] }
+}
+
 /// The UTF-8 bytes of `text`.
 fn from_utf8(text: str) -> Bytes {
-    Bytes { data: text.bytes() }
+    <<text:utf8>>
+}
+
+/// A buffer wrapping raw `[u8]` bytes without copying element-by-element.
+fn from_u8_list(xs: [u8]) -> Bytes {
+    Bytes { data: xs }
+}
+
+/// A buffer of the low 8 bits of each int in `xs` (internal helper for host bindings).
+fn from_int_list(xs: [int]) -> Bytes {
+    let n = xs.len()
+    let out: [u8] = array::new_filled(0u8, n)
+    let i = 0
+    while i < n {
+        out[i] = (xs[i] & 255).to_u8()
+        i += 1
+    }
+    Bytes { data: out }
 }
 
 /// A buffer of the bytes in `xs`. Fails when any item is outside `0..=255`.
 fn from_list(xs: [int]) -> Bytes! {
+    let n = xs.len()
+    let out: [u8] = array::new_filled(0u8, n)
     let i = 0
-    while i < xs.len() {
+    while i < n {
         let x = xs[i]
         if x < 0 || x > 255 {
             raise f"bytes::from_list: item {i} is {x}, outside 0..=255"
         }
+        out[i] = x.to_u8()
         i += 1
     }
-    Bytes { data: xs }
+    Bytes { data: out }
 }
 
 /// A buffer of `n` zero bytes (`n` below zero counts as zero).
 fn zeros(n: int) -> Bytes {
     let count = if n < 0 { 0 } else { n }
-    Bytes { data: array::new_filled(0, count) }
+    Bytes { data: array::new_filled(0u8, count) }
 }
 
 // ------------------------------------------------------------ conversions & inspection
@@ -61,36 +84,79 @@ fn len(b: Bytes) -> int {
     b.data.len()
 }
 
+/// True when `b` holds zero bytes.
+fn is_empty(b: Bytes) -> bool {
+    b.data.len() == 0
+}
+
+/// The underlying `[u8]` byte buffer.
+fn to_u8_list(b: Bytes) -> [u8] {
+    b.data
+}
+
 /// The bytes of `b` as a list of ints in `0..=255`.
 fn to_list(b: Bytes) -> [int] {
-    b.data
+    let d = b.data
+    let n = d.len()
+    let out: [int] = array::new_filled(0, n)
+    let i = 0
+    while i < n {
+        out[i] = d[i].to_int()
+        i += 1
+    }
+    out
+}
+
+/// True when `a` and `b` have identical byte contents.
+fn eq(a: Bytes, b: Bytes) -> bool {
+    let da = a.data
+    let db = b.data
+    if da.len() != db.len() { return false }
+    let i = 0
+    while i < da.len() {
+        if da[i] != db[i] { return false }
+        i += 1
+    }
+    true
+}
+
+/// True when `a[a_off..a_off + len]` equals `b[b_off..b_off + len]` without copying.
+fn slice_eq(a: Bytes, a_off: int, b: Bytes, b_off: int, count: int) -> bool {
+    if count < 0 || a_off < 0 || b_off < 0 { return false }
+    if a_off + count > a.data.len() || b_off + count > b.data.len() { return false }
+    let i = 0
+    while i < count {
+        if a.data[a_off + i] != b.data[b_off + i] { return false }
+        i += 1
+    }
+    true
 }
 
 /// The bytes of `b` read as UTF-8 text. Fails when they are not valid UTF-8.
 fn to_utf8(b: Bytes) -> str! {
-    let s = str::from_bytes(b.data)? else {
-        raise "bytes::to_utf8: invalid UTF-8"
+    match b {
+        <<s:utf8>> => s
+        _ => raise "bytes::to_utf8: invalid UTF-8"
     }
-    s
 }
 
 /// Returns the valid UTF-8 sequence length starting at `i`, or `0` if invalid.
-fn valid_utf8_len(data: [int], i: int) -> int {
+fn valid_utf8_len(data: [u8], i: int) -> int {
     let n = data.len()
-    let b0 = data[i]
+    let b0 = data[i].to_int()
     if b0 < 128 {
         return 1
     }
     if b0 >= 194 && b0 <= 223 {
         if i + 1 >= n { return 0 }
-        let b1 = data[i + 1]
+        let b1 = data[i + 1].to_int()
         if b1 >= 128 && b1 <= 191 { return 2 }
         return 0
     }
     if b0 >= 224 && b0 <= 239 {
         if i + 2 >= n { return 0 }
-        let b1 = data[i + 1]
-        let b2 = data[i + 2]
+        let b1 = data[i + 1].to_int()
+        let b2 = data[i + 2].to_int()
         if b2 < 128 || b2 > 191 { return 0 }
         if b0 == 224 {
             if b1 >= 160 && b1 <= 191 { return 3 }
@@ -105,9 +171,9 @@ fn valid_utf8_len(data: [int], i: int) -> int {
     }
     if b0 >= 240 && b0 <= 244 {
         if i + 3 >= n { return 0 }
-        let b1 = data[i + 1]
-        let b2 = data[i + 2]
-        let b3 = data[i + 3]
+        let b1 = data[i + 1].to_int()
+        let b2 = data[i + 2].to_int()
+        let b3 = data[i + 3].to_int()
         if b2 < 128 || b2 > 191 || b3 < 128 || b3 > 191 { return 0 }
         if b0 == 240 {
             if b1 >= 144 && b1 <= 191 { return 4 }
@@ -134,7 +200,7 @@ fn to_utf8_lossy(b: Bytes) -> str {
         if step > 0 {
             let k = 0
             while k < step {
-                out.add(data[i + k])
+                out.add(data[i + k].to_int())
                 k += 1
             }
             i += step
@@ -153,6 +219,14 @@ fn to_utf8_lossy(b: Bytes) -> str {
 fn get(b: Bytes, i: int) -> int! {
     if i < 0 || i >= b.data.len() {
         raise f"bytes::get: index {i} is outside a buffer of {b.data.len()} bytes"
+    }
+    b.data[i].to_int()
+}
+
+/// The byte at index `i`, as a `u8`. Fails when outside the buffer.
+fn get_u8(b: Bytes, i: int) -> u8! {
+    if i < 0 || i >= b.data.len() {
+        raise f"bytes::get_u8: index {i} is outside a buffer of {b.data.len()} bytes"
     }
     b.data[i]
 }
@@ -174,7 +248,7 @@ fn concat(a: Bytes, b: Bytes) -> Bytes {
 
 /// All of `parts` end to end.
 fn join(parts: [Bytes]) -> Bytes {
-    let out: [int] = []
+    let out: [u8] = []
     for p in parts {
         out.extend(p.data)
     }
@@ -271,7 +345,8 @@ fn parse_hex_nibble(b: int) -> int? {
 /// Lowercase hexadecimal text, two digits per byte.
 fn to_hex(b: Bytes) -> str {
     let out: [int] = []
-    for byte in b.data {
+    for raw in b.data {
+        let byte = raw.to_int()
         out.add(hex_nibble((byte >> 4) & 15))
         out.add(hex_nibble(byte & 15))
     }
@@ -285,8 +360,9 @@ fn from_hex(hex: str) -> Bytes! {
     if (bs.len() % 2) != 0 {
         raise "bytes::from_hex: odd number of hex digits"
     }
-    let out: [int] = []
+    let out: [u8] = array::new_filled(0u8, bs.len() div 2)
     let i = 0
+    let j = 0
     while i < bs.len() {
         let hi = parse_hex_nibble(bs[i])? else {
             raise f"bytes::from_hex: invalid hex digit at index {i}"
@@ -294,8 +370,9 @@ fn from_hex(hex: str) -> Bytes! {
         let lo = parse_hex_nibble(bs[i + 1])? else {
             raise f"bytes::from_hex: invalid hex digit at index {i + 1}"
         }
-        out.add((hi << 4) | lo)
+        out[j] = ((hi << 4) | lo).to_u8()
         i += 2
+        j += 1
     }
     Bytes { data: out }
 }
@@ -326,11 +403,11 @@ fn to_base64(b: Bytes) -> str {
     let out: [int] = []
     let i = 0
     while i < n {
-        let b0 = data[i]
+        let b0 = data[i].to_int()
         let has1 = i + 1 < n
         let has2 = i + 2 < n
-        let b1 = if has1 { data[i + 1] } else { 0 }
-        let b2 = if has2 { data[i + 2] } else { 0 }
+        let b1 = if has1 { data[i + 1].to_int() } else { 0 }
+        let b2 = if has2 { data[i + 2].to_int() } else { 0 }
         let triple = (b0 << 16) | (b1 << 8) | b2
         out.add(b64_enc_byte((triple >> 18) & 63))
         out.add(b64_enc_byte((triple >> 12) & 63))
@@ -365,7 +442,7 @@ fn from_base64(b64: str) -> Bytes! {
     if (clean.len() % 4) != 0 {
         raise "bytes::from_base64: invalid base64 length"
     }
-    let out: [int] = []
+    let out: [u8] = []
     let i = 0
     while i < clean.len() {
         let c0 = clean[i]
@@ -383,7 +460,7 @@ fn from_base64(b64: str) -> Bytes! {
                 raise "bytes::from_base64: invalid padding"
             }
             let triple = (v0 << 18) | (v1 << 12)
-            out.add((triple >> 16) & 255)
+            out.add(((triple >> 16) & 255).to_u8())
         } else if c3 == 61 {
             if i + 4 != clean.len() {
                 raise "bytes::from_base64: invalid padding"
@@ -392,8 +469,8 @@ fn from_base64(b64: str) -> Bytes! {
                 raise f"bytes::from_base64: invalid character at index {i + 2}"
             }
             let triple = (v0 << 18) | (v1 << 12) | (v2 << 6)
-            out.add((triple >> 16) & 255)
-            out.add((triple >> 8) & 255)
+            out.add(((triple >> 16) & 255).to_u8())
+            out.add(((triple >> 8) & 255).to_u8())
         } else {
             let v2 = b64_dec_byte(c2)? else {
                 raise f"bytes::from_base64: invalid character at index {i + 2}"
@@ -402,9 +479,9 @@ fn from_base64(b64: str) -> Bytes! {
                 raise f"bytes::from_base64: invalid character at index {i + 3}"
             }
             let triple = (v0 << 18) | (v1 << 12) | (v2 << 6) | v3
-            out.add((triple >> 16) & 255)
-            out.add((triple >> 8) & 255)
-            out.add(triple & 255)
+            out.add(((triple >> 16) & 255).to_u8())
+            out.add(((triple >> 8) & 255).to_u8())
+            out.add((triple & 255).to_u8())
         }
         i += 4
     }
@@ -504,15 +581,15 @@ fn float_to_f32_bits(x: float) -> int {
     sign_bit | ((exp + 127) << 23) | mant
 }
 
-fn f64_bytes_to_float(d: [int], off: int) -> float {
-    let b0 = d[off]
-    let b1 = d[off + 1]
-    let b2 = d[off + 2]
-    let b3 = d[off + 3]
-    let b4 = d[off + 4]
-    let b5 = d[off + 5]
-    let b6 = d[off + 6]
-    let b7 = d[off + 7]
+fn f64_bytes_to_float(d: [u8], off: int) -> float {
+    let b0 = d[off].to_int()
+    let b1 = d[off + 1].to_int()
+    let b2 = d[off + 2].to_int()
+    let b3 = d[off + 3].to_int()
+    let b4 = d[off + 4].to_int()
+    let b5 = d[off + 5].to_int()
+    let b6 = d[off + 6].to_int()
+    let b7 = d[off + 7].to_int()
     let sign = (b7 >> 7) & 1
     let exp = ((b7 & 127) << 4) | ((b6 >> 4) & 15)
     let mant = ((b6 & 15) << 48) | (b5 << 40) | (b4 << 32) | (b3 << 24) | (b2 << 16) | (b1 << 8) | b0
@@ -536,9 +613,9 @@ fn f64_bytes_to_float(d: [int], off: int) -> float {
     if sign == 1 { -mag } else { mag }
 }
 
-fn float_to_f64_bytes(x: float) -> [int] {
+fn float_to_f64_bytes(x: float) -> [u8] {
     if x.is_nan() {
-        return [0, 0, 0, 0, 0, 0, 248, 127]
+        return [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 248u8, 127u8]
     }
     let neg = if x == 0.0 {
         (1.0 / x) < 0.0
@@ -547,11 +624,11 @@ fn float_to_f64_bytes(x: float) -> [int] {
     }
     let sign_top = if neg { 128 } else { 0 }
     if x.is_infinite() {
-        return [0, 0, 0, 0, 0, 0, 240, sign_top | 127]
+        return [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 240u8, (sign_top | 127).to_u8()]
     }
     let a = x.abs()
     if a == 0.0 {
-        return [0, 0, 0, 0, 0, 0, 0, sign_top]
+        return [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, sign_top.to_u8()]
     }
     let exp = 0
     let m = a
@@ -576,41 +653,61 @@ fn float_to_f64_bytes(x: float) -> [int] {
         e_field = exp + 1023
         mant = (m * 4503599627370496.0).to_int() - 4503599627370496
     }
-    let b0 = mant & 255
-    let b1 = (mant >> 8) & 255
-    let b2 = (mant >> 16) & 255
-    let b3 = (mant >> 24) & 255
-    let b4 = (mant >> 32) & 255
-    let b5 = (mant >> 40) & 255
-    let b6 = ((e_field & 15) << 4) | ((mant >> 48) & 15)
-    let b7 = sign_top | ((e_field >> 4) & 127)
+    let b0 = (mant & 255).to_u8()
+    let b1 = ((mant >> 8) & 255).to_u8()
+    let b2 = ((mant >> 16) & 255).to_u8()
+    let b3 = ((mant >> 24) & 255).to_u8()
+    let b4 = ((mant >> 32) & 255).to_u8()
+    let b5 = ((mant >> 40) & 255).to_u8()
+    let b6 = (((e_field & 15) << 4) | ((mant >> 48) & 15)).to_u8()
+    let b7 = (sign_top | ((e_field >> 4) & 127)).to_u8()
     [b0, b1, b2, b3, b4, b5, b6, b7]
 }
 
 // ------------------------------------------------------------ fixed-width readers
 
+/// Unsigned 8-bit int at byte offset `off`.
+fn read_u8(b: Bytes, off: int) -> int! {
+    check_range(b.data, off, 1, "read_u8")?
+    b.data[off].to_int()
+}
+
 /// Unsigned 16-bit little-endian int at byte offset `off`.
 fn read_u16_le(b: Bytes, off: int) -> int! {
     check_range(b.data, off, 2, "read_u16_le")?
-    b.data[off] | (b.data[off + 1] << 8)
+    b.data[off].to_int() | (b.data[off + 1].to_int() << 8)
 }
 
 /// Unsigned 16-bit big-endian int at byte offset `off`.
 fn read_u16_be(b: Bytes, off: int) -> int! {
     check_range(b.data, off, 2, "read_u16_be")?
-    (b.data[off] << 8) | b.data[off + 1]
+    (b.data[off].to_int() << 8) | b.data[off + 1].to_int()
+}
+
+/// Signed 16-bit little-endian int at byte offset `off`.
+fn read_i16_le(b: Bytes, off: int) -> int! {
+    let u = read_u16_le(b, off)?
+    if u >= 32768 { u - 65536 } else { u }
+}
+
+/// Signed 16-bit big-endian int at byte offset `off`.
+fn read_i16_be(b: Bytes, off: int) -> int! {
+    let u = read_u16_be(b, off)?
+    if u >= 32768 { u - 65536 } else { u }
 }
 
 /// Unsigned 32-bit little-endian int at byte offset `off`.
 fn read_u32_le(b: Bytes, off: int) -> int! {
     check_range(b.data, off, 4, "read_u32_le")?
-    b.data[off] | (b.data[off + 1] << 8) | (b.data[off + 2] << 16) | (b.data[off + 3] << 24)
+    let d = b.data
+    d[off].to_int() | (d[off + 1].to_int() << 8) | (d[off + 2].to_int() << 16) | (d[off + 3].to_int() << 24)
 }
 
 /// Unsigned 32-bit big-endian int at byte offset `off`.
 fn read_u32_be(b: Bytes, off: int) -> int! {
     check_range(b.data, off, 4, "read_u32_be")?
-    (b.data[off] << 24) | (b.data[off + 1] << 16) | (b.data[off + 2] << 8) | b.data[off + 3]
+    let d = b.data
+    (d[off].to_int() << 24) | (d[off + 1].to_int() << 16) | (d[off + 2].to_int() << 8) | d[off + 3].to_int()
 }
 
 /// Signed 32-bit little-endian int at byte offset `off`.
@@ -619,12 +716,18 @@ fn read_i32_le(b: Bytes, off: int) -> int! {
     if u >= 2147483648 { u - 4294967296 } else { u }
 }
 
+/// Signed 32-bit big-endian int at byte offset `off`.
+fn read_i32_be(b: Bytes, off: int) -> int! {
+    let u = read_u32_be(b, off)?
+    if u >= 2147483648 { u - 4294967296 } else { u }
+}
+
 /// 64-bit little-endian int at byte offset `off` (two's complement).
 fn read_u64_le(b: Bytes, off: int) -> int! {
     check_range(b.data, off, 8, "read_u64_le")?
     let d = b.data
-    let lo = d[off] | (d[off + 1] << 8) | (d[off + 2] << 16) | (d[off + 3] << 24)
-    let hi = (d[off + 4] << 32) | (d[off + 5] << 40) | (d[off + 6] << 48) | (d[off + 7] << 56)
+    let lo = d[off].to_int() | (d[off + 1].to_int() << 8) | (d[off + 2].to_int() << 16) | (d[off + 3].to_int() << 24)
+    let hi = (d[off + 4].to_int() << 32) | (d[off + 5].to_int() << 40) | (d[off + 6].to_int() << 48) | (d[off + 7].to_int() << 56)
     lo | hi
 }
 
@@ -632,8 +735,8 @@ fn read_u64_le(b: Bytes, off: int) -> int! {
 fn read_u64_be(b: Bytes, off: int) -> int! {
     check_range(b.data, off, 8, "read_u64_be")?
     let d = b.data
-    let hi = (d[off] << 56) | (d[off + 1] << 48) | (d[off + 2] << 40) | (d[off + 3] << 32)
-    let lo = (d[off + 4] << 24) | (d[off + 5] << 16) | (d[off + 6] << 8) | d[off + 7]
+    let hi = (d[off].to_int() << 56) | (d[off + 1].to_int() << 48) | (d[off + 2].to_int() << 40) | (d[off + 3].to_int() << 32)
+    let lo = (d[off + 4].to_int() << 24) | (d[off + 5].to_int() << 16) | (d[off + 6].to_int() << 8) | d[off + 7].to_int()
     hi | lo
 }
 
@@ -642,9 +745,20 @@ fn read_i64_le(b: Bytes, off: int) -> int! {
     read_u64_le(b, off)?
 }
 
+/// Signed 64-bit big-endian int at byte offset `off`.
+fn read_i64_be(b: Bytes, off: int) -> int! {
+    read_u64_be(b, off)?
+}
+
 /// 32-bit little-endian IEEE float at byte offset `off`, widened to `float`.
 fn read_f32_le(b: Bytes, off: int) -> float! {
     let bits = read_u32_le(b, off)?
+    f32_bits_to_float(bits)
+}
+
+/// 32-bit big-endian IEEE float at byte offset `off`, widened to `float`.
+fn read_f32_be(b: Bytes, off: int) -> float! {
+    let bits = read_u32_be(b, off)?
     f32_bits_to_float(bits)
 }
 
@@ -654,40 +768,103 @@ fn read_f64_le(b: Bytes, off: int) -> float! {
     f64_bytes_to_float(b.data, off)
 }
 
+/// 64-bit big-endian IEEE float at byte offset `off`.
+fn read_f64_be(b: Bytes, off: int) -> float! {
+    check_range(b.data, off, 8, "read_f64_be")?
+    let d = b.data
+    let rev: [u8] = [
+        d[off + 7], d[off + 6], d[off + 5], d[off + 4],
+        d[off + 3], d[off + 2], d[off + 1], d[off],
+    ]
+    f64_bytes_to_float(rev, 0)
+}
+
 // ------------------------------------------------------------ fixed-width writers
+
+/// A single byte buffer for `v`. Fails outside `0..=255`.
+fn byte(v: int) -> Bytes! {
+    if v < 0 || v > 255 {
+        raise f"bytes::byte: {v} is outside 0..=255"
+    }
+    Bytes { data: [v.to_u8()] }
+}
 
 /// The 2 little-endian bytes of `v`. Fails outside `0..=65535`.
 fn u16_le(v: int) -> Bytes! {
     if v < 0 || v > 65535 {
         raise f"bytes::u16_le: {v} is outside 0..=65535"
     }
-    Bytes { data: [v & 255, (v >> 8) & 255] }
+    Bytes { data: [(v & 255).to_u8(), ((v >> 8) & 255).to_u8()] }
+}
+
+/// The 2 big-endian bytes of `v`. Fails outside `0..=65535`.
+fn u16_be(v: int) -> Bytes! {
+    if v < 0 || v > 65535 {
+        raise f"bytes::u16_be: {v} is outside 0..=65535"
+    }
+    Bytes { data: [((v >> 8) & 255).to_u8(), (v & 255).to_u8()] }
+}
+
+/// The 2 little-endian bytes of signed `v`. Fails outside `-32768..=32767`.
+fn i16_le(v: int) -> Bytes! {
+    if v < -32768 || v > 32767 {
+        raise f"bytes::i16_le: {v} is outside -32768..=32767"
+    }
+    let u = v & 65535
+    Bytes { data: [(u & 255).to_u8(), ((u >> 8) & 255).to_u8()] }
+}
+
+/// The 2 big-endian bytes of signed `v`. Fails outside `-32768..=32767`.
+fn i16_be(v: int) -> Bytes! {
+    if v < -32768 || v > 32767 {
+        raise f"bytes::i16_be: {v} is outside -32768..=32767"
+    }
+    let u = v & 65535
+    Bytes { data: [((u >> 8) & 255).to_u8(), (u & 255).to_u8()] }
 }
 
 /// The 4 little-endian bytes of `v`. Fails outside `0..=4294967295`.
 fn u32_le(v: int) -> Bytes! {
     check_u32(v, "u32_le")?
-    Bytes { data: [v & 255, (v >> 8) & 255, (v >> 16) & 255, (v >> 24) & 255] }
+    Bytes { data: [(v & 255).to_u8(), ((v >> 8) & 255).to_u8(), ((v >> 16) & 255).to_u8(), ((v >> 24) & 255).to_u8()] }
 }
 
 /// The 4 big-endian bytes of `v`. Fails outside `0..=4294967295`.
 fn u32_be(v: int) -> Bytes! {
     check_u32(v, "u32_be")?
-    Bytes { data: [(v >> 24) & 255, (v >> 16) & 255, (v >> 8) & 255, v & 255] }
+    Bytes { data: [((v >> 24) & 255).to_u8(), ((v >> 16) & 255).to_u8(), ((v >> 8) & 255).to_u8(), (v & 255).to_u8()] }
+}
+
+/// The 4 little-endian bytes of signed `v`. Fails outside `-2147483648..=2147483647`.
+fn i32_le(v: int) -> Bytes! {
+    if v < -2147483648 || v > 2147483647 {
+        raise f"bytes::i32_le: {v} is outside -2147483648..=2147483647"
+    }
+    let u = v & 4294967295
+    Bytes { data: [(u & 255).to_u8(), ((u >> 8) & 255).to_u8(), ((u >> 16) & 255).to_u8(), ((u >> 24) & 255).to_u8()] }
+}
+
+/// The 4 big-endian bytes of signed `v`. Fails outside `-2147483648..=2147483647`.
+fn i32_be(v: int) -> Bytes! {
+    if v < -2147483648 || v > 2147483647 {
+        raise f"bytes::i32_be: {v} is outside -2147483648..=2147483647"
+    }
+    let u = v & 4294967295
+    Bytes { data: [((u >> 24) & 255).to_u8(), ((u >> 16) & 255).to_u8(), ((u >> 8) & 255).to_u8(), (u & 255).to_u8()] }
 }
 
 /// The 8 little-endian bytes of `v` (two's complement).
 fn u64_le(v: int) -> Bytes {
     Bytes {
         data: [
-            v & 255,
-            (v >> 8) & 255,
-            (v >> 16) & 255,
-            (v >> 24) & 255,
-            (v >> 32) & 255,
-            (v >> 40) & 255,
-            (v >> 48) & 255,
-            (v >> 56) & 255,
+            (v & 255).to_u8(),
+            ((v >> 8) & 255).to_u8(),
+            ((v >> 16) & 255).to_u8(),
+            ((v >> 24) & 255).to_u8(),
+            ((v >> 32) & 255).to_u8(),
+            ((v >> 40) & 255).to_u8(),
+            ((v >> 48) & 255).to_u8(),
+            ((v >> 56) & 255).to_u8(),
         ],
     }
 }
@@ -696,14 +873,14 @@ fn u64_le(v: int) -> Bytes {
 fn u64_be(v: int) -> Bytes {
     Bytes {
         data: [
-            (v >> 56) & 255,
-            (v >> 48) & 255,
-            (v >> 40) & 255,
-            (v >> 32) & 255,
-            (v >> 24) & 255,
-            (v >> 16) & 255,
-            (v >> 8) & 255,
-            v & 255,
+            ((v >> 56) & 255).to_u8(),
+            ((v >> 48) & 255).to_u8(),
+            ((v >> 40) & 255).to_u8(),
+            ((v >> 32) & 255).to_u8(),
+            ((v >> 24) & 255).to_u8(),
+            ((v >> 16) & 255).to_u8(),
+            ((v >> 8) & 255).to_u8(),
+            (v & 255).to_u8(),
         ],
     }
 }
@@ -713,15 +890,32 @@ fn i64_le(v: int) -> Bytes {
     u64_le(v)
 }
 
+/// The 8 big-endian bytes of signed `v`.
+fn i64_be(v: int) -> Bytes {
+    u64_be(v)
+}
+
 /// The 4 little-endian bytes of `v` narrowed to a 32-bit IEEE float.
 fn f32_le(v: float) -> Bytes {
     let bits = float_to_f32_bits(v)
-    Bytes { data: [bits & 255, (bits >> 8) & 255, (bits >> 16) & 255, (bits >> 24) & 255] }
+    Bytes { data: [(bits & 255).to_u8(), ((bits >> 8) & 255).to_u8(), ((bits >> 16) & 255).to_u8(), ((bits >> 24) & 255).to_u8()] }
+}
+
+/// The 4 big-endian bytes of `v` narrowed to a 32-bit IEEE float.
+fn f32_be(v: float) -> Bytes {
+    let bits = float_to_f32_bits(v)
+    Bytes { data: [((bits >> 24) & 255).to_u8(), ((bits >> 16) & 255).to_u8(), ((bits >> 8) & 255).to_u8(), (bits & 255).to_u8()] }
 }
 
 /// The 8 little-endian bytes of the 64-bit IEEE float `v`.
 fn f64_le(v: float) -> Bytes {
     Bytes { data: float_to_f64_bytes(v) }
+}
+
+/// The 8 big-endian bytes of the 64-bit IEEE float `v`.
+fn f64_be(v: float) -> Bytes {
+    let le = float_to_f64_bytes(v)
+    Bytes { data: [le[7], le[6], le[5], le[4], le[3], le[2], le[1], le[0]] }
 }
 
 /// A copy of `b` with unsigned 32-bit little-endian `v` written at offset `off`.
@@ -734,11 +928,17 @@ fn write_u32_le(b: Bytes, off: int, v: int) -> Bytes! {
 // ------------------------------------------------------------ methods on Bytes
 
 impl Bytes {
+    fn from_u8_list(xs: [u8]) -> Bytes { from_u8_list(xs) }
+    fn from_int_list(xs: [int]) -> Bytes { from_int_list(xs) }
     fn len(self) -> int { len(self) }
+    fn is_empty(self) -> bool { is_empty(self) }
+    fn to_u8_list(self) -> [u8] { to_u8_list(self) }
     fn to_list(self) -> [int] { to_list(self) }
+    fn eq(self, other: Bytes) -> bool { eq(self, other) }
     fn to_utf8(self) -> str! { to_utf8(self)? }
     fn to_utf8_lossy(self) -> str { to_utf8_lossy(self) }
     fn get(self, i: int) -> int! { get(self, i)? }
+    fn get_u8(self, i: int) -> u8! { get_u8(self, i)? }
     fn slice(self, start: int, end: int) -> Bytes { slice(self, start, end) }
     fn concat(self, other: Bytes) -> Bytes { concat(self, other) }
     fn find(self, needle: Bytes, from: int = 0) -> int { find(self, needle, from) }
@@ -747,17 +947,182 @@ impl Bytes {
     fn patch(self, off: int, data: Bytes) -> Bytes! { patch(self, off, data)? }
     fn to_hex(self) -> str { to_hex(self) }
     fn to_base64(self) -> str { to_base64(self) }
+    fn read_u8(self, off: int) -> int! { read_u8(self, off)? }
     fn read_u16_le(self, off: int) -> int! { read_u16_le(self, off)? }
     fn read_u16_be(self, off: int) -> int! { read_u16_be(self, off)? }
+    fn read_i16_le(self, off: int) -> int! { read_i16_le(self, off)? }
+    fn read_i16_be(self, off: int) -> int! { read_i16_be(self, off)? }
     fn read_u32_le(self, off: int) -> int! { read_u32_le(self, off)? }
     fn read_u32_be(self, off: int) -> int! { read_u32_be(self, off)? }
     fn read_i32_le(self, off: int) -> int! { read_i32_le(self, off)? }
+    fn read_i32_be(self, off: int) -> int! { read_i32_be(self, off)? }
     fn read_u64_le(self, off: int) -> int! { read_u64_le(self, off)? }
     fn read_u64_be(self, off: int) -> int! { read_u64_be(self, off)? }
     fn read_i64_le(self, off: int) -> int! { read_i64_le(self, off)? }
+    fn read_i64_be(self, off: int) -> int! { read_i64_be(self, off)? }
     fn read_f32_le(self, off: int) -> float! { read_f32_le(self, off)? }
+    fn read_f32_be(self, off: int) -> float! { read_f32_be(self, off)? }
     fn read_f64_le(self, off: int) -> float! { read_f64_le(self, off)? }
+    fn read_f64_be(self, off: int) -> float! { read_f64_be(self, off)? }
     fn write_u32_le(self, off: int, v: int) -> Bytes! { write_u32_le(self, off, v)? }
+}
+
+// ------------------------------------------------------------ zero-copy ByteSlice & mutable ByteBuf
+
+/// Offset/length cursor over a `Bytes` buffer for zero-copy streaming codecs.
+struct ByteSlice {
+    buf: Bytes,
+    off: int,
+    end: int,
+}
+
+impl ByteSlice {
+    fn new(buf: Bytes) -> ByteSlice {
+        ByteSlice { buf, off: 0, end: buf.len() }
+    }
+
+    fn sub(buf: Bytes, start: int, end: int) -> ByteSlice {
+        let n = buf.len()
+        let lo = clamp_i(start, 0, n)
+        let hi = clamp_i(end, 0, n)
+        if hi < lo { hi = lo }
+        ByteSlice { buf, off: lo, end: hi }
+    }
+
+    fn remaining(self) -> int { self.end - self.off }
+    fn is_empty(self) -> bool { self.off >= self.end }
+
+    fn to_bytes(self) -> Bytes {
+        slice(self.buf, self.off, self.end)
+    }
+
+    fn read_u8(inout self) -> int! {
+        if self.off >= self.end {
+            raise "ByteSlice::read_u8: unexpected EOF"
+        }
+        let v = self.buf.data[self.off].to_int()
+        self.off += 1
+        v
+    }
+
+    fn read_u16_le(inout self) -> int! {
+        if self.end - self.off < 2 {
+            raise "ByteSlice::read_u16_le: unexpected EOF"
+        }
+        let v = read_u16_le(self.buf, self.off)?
+        self.off += 2
+        v
+    }
+
+    fn read_u32_le(inout self) -> int! {
+        if self.end - self.off < 4 {
+            raise "ByteSlice::read_u32_le: unexpected EOF"
+        }
+        let v = read_u32_le(self.buf, self.off)?
+        self.off += 4
+        v
+    }
+
+    fn read_i64_le(inout self) -> int! {
+        if self.end - self.off < 8 {
+            raise "ByteSlice::read_i64_le: unexpected EOF"
+        }
+        let v = read_i64_le(self.buf, self.off)?
+        self.off += 8
+        v
+    }
+
+    fn read_f64_le(inout self) -> float! {
+        if self.end - self.off < 8 {
+            raise "ByteSlice::read_f64_le: unexpected EOF"
+        }
+        let v = read_f64_le(self.buf, self.off)?
+        self.off += 8
+        v
+    }
+
+    fn read_bytes(inout self, n: int) -> Bytes! {
+        if n < 0 || n > self.end - self.off {
+            raise "ByteSlice::read_bytes: truncated slice"
+        }
+        let out = slice(self.buf, self.off, self.off + n)
+        self.off += n
+        out
+    }
+
+    fn read_utf8(inout self, n: int) -> str! {
+        let raw = self.read_bytes(n)?
+        to_utf8(raw)?
+    }
+}
+
+/// Contiguous mutable `u8` byte builder avoiding O(n^2) concatenation in wire codecs.
+struct ByteBuf {
+    data: [u8],
+}
+
+impl ByteBuf {
+    fn new() -> ByteBuf {
+        ByteBuf { data: [] }
+    }
+
+    fn len(self) -> int { self.data.len() }
+    fn is_empty(self) -> bool { self.data.len() == 0 }
+
+    fn push_u8(inout self, v: int) {
+        self.data.push((v & 255).to_u8())
+    }
+
+    fn push_u16_le(inout self, v: int) {
+        self.data.push((v & 255).to_u8())
+        self.data.push(((v >> 8) & 255).to_u8())
+    }
+
+    fn push_u32_le(inout self, v: int) {
+        self.data.push((v & 255).to_u8())
+        self.data.push(((v >> 8) & 255).to_u8())
+        self.data.push(((v >> 16) & 255).to_u8())
+        self.data.push(((v >> 24) & 255).to_u8())
+    }
+
+    fn push_i64_le(inout self, v: int) {
+        self.data.push((v & 255).to_u8())
+        self.data.push(((v >> 8) & 255).to_u8())
+        self.data.push(((v >> 16) & 255).to_u8())
+        self.data.push(((v >> 24) & 255).to_u8())
+        self.data.push(((v >> 32) & 255).to_u8())
+        self.data.push(((v >> 40) & 255).to_u8())
+        self.data.push(((v >> 48) & 255).to_u8())
+        self.data.push(((v >> 56) & 255).to_u8())
+    }
+
+    fn push_f64_le(inout self, v: float) {
+        let raw = <<v:64-little-float>>
+        self.data.extend(raw.data)
+    }
+
+    fn push_bytes(inout self, b: Bytes) {
+        self.data.extend(b.data)
+    }
+
+    fn push_utf8(inout self, s: str) {
+        let raw = <<s:utf8>>
+        self.data.extend(raw.data)
+    }
+
+    fn align8(inout self) {
+        let rem = self.data.len() & 7
+        if rem != 0 {
+            let pad = 8 - rem
+            for _ in 0..pad {
+                self.data.push(0u8)
+            }
+        }
+    }
+
+    fn to_bytes(self) -> Bytes {
+        Bytes { data: self.data }
+    }
 }
 
 /// Persistent chunk list implementing `std::BytesTree` (immutable scatter-gather byte builder).
@@ -848,6 +1213,8 @@ impl BytesTree {
 
 let hello = from_utf8("héllo")
 check hello.len() == 6
+check !hello.is_empty()
+check empty().is_empty()
 check hello.to_utf8()! == "héllo"
 check (from_list([255])!.to_utf8() catch "bad") == "bad"
 check from_list([65, 255, 66])!.to_utf8_lossy() == "A\u{fffd}B"
@@ -857,6 +1224,7 @@ check from_list([237, 160, 128])!.to_utf8_lossy() == "\u{fffd}\u{fffd}\u{fffd}" 
 check zeros(4).to_list() == [0, 0, 0, 0]
 check zeros(-3).len() == 0
 check (from_list([80, 65, 82])!).get(1)! == 65
+check (from_list([80, 65, 82])!).get_u8(1)! == 65u8
 check (from_list([80, 65, 82])!.get(3) catch -1) == -1
 check (from_list([256]) catch zeros(0)).len() == 0
 
@@ -864,6 +1232,8 @@ let par = from_utf8("PAR1....PAR1")
 check par.slice(0, 4).to_utf8()! == "PAR1"
 check par.slice(-5, 4).to_utf8()! == "PAR1"
 check par.slice(5, 3).len() == 0
+check slice_eq(par, 0, par, 8, 4)
+check !slice_eq(par, 0, par, 4, 4)
 check concat(from_utf8("ab"), from_utf8("cd")).to_utf8()! == "abcd"
 check join([u32_le(4294967295)!, u32_le(0)!]).len() == 8
 check par.starts_with(from_utf8("PAR1"))
@@ -895,14 +1265,21 @@ check png_head.read_u32_be(16)! == 1920
 check png_head.read_u32_be(20)! == 1080
 
 // Little-endian & big-endian integer round-trips
+check byte(0xAB)!.read_u8(0)! == 0xAB
 check from_list([120, 86, 52, 18])!.read_u32_le(0)! == 305419896
 check u16_le(4660)!.read_u16_le(0)! == 4660
 check u16_le(4660)!.read_u16_be(0)! == 13330
+check u16_be(4660)!.read_u16_be(0)! == 4660
+check i16_le(-1234)!.read_i16_le(0)! == -1234
+check i16_be(-1234)!.read_i16_be(0)! == -1234
+check i32_le(-987654)!.read_i32_le(0)! == -987654
+check i32_be(-987654)!.read_i32_be(0)! == -987654
 check u32_be(305419896)!.read_u32_be(0)! == 305419896
 check from_list([255, 255, 255, 255])!.read_i32_le(0)! == -1
 check u64_le(-123456789012345).read_u64_le(0)! == -123456789012345
 check u64_be(-123456789012345).read_u64_be(0)! == -123456789012345
 check i64_le(-42).read_i64_le(0)! == -42
+check i64_be(-42).read_i64_be(0)! == -42
 check write_u32_le(zeros(8), 4, 120)!.read_u32_le(4)! == 120
 check (u16_le(70000) catch zeros(1)).len() == 1
 check (zeros(2).read_u32_le(0) catch -1) == -1
@@ -911,10 +1288,13 @@ check (zeros(2).read_u32_le(0) catch -1) == -1
 check f32_le(0.0).to_hex() == "00000000"
 check f32_le(-0.0).to_hex() == "00000080"
 check f32_le(1.0).to_hex() == "0000803f"
+check f32_be(1.0).to_hex() == "3f800000"
 check f32_le(-42.25).read_f32_le(0)! == -42.25
+check f32_be(-42.25).read_f32_be(0)! == -42.25
 check f32_le(1.0 / 0.0).read_f32_le(0)!.is_infinite()
 check f32_le(0.0 / 0.0).read_f32_le(0)!.is_nan()
 check f64_le(748.5).read_f64_le(0)! == 748.5
+check f64_be(748.5).read_f64_be(0)! == 748.5
 check f64_le(-0.0).to_hex() == "0000000000000080"
 check f64_le(1.5).read_f64_le(0)! == 1.5
 check f64_le(1.0 / 0.0).read_f64_le(0)!.is_infinite()
@@ -923,3 +1303,26 @@ check f64_le(0.0 / 0.0).read_f64_le(0)!.is_nan()
 let min_sub = from_list([1, 0, 0, 0, 0, 0, 0, 0])!.read_f64_le(0)!
 check min_sub > 0.0
 check f64_le(min_sub).to_hex() == "0100000000000000"
+
+// ByteBuf + ByteSlice zero-copy cursor round-trip
+check {
+    let bb = ByteBuf::new()
+    bb.push_u8(0x06)
+    bb.push_u16_le(29)
+    bb.push_u32_le(424242)
+    bb.push_i64_le(-9007199254740993)
+    bb.push_f64_le(-3.5)
+    bb.push_u32_le(3)
+    bb.push_utf8("λ!")
+    bb.align8()
+    let raw = bb.to_bytes()
+    let cur = ByteSlice::new(raw)
+    let tag = cur.read_u8()!
+    let htag = cur.read_u16_le()!
+    let slot = cur.read_u32_le()!
+    let n = cur.read_i64_le()!
+    let x = cur.read_f64_le()!
+    let slen = cur.read_u32_le()!
+    let s = cur.read_utf8(slen)!
+    raw.len() == 32 && tag == 0x06 && htag == 29 && slot == 424242 && n == -9007199254740993 && x == -3.5 && s == "λ!" && cur.remaining() == 2
+}

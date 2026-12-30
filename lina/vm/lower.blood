@@ -1300,7 +1300,30 @@ priv fn method(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, res
         put(mut b, .Div, d.start, p.start, hundred.start, true)
     }
     else if name == "to_float" { put(mut b, .Widen, d.start, p.start) }
-    else if name == "to_int" { put(mut b, .Narrow, d.start, p.start) }
+    else if name == "to_int" {
+        if ty is .Num(n) && n.is_int() {
+            put(mut b, .Copy, d.start, p.start)
+        } else {
+            put(mut b, .Narrow, d.start, p.start)
+        }
+    } else if name == "to_u8" {
+        let mask = literal(mut b, 255)?
+        put(mut b, .BitAnd, d.start, p.start, mask.start)
+    } else if name == "to_u16" {
+        let mask = literal(mut b, 65535)?
+        put(mut b, .BitAnd, d.start, p.start, mask.start)
+    } else if name == "to_u32" {
+        let mask = literal(mut b, 4294967295)?
+        put(mut b, .BitAnd, d.start, p.start, mask.start)
+    } else if name == "to_u64" || name == "to_i64" || name == "to_i32" || name == "to_i16" || name == "to_i8" {
+        put(mut b, .Copy, d.start, p.start)
+    } else if name == "to_f32" {
+        if ty is .Int || (ty is .Num(n) && n.is_int()) {
+            put(mut b, .Widen, d.start, p.start)
+        } else {
+            put(mut b, .Copy, d.start, p.start)
+        }
+    }
     else if name == "sqrt" { put(mut b, .Sqrt, d.start, p.start) }
     else if name == "is_finite" { put(mut b, .Finite, d.start, p.start) }
     else if name == "is_infinite" { put(mut b, .Infinite, d.start, p.start) }
@@ -1668,6 +1691,13 @@ priv fn raw_expr(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, i
             combine(mut b, c, op, lhs, rhs, x, y, at)?
         }
         .Match { scrutinee, arms, .. } => {
+            let has_bitpat = false
+            for arm in arms {
+                if arm.pat is .Variant { owner: .Some(bo), .. } && bo == "__lina_bitpat" { has_bitpat = true }
+            }
+            if has_bitpat {
+                return lower_bit_match(mut b, m, c, id, scrutinee, arms, at)?
+            }
             let x = expression(mut b, m, c, scrutinee)?
             let d = reserve(mut b)?
             let done: Vec<u64> = []
@@ -1735,7 +1765,11 @@ priv fn raw_expr(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, i
         }
         .Loop(body) => repeat_block(mut b, m, c, body)?
         .Block(inner) => block(mut b, m, c, inner)? ?? literal(mut b, 0)?
-        .Call { callee, args } | .GenericCall { callee, args, .. } => match target {
+        .Call { callee, args } | .GenericCall { callee, args, .. } => {
+            if m.expr(callee).kind is .Name("__lina_bitstring") {
+                return lower_bitstring_expr(mut b, m, c, id, args, at)?
+            }
+            match target {
             .Fn(_) | .PactMethod(_, _) => call(mut b, m, c, target, .None, args, at, .Some(c.expr_ty[id.raw].clone()))?
             .LibCall(mi, fi) => {
                 let module_info = c.lib_mods[mi]
@@ -1882,6 +1916,7 @@ priv fn raw_expr(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, i
                 result
             }
             _ => fail unsupported(at, "call")
+        }
         }
         .MethodCall { recv, name, args } | .GenericMethodCall { recv, name, args, .. } => {
             if target is .ServiceCall(si, oi) {
@@ -2639,4 +2674,593 @@ priv fn quantity_spec(mut b: Builder, c: lina.check.Checked, ty: lina.check.Ty, 
     let formatted = reserve(mut b)?
     put(mut b, .Spec, formatted.start, shown.start, index)
     formatted
+}
+
+// --- Bitstring (`<<...>>`) expression and pattern lowering (`r[lina.bitsyntax.*]`) ---
+
+priv fn parse_bitpat_idx(name: str) -> u64 {
+    let acc: u64 = 0
+    for i in 0..name.len() {
+        let ch = name.byte(i)
+        if ch >= '0' && ch <= '9' { acc = acc * 10 + (ch - '0').to_u64() }
+    }
+    acc
+}
+
+priv fn bytes_struct_tag(c: lina.check.Checked, ty: lina.check.Ty) -> i64 {
+    match c.unwrap_refined(ty) {
+        .Struct(s) => s.to_i64() + 1
+        _ => 0
+    }
+}
+
+priv fn find_bytes_fn(c: lina.check.Checked, base: str) -> Option<u32> {
+    let qual = "bytes::$base"
+    for i in 0..c.fns.len() {
+        if c.fns[i].owner.is_none() && (c.fns[i].name == qual || c.fns[i].name == base) {
+            return .Some(i.to_u32())
+        }
+    }
+    .None
+}
+
+priv fn bit_write_int_vm(
+    mut b: Builder,
+    buf: Place,
+    bit_off: Place,
+    val: Place,
+    width_bits: Place,
+    fixed_bits: Option<u64>,
+    big: bool,
+    aligned: bool,
+    at: lina.syntax.Span,
+) fails { Refusal } {
+    let ff = literal(mut b, 255)?
+    if aligned {
+        if fixed_bits is .Some(w) && (w == 8 || w == 16 || w == 32 || w == 64) {
+            let nbytes = w / 8
+            for i in 0..nbytes {
+                let sh_amt: i64 = if big { ((nbytes - 1 - i) * 8).to_i64() } else { (i * 8).to_i64() }
+                let shifted = if sh_amt == 0 {
+                    val
+                } else {
+                    let sh = literal(mut b, sh_amt)?
+                    binary(mut b, .Shr, val, sh, false, at)?
+                }
+                let byte = binary(mut b, .BitAnd, shifted, ff, false, at)?
+                put(mut b, .Append, buf.start, byte.start)
+            }
+            let w_lit = literal(mut b, w.to_i64())?
+            put(mut b, .Add, bit_off.start, bit_off.start, w_lit.start)
+            return
+        }
+    }
+    // General bit-level write loop: `for idx in 0..width_bits`
+    let zero = literal(mut b, 0)?
+    let one = literal(mut b, 1)?
+    let seven = literal(mut b, 7)?
+    let eight = literal(mut b, 8)?
+    let idx = literal(mut b, 0)?
+    let loop_top = b.tape.len().to_i64()
+    let cond = binary(mut b, .Lt, idx, width_bits, false, at)?
+    let exit_pc = branch(mut b, .Unless, cond.start)
+    let pos = binary(mut b, .Add, bit_off, idx, false, at)?
+    let byte_idx = binary(mut b, .IntDiv, pos, eight, false, at)?
+    let bit_in_byte = binary(mut b, .Rem, pos, eight, false, at)?
+    // Ensure `buf.len() > byte_idx`
+    let grow_top = b.tape.len().to_i64()
+    let cur_len = unary(mut b, .Length, buf)?
+    let need_grow = binary(mut b, .Le, cur_len, byte_idx, false, at)?
+    let grow_done = branch(mut b, .Unless, need_grow.start)
+    put(mut b, .Append, buf.start, zero.start)
+    put(mut b, .Jump, grow_top)
+    patch(mut b, grow_done)
+    let src_shift = if big {
+        let wm1 = binary(mut b, .Sub, width_bits, one, false, at)?
+        binary(mut b, .Sub, wm1, idx, false, at)?
+    } else {
+        idx
+    }
+    let shifted = binary(mut b, .Shr, val, src_shift, false, at)?
+    let bit = binary(mut b, .BitAnd, shifted, one, false, at)?
+    let mask_shift = if big { binary(mut b, .Sub, seven, bit_in_byte, false, at)? } else { bit_in_byte }
+    let mask = binary(mut b, .Shl, one, mask_shift, false, at)?
+    let cur = project(mut b, buf, byte_idx)?
+    let is_set = binary(mut b, .Ne, bit, zero, false, at)?
+    let set_skip = branch(mut b, .Unless, is_set.start)
+    let with_bit = binary(mut b, .BitOr, cur, mask, false, at)?
+    put(mut b, .Store, buf.start, with_bit.start, byte_idx.start)
+    let done_bit = branch(mut b, .Jump)
+    patch(mut b, set_skip)
+    let inv_mask = unary(mut b, .BitNot, mask)?
+    let cleared = binary(mut b, .BitAnd, cur, inv_mask, false, at)?
+    put(mut b, .Store, buf.start, cleared.start, byte_idx.start)
+    patch(mut b, done_bit)
+    put(mut b, .Add, idx.start, idx.start, one.start)
+    put(mut b, .Jump, loop_top)
+    patch(mut b, exit_pc)
+    put(mut b, .Add, bit_off.start, bit_off.start, width_bits.start)
+}
+
+priv fn bit_write_bytes_vm(mut b: Builder, buf: Place, bit_off: Place, src: Place, aligned: bool, at: lina.syntax.Span) fails { Refusal } {
+    let eight = literal(mut b, 8)?
+    if aligned {
+        put(mut b, .Add, buf.start, buf.start, src.start)
+        let n = unary(mut b, .Length, src)?
+        let nbits = binary(mut b, .Mul, n, eight, false, at)?
+        put(mut b, .Add, bit_off.start, bit_off.start, nbits.start)
+        return
+    }
+    let one = literal(mut b, 1)?
+    let n = unary(mut b, .Length, src)?
+    let idx = literal(mut b, 0)?
+    let loop_top = b.tape.len().to_i64()
+    let cond = binary(mut b, .Lt, idx, n, false, at)?
+    let exit_pc = branch(mut b, .Unless, cond.start)
+    let item = project(mut b, src, idx)?
+    bit_write_int_vm(mut b, buf, bit_off, item, eight, .Some(8), true, false, at)?
+    put(mut b, .Add, idx.start, idx.start, one.start)
+    put(mut b, .Jump, loop_top)
+    patch(mut b, exit_pc)
+}
+
+priv fn bit_write_bytes_sized_vm(mut b: Builder, buf: Place, bit_off: Place, src: Place, n_bytes: Place, aligned: bool, at: lina.syntax.Span) fails { Refusal } {
+    let zero = literal(mut b, 0)?
+    let one = literal(mut b, 1)?
+    let eight = literal(mut b, 8)?
+    let src_len = unary(mut b, .Length, src)?
+    let idx = literal(mut b, 0)?
+    let loop_top = b.tape.len().to_i64()
+    let cond = binary(mut b, .Lt, idx, n_bytes, false, at)?
+    let exit_pc = branch(mut b, .Unless, cond.start)
+    let byte = literal(mut b, 0)?
+    let in_src = binary(mut b, .Lt, idx, src_len, false, at)?
+    let skip = branch(mut b, .Unless, in_src.start)
+    let item = project(mut b, src, idx)?
+    put(mut b, .Copy, byte.start, item.start)
+    patch(mut b, skip)
+    if aligned {
+        let ff = literal(mut b, 255)?
+        let masked = binary(mut b, .BitAnd, byte, ff, false, at)?
+        put(mut b, .Append, buf.start, masked.start)
+        put(mut b, .Add, bit_off.start, bit_off.start, eight.start)
+    } else {
+        bit_write_int_vm(mut b, buf, bit_off, byte, eight, .Some(8), true, false, at)?
+    }
+    put(mut b, .Add, idx.start, idx.start, one.start)
+    put(mut b, .Jump, loop_top)
+    patch(mut b, exit_pc)
+    let _ = zero
+}
+
+priv fn lower_bitstring_expr(
+    mut b: Builder,
+    m: lina.syntax.Module,
+    c: lina.check.Checked,
+    id: lina.syntax.ExprId,
+    args: [lina.syntax.Arg],
+    at: lina.syntax.Span,
+) -> Place fails { Refusal } {
+    let specs: Vec<lina.syntax.BitSegSpec> = m.bit_exprs.lookup(id.raw) ?? []
+    let buf = pack_values(mut b, [])?
+    let bit_off = literal(mut b, 0)?
+    let aligned = true
+    let zero = literal(mut b, 0)?
+    let seven = literal(mut b, 7)?
+    let eight = literal(mut b, 8)?
+    for i in 0..args.len() {
+        let val = expression(mut b, m, c, args[i].value)?
+        if i < specs.len() {
+            let sp = specs[i]
+            let big = sp.endian == .Big
+            let unit: i64 = sp.unit.to_i64()
+            match sp.kind {
+                .Int => {
+                    let (w_place, fixed_w): (Place, Option<u64>) = if sp.fixed_size is .Some(n) {
+                        let bits = n * sp.unit.to_u64()
+                        (literal(mut b, bits.to_i64())?, .Some(bits))
+                    } else if sp.size_expr is .Some(se) {
+                        let sv = expression(mut b, m, c, se)?
+                        let u_lit = literal(mut b, unit)?
+                        (binary(mut b, .Mul, sv, u_lit, false, at)?, .None)
+                    } else {
+                        (literal(mut b, 8)?, .Some(8))
+                    }
+                    bit_write_int_vm(mut b, buf, bit_off, val, w_place, fixed_w, big, aligned, at)?
+                    if fixed_w is .Some(w) {
+                        if w % 8 != 0 { aligned = false }
+                    } else {
+                        aligned = false
+                    }
+                }
+                .Float => {
+                    let w: u64 = if sp.fixed_size is .Some(n) { n * sp.unit.to_u64() } else { 64 }
+                    let fval = if c.expr_ty[args[i].value.raw] is .Int {
+                        let wv = reserve(mut b)?
+                        put(mut b, .Widen, wv.start, val.start)
+                        wv
+                    } else { val }
+                    let fn_name = if w == 32 { if big { "f32_be" } else { "f32_le" } } else { if big { "f64_be" } else { "f64_le" } }
+                    let .Some(fi) = find_bytes_fn(c, fn_name) else { fail unsupported(at, "bitstring float helper `$fn_name`") }
+                    let fn_val = function(mut b, fi, [])?
+                    let encoded = invoke(mut b, c, .Fn(fi), fn_val, [fval])?
+                    let raw = project(mut b, encoded, zero)?
+                    bit_write_bytes_vm(mut b, buf, bit_off, raw, aligned, at)?
+                }
+                .Utf8 => {
+                    let raw = unary(mut b, .Bytes, val)?
+                    bit_write_bytes_vm(mut b, buf, bit_off, raw, aligned, at)?
+                }
+                .Bytes => {
+                    let src = project(mut b, val, zero)?
+                    if sp.fixed_size is .Some(n) {
+                        let nb = literal(mut b, ((n * sp.unit.to_u64() + 7) / 8).to_i64())?
+                        bit_write_bytes_sized_vm(mut b, buf, bit_off, src, nb, aligned, at)?
+                    } else if sp.size_expr is .Some(se) {
+                        let sv = expression(mut b, m, c, se)?
+                        let nb = if unit == 8 {
+                            sv
+                        } else {
+                            let u_lit = literal(mut b, unit)?
+                            let prod = binary(mut b, .Mul, sv, u_lit, false, at)?
+                            let p7 = binary(mut b, .Add, prod, seven, false, at)?
+                            binary(mut b, .IntDiv, p7, eight, false, at)?
+                        }
+                        bit_write_bytes_sized_vm(mut b, buf, bit_off, src, nb, aligned, at)?
+                    } else {
+                        bit_write_bytes_vm(mut b, buf, bit_off, src, aligned, at)?
+                    }
+                }
+            }
+        } else {
+            bit_write_int_vm(mut b, buf, bit_off, val, eight, .Some(8), true, aligned, at)?
+        }
+    }
+    let tag = bytes_struct_tag(c, c.expr_ty[id.raw])
+    pack_values(mut b, [buf], 0, tag)?
+}
+
+priv fn bit_read_int_vm(
+    mut b: Builder,
+    buf: Place,
+    bit_off: Place,
+    width_bits: Place,
+    fixed_bits: Option<u64>,
+    big: bool,
+    signed: bool,
+    aligned: bool,
+    at: lina.syntax.Span,
+) -> Place fails { Refusal } {
+    let one = literal(mut b, 1)?
+    let seven = literal(mut b, 7)?
+    let eight = literal(mut b, 8)?
+    let ff = literal(mut b, 255)?
+    let acc = literal(mut b, 0)?
+    if aligned {
+        if fixed_bits is .Some(w) && (w == 8 || w == 16 || w == 32 || w == 64) {
+            let nbytes = w / 8
+            let base = binary(mut b, .IntDiv, bit_off, eight, false, at)?
+            for i in 0..nbytes {
+                let off_i = if i == 0 {
+                    base
+                } else {
+                    let i_lit = literal(mut b, i.to_i64())?
+                    binary(mut b, .Add, base, i_lit, false, at)?
+                }
+                let raw = project(mut b, buf, off_i)?
+                let byte = binary(mut b, .BitAnd, raw, ff, false, at)?
+                if big {
+                    if i > 0 {
+                        let sh = literal(mut b, 8)?
+                        put(mut b, .Shl, acc.start, acc.start, sh.start)
+                    }
+                    put(mut b, .BitOr, acc.start, acc.start, byte.start)
+                } else {
+                    let part = if i == 0 {
+                        byte
+                    } else {
+                        let sh = literal(mut b, (i * 8).to_i64())?
+                        binary(mut b, .Shl, byte, sh, false, at)?
+                    }
+                    put(mut b, .BitOr, acc.start, acc.start, part.start)
+                }
+            }
+            if signed && w < 64 {
+                let sh = literal(mut b, (64 - w).to_i64())?
+                put(mut b, .Shl, acc.start, acc.start, sh.start)
+                put(mut b, .Shr, acc.start, acc.start, sh.start)
+            }
+            return acc
+        }
+    }
+    // General bit-level read loop
+    let idx = literal(mut b, 0)?
+    let loop_top = b.tape.len().to_i64()
+    let cond = binary(mut b, .Lt, idx, width_bits, false, at)?
+    let exit_pc = branch(mut b, .Unless, cond.start)
+    let pos = binary(mut b, .Add, bit_off, idx, false, at)?
+    let byte_idx = binary(mut b, .IntDiv, pos, eight, false, at)?
+    let bit_in_byte = binary(mut b, .Rem, pos, eight, false, at)?
+    let raw = project(mut b, buf, byte_idx)?
+    let shift_in = if big { binary(mut b, .Sub, seven, bit_in_byte, false, at)? } else { bit_in_byte }
+    let shifted = binary(mut b, .Shr, raw, shift_in, false, at)?
+    let bit = binary(mut b, .BitAnd, shifted, one, false, at)?
+    if big {
+        put(mut b, .Shl, acc.start, acc.start, one.start)
+        put(mut b, .BitOr, acc.start, acc.start, bit.start)
+    } else {
+        let placed = binary(mut b, .Shl, bit, idx, false, at)?
+        put(mut b, .BitOr, acc.start, acc.start, placed.start)
+    }
+    put(mut b, .Add, idx.start, idx.start, one.start)
+    put(mut b, .Jump, loop_top)
+    patch(mut b, exit_pc)
+    if signed {
+        let sixty_four = literal(mut b, 64)?
+        let narrow = binary(mut b, .Lt, width_bits, sixty_four, false, at)?
+        let skip = branch(mut b, .Unless, narrow.start)
+        let sh = binary(mut b, .Sub, sixty_four, width_bits, false, at)?
+        put(mut b, .Shl, acc.start, acc.start, sh.start)
+        put(mut b, .Shr, acc.start, acc.start, sh.start)
+        patch(mut b, skip)
+    }
+    acc
+}
+
+priv fn lower_bit_match(
+    mut b: Builder,
+    m: lina.syntax.Module,
+    c: lina.check.Checked,
+    id: lina.syntax.ExprId,
+    scrutinee: lina.syntax.ExprId,
+    arms: [lina.syntax.MatchArm],
+    at: lina.syntax.Span,
+) -> Place fails { Refusal } {
+    let scrut = expression(mut b, m, c, scrutinee)?
+    let scrut_ty = c.expr_ty[scrutinee.raw]
+    let bytes_tag = bytes_struct_tag(c, scrut_ty)
+    let zero = literal(mut b, 0)?
+    let seven = literal(mut b, 7)?
+    let eight = literal(mut b, 8)?
+    let buf = project(mut b, scrut, zero)?
+    let buf_len = unary(mut b, .Length, buf)?
+    let total_bits = binary(mut b, .Mul, buf_len, eight, false, at)?
+    let d = reserve(mut b)?
+    let done: Vec<u64> = []
+    for i in 0..arms.len() {
+        let arm = arms[i]
+        let end = if i + 1 < arms.len() { arms[i + 1].span.start } else { at.end }
+        let scope = lina.syntax.Span { start: arm.span.start, end }
+        let reject: Vec<u64> = []
+        let saved = b.locals.clone()
+        if arm.pat is .Variant { owner: .Some(bo), name, args, .. } && bo == "__lina_bitpat" {
+            let pidx = parse_bitpat_idx(name)
+            let specs: Vec<lina.syntax.BitSegSpec> = if pidx < m.bit_pats.len() { m.bit_pats[pidx] } else { [] }
+            let ov = literal(mut b, 0)?
+            let aligned = true
+            for si in 0..args.len() {
+                let seg = args[si]
+                let sp = specs[si]
+                let big = sp.endian == .Big
+                let unit: i64 = sp.unit.to_i64()
+                match sp.kind {
+                    .Int => {
+                        let (w_place, fixed_w): (Place, Option<u64>) = if sp.fixed_size is .Some(n) {
+                            let bits = n * sp.unit.to_u64()
+                            (literal(mut b, bits.to_i64())?, .Some(bits))
+                        } else if sp.size_expr is .Some(se) {
+                            let sv = expression(mut b, m, c, se)?
+                            let u_lit = literal(mut b, unit)?
+                            (binary(mut b, .Mul, sv, u_lit, false, at)?, .None)
+                        } else {
+                            (literal(mut b, 8)?, .Some(8))
+                        }
+                        let rem_bits = binary(mut b, .Sub, total_bits, ov, false, at)?
+                        let non_neg = binary(mut b, .Ge, w_place, zero, false, at)?
+                        reject.push(branch(mut b, .Unless, non_neg.start))
+                        let has = binary(mut b, .Le, w_place, rem_bits, false, at)?
+                        reject.push(branch(mut b, .Unless, has.start))
+                        let val = bit_read_int_vm(mut b, buf, ov, w_place, fixed_w, big, sp.signed, aligned, at)?
+                        match seg {
+                            .Bind { name: bn, .. } => bind_body(mut b, m, c, scope, bn, val)
+                            .Wild(_) => {}
+                            .Lit(le) => {
+                                let expected = expression(mut b, m, c, le)?
+                                let ok = binary(mut b, .Eq, val, expected, false, at)?
+                                reject.push(branch(mut b, .Unless, ok.start))
+                            }
+                            .NegLit(le) => {
+                                let expected = expression(mut b, m, c, le)?
+                                let neg = binary(mut b, .Sub, zero, expected, false, at)?
+                                let ok = binary(mut b, .Eq, val, neg, false, at)?
+                                reject.push(branch(mut b, .Unless, ok.start))
+                            }
+                            _ => {}
+                        }
+                        put(mut b, .Add, ov.start, ov.start, w_place.start)
+                        if fixed_w is .Some(w) {
+                            if w % 8 != 0 { aligned = false }
+                        } else {
+                            aligned = false
+                        }
+                    }
+                    .Float => {
+                        let w: u64 = if sp.fixed_size is .Some(n) { n * sp.unit.to_u64() } else { 64 }
+                        let nbytes: i64 = (w / 8).to_i64()
+                        let w_place = literal(mut b, w.to_i64())?
+                        let rem_bits = binary(mut b, .Sub, total_bits, ov, false, at)?
+                        let has = binary(mut b, .Le, w_place, rem_bits, false, at)?
+                        reject.push(branch(mut b, .Unless, has.start))
+                        // Read `nbytes` bytes into a slice/list and decode via `bytes::read_f{32,64}_{le,be}`.
+                        let slice_buf = if aligned {
+                            let start_b = binary(mut b, .IntDiv, ov, eight, false, at)?
+                            let n_lit = literal(mut b, nbytes)?
+                            let end_b = binary(mut b, .Add, start_b, n_lit, false, at)?
+                            let s = reserve(mut b)?
+                            put(mut b, .Slice, s.start, buf.start, start_b.start, false, end_b.start)
+                            s
+                        } else {
+                            let tmp = pack_values(mut b, [])?
+                            let cur_off = snapshot(mut b, ov)?
+                            for _k in 0..nbytes {
+                                let bv = bit_read_int_vm(mut b, buf, cur_off, eight, .Some(8), true, false, false, at)?
+                                put(mut b, .Append, tmp.start, bv.start)
+                                put(mut b, .Add, cur_off.start, cur_off.start, eight.start)
+                            }
+                            tmp
+                        }
+                        let tmp_bytes = pack_values(mut b, [slice_buf], 0, bytes_tag)?
+                        let fn_name = if w == 32 { if big { "read_f32_be" } else { "read_f32_le" } } else { if big { "read_f64_be" } else { "read_f64_le" } }
+                        let .Some(fi) = find_bytes_fn(c, fn_name) else { fail unsupported(at, "bitstring float reader `$fn_name`") }
+                        let fn_val = function(mut b, fi, [])?
+                        let val = invoke(mut b, c, .Fn(fi), fn_val, [tmp_bytes, zero])?
+                        match seg {
+                            .Bind { name: bn, .. } => bind_body(mut b, m, c, scope, bn, val)
+                            .Wild(_) => {}
+                            .Lit(le) => {
+                                let expected = expression(mut b, m, c, le)?
+                                let ok = binary(mut b, .Eq, val, expected, true, at)?
+                                reject.push(branch(mut b, .Unless, ok.start))
+                            }
+                            .NegLit(le) => {
+                                let expected = expression(mut b, m, c, le)?
+                                let fz = literal(mut b, 0, -0.0, true)?
+                                let neg = binary(mut b, .Sub, fz, expected, true, at)?
+                                let ok = binary(mut b, .Eq, val, neg, true, at)?
+                                reject.push(branch(mut b, .Unless, ok.start))
+                            }
+                            _ => {}
+                        }
+                        put(mut b, .Add, ov.start, ov.start, w_place.start)
+                    }
+                    .Bytes => {
+                        let rem_mod = binary(mut b, .Rem, ov, eight, false, at)?
+                        let is_aligned = binary(mut b, .Eq, rem_mod, zero, false, at)?
+                        reject.push(branch(mut b, .Unless, is_aligned.start))
+                        let start_b = binary(mut b, .IntDiv, ov, eight, false, at)?
+                        if sp.fixed_size is .None && sp.size_expr is .None {
+                            if seg is .Bind { name: bn, .. } {
+                                let sliced = reserve(mut b)?
+                                put(mut b, .Slice, sliced.start, buf.start, start_b.start, false, buf_len.start)
+                                let wrapped = pack_values(mut b, [sliced], 0, bytes_tag)?
+                                bind_body(mut b, m, c, scope, bn, wrapped)
+                            }
+                            put(mut b, .Copy, ov.start, total_bits.start)
+                        } else {
+                            let nb = if sp.fixed_size is .Some(n) {
+                                literal(mut b, ((n * sp.unit.to_u64() + 7) / 8).to_i64())?
+                            } else if sp.size_expr is .Some(se) {
+                                let sv = expression(mut b, m, c, se)?
+                                if unit == 8 {
+                                    sv
+                                } else {
+                                    let u_lit = literal(mut b, unit)?
+                                    let prod = binary(mut b, .Mul, sv, u_lit, false, at)?
+                                    let p7 = binary(mut b, .Add, prod, seven, false, at)?
+                                    binary(mut b, .IntDiv, p7, eight, false, at)?
+                                }
+                            } else {
+                                literal(mut b, 0)?
+                            }
+                            let non_neg = binary(mut b, .Ge, nb, zero, false, at)?
+                            reject.push(branch(mut b, .Unless, non_neg.start))
+                            let rem_b = binary(mut b, .Sub, buf_len, start_b, false, at)?
+                            let has = binary(mut b, .Le, nb, rem_b, false, at)?
+                            reject.push(branch(mut b, .Unless, has.start))
+                            let end_b = binary(mut b, .Add, start_b, nb, false, at)?
+                            if seg is .Bind { name: bn, .. } {
+                                let sliced = reserve(mut b)?
+                                put(mut b, .Slice, sliced.start, buf.start, start_b.start, false, end_b.start)
+                                let wrapped = pack_values(mut b, [sliced], 0, bytes_tag)?
+                                bind_body(mut b, m, c, scope, bn, wrapped)
+                            }
+                            let nbits = binary(mut b, .Mul, nb, eight, false, at)?
+                            put(mut b, .Add, ov.start, ov.start, nbits.start)
+                        }
+                    }
+                    .Utf8 => {
+                        let rem_mod = binary(mut b, .Rem, ov, eight, false, at)?
+                        let is_aligned = binary(mut b, .Eq, rem_mod, zero, false, at)?
+                        reject.push(branch(mut b, .Unless, is_aligned.start))
+                        let start_b = binary(mut b, .IntDiv, ov, eight, false, at)?
+                        if seg is .Lit(le) {
+                            let lit_str = expression(mut b, m, c, le)?
+                            let lit_bs = unary(mut b, .Bytes, lit_str)?
+                            let lit_len = unary(mut b, .Length, lit_bs)?
+                            let rem_b = binary(mut b, .Sub, buf_len, start_b, false, at)?
+                            let has = binary(mut b, .Le, lit_len, rem_b, false, at)?
+                            reject.push(branch(mut b, .Unless, has.start))
+                            let end_b = binary(mut b, .Add, start_b, lit_len, false, at)?
+                            let sliced = reserve(mut b)?
+                            put(mut b, .Slice, sliced.start, buf.start, start_b.start, false, end_b.start)
+                            let eq = binary(mut b, .Eq, sliced, lit_bs, false, at)?
+                            reject.push(branch(mut b, .Unless, eq.start))
+                            let nbits = binary(mut b, .Mul, lit_len, eight, false, at)?
+                            put(mut b, .Add, ov.start, ov.start, nbits.start)
+                        } else if sp.fixed_size is .None && sp.size_expr is .None {
+                            let sliced = reserve(mut b)?
+                            put(mut b, .Slice, sliced.start, buf.start, start_b.start, false, buf_len.start)
+                            let decoded = unary(mut b, .FromBytes, sliced)?
+                            let ok = unary(mut b, .Present, decoded)?
+                            reject.push(branch(mut b, .Unless, ok.start))
+                            if seg is .Bind { name: bn, .. } {
+                                bind_body(mut b, m, c, scope, bn, decoded)
+                            }
+                            put(mut b, .Copy, ov.start, total_bits.start)
+                        } else {
+                            let nb = if sp.fixed_size is .Some(n) {
+                                literal(mut b, ((n * sp.unit.to_u64() + 7) / 8).to_i64())?
+                            } else if sp.size_expr is .Some(se) {
+                                let sv = expression(mut b, m, c, se)?
+                                if unit == 8 {
+                                    sv
+                                } else {
+                                    let u_lit = literal(mut b, unit)?
+                                    let prod = binary(mut b, .Mul, sv, u_lit, false, at)?
+                                    let p7 = binary(mut b, .Add, prod, seven, false, at)?
+                                    binary(mut b, .IntDiv, p7, eight, false, at)?
+                                }
+                            } else {
+                                literal(mut b, 0)?
+                            }
+                            let non_neg = binary(mut b, .Ge, nb, zero, false, at)?
+                            reject.push(branch(mut b, .Unless, non_neg.start))
+                            let rem_b = binary(mut b, .Sub, buf_len, start_b, false, at)?
+                            let has = binary(mut b, .Le, nb, rem_b, false, at)?
+                            reject.push(branch(mut b, .Unless, has.start))
+                            let end_b = binary(mut b, .Add, start_b, nb, false, at)?
+                            let sliced = reserve(mut b)?
+                            put(mut b, .Slice, sliced.start, buf.start, start_b.start, false, end_b.start)
+                            let decoded = unary(mut b, .FromBytes, sliced)?
+                            let ok = unary(mut b, .Present, decoded)?
+                            reject.push(branch(mut b, .Unless, ok.start))
+                            if seg is .Bind { name: bn, .. } {
+                                bind_body(mut b, m, c, scope, bn, decoded)
+                            }
+                            let nbits = binary(mut b, .Mul, nb, eight, false, at)?
+                            put(mut b, .Add, ov.start, ov.start, nbits.start)
+                        }
+                    }
+                }
+            }
+            let exact = binary(mut b, .Eq, ov, total_bits, false, at)?
+            reject.push(branch(mut b, .Unless, exact.start))
+        } else {
+            pattern(mut b, m, c, scope, arm.pat, scrut_ty, scrut, mut reject)?
+        }
+        if arm.guard is .Some(g) {
+            let ok = expression(mut b, m, c, g)?
+            reject.push(branch(mut b, .Unless, ok.start))
+        }
+        let v = expression(mut b, m, c, arm.body)?
+        copy_into(mut b, d, v)?
+        done.push(branch(mut b, .Jump))
+        for pc in reject { patch(mut b, pc) }
+        b.locals = saved
+    }
+    let msg = text_value(mut b, "no bitstring match arm matched")?
+    let err = unary(mut b, .Raise, msg)?
+    put(mut b, .Require, 0, err.start)
+    for pc in done { patch(mut b, pc) }
+    d
 }

@@ -1,0 +1,1363 @@
+// `std::microkernel`: Pure-Lina′ microkernel-style capability & IPC microkernel.
+//
+// Provides:
+//   1. Generation-checked `CSpace` slots (`(gen << 20) | idx` packed into the 32-bit
+//      `slot` word of `std::tlv`'s `0x06 Handle`) with O(1) free-slot allocation and
+//      deterministic `StaleGeneration` fault detection against ABA reuse.
+//   2. `Keycard` capability handles with monotone `CapRight` bitmask & structured
+//      `CapBadge` attenuation (`DataFrameView`, `TableSink`, `FolderScope`, `AgentGate`,
+//      `IpcSignal`) that fail closed on any authority-widening attempt.
+//   3. Intrusive doubly-linked Capability Derivation Tree (CDT) with O(1) child attach,
+//      O(1) single-node delete/reparent, and O(k) recursive subtree revocation
+//      (`CNode_Revoke`: O(1) per revoked descendant, zero linear scans).
+//   4. Binary-TLV fastpath IPC framing over `std::tlv` (`Endpoint` synchronous rendezvous
+//      with `RIGHT_GRANT` capability transfer + `Notification` asynchronous badge OR-mask).
+//   5. MCS sporadic `SchedContext` fuel/period/deadline budgets driving `HOST_STATUS_OK`,
+//      `HOST_STATUS_YIELD`, and `HOST_STATUS_BUDGET`.
+//
+// Compiles cleanly across native AOT (`lina test`), `lina-vm`, and `tsgen` (browser TS).
+
+use std::bytes;
+use std::bytes::Bytes;
+use std::tlv;
+use std::tlv::TlvValue;
+
+// ── 1. Slot Packing, Host Status Codes & Object Tags ───────────────────────
+
+pub const SLOT_GEN_SHIFT: int = 20
+pub const SLOT_INDEX_MASK: int = 0x000FFFFF
+pub const MAX_GENERATION: int = 0x0FFF
+
+pub const HOST_STATUS_OK: int = 0
+pub const HOST_STATUS_RAISE: int = 1
+pub const HOST_STATUS_YIELD: int = 2
+pub const HOST_STATUS_FAULT: int = -3
+pub const HOST_STATUS_BUDGET: int = -4
+
+// Canonical `u16` handle tags (`slab.rs` 1..=7 + capability kernel objects 8..=13)
+pub const TAG_DATAFRAME: int = 1
+pub const TAG_CHAN: int = 5
+pub const TAG_TABLE_SINK: int = 8
+pub const TAG_FOLDER: int = 9
+pub const TAG_AGENT_GATE: int = 10
+pub const TAG_ENDPOINT: int = 11
+pub const TAG_NOTIFICATION: int = 12
+pub const TAG_SCHED_CTX: int = 13
+
+// Wire `Struct` type_id for binary-TLV IPC frames
+pub const IPC_FRAME_TYPE_ID: int = 0x5E14
+
+// Capability right bitmasks (`CapRight`: closed 8-bit lattice `0..=255`)
+pub const RIGHT_READ: int = 1
+pub const RIGHT_WRITE: int = 2
+pub const RIGHT_APPEND: int = 4
+pub const RIGHT_GRANT: int = 8
+pub const RIGHT_REVOKE: int = 16
+pub const RIGHT_STEER: int = 32
+pub const RIGHT_SPAWN: int = 64
+pub const RIGHT_BYPASS: int = 128
+pub const RIGHT_ALL: int = 255
+
+/// Packs `(gen in 1..=4095, index in 0..=1_048_575)` into the 32-bit `0x06 Handle` slot word.
+pub fn pack_slot(gen: int, index: int) -> int! {
+    if gen < 1 || gen > MAX_GENERATION {
+        raise f"invalid generation {gen} (expected 1..=4095)"
+    }
+    if index < 0 || index > SLOT_INDEX_MASK {
+        raise f"invalid slot index {index} (expected 0..=1048575)"
+    }
+    (gen << SLOT_GEN_SHIFT) | index
+}
+
+/// Unpacks a 32-bit `0x06 Handle` slot word into `(gen, index)`, rejecting generation `0`.
+pub fn unpack_slot(slot: int) -> (int, int)! {
+    if slot < 0 || slot > 0xFFFFFFFF {
+        raise f"slot word {slot} out of u32 range"
+    }
+    let gen = (slot >> SLOT_GEN_SHIFT) & MAX_GENERATION
+    if gen == 0 {
+        raise f"invalid handle slot {slot} (generation 0)"
+    }
+    let idx = slot & SLOT_INDEX_MASK
+    (gen, idx)
+}
+
+/// Monotone 12-bit generation wrap (`1..=4095`, never `0`).
+pub fn next_gen(cur: int) -> int {
+    if cur >= MAX_GENERATION || cur < 1 { 1 } else { cur + 1 }
+}
+
+// ── 2. Kernel Objects, Badges, Keycards, CSpace & Intrusive CDT ────────────
+
+pub enum SinkTable {
+    AllTables,
+    AluAuditLog,
+    MetricsLog,
+}
+
+pub enum AgentScope {
+    AllAgents,
+    HarnessClaude,
+    WorkerOne,
+    WorkerTwo,
+}
+
+pub enum CapBadge {
+    Unbadged,
+    DataFrameView { read_only: bool, max_rows: int },
+    TableSink { page_id: int, table: SinkTable },
+    FolderScope { prefix: str },
+    AgentGate { scope: AgentScope, can_steer: bool, can_bypass: bool, spend_cap: int },
+    IpcSignal { mask: int },
+}
+
+pub struct WireHandle {
+    obj_tag: int,
+    slot: int,
+}
+
+/// Generation-checked capability keycard owned by a domain.
+pub struct Keycard {
+    cspace_id: int,
+    obj_tag: int,
+    slot_word: int,
+    cdt_id: int,
+    rights: int,
+}
+
+/// Binary-TLV framed IPC message delivered across an `Endpoint`.
+pub struct IpcEnvelope {
+    sender_badge: int,
+    label: int,
+    wire_bytes: Bytes,
+    transferred_cap: Keycard?,
+}
+
+/// MCS sporadic scheduling context tracking fuel, period, and deadline bounds.
+pub struct SchedContext {
+    budget_ops: int,
+    remaining_ops: int,
+    period_ticks: int,
+    replenish_at: int,
+    deadline_ticks: int,
+    consumed_total: int,
+    yields: int,
+    throttles: int,
+    deadline_misses: int,
+}
+
+pub enum HostObject {
+    DataFrameObj { rows: int, cols: int },
+    TableSinkObj { page_id: int, appended_rows: int },
+    FolderObj { root_prefix: str, reads: int },
+    AgentSessionObj { scope: AgentScope, steered: int, bypassed: int },
+    EndpointObj { waiting_recv_domain: int, queued_msgs: [IpcEnvelope] },
+    NotificationObj { word: int, waiting_domain: int },
+    SchedContextObj { sc: SchedContext },
+}
+
+pub struct CSlot {
+    occupied: bool,
+    gen: int,
+    obj_id: int,
+    obj_tag: int,
+    rights: int,
+    badge: CapBadge,
+    cdt_id: int,
+}
+
+pub struct CSpace {
+    domain_id: int,
+    slots: [CSlot],
+    free_stack: [int],
+    blocked_on_ep: int,
+    blocked_on_ntfn: int,
+    last_ipc: IpcEnvelope?,
+    last_ntfn_word: int,
+}
+
+/// Intrusive doubly-linked CDT node (`first_child`, `prev_sibling`, `next_sibling`)
+/// enabling O(1) child attach, O(1) single-node delete/reparent, and O(k) subtree revocation.
+pub struct CdtNode {
+    id: int,
+    alive: bool,
+    parent: int,
+    first_child: int,
+    prev_sibling: int,
+    next_sibling: int,
+    cspace_id: int,
+    slot_idx: int,
+    slot_gen: int,
+    obj_id: int,
+    rights: int,
+    badge: CapBadge,
+}
+
+pub enum KernelFault {
+    InvalidCSpace { cspace: int },
+    InvalidSlot { cspace: int, slot: int },
+    EmptySlot { cspace: int, slot: int },
+    StaleGeneration { cspace: int, index: int, expected: int, found: int },
+    TagMismatch { expected: int, found: int },
+    MissingRights { needed: int, held: int },
+    AuthorityWidening { reason: str },
+    BadgeDenied { detail: str },
+    NoFreeSlots { cspace: int },
+    BudgetExhausted { requested: int, remaining: int },
+}
+
+pub enum KernelRes<T> {
+    Ok { state: KernelState, val: T },
+    Err { state: KernelState, fault: KernelFault },
+}
+
+pub struct KernelState {
+    slab: [HostObject],
+    cspaces: [CSpace],
+    cdt: [CdtNode],
+    enforce_ipc_grant: bool,
+}
+
+// ── 3. Attenuation Lattice & Wire Conversions ──────────────────────────────
+
+pub fn obj_tag_of(obj: HostObject) -> int {
+    match obj {
+        HostObject::DataFrameObj { .. } => TAG_DATAFRAME
+        HostObject::TableSinkObj { .. } => TAG_TABLE_SINK
+        HostObject::FolderObj { .. } => TAG_FOLDER
+        HostObject::AgentSessionObj { .. } => TAG_AGENT_GATE
+        HostObject::EndpointObj { .. } => TAG_ENDPOINT
+        HostObject::NotificationObj { .. } => TAG_NOTIFICATION
+        HostObject::SchedContextObj { .. } => TAG_SCHED_CTX
+    }
+}
+
+pub fn sink_table_allows(parent: SinkTable, child: SinkTable) -> bool {
+    match parent {
+        SinkTable::AllTables => true
+        SinkTable::AluAuditLog => match child {
+            SinkTable::AluAuditLog => true
+            _ => false
+        }
+        SinkTable::MetricsLog => match child {
+            SinkTable::MetricsLog => true
+            _ => false
+        }
+    }
+}
+
+pub fn agent_scope_allows(parent: AgentScope, child: AgentScope) -> bool {
+    match parent {
+        AgentScope::AllAgents => true
+        AgentScope::HarnessClaude => match child {
+            AgentScope::HarnessClaude => true
+            AgentScope::WorkerOne => true
+            _ => false
+        }
+        AgentScope::WorkerOne => match child {
+            AgentScope::WorkerOne => true
+            _ => false
+        }
+        AgentScope::WorkerTwo => match child {
+            AgentScope::WorkerTwo => true
+            _ => false
+        }
+    }
+}
+
+/// Segment-aware path prefix check: `"/workspace/docs"` admits
+/// `"/workspace/docs"` and `"/workspace/docs/proposals"`, never
+/// `"/workspace/docs-secret"`.
+pub fn is_subpath(parent_prefix: str, child_prefix: str) -> bool @scans {
+    let p = parent_prefix.trim()
+    let c = child_prefix.trim()
+    if p == "" || !c.starts_with(p) {
+        return false
+    }
+    if c == p || p.ends_with("/") {
+        return true
+    }
+    let rest = c.strip_prefix(p) ?? ""
+    rest.starts_with("/")
+}
+
+pub fn rights_subset(parent_rights: int, child_rights: int) -> bool {
+    child_rights >= 0 && child_rights <= RIGHT_ALL && (child_rights & parent_rights) == child_rights
+}
+
+/// Monotone badge attenuation preorder (`child <= parent` in authority).
+pub fn badge_attenuates(parent: CapBadge, child: CapBadge) -> bool {
+    match parent {
+        CapBadge::Unbadged => true
+        CapBadge::DataFrameView { read_only: p_ro, max_rows: p_max } => match child {
+            CapBadge::DataFrameView { read_only: c_ro, max_rows: c_max } => {
+                (!p_ro || c_ro) && c_max >= 0 && c_max <= p_max
+            }
+            _ => false
+        }
+        CapBadge::TableSink { page_id: p_pg, table: p_tbl } => match child {
+            CapBadge::TableSink { page_id: c_pg, table: c_tbl } => {
+                p_pg == c_pg && sink_table_allows(p_tbl, c_tbl)
+            }
+            _ => false
+        }
+        CapBadge::FolderScope { prefix: p_pre } => match child {
+            CapBadge::FolderScope { prefix: c_pre } => is_subpath(p_pre, c_pre)
+            _ => false
+        }
+        CapBadge::AgentGate { scope: p_sc, can_steer: p_st, can_bypass: p_by, spend_cap: p_cap } => match child {
+            CapBadge::AgentGate { scope: c_sc, can_steer: c_st, can_bypass: c_by, spend_cap: c_cap } => {
+                agent_scope_allows(p_sc, c_sc)
+                    && (!c_st || p_st)
+                    && (!c_by || p_by)
+                    && c_cap >= 0
+                    && c_cap <= p_cap
+            }
+            _ => false
+        }
+        CapBadge::IpcSignal { mask: p_m } => match child {
+            CapBadge::IpcSignal { mask: c_m } => c_m >= 0 && (c_m & p_m) == c_m
+            _ => false
+        }
+    }
+}
+
+pub fn keycard_to_handle(cap: Keycard) -> WireHandle {
+    WireHandle { obj_tag: cap.obj_tag, slot: cap.slot_word }
+}
+
+pub fn handle_to_tlv(h: WireHandle) -> TlvValue {
+    TlvValue::Handle { tag: h.obj_tag, slot: h.slot }
+}
+
+pub fn keycard_to_wire(cap: Keycard) -> TlvValue {
+    TlvValue::Handle { tag: cap.obj_tag, slot: cap.slot_word }
+}
+
+/// Encodes a `Keycard` directly into its 7-byte `0x06 Handle` binary TLV wire frame.
+pub fn keycard_encode_wire(cap: Keycard) -> Bytes! {
+    tlv::encode(keycard_to_wire(cap))
+}
+
+/// Decodes a 7-byte `0x06 Handle` binary TLV wire frame into a `WireHandle`.
+pub fn wire_decode_handle(wire: Bytes) -> WireHandle! {
+    let val = tlv::decode(wire)?
+    match val {
+        TlvValue::Handle { tag, slot } => WireHandle { obj_tag: tag, slot }
+        _ => raise "expected TLV 0x06 Handle frame"
+    }
+}
+
+pub fn res_is_ok<T>(r: KernelRes<T>) -> bool {
+    match r {
+        KernelRes::Ok { .. } => true
+        KernelRes::Err { .. } => false
+    }
+}
+
+pub fn res_is_err<T>(r: KernelRes<T>) -> bool {
+    !res_is_ok(r)
+}
+
+pub fn unwrap_keycard(r: KernelRes<Keycard>) -> (KernelState, Keycard)! {
+    match r {
+        KernelRes::Ok { state, val } => (state, val)
+        KernelRes::Err { .. } => raise "expected KernelRes::Ok<Keycard>"
+    }
+}
+
+pub fn unwrap_wire_cap(r: KernelRes<Keycard>) -> (KernelState, TlvValue)! {
+    let (st, cap) = unwrap_keycard(r)?
+    (st, keycard_to_wire(cap))
+}
+
+pub fn unwrap_int(r: KernelRes<int>) -> (KernelState, int)! {
+    match r {
+        KernelRes::Ok { state, val } => (state, val)
+        KernelRes::Err { .. } => raise "expected KernelRes::Ok<int>"
+    }
+}
+
+pub fn is_stale_fault(f: KernelFault?) -> bool {
+    match f {
+        null => false
+        flt => match flt {
+            KernelFault::StaleGeneration { .. } => true
+            _ => false
+        }
+    }
+}
+
+// ── 4. Kernel Initialization & O(1) CSpace / CDT Operations ────────────────
+
+pub fn kernel_new(num_domains: int, slots_per_cspace: int, enforce_ipc_grant: bool = true) -> KernelState {
+    let cspaces: [CSpace] = []
+    for d in 0..num_domains {
+        let slots: [CSlot] = []
+        let free_stack: [int] = []
+        for i in 0..slots_per_cspace {
+            slots.push(CSlot {
+                occupied: false,
+                gen: 1,
+                obj_id: -1,
+                obj_tag: 0,
+                rights: 0,
+                badge: CapBadge::Unbadged,
+                cdt_id: -1,
+            })
+            // Push in reverse so slot 0 pops first (deterministic LIFO allocation).
+            free_stack.push(slots_per_cspace - 1 - i)
+        }
+        cspaces.push(CSpace {
+            domain_id: d,
+            slots,
+            free_stack,
+            blocked_on_ep: -1,
+            blocked_on_ntfn: -1,
+            last_ipc: null,
+            last_ntfn_word: 0,
+        })
+    }
+    KernelState { slab: [], cspaces, cdt: [], enforce_ipc_grant }
+}
+
+/// O(1) slot allocation popping from `cspace.free_stack`.
+fn alloc_slot_o1(inout cs: CSpace) -> int {
+    if cs.free_stack.len() == 0 {
+        return -1
+    }
+    cs.free_stack.pop()!
+}
+
+/// O(1) intrusive CDT child attachment (inserts `child_id` at head of `parent_id`'s children).
+fn cdt_attach_child(inout cdt: [CdtNode], parent_id: int, child_id: int) {
+    let old_head = cdt[parent_id].first_child
+    cdt[child_id].parent = parent_id
+    cdt[child_id].prev_sibling = -1
+    cdt[child_id].next_sibling = old_head
+    if old_head >= 0 {
+        cdt[old_head].prev_sibling = child_id
+    }
+    cdt[parent_id].first_child = child_id
+}
+
+/// O(1) intrusive CDT unlink of `node_id` from its parent's sibling list.
+fn cdt_unlink_from_parent(inout cdt: [CdtNode], node_id: int) {
+    let p = cdt[node_id].parent
+    let prev = cdt[node_id].prev_sibling
+    let next = cdt[node_id].next_sibling
+    if prev >= 0 {
+        cdt[prev].next_sibling = next
+    } else if p >= 0 {
+        cdt[p].first_child = next
+    }
+    if next >= 0 {
+        cdt[next].prev_sibling = prev
+    }
+    cdt[node_id].parent = -1
+    cdt[node_id].prev_sibling = -1
+    cdt[node_id].next_sibling = -1
+}
+
+/// Mints a root capability and root CDT node (`parent = -1`) for a new slab object.
+pub fn mint_root(
+    k: KernelState,
+    cspace_id: int,
+    obj: HostObject,
+    rights: int,
+    badge: CapBadge,
+) -> KernelRes<Keycard> {
+    if cspace_id < 0 || cspace_id >= k.cspaces.len() {
+        return KernelRes::Err { state: k, fault: KernelFault::InvalidCSpace { cspace: cspace_id } }
+    }
+    if rights < 0 || rights > RIGHT_ALL {
+        return KernelRes::Err {
+            state: k,
+            fault: KernelFault::AuthorityWidening { reason: "root rights outside 0..=255" },
+        }
+    }
+    let cs = k.cspaces[cspace_id]
+    let idx = alloc_slot_o1(&cs)
+    if idx < 0 {
+        return KernelRes::Err { state: k, fault: KernelFault::NoFreeSlots { cspace: cspace_id } }
+    }
+    k.cspaces[cspace_id] = cs
+    let obj_id = k.slab.len()
+    let obj_tag = obj_tag_of(obj)
+    k.slab.push(obj)
+
+    let gen = k.cspaces[cspace_id].slots[idx].gen
+    let cdt_id = k.cdt.len()
+    k.cdt.push(CdtNode {
+        id: cdt_id,
+        alive: true,
+        parent: -1,
+        first_child: -1,
+        prev_sibling: -1,
+        next_sibling: -1,
+        cspace_id,
+        slot_idx: idx,
+        slot_gen: gen,
+        obj_id,
+        rights,
+        badge,
+    })
+    k.cspaces[cspace_id].slots[idx] = CSlot {
+        occupied: true,
+        gen,
+        obj_id,
+        obj_tag,
+        rights,
+        badge,
+        cdt_id,
+    }
+    let word = pack_slot(gen, idx) catch 0
+    KernelRes::Ok {
+        state: k,
+        val: Keycard { cspace_id, obj_tag, slot_word: word, cdt_id, rights },
+    }
+}
+
+/// Resolves a guest-supplied `0x06 Handle { tag, slot }` inside `cspace_id`,
+/// checking non-zero generation, slot liveness, generation match, tag, and rights.
+pub fn resolve_cap(
+    k: KernelState,
+    cspace_id: int,
+    wire: TlvValue,
+    need_rights: int,
+    expected_tag: int = 0,
+) -> (CSlot?, KernelFault?) {
+    if cspace_id < 0 || cspace_id >= k.cspaces.len() {
+        return (null, KernelFault::InvalidCSpace { cspace: cspace_id })
+    }
+    let w_tag = -1
+    let w_slot = -1
+    match wire {
+        TlvValue::Handle { tag, slot } => {
+            w_tag = tag
+            w_slot = slot
+        }
+        _ => return (null, KernelFault::InvalidSlot { cspace: cspace_id, slot: -1 })
+    }
+    let (got_gen, idx) = unpack_slot(w_slot) catch (-1, -1)
+    if got_gen <= 0 {
+        return (null, KernelFault::InvalidSlot { cspace: cspace_id, slot: w_slot })
+    }
+    if idx < 0 || idx >= k.cspaces[cspace_id].slots.len() {
+        return (null, KernelFault::InvalidSlot { cspace: cspace_id, slot: idx })
+    }
+    let rec = k.cspaces[cspace_id].slots[idx]
+    if rec.gen != got_gen {
+        return (
+            null,
+            KernelFault::StaleGeneration {
+                cspace: cspace_id,
+                index: idx,
+                expected: rec.gen,
+                found: got_gen,
+            },
+        )
+    }
+    if !rec.occupied {
+        return (null, KernelFault::EmptySlot { cspace: cspace_id, slot: idx })
+    }
+    if rec.obj_tag != w_tag {
+        return (null, KernelFault::TagMismatch { expected: rec.obj_tag, found: w_tag })
+    }
+    if expected_tag > 0 && rec.obj_tag != expected_tag {
+        return (null, KernelFault::TagMismatch { expected: expected_tag, found: rec.obj_tag })
+    }
+    if (rec.rights & need_rights) != need_rights {
+        return (null, KernelFault::MissingRights { needed: need_rights, held: rec.rights })
+    }
+    (rec, null)
+}
+
+/// Derives an attenuated child capability in `dst_cspace` (`CNode_Mint` / `CNode_Copy`) in O(1).
+/// Cross-CSpace delegation requires `RIGHT_GRANT` on the source capability.
+pub fn derive_cap(
+    k: KernelState,
+    src_cspace: int,
+    src_wire: TlvValue,
+    dst_cspace: int,
+    new_rights: int,
+    new_badge: CapBadge,
+) -> KernelRes<Keycard> {
+    let cross_need = if src_cspace != dst_cspace { RIGHT_GRANT } else { 0 }
+    let (slot_opt, fault_opt) = resolve_cap(k, src_cspace, src_wire, cross_need, 0)
+    if fault_opt != null {
+        return KernelRes::Err { state: k, fault: fault_opt! }
+    }
+    let parent_slot = slot_opt!
+    if dst_cspace < 0 || dst_cspace >= k.cspaces.len() {
+        return KernelRes::Err { state: k, fault: KernelFault::InvalidCSpace { cspace: dst_cspace } }
+    }
+    if !rights_subset(parent_slot.rights, new_rights) {
+        return KernelRes::Err {
+            state: k,
+            fault: KernelFault::AuthorityWidening { reason: "child rights exceed parent rights" },
+        }
+    }
+    if !badge_attenuates(parent_slot.badge, new_badge) {
+        return KernelRes::Err {
+            state: k,
+            fault: KernelFault::AuthorityWidening { reason: "child badge widens parent scope" },
+        }
+    }
+    let dst_cs = k.cspaces[dst_cspace]
+    let dst_idx = alloc_slot_o1(&dst_cs)
+    if dst_idx < 0 {
+        return KernelRes::Err { state: k, fault: KernelFault::NoFreeSlots { cspace: dst_cspace } }
+    }
+    k.cspaces[dst_cspace] = dst_cs
+    let dst_gen = k.cspaces[dst_cspace].slots[dst_idx].gen
+    let child_cdt = k.cdt.len()
+    k.cdt.push(CdtNode {
+        id: child_cdt,
+        alive: true,
+        parent: -1,
+        first_child: -1,
+        prev_sibling: -1,
+        next_sibling: -1,
+        cspace_id: dst_cspace,
+        slot_idx: dst_idx,
+        slot_gen: dst_gen,
+        obj_id: parent_slot.obj_id,
+        rights: new_rights,
+        badge: new_badge,
+    })
+    let cdt_arr = k.cdt
+    cdt_attach_child(&cdt_arr, parent_slot.cdt_id, child_cdt)
+    k.cdt = cdt_arr
+    k.cspaces[dst_cspace].slots[dst_idx] = CSlot {
+        occupied: true,
+        gen: dst_gen,
+        obj_id: parent_slot.obj_id,
+        obj_tag: parent_slot.obj_tag,
+        rights: new_rights,
+        badge: new_badge,
+        cdt_id: child_cdt,
+    }
+    let word = pack_slot(dst_gen, dst_idx) catch 0
+    KernelRes::Ok {
+        state: k,
+        val: Keycard {
+            cspace_id: dst_cspace,
+            obj_tag: parent_slot.obj_tag,
+            slot_word: word,
+            cdt_id: child_cdt,
+            rights: new_rights,
+        },
+    }
+}
+
+/// microkernel `CNode_Delete`: deletes a single capability slot in O(1) (reparenting any
+/// immediate children to its parent or root), bumping the slot generation and
+/// returning the slot to `free_stack`.
+pub fn delete_cap(k: KernelState, cspace_id: int, wire: TlvValue) -> KernelRes<int> {
+    let (slot_opt, fault_opt) = resolve_cap(k, cspace_id, wire, 0, 0)
+    if fault_opt != null {
+        return KernelRes::Err { state: k, fault: fault_opt! }
+    }
+    let target = slot_opt!
+    let nid = target.cdt_id
+    let node = k.cdt[nid]
+    let parent_id = node.parent
+    let cdt_arr = k.cdt
+    // Splice children to parent (or make them roots if parent_id == -1)
+    let ch = cdt_arr[nid].first_child
+    while ch >= 0 {
+        let next_ch = cdt_arr[ch].next_sibling
+        cdt_arr[ch].parent = parent_id
+        cdt_arr[ch].prev_sibling = -1
+        cdt_arr[ch].next_sibling = -1
+        if parent_id >= 0 {
+            cdt_attach_child(&cdt_arr, parent_id, ch)
+        }
+        ch = next_ch
+    }
+    cdt_arr[nid].first_child = -1
+    cdt_unlink_from_parent(&cdt_arr, nid)
+    cdt_arr[nid].alive = false
+    k.cdt = cdt_arr
+
+    let s_idx = node.slot_idx
+    let cur_slot = k.cspaces[cspace_id].slots[s_idx]
+    k.cspaces[cspace_id].slots[s_idx] = CSlot {
+        occupied: false,
+        gen: next_gen(cur_slot.gen),
+        obj_id: -1,
+        obj_tag: 0,
+        rights: 0,
+        badge: CapBadge::Unbadged,
+        cdt_id: -1,
+    }
+    k.cspaces[cspace_id].free_stack.push(s_idx)
+    KernelRes::Ok { state: k, val: 1 }
+}
+
+/// microkernel `CNode_Revoke`: recursively invalidates every transitively derived descendant
+/// in O(1) work per revoked node via intrusive `first_child`/`next_sibling` links
+/// (zero linear scans), clearing each slot, bumping its 12-bit generation counter,
+/// and pushing the freed slot back onto its CSpace `free_stack`.
+pub fn revoke_cap(k: KernelState, cspace_id: int, wire: TlvValue) -> KernelRes<int> @scans {
+    let (slot_opt, fault_opt) = resolve_cap(k, cspace_id, wire, RIGHT_REVOKE, 0)
+    if fault_opt != null {
+        return KernelRes::Err { state: k, fault: fault_opt! }
+    }
+    let target = slot_opt!
+    let root_id = target.cdt_id
+    let first = k.cdt[root_id].first_child
+    if first < 0 {
+        return KernelRes::Ok { state: k, val: 0 }
+    }
+    // Detach entire child chain from `root_id` in O(1)
+    k.cdt[root_id].first_child = -1
+    let stack: [int] = [first]
+    let revoked = 0
+    while stack.len() > 0 {
+        let cur = stack.pop()!
+        let sib = k.cdt[cur].next_sibling
+        if sib >= 0 {
+            stack.push(sib)
+        }
+        let ch = k.cdt[cur].first_child
+        if ch >= 0 {
+            stack.push(ch)
+        }
+        if k.cdt[cur].alive {
+            let cs_id = k.cdt[cur].cspace_id
+            let s_idx = k.cdt[cur].slot_idx
+            k.cdt[cur].alive = false
+            k.cdt[cur].parent = -1
+            k.cdt[cur].first_child = -1
+            k.cdt[cur].prev_sibling = -1
+            k.cdt[cur].next_sibling = -1
+            let cur_slot = k.cspaces[cs_id].slots[s_idx]
+            if cur_slot.occupied && cur_slot.cdt_id == cur {
+                k.cspaces[cs_id].slots[s_idx] = CSlot {
+                    occupied: false,
+                    gen: next_gen(cur_slot.gen),
+                    obj_id: -1,
+                    obj_tag: 0,
+                    rights: 0,
+                    badge: CapBadge::Unbadged,
+                    cdt_id: -1,
+                }
+                k.cspaces[cs_id].free_stack.push(s_idx)
+            }
+            revoked += 1
+        }
+    }
+    KernelRes::Ok { state: k, val: revoked }
+}
+
+// ── 5. Domain Capability Invocations ───────────────────────────────────────
+
+pub fn invoke_dataframe_read(k: KernelState, cspace_id: int, wire: TlvValue, want_write: bool) -> KernelRes<int> {
+    let need = if want_write { RIGHT_READ | RIGHT_WRITE } else { RIGHT_READ }
+    let (slot_opt, fault_opt) = resolve_cap(k, cspace_id, wire, need, TAG_DATAFRAME)
+    if fault_opt != null {
+        return KernelRes::Err { state: k, fault: fault_opt! }
+    }
+    let slot = slot_opt!
+    let total_rows = match k.slab[slot.obj_id] {
+        HostObject::DataFrameObj { rows, .. } => rows
+        _ => 0
+    }
+    match slot.badge {
+        CapBadge::Unbadged => KernelRes::Ok { state: k, val: total_rows }
+        CapBadge::DataFrameView { read_only, max_rows } => {
+            if want_write && read_only {
+                return KernelRes::Err {
+                    state: k,
+                    fault: KernelFault::BadgeDenied { detail: "DataFrameView badge is read-only" },
+                }
+            }
+            let capped = if total_rows < max_rows { total_rows } else { max_rows }
+            KernelRes::Ok { state: k, val: capped }
+        }
+        _ => KernelRes::Err {
+            state: k,
+            fault: KernelFault::BadgeDenied { detail: "incompatible badge for DataFrame" },
+        }
+    }
+}
+
+pub fn invoke_table_append(k: KernelState, cspace_id: int, wire: TlvValue, target_table: SinkTable) -> KernelRes<int> {
+    let (slot_opt, fault_opt) = resolve_cap(k, cspace_id, wire, RIGHT_APPEND, TAG_TABLE_SINK)
+    if fault_opt != null {
+        return KernelRes::Err { state: k, fault: fault_opt! }
+    }
+    let slot = slot_opt!
+    let allowed = match slot.badge {
+        CapBadge::Unbadged => true
+        CapBadge::TableSink { table, .. } => sink_table_allows(table, target_table)
+        _ => false
+    }
+    if !allowed {
+        return KernelRes::Err {
+            state: k,
+            fault: KernelFault::BadgeDenied { detail: "sink badge forbids target table" },
+        }
+    }
+    match k.slab[slot.obj_id] {
+        HostObject::TableSinkObj { page_id, appended_rows } => {
+            let next_rows = appended_rows + 1
+            k.slab[slot.obj_id] = HostObject::TableSinkObj { page_id, appended_rows: next_rows }
+            KernelRes::Ok { state: k, val: next_rows }
+        }
+        _ => KernelRes::Err {
+            state: k,
+            fault: KernelFault::TagMismatch { expected: TAG_TABLE_SINK, found: slot.obj_tag },
+        }
+    }
+}
+
+pub fn invoke_folder_read(k: KernelState, cspace_id: int, wire: TlvValue, rel_path: str) -> KernelRes<int> {
+    let (slot_opt, fault_opt) = resolve_cap(k, cspace_id, wire, RIGHT_READ, TAG_FOLDER)
+    if fault_opt != null {
+        return KernelRes::Err { state: k, fault: fault_opt! }
+    }
+    let slot = slot_opt!
+    let ok_path = match slot.badge {
+        CapBadge::Unbadged => true
+        CapBadge::FolderScope { prefix } => is_subpath(prefix, rel_path)
+        _ => false
+    }
+    if !ok_path {
+        return KernelRes::Err {
+            state: k,
+            fault: KernelFault::BadgeDenied { detail: "path escapes FolderScope badge" },
+        }
+    }
+    match k.slab[slot.obj_id] {
+        HostObject::FolderObj { root_prefix, reads } => {
+            k.slab[slot.obj_id] = HostObject::FolderObj { root_prefix, reads: reads + 1 }
+            KernelRes::Ok { state: k, val: reads + 1 }
+        }
+        _ => KernelRes::Err {
+            state: k,
+            fault: KernelFault::TagMismatch { expected: TAG_FOLDER, found: slot.obj_tag },
+        }
+    }
+}
+
+pub fn invoke_agent_rpc(
+    k: KernelState,
+    cspace_id: int,
+    wire: TlvValue,
+    target: AgentScope,
+    want_bypass: bool,
+    cost: int,
+) -> KernelRes<int> {
+    let need = if want_bypass { RIGHT_STEER | RIGHT_BYPASS } else { RIGHT_STEER }
+    let (slot_opt, fault_opt) = resolve_cap(k, cspace_id, wire, need, TAG_AGENT_GATE)
+    if fault_opt != null {
+        return KernelRes::Err { state: k, fault: fault_opt! }
+    }
+    let slot = slot_opt!
+    let badge_ok = match slot.badge {
+        CapBadge::Unbadged => true
+        CapBadge::AgentGate { scope, can_steer, can_bypass, spend_cap } => {
+            agent_scope_allows(scope, target)
+                && can_steer
+                && (!want_bypass || can_bypass)
+                && cost <= spend_cap
+        }
+        _ => false
+    }
+    if !badge_ok {
+        return KernelRes::Err {
+            state: k,
+            fault: KernelFault::BadgeDenied { detail: "AgentGate badge forbids bypass, target, or spend" },
+        }
+    }
+    match k.slab[slot.obj_id] {
+        HostObject::AgentSessionObj { scope, steered, bypassed } => {
+            let ns = steered + 1
+            let nb = if want_bypass { bypassed + 1 } else { bypassed }
+            k.slab[slot.obj_id] = HostObject::AgentSessionObj { scope, steered: ns, bypassed: nb }
+            KernelRes::Ok { state: k, val: ns + nb * 100 }
+        }
+        _ => KernelRes::Err {
+            state: k,
+            fault: KernelFault::TagMismatch { expected: TAG_AGENT_GATE, found: slot.obj_tag },
+        }
+    }
+}
+
+// ── 6. Binary-TLV Fastpath IPC (`Endpoint` + `Notification`) ───────────────
+
+/// Encodes an IPC message frame as a compact binary `std::tlv` wire buffer.
+pub fn encode_ipc_frame(sender_badge: int, label: int, payload: TlvValue, granted_wire: TlvValue) -> Bytes! {
+    let frame = TlvValue::Struct {
+        type_id: IPC_FRAME_TYPE_ID,
+        fields: [
+            TlvValue::I64(sender_badge),
+            TlvValue::I64(label),
+            payload,
+            granted_wire,
+        ],
+    }
+    tlv::encode(frame)
+}
+
+/// Decodes a binary-TLV IPC frame back into `(sender_badge, label, payload, granted_wire)`.
+pub fn decode_ipc_frame(wire: Bytes) -> (int, int, TlvValue, TlvValue)! {
+    let val = tlv::decode(wire)?
+    match val {
+        TlvValue::Struct { type_id, fields } => {
+            if type_id != IPC_FRAME_TYPE_ID || fields.len() != 4 {
+                raise "invalid IPC TLV frame header"
+            }
+            let badge = match fields[0] {
+                TlvValue::I64(n) => n
+                _ => raise "IPC frame missing sender_badge"
+            }
+            let label = match fields[1] {
+                TlvValue::I64(n) => n
+                _ => raise "IPC frame missing label"
+            }
+            (badge, label, fields[2], fields[3])
+        }
+        _ => raise "expected TLV Struct for IPC frame"
+    }
+}
+
+/// Synchronous Endpoint Send (`ep_send_tlv`): frames `payload` as binary TLV via `std::tlv`,
+/// checks `RIGHT_WRITE` (and `RIGHT_GRANT` when transferring a capability), and either:
+///   - completes fastpath rendezvous (`HOST_STATUS_OK = 0`),
+///   - queues until receiver arrives (`HOST_STATUS_YIELD = 2`), or
+///   - fails closed (`HOST_STATUS_FAULT = -3`).
+pub fn ep_send_tlv(
+    k: KernelState,
+    sender_domain: int,
+    ep_wire: TlvValue,
+    label: int,
+    payload: TlvValue,
+    cap_to_grant: TlvValue?,
+) -> (KernelState, int) {
+    let (ep_opt, flt_opt) = resolve_cap(k, sender_domain, ep_wire, RIGHT_WRITE, TAG_ENDPOINT)
+    if flt_opt != null {
+        return (k, HOST_STATUS_FAULT)
+    }
+    let ep_slot = ep_opt!
+    let sender_mask = match ep_slot.badge {
+        CapBadge::IpcSignal { mask } => mask
+        _ => 0
+    }
+    let waiter = -1
+    let queue: [IpcEnvelope] = []
+    match k.slab[ep_slot.obj_id] {
+        HostObject::EndpointObj { waiting_recv_domain, queued_msgs } => {
+            waiter = waiting_recv_domain
+            queue = queued_msgs
+        }
+        _ => return (k, HOST_STATUS_FAULT)
+    }
+
+    if waiter >= 0 {
+        let granted: Keycard? = null
+        let granted_wire = TlvValue::Null
+        if cap_to_grant != null {
+            let gift = cap_to_grant!
+            if k.enforce_ipc_grant && (ep_slot.rights & RIGHT_GRANT) == 0 {
+                return (k, HOST_STATUS_FAULT)
+            }
+            let gift_need = if k.enforce_ipc_grant { RIGHT_GRANT } else { 0 }
+            let (g_opt, g_flt) = resolve_cap(k, sender_domain, gift, gift_need, 0)
+            if g_flt != null {
+                return (k, HOST_STATUS_FAULT)
+            }
+            let g_slot = g_opt!
+            let dst_cs = k.cspaces[waiter]
+            let dst_idx = alloc_slot_o1(&dst_cs)
+            if dst_idx < 0 {
+                return (k, HOST_STATUS_FAULT)
+            }
+            k.cspaces[waiter] = dst_cs
+            let dst_gen = k.cspaces[waiter].slots[dst_idx].gen
+            let child_cdt = k.cdt.len()
+            let stripped_rights = g_slot.rights & (RIGHT_ALL - RIGHT_REVOKE)
+            k.cdt.push(CdtNode {
+                id: child_cdt,
+                alive: true,
+                parent: -1,
+                first_child: -1,
+                prev_sibling: -1,
+                next_sibling: -1,
+                cspace_id: waiter,
+                slot_idx: dst_idx,
+                slot_gen: dst_gen,
+                obj_id: g_slot.obj_id,
+                rights: stripped_rights,
+                badge: g_slot.badge,
+            })
+            let cdt_arr = k.cdt
+            cdt_attach_child(&cdt_arr, g_slot.cdt_id, child_cdt)
+            k.cdt = cdt_arr
+            k.cspaces[waiter].slots[dst_idx] = CSlot {
+                occupied: true,
+                gen: dst_gen,
+                obj_id: g_slot.obj_id,
+                obj_tag: g_slot.obj_tag,
+                rights: stripped_rights,
+                badge: g_slot.badge,
+                cdt_id: child_cdt,
+            }
+            let new_word = pack_slot(dst_gen, dst_idx) catch 0
+            let kc = Keycard {
+                cspace_id: waiter,
+                obj_tag: g_slot.obj_tag,
+                slot_word: new_word,
+                cdt_id: child_cdt,
+                rights: stripped_rights,
+            }
+            granted = kc
+            granted_wire = keycard_to_wire(kc)
+        }
+        let wire_bytes = encode_ipc_frame(sender_mask, label, payload, granted_wire) catch bytes::empty()
+        if wire_bytes.len() == 0 {
+            return (k, HOST_STATUS_FAULT)
+        }
+        let env = IpcEnvelope { sender_badge: sender_mask, label, wire_bytes, transferred_cap: granted }
+        k.cspaces[waiter].blocked_on_ep = -1
+        k.cspaces[waiter].last_ipc = env
+        k.slab[ep_slot.obj_id] = HostObject::EndpointObj { waiting_recv_domain: -1, queued_msgs: queue }
+        return (k, HOST_STATUS_OK)
+    }
+
+    if cap_to_grant != null {
+        if k.enforce_ipc_grant && (ep_slot.rights & RIGHT_GRANT) == 0 {
+            return (k, HOST_STATUS_FAULT)
+        }
+    }
+    let wire_bytes = encode_ipc_frame(sender_mask, label, payload, TlvValue::Null) catch bytes::empty()
+    if wire_bytes.len() == 0 {
+        return (k, HOST_STATUS_FAULT)
+    }
+    queue.push(IpcEnvelope { sender_badge: sender_mask, label, wire_bytes, transferred_cap: null })
+    k.slab[ep_slot.obj_id] = HostObject::EndpointObj { waiting_recv_domain: -1, queued_msgs: queue }
+    (k, HOST_STATUS_YIELD)
+}
+
+/// Synchronous Endpoint Receive (`ep_recv`): pops a queued binary-TLV `IpcEnvelope`
+/// (`HOST_STATUS_OK = 0`) or registers the domain as waiting (`HOST_STATUS_YIELD = 2`).
+pub fn ep_recv(k: KernelState, recv_domain: int, ep_wire: TlvValue) -> (KernelState, int) {
+    let (ep_opt, flt_opt) = resolve_cap(k, recv_domain, ep_wire, RIGHT_READ, TAG_ENDPOINT)
+    if flt_opt != null {
+        return (k, HOST_STATUS_FAULT)
+    }
+    let ep_slot = ep_opt!
+    match k.slab[ep_slot.obj_id] {
+        HostObject::EndpointObj { waiting_recv_domain: _, queued_msgs } => {
+            if queued_msgs.len() > 0 {
+                let first = queued_msgs[0]
+                let rest = queued_msgs.slice(1, queued_msgs.len())
+                k.cspaces[recv_domain].last_ipc = first
+                k.cspaces[recv_domain].blocked_on_ep = -1
+                k.slab[ep_slot.obj_id] = HostObject::EndpointObj { waiting_recv_domain: -1, queued_msgs: rest }
+                return (k, HOST_STATUS_OK)
+            }
+            k.cspaces[recv_domain].blocked_on_ep = ep_slot.obj_id
+            k.slab[ep_slot.obj_id] = HostObject::EndpointObj { waiting_recv_domain: recv_domain, queued_msgs: [] }
+            (k, HOST_STATUS_YIELD)
+        }
+        _ => (k, HOST_STATUS_FAULT)
+    }
+}
+
+/// Asynchronous Notification Signal: OR-accumulates the capability's `IpcSignal`
+/// badge word and wakes a blocked receiver in O(1) with zero allocation.
+pub fn ntfn_signal(k: KernelState, sender_domain: int, ntfn_wire: TlvValue) -> (KernelState, int) {
+    let (n_opt, flt_opt) = resolve_cap(k, sender_domain, ntfn_wire, RIGHT_WRITE, TAG_NOTIFICATION)
+    if flt_opt != null {
+        return (k, HOST_STATUS_FAULT)
+    }
+    let n_slot = n_opt!
+    let bits = match n_slot.badge {
+        CapBadge::IpcSignal { mask } => mask
+        _ => 1
+    }
+    match k.slab[n_slot.obj_id] {
+        HostObject::NotificationObj { word, waiting_domain } => {
+            let combined = word | bits
+            if waiting_domain >= 0 {
+                k.cspaces[waiting_domain].blocked_on_ntfn = -1
+                k.cspaces[waiting_domain].last_ntfn_word = combined
+                k.slab[n_slot.obj_id] = HostObject::NotificationObj { word: 0, waiting_domain: -1 }
+            } else {
+                k.slab[n_slot.obj_id] = HostObject::NotificationObj { word: combined, waiting_domain: -1 }
+            }
+            (k, HOST_STATUS_OK)
+        }
+        _ => (k, HOST_STATUS_FAULT)
+    }
+}
+
+pub fn ntfn_wait(k: KernelState, recv_domain: int, ntfn_wire: TlvValue) -> (KernelState, int) {
+    let (n_opt, flt_opt) = resolve_cap(k, recv_domain, ntfn_wire, RIGHT_READ, TAG_NOTIFICATION)
+    if flt_opt != null {
+        return (k, HOST_STATUS_FAULT)
+    }
+    let n_slot = n_opt!
+    match k.slab[n_slot.obj_id] {
+        HostObject::NotificationObj { word, .. } => {
+            if word != 0 {
+                k.cspaces[recv_domain].last_ntfn_word = word
+                k.cspaces[recv_domain].blocked_on_ntfn = -1
+                k.slab[n_slot.obj_id] = HostObject::NotificationObj { word: 0, waiting_domain: -1 }
+                return (k, HOST_STATUS_OK)
+            }
+            k.cspaces[recv_domain].blocked_on_ntfn = n_slot.obj_id
+            k.slab[n_slot.obj_id] = HostObject::NotificationObj { word: 0, waiting_domain: recv_domain }
+            (k, HOST_STATUS_YIELD)
+        }
+        _ => (k, HOST_STATUS_FAULT)
+    }
+}
+
+// ── 7. MCS Sporadic `SchedContext` Fuel & Deadline Budgets ─────────────────
+
+pub fn sched_new(budget_ops: int, period_ticks: int, deadline_ticks: int) -> SchedContext {
+    SchedContext {
+        budget_ops,
+        remaining_ops: budget_ops,
+        period_ticks,
+        replenish_at: period_ticks,
+        deadline_ticks,
+        consumed_total: 0,
+        yields: 0,
+        throttles: 0,
+        deadline_misses: 0,
+    }
+}
+
+/// Advances one sporadic MCS slice with replenishment, fuel accounting, yield,
+/// throttle (`HOST_STATUS_BUDGET`), and deadline-overrun tracking.
+pub fn sched_step(
+    sc: SchedContext,
+    now_ticks: int,
+    requested_ops: int,
+    yield_after_ops: int = -1,
+) -> (SchedContext, int, int) {
+    let cur = sc
+    if now_ticks >= cur.replenish_at {
+        cur.remaining_ops = cur.budget_ops
+        cur.replenish_at = now_ticks + cur.period_ticks
+    }
+    if now_ticks > cur.replenish_at - cur.period_ticks + cur.deadline_ticks {
+        cur.deadline_misses += 1
+    }
+    if cur.remaining_ops <= 0 {
+        cur.throttles += 1
+        return (cur, 0, HOST_STATUS_BUDGET)
+    }
+    let vm_fuel = cur.remaining_ops
+    if yield_after_ops >= 0 && yield_after_ops <= vm_fuel && yield_after_ops < requested_ops {
+        cur.remaining_ops -= yield_after_ops
+        cur.consumed_total += yield_after_ops
+        cur.yields += 1
+        return (cur, yield_after_ops, HOST_STATUS_YIELD)
+    }
+    if requested_ops <= vm_fuel {
+        cur.remaining_ops -= requested_ops
+        cur.consumed_total += requested_ops
+        return (cur, requested_ops, HOST_STATUS_OK)
+    }
+    cur.consumed_total += vm_fuel
+    cur.remaining_ops = 0
+    cur.throttles += 1
+    (cur, vm_fuel, HOST_STATUS_BUDGET)
+}
+
+// ── 8. Kernel Safety Invariants ────────────────────────────────────────────
+
+/// Law 1 — Authority Monotonicity: every live CDT child edge preserves object
+/// identity, narrows/preserves rights, and attenuates/preserves badge scope.
+pub fn inv_authority_monotonicity(k: KernelState) -> bool @scans {
+    for node in k.cdt {
+        if node.alive && node.parent >= 0 {
+            let p = k.cdt[node.parent]
+            if !p.alive { return false }
+            if node.obj_id != p.obj_id { return false }
+            if !rights_subset(p.rights, node.rights) { return false }
+            if !badge_attenuates(p.badge, node.badge) { return false }
+        }
+    }
+    true
+}
+
+/// Law 2 — CSpace <-> CDT Bijection & Complete Subtree Revocation:
+/// no occupied slot points to a dead CDT node, every live CDT node matches its
+/// slot's generation/object/rights, and intrusive sibling links are well-formed.
+pub fn inv_cspace_cdt_bijection(k: KernelState) -> bool @scans {
+    for cs in k.cspaces {
+        for idx in 0..cs.slots.len() {
+            let s = cs.slots[idx]
+            if s.gen < 1 || s.gen > MAX_GENERATION { return false }
+            if s.occupied {
+                if s.cdt_id < 0 || s.cdt_id >= k.cdt.len() { return false }
+                let n = k.cdt[s.cdt_id]
+                if !n.alive { return false }
+                if n.cspace_id != cs.domain_id || n.slot_idx != idx || n.slot_gen != s.gen {
+                    return false
+                }
+                if n.obj_id != s.obj_id || n.rights != s.rights { return false }
+            }
+        }
+    }
+    for n in k.cdt {
+        if n.alive {
+            let s = k.cspaces[n.cspace_id].slots[n.slot_idx]
+            if !s.occupied || s.cdt_id != n.id || s.gen != n.slot_gen {
+                return false
+            }
+            if n.first_child >= 0 {
+                let ch = k.cdt[n.first_child]
+                if !ch.alive || ch.parent != n.id || ch.prev_sibling != -1 { return false }
+            }
+            if n.next_sibling >= 0 {
+                let sib = k.cdt[n.next_sibling]
+                if !sib.alive || sib.prev_sibling != n.id || sib.parent != n.parent { return false }
+            }
+        }
+    }
+    true
+}
+
+// ── 9. Runnable Kernel Verification Suite ──────────────────────────────────
+
+// Keycard 7-byte TLV wire encoding & generation slot packing
+check {
+    let k0 = kernel_new(2, 4)
+    let (k1, root) = unwrap_keycard(mint_root(
+        k0,
+        0,
+        HostObject::DataFrameObj { rows: 100, cols: 4 },
+        RIGHT_READ | RIGHT_WRITE | RIGHT_GRANT | RIGHT_REVOKE,
+        CapBadge::Unbadged,
+    ))!
+    let wire = keycard_encode_wire(root)!
+    let h = wire_decode_handle(wire)!
+    let (gen, idx) = unpack_slot(h.slot)!
+    wire.len() == 7 && h.obj_tag == TAG_DATAFRAME && gen == 1 && idx == 0 && inv_cspace_cdt_bijection(k1)
+}
+
+// Badge attenuation & authority-widening refusals across all 4 capability domains
+check {
+    let k = kernel_new(4, 8)
+    let (k1, df_root) = unwrap_wire_cap(mint_root(k, 0, HostObject::DataFrameObj { rows: 1000, cols: 6 }, RIGHT_READ | RIGHT_WRITE | RIGHT_GRANT | RIGHT_REVOKE, CapBadge::Unbadged))!
+    let (k2, df_ro) = unwrap_wire_cap(derive_cap(k1, 0, df_root, 1, RIGHT_READ, CapBadge::DataFrameView { read_only: true, max_rows: 25 }))!
+    let widen_rights_refused = res_is_err(derive_cap(k2, 1, df_ro, 1, RIGHT_READ | RIGHT_WRITE, CapBadge::DataFrameView { read_only: true, max_rows: 10 }))
+    let widen_badge_refused = res_is_err(derive_cap(k2, 1, df_ro, 1, RIGHT_READ, CapBadge::DataFrameView { read_only: false, max_rows: 10 }))
+    let read_rows = match invoke_dataframe_read(k2, 1, df_ro, false) {
+        KernelRes::Ok { val, .. } => val
+        KernelRes::Err { .. } => -1
+    }
+    let write_denied = res_is_err(invoke_dataframe_read(k2, 1, df_ro, true))
+
+    let (k3, sink_root) = unwrap_wire_cap(mint_root(k2, 0, HostObject::TableSinkObj { page_id: 7, appended_rows: 0 }, RIGHT_APPEND | RIGHT_GRANT, CapBadge::TableSink { page_id: 7, table: SinkTable::AllTables }))!
+    let (k4, alu_cap) = unwrap_wire_cap(derive_cap(k3, 0, sink_root, 1, RIGHT_APPEND, CapBadge::TableSink { page_id: 7, table: SinkTable::AluAuditLog }))!
+    let (k5, alu_count) = unwrap_int(invoke_table_append(k4, 1, alu_cap, SinkTable::AluAuditLog))!
+    let metrics_denied = res_is_err(invoke_table_append(k5, 1, alu_cap, SinkTable::MetricsLog))
+
+    let (k6, dir_root) = unwrap_wire_cap(mint_root(k5, 0, HostObject::FolderObj { root_prefix: "/workspace", reads: 0 }, RIGHT_READ | RIGHT_GRANT, CapBadge::FolderScope { prefix: "/workspace" }))!
+    let (k7, docs_cap) = unwrap_wire_cap(derive_cap(k6, 0, dir_root, 2, RIGHT_READ, CapBadge::FolderScope { prefix: "/workspace/docs" }))!
+    let inside_ok = res_is_ok(invoke_folder_read(k7, 2, docs_cap, "/workspace/docs/proposals/microkernel.memex"))
+    let sibling_escape_denied = res_is_err(invoke_folder_read(k7, 2, docs_cap, "/workspace/docs-secret/id_ed25519"))
+
+    let (k8, ag_root) = unwrap_wire_cap(mint_root(k7, 0, HostObject::AgentSessionObj { scope: AgentScope::AllAgents, steered: 0, bypassed: 0 }, RIGHT_STEER | RIGHT_BYPASS | RIGHT_GRANT, CapBadge::AgentGate { scope: AgentScope::AllAgents, can_steer: true, can_bypass: true, spend_cap: 500 }))!
+    let (k9, worker_steer) = unwrap_wire_cap(derive_cap(k8, 0, ag_root, 3, RIGHT_STEER, CapBadge::AgentGate { scope: AgentScope::WorkerOne, can_steer: true, can_bypass: false, spend_cap: 100 }))!
+    let steer_ok = res_is_ok(invoke_agent_rpc(k9, 3, worker_steer, AgentScope::WorkerOne, false, 80))
+    let bypass_denied = res_is_err(invoke_agent_rpc(k9, 3, worker_steer, AgentScope::WorkerOne, true, 10))
+    let overspend_denied = res_is_err(invoke_agent_rpc(k9, 3, worker_steer, AgentScope::WorkerOne, false, 150))
+    let wrong_worker_denied = res_is_err(invoke_agent_rpc(k9, 3, worker_steer, AgentScope::WorkerTwo, false, 20))
+
+    widen_rights_refused && widen_badge_refused && read_rows == 25 && write_denied
+        && alu_count == 1 && metrics_denied
+        && inside_ok && sibling_escape_denied
+        && steer_ok && bypass_denied && overspend_denied && wrong_worker_denied
+        && inv_authority_monotonicity(k9) && inv_cspace_cdt_bijection(k9)
+}
+
+// Multi-hop intrusive CDT revocation + O(1) delete reparenting + ABA StaleGeneration fault
+check {
+    let k0 = kernel_new(4, 6)
+    let (k1, root_ref) = unwrap_keycard(mint_root(k0, 0, HostObject::TableSinkObj { page_id: 9, appended_rows: 0 }, RIGHT_APPEND | RIGHT_GRANT | RIGHT_REVOKE, CapBadge::Unbadged))!
+    let root_w = keycard_to_wire(root_ref)
+    // Build 0 -> 1 -> 2 and 1 -> 3 (3 transitive descendants across 3 CSpaces)
+    let (k2, c1_ref) = unwrap_keycard(derive_cap(k1, 0, root_w, 1, RIGHT_APPEND | RIGHT_GRANT | RIGHT_REVOKE, CapBadge::TableSink { page_id: 9, table: SinkTable::AllTables }))!
+    let c1_w = keycard_to_wire(c1_ref)
+    let (k3, c2_ref) = unwrap_keycard(derive_cap(k2, 1, c1_w, 2, RIGHT_APPEND, CapBadge::TableSink { page_id: 9, table: SinkTable::AluAuditLog }))!
+    let (k4, c3_ref) = unwrap_keycard(derive_cap(k3, 1, c1_w, 3, RIGHT_APPEND, CapBadge::TableSink { page_id: 9, table: SinkTable::MetricsLog }))!
+    let (k5, count) = unwrap_int(revoke_cap(k4, 0, root_w))!
+    // Reuse Domain 2's freed slot 0 for a fresh object (generation bumps 1 -> 2)
+    let (k6, fresh_ref) = unwrap_keycard(mint_root(k5, 2, HostObject::DataFrameObj { rows: 50, cols: 2 }, RIGHT_READ, CapBadge::Unbadged))!
+    let (fresh_gen, fresh_idx) = unpack_slot(fresh_ref.slot_word)!
+    let (_, flt2) = resolve_cap(k6, 2, keycard_to_wire(c2_ref), 0, 0)
+    let (_, flt3) = resolve_cap(k6, 3, keycard_to_wire(c3_ref), 0, 0)
+    // Also test O(1) delete_cap reparenting on a 2-hop chain
+    let (k7, p1) = unwrap_keycard(derive_cap(k6, 0, root_w, 1, RIGHT_APPEND | RIGHT_GRANT, CapBadge::TableSink { page_id: 9, table: SinkTable::AllTables }))!
+    let (k8, p2) = unwrap_keycard(derive_cap(k7, 1, keycard_to_wire(p1), 3, RIGHT_APPEND, CapBadge::TableSink { page_id: 9, table: SinkTable::MetricsLog }))!
+    let (k9, del_n) = unwrap_int(delete_cap(k8, 1, keycard_to_wire(p1)))!
+    // After deleting `p1`, `p2` was reparented to `root_ref`, so revoking `root_ref` still revokes `p2`!
+    let (k10, rev_after_del) = unwrap_int(revoke_cap(k9, 0, root_w))!
+    let (_, flt_p2) = resolve_cap(k10, 3, keycard_to_wire(p2), 0, 0)
+
+    count == 3 && fresh_gen == 2 && fresh_idx == 0 && is_stale_fault(flt2) && is_stale_fault(flt3)
+        && del_n == 1 && rev_after_del == 1 && is_stale_fault(flt_p2)
+        && inv_authority_monotonicity(k10) && inv_cspace_cdt_bijection(k10)
+}
+
+// Binary-TLV Fastpath IPC rendezvous + capability grant + Notification coalescing + MCS budgets
+check {
+    let k0 = kernel_new(3, 6)
+    let (k1, ep_root) = unwrap_wire_cap(mint_root(k0, 0, HostObject::EndpointObj { waiting_recv_domain: -1, queued_msgs: [] }, RIGHT_READ | RIGHT_WRITE | RIGHT_GRANT | RIGHT_REVOKE, CapBadge::Unbadged))!
+    let (k2, ep_send_cap) = unwrap_wire_cap(derive_cap(k1, 0, ep_root, 1, RIGHT_WRITE | RIGHT_GRANT, CapBadge::IpcSignal { mask: 0x2A }))!
+    let (k3, ep_recv_cap) = unwrap_wire_cap(derive_cap(k2, 0, ep_root, 2, RIGHT_READ, CapBadge::Unbadged))!
+    let (k4, df_cap) = unwrap_wire_cap(mint_root(k3, 1, HostObject::DataFrameObj { rows: 77, cols: 3 }, RIGHT_READ | RIGHT_GRANT | RIGHT_REVOKE, CapBadge::DataFrameView { read_only: true, max_rows: 50 }))!
+    let (k5, rc_wait) = ep_recv(k4, 2, ep_recv_cap)
+    let msg_payload = TlvValue::List([TlvValue::Utf8("query"), TlvValue::I64(42)])
+    let (k6, rc_send) = ep_send_tlv(k5, 1, ep_send_cap, 99, msg_payload, df_cap)
+    let env = k6.cspaces[2].last_ipc!
+    let (d_badge, d_label, d_payload, d_gift) = decode_ipc_frame(env.wire_bytes)!
+    // Receiver can invoke the transferred DataFrame capability (stripped of RIGHT_REVOKE)
+    let (k7, df_rows) = unwrap_int(invoke_dataframe_read(k6, 2, d_gift, false))!
+    let revoke_stripped = res_is_err(revoke_cap(k7, 2, d_gift))
+
+    // Notification OR-word coalescing
+    let (k8, ntfn_root) = unwrap_wire_cap(mint_root(k7, 0, HostObject::NotificationObj { word: 0, waiting_domain: -1 }, RIGHT_READ | RIGHT_WRITE | RIGHT_GRANT, CapBadge::Unbadged))!
+    let (k9, sig_timer) = unwrap_wire_cap(derive_cap(k8, 0, ntfn_root, 1, RIGHT_WRITE, CapBadge::IpcSignal { mask: 0x01 }))!
+    let (k10, sig_gpu) = unwrap_wire_cap(derive_cap(k9, 0, ntfn_root, 2, RIGHT_WRITE, CapBadge::IpcSignal { mask: 0x04 }))!
+    let (k11, rc_s1) = ntfn_signal(k10, 1, sig_timer)
+    let (k12, rc_s2) = ntfn_signal(k11, 2, sig_gpu)
+    let (k13, rc_w) = ntfn_wait(k12, 0, ntfn_root)
+    let coalesced = k13.cspaces[0].last_ntfn_word
+
+    // 10 consecutive 60 Hz MCS frames
+    let sc_ui = sched_new(4000, 16, 16)
+    let sc_spin = sched_new(2000, 16, 16)
+    let sc_agent = sched_new(1500, 16, 16)
+    let met = 0
+    for frame in 0..10 {
+        let now = frame * 16
+        let (n_spin, spin_used, spin_rc) = sched_step(sc_spin, now, 999999, -1)
+        let (n_ag, ag_used, ag_rc) = sched_step(sc_agent, now, 1200, 600)
+        let (n_ui, ui_used, ui_rc) = sched_step(sc_ui, now, 3200, -1)
+        sc_spin = n_spin
+        sc_agent = n_ag
+        sc_ui = n_ui
+        if spin_rc == HOST_STATUS_BUDGET && ag_rc == HOST_STATUS_YIELD && ui_rc == HOST_STATUS_OK && (spin_used + ag_used + ui_used) <= 10000 {
+            met += 1
+        }
+    }
+
+    rc_wait == HOST_STATUS_YIELD && rc_send == HOST_STATUS_OK
+        && d_badge == 0x2A && d_label == 99 && tlv::tlv_eq(d_payload, msg_payload)
+        && df_rows == 50 && revoke_stripped
+        && rc_s1 == 0 && rc_s2 == 0 && rc_w == 0 && coalesced == 5
+        && met == 10 && sc_spin.throttles == 10 && sc_ui.deadline_misses == 0
+        && inv_authority_monotonicity(k13) && inv_cspace_cdt_bijection(k13)
+}

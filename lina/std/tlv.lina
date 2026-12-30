@@ -1,0 +1,888 @@
+// `std::tlv`: Pure-Lina′ 12-tag binary TLV wire codec (`0x00 Null` .. `0x0B BulkSpan`),
+// 1:1 wire-compatible with `lina/vm/tlv.blood` (`lina_host_call` / `lina_vm_call`).
+//
+// Provides both:
+//   1. Declarative `<<...>>` bit-syntax framing (`encode`, `decode_prefix`, `decode`,
+//      `encode_args`, `decode_args`) — compiles across native AOT, `lina-vm`, and `tsgen`.
+//   2. Zero-copy contiguous-buffer streaming codec (`encode_fast`, `decode_fast`,
+//      `decode_at`) avoiding tail-slice copies on large nested frames.
+
+use std::bytes;
+use std::bytes::Bytes;
+
+// ── Wire Tag Constants (1:1 with `lina/vm/tlv.blood`) ──────────────────────
+
+pub const TLV_NULL: int = 0x00
+pub const TLV_BOOL: int = 0x01
+pub const TLV_I64: int = 0x02
+pub const TLV_F64: int = 0x03
+pub const TLV_UTF8: int = 0x04
+pub const TLV_BYTES: int = 0x05
+pub const TLV_HANDLE: int = 0x06
+pub const TLV_LIST: int = 0x07
+pub const TLV_DICT: int = 0x08
+pub const TLV_STRUCT: int = 0x09
+pub const TLV_VARIANT: int = 0x0A
+pub const TLV_BULK_SPAN: int = 0x0B
+
+pub const BULK_ELEM_U8: int = 1
+pub const BULK_ELEM_I32: int = 2
+pub const BULK_ELEM_I64: int = 3
+pub const BULK_ELEM_F32: int = 4
+pub const BULK_ELEM_F64: int = 5
+
+pub const TLV_MAX_DEPTH: int = 128
+pub const TLV_BULK_THRESHOLD: int = 64
+
+// ── Wire Value Model ───────────────────────────────────────────────────────
+
+pub struct KvEntry {
+    key: TlvValue,
+    val: TlvValue,
+}
+
+pub enum TlvValue {
+    Null,
+    Bool(bool),
+    I64(int),
+    F64(float),
+    Utf8(str),
+    Bytes(Bytes),
+    Handle { tag: int, slot: int },
+    List([TlvValue]),
+    Dict([KvEntry]),
+    Struct { type_id: int, fields: [TlvValue] },
+    Variant { enum_id: int, discr: int, payload: [TlvValue] },
+    BulkSpan { elem_kind: int, byte_off: int, elem_len: int },
+}
+
+/// Bitwise-exact structural equality (distinguishes `-0.0` vs `+0.0` and handles NaN).
+pub fn tlv_eq(a: TlvValue, b: TlvValue) -> bool @scans {
+    match a {
+        TlvValue::Null => match b {
+            TlvValue::Null => true
+            _ => false
+        }
+        TlvValue::Bool(x) => match b {
+            TlvValue::Bool(y) => x == y
+            _ => false
+        }
+        TlvValue::I64(x) => match b {
+            TlvValue::I64(y) => x == y
+            _ => false
+        }
+        TlvValue::F64(x) => match b {
+            TlvValue::F64(y) => <<x:64-little-float>> == <<y:64-little-float>>
+            _ => false
+        }
+        TlvValue::Utf8(x) => match b {
+            TlvValue::Utf8(y) => x == y
+            _ => false
+        }
+        TlvValue::Bytes(x) => match b {
+            TlvValue::Bytes(y) => x.eq(y)
+            _ => false
+        }
+        TlvValue::Handle { tag: t1, slot: s1 } => match b {
+            TlvValue::Handle { tag: t2, slot: s2 } => t1 == t2 && s1 == s2
+            _ => false
+        }
+        TlvValue::List(xs) => match b {
+            TlvValue::List(ys) => {
+                if xs.len() != ys.len() { return false }
+                for i in 0..xs.len() {
+                    if !tlv_eq(xs[i], ys[i]) { return false }
+                }
+                true
+            }
+            _ => false
+        }
+        TlvValue::Dict(xs) => match b {
+            TlvValue::Dict(ys) => {
+                if xs.len() != ys.len() { return false }
+                for i in 0..xs.len() {
+                    if !tlv_eq(xs[i].key, ys[i].key) || !tlv_eq(xs[i].val, ys[i].val) {
+                        return false
+                    }
+                }
+                true
+            }
+            _ => false
+        }
+        TlvValue::Struct { type_id: i1, fields: f1 } => match b {
+            TlvValue::Struct { type_id: i2, fields: f2 } => {
+                if i1 != i2 || f1.len() != f2.len() { return false }
+                for i in 0..f1.len() {
+                    if !tlv_eq(f1[i], f2[i]) { return false }
+                }
+                true
+            }
+            _ => false
+        }
+        TlvValue::Variant { enum_id: e1, discr: d1, payload: p1 } => match b {
+            TlvValue::Variant { enum_id: e2, discr: d2, payload: p2 } => {
+                let v1 = if p1.len() > 0 { p1[0] } else { TlvValue::Null }
+                let v2 = if p2.len() > 0 { p2[0] } else { TlvValue::Null }
+                e1 == e2 && d1 == d2 && tlv_eq(v1, v2)
+            }
+            _ => false
+        }
+        TlvValue::BulkSpan { elem_kind: k1, byte_off: o1, elem_len: l1 } => match b {
+            TlvValue::BulkSpan { elem_kind: k2, byte_off: o2, elem_len: l2 } => {
+                k1 == k2 && o1 == o2 && l1 == l2
+            }
+            _ => false
+        }
+    }
+}
+
+// ── 1. Declarative `<<...>>` Bit-Syntax Wire Codec ─────────────────────────
+
+/// Encodes one `TlvValue` into compact binary TLV wire bytes using `<<...>>` bit-syntax.
+pub fn encode(v: TlvValue, depth: int = 0) -> Bytes! @scans {
+    if depth > TLV_MAX_DEPTH {
+        raise "TLV nesting depth exceeded"
+    }
+    match v {
+        TlvValue::Null => <<0x00:8>>
+        TlvValue::Bool(b) => {
+            let flag = if b { 1 } else { 0 }
+            <<0x01:8, flag:8>>
+        }
+        TlvValue::I64(n) => <<0x02:8, n:64-little-signed>>
+        TlvValue::F64(x) => <<0x03:8, x:64-little-float>>
+        TlvValue::Utf8(s) => {
+            let raw = <<s:utf8>>
+            let n = raw.len()
+            if n > 4294967295 { raise "TLV UTF-8 string too large" }
+            <<0x04:8, n:32-little, raw:bytes>>
+        }
+        TlvValue::Bytes(bs) => {
+            let n = bs.len()
+            if n > 4294967295 { raise "TLV byte buffer too large" }
+            <<0x05:8, n:32-little, bs:bytes>>
+        }
+        TlvValue::Handle { tag, slot } => {
+            if tag < 0 || tag > 65535 || slot < 0 || slot > 4294967295 {
+                raise f"invalid TLV handle ({tag}, {slot})"
+            }
+            <<0x06:8, tag:16-little, slot:32-little>>
+        }
+        TlvValue::List(items) => {
+            let count = items.len()
+            if count > 4294967295 { raise "TLV list too large" }
+            let parts: [Bytes] = [<<0x07:8, count:32-little>>]
+            for it in items {
+                parts.push(encode(it, depth + 1)?)
+            }
+            bytes::join(parts)
+        }
+        TlvValue::Dict(entries) => {
+            let count = entries.len()
+            if count > 4294967295 { raise "TLV dict too large" }
+            let parts: [Bytes] = [<<0x08:8, count:32-little>>]
+            for kv in entries {
+                parts.push(encode(kv.key, depth + 1)?)
+                parts.push(encode(kv.val, depth + 1)?)
+            }
+            bytes::join(parts)
+        }
+        TlvValue::Struct { type_id, fields } => {
+            let nf = fields.len()
+            if type_id < 0 || type_id > 4294967295 || nf > 65535 {
+                raise "invalid TLV struct header"
+            }
+            let parts: [Bytes] = [<<0x09:8, type_id:32-little, nf:16-little>>]
+            for f in fields {
+                parts.push(encode(f, depth + 1)?)
+            }
+            bytes::join(parts)
+        }
+        TlvValue::Variant { enum_id, discr, payload } => {
+            if enum_id < 0 || enum_id > 4294967295 || discr < 0 || discr > 65535 {
+                raise "invalid TLV variant header"
+            }
+            let inner = if payload.len() > 0 { payload[0] } else { TlvValue::Null }
+            let body = encode(inner, depth + 1)?
+            <<0x0A:8, enum_id:32-little, discr:16-little, body:bytes>>
+        }
+        TlvValue::BulkSpan { elem_kind, byte_off, elem_len } => {
+            if elem_kind < BULK_ELEM_U8 || elem_kind > BULK_ELEM_F64 {
+                raise f"unknown TLV BulkSpan element kind {elem_kind}"
+            }
+            if byte_off < 0 || byte_off > 4294967295 || elem_len < 0 || elem_len > 4294967295 {
+                raise "invalid TLV BulkSpan bounds"
+            }
+            <<0x0B:8, elem_kind:8, byte_off:32-little, elem_len:32-little>>
+        }
+    }
+}
+
+/// Decodes one `TlvValue` prefix from `buf` via `<<...>>` bit-syntax pattern matching,
+/// returning `(value, remaining_tail)`.
+pub fn decode_prefix(buf: Bytes, depth: int = 0) -> (TlvValue, Bytes)! @scans {
+    if depth > TLV_MAX_DEPTH {
+        raise "TLV nesting depth exceeded"
+    }
+    if buf.len() == 0 {
+        raise "unexpected EOF reading TLV byte"
+    }
+    match buf {
+        <<0x00:8, rest:bytes>> => (TlvValue::Null, rest)
+        <<0x01:8, b:8, rest:bytes>> => {
+            if b > 1 {
+                raise f"invalid TLV bool payload {b}"
+            }
+            (TlvValue::Bool(b != 0), rest)
+        }
+        <<0x02:8, n:64-little-signed, rest:bytes>> => (TlvValue::I64(n), rest)
+        <<0x03:8, x:64-little-float, rest:bytes>> => (TlvValue::F64(x), rest)
+        <<0x04:8, n:32-little, tail:bytes>> => {
+            if n > tail.len() {
+                raise "truncated TLV UTF-8 string"
+            }
+            let raw = tail.slice(0, n)
+            let s = raw.to_utf8()?
+            (TlvValue::Utf8(s), tail.slice(n, tail.len()))
+        }
+        <<0x05:8, n:32-little, tail:bytes>> => {
+            if n > tail.len() {
+                raise "truncated TLV bytes"
+            }
+            (TlvValue::Bytes(tail.slice(0, n)), tail.slice(n, tail.len()))
+        }
+        <<0x06:8, tag:16-little, slot:32-little, rest:bytes>> => {
+            (TlvValue::Handle { tag, slot }, rest)
+        }
+        <<0x07:8, count:32-little, tail:bytes>> => {
+            if count > tail.len() {
+                raise "truncated TLV list"
+            }
+            let cur = tail
+            let items: [TlvValue] = []
+            for _ in 0..count {
+                let (it, next_cur) = decode_prefix(cur, depth + 1)?
+                items.push(it)
+                cur = next_cur
+            }
+            (TlvValue::List(items), cur)
+        }
+        <<0x08:8, count:32-little, tail:bytes>> => {
+            if count * 2 > tail.len() {
+                raise "truncated TLV dict"
+            }
+            let cur = tail
+            let entries: [KvEntry] = []
+            for _ in 0..count {
+                let (k, c1) = decode_prefix(cur, depth + 1)?
+                let (val, c2) = decode_prefix(c1, depth + 1)?
+                entries.push(KvEntry { key: k, val })
+                cur = c2
+            }
+            (TlvValue::Dict(entries), cur)
+        }
+        <<0x09:8, type_id:32-little, n_fields:16-little, tail:bytes>> => {
+            if n_fields > tail.len() {
+                raise "truncated TLV struct"
+            }
+            let cur = tail
+            let fields: [TlvValue] = []
+            for _ in 0..n_fields {
+                let (f, next_cur) = decode_prefix(cur, depth + 1)?
+                fields.push(f)
+                cur = next_cur
+            }
+            (TlvValue::Struct { type_id, fields }, cur)
+        }
+        <<0x0A:8, enum_id:32-little, discr:16-little, tail:bytes>> => {
+            let (inner, rest) = decode_prefix(tail, depth + 1)?
+            (TlvValue::Variant { enum_id, discr, payload: [inner] }, rest)
+        }
+        <<0x0B:8, elem_kind:8, byte_off:32-little, elem_len:32-little, rest:bytes>> => {
+            if elem_kind < BULK_ELEM_U8 || elem_kind > BULK_ELEM_F64 {
+                raise f"unknown TLV BulkSpan element kind {elem_kind}"
+            }
+            (TlvValue::BulkSpan { elem_kind, byte_off, elem_len }, rest)
+        }
+        _ => {
+            let head = buf.get(0)?
+            raise f"truncated or unknown TLV frame (tag {head}, len {buf.len()})"
+        }
+    }
+}
+
+/// Decodes a complete single TLV frame, rejecting any trailing bytes.
+pub fn decode(buf: Bytes) -> TlvValue! {
+    let (val, rest) = decode_prefix(buf, 0)?
+    if rest.len() != 0 {
+        raise f"trailing {rest.len()} byte(s) after TLV value"
+    }
+    val
+}
+
+/// Encodes a host-call argument vector as `[u32_le count, arg0, arg1, ...]`.
+pub fn encode_args(args: [TlvValue]) -> Bytes! {
+    let n = args.len()
+    if n > 4294967295 { raise "too many TLV arguments" }
+    let parts: [Bytes] = [<<n:32-little>>]
+    for a in args {
+        parts.push(encode(a, 0)?)
+    }
+    bytes::join(parts)
+}
+
+/// Decodes a host-call argument vector (`[]`, a single `0x07 List` frame, or `[u32 count, args...]`),
+/// matching `lina/vm/tlv.blood:tlv_decode_args` 1:1.
+pub fn decode_args(buf: Bytes) -> [TlvValue]! {
+    if buf.len() == 0 {
+        return []
+    }
+    if buf.get(0)? == TLV_LIST {
+        let (v, rest) = decode_prefix(buf, 0) catch (TlvValue::Null, buf)
+        if rest.len() == 0 {
+            match v {
+                TlvValue::List(items) => return items
+                _ => ()
+            }
+        }
+    }
+    match buf {
+        <<count:32-little, tail:bytes>> => {
+            if count > tail.len() {
+                raise "truncated TLV argument list"
+            }
+            let cur = tail
+            let out: [TlvValue] = []
+            for _ in 0..count {
+                let (v, next_cur) = decode_prefix(cur, 0)?
+                out.push(v)
+                cur = next_cur
+            }
+            if cur.len() != 0 {
+                raise "trailing bytes after TLV argument list"
+            }
+            out
+        }
+        _ => raise "truncated TLV argument count"
+    }
+}
+
+// ── 2. Zero-Copy Single-Buffer Streaming Codec (`encode_fast` / `decode_fast`) ─
+
+fn push_u8(inout out: [u8], v: int) {
+    out.push((v & 255).to_u8())
+}
+
+fn push_u16_le(inout out: [u8], v: int) {
+    out.push((v & 255).to_u8())
+    out.push(((v >> 8) & 255).to_u8())
+}
+
+fn push_u32_le(inout out: [u8], v: int) {
+    out.push((v & 255).to_u8())
+    out.push(((v >> 8) & 255).to_u8())
+    out.push(((v >> 16) & 255).to_u8())
+    out.push(((v >> 24) & 255).to_u8())
+}
+
+fn push_i64_le(inout out: [u8], v: int) {
+    out.push((v & 255).to_u8())
+    out.push(((v >> 8) & 255).to_u8())
+    out.push(((v >> 16) & 255).to_u8())
+    out.push(((v >> 24) & 255).to_u8())
+    out.push(((v >> 32) & 255).to_u8())
+    out.push(((v >> 40) & 255).to_u8())
+    out.push(((v >> 48) & 255).to_u8())
+    out.push(((v >> 56) & 255).to_u8())
+}
+
+/// Appends one `TlvValue` directly into contiguous `u8` buffer `out` with zero
+/// intermediate frame copies.
+pub fn encode_into(v: TlvValue, inout out: [u8], depth: int = 0) -> ()! @scans {
+    if depth > TLV_MAX_DEPTH {
+        raise "TLV nesting depth exceeded"
+    }
+    match v {
+        TlvValue::Null => push_u8(&out, TLV_NULL)
+        TlvValue::Bool(b) => {
+            push_u8(&out, TLV_BOOL)
+            push_u8(&out, if b { 1 } else { 0 })
+        }
+        TlvValue::I64(n) => {
+            push_u8(&out, TLV_I64)
+            push_i64_le(&out, n)
+        }
+        TlvValue::F64(x) => {
+            let chunk = <<0x03:8, x:64-little-float>>
+            out.extend(chunk.to_u8_list())
+        }
+        TlvValue::Utf8(s) => {
+            let raw = <<s:utf8>>
+            let n = raw.len()
+            if n > 4294967295 { raise "TLV UTF-8 string too large" }
+            push_u8(&out, TLV_UTF8)
+            push_u32_le(&out, n)
+            out.extend(raw.to_u8_list())
+        }
+        TlvValue::Bytes(bs) => {
+            let n = bs.len()
+            if n > 4294967295 { raise "TLV byte buffer too large" }
+            push_u8(&out, TLV_BYTES)
+            push_u32_le(&out, n)
+            out.extend(bs.to_u8_list())
+        }
+        TlvValue::Handle { tag, slot } => {
+            if tag < 0 || tag > 65535 || slot < 0 || slot > 4294967295 {
+                raise f"invalid TLV handle ({tag}, {slot})"
+            }
+            push_u8(&out, TLV_HANDLE)
+            push_u16_le(&out, tag)
+            push_u32_le(&out, slot)
+        }
+        TlvValue::List(items) => {
+            let n = items.len()
+            if n > 4294967295 { raise "TLV list too large" }
+            push_u8(&out, TLV_LIST)
+            push_u32_le(&out, n)
+            for it in items {
+                encode_into(it, &out, depth + 1)?
+            }
+        }
+        TlvValue::Dict(entries) => {
+            let n = entries.len()
+            if n > 4294967295 { raise "TLV dict too large" }
+            push_u8(&out, TLV_DICT)
+            push_u32_le(&out, n)
+            for kv in entries {
+                encode_into(kv.key, &out, depth + 1)?
+                encode_into(kv.val, &out, depth + 1)?
+            }
+        }
+        TlvValue::Struct { type_id, fields } => {
+            let nf = fields.len()
+            if type_id < 0 || type_id > 4294967295 || nf > 65535 {
+                raise "invalid TLV struct header"
+            }
+            push_u8(&out, TLV_STRUCT)
+            push_u32_le(&out, type_id)
+            push_u16_le(&out, nf)
+            for f in fields {
+                encode_into(f, &out, depth + 1)?
+            }
+        }
+        TlvValue::Variant { enum_id, discr, payload } => {
+            if enum_id < 0 || enum_id > 4294967295 || discr < 0 || discr > 65535 {
+                raise "invalid TLV variant header"
+            }
+            push_u8(&out, TLV_VARIANT)
+            push_u32_le(&out, enum_id)
+            push_u16_le(&out, discr)
+            let inner = if payload.len() > 0 { payload[0] } else { TlvValue::Null }
+            encode_into(inner, &out, depth + 1)?
+        }
+        TlvValue::BulkSpan { elem_kind, byte_off, elem_len } => {
+            if elem_kind < BULK_ELEM_U8 || elem_kind > BULK_ELEM_F64 {
+                raise f"unknown TLV BulkSpan element kind {elem_kind}"
+            }
+            if byte_off < 0 || byte_off > 4294967295 || elem_len < 0 || elem_len > 4294967295 {
+                raise "invalid TLV BulkSpan bounds"
+            }
+            push_u8(&out, TLV_BULK_SPAN)
+            push_u8(&out, elem_kind)
+            push_u32_le(&out, byte_off)
+            push_u32_le(&out, elem_len)
+        }
+    }
+}
+
+/// Contiguous single-buffer TLV encoder (byte-for-byte identical to `encode`).
+pub fn encode_fast(v: TlvValue) -> Bytes! {
+    let out: [u8] = []
+    encode_into(v, &out, 0)?
+    bytes::from_u8_list(out)
+}
+
+fn fast_u16_le(d: [u8], pos: int) -> int {
+    d[pos].to_int() | (d[pos + 1].to_int() << 8)
+}
+
+fn fast_u32_le(d: [u8], pos: int) -> int {
+    d[pos].to_int() | (d[pos + 1].to_int() << 8) | (d[pos + 2].to_int() << 16) | (d[pos + 3].to_int() << 24)
+}
+
+fn fast_i64_le(d: [u8], pos: int) -> int {
+    let lo = d[pos].to_int() | (d[pos + 1].to_int() << 8) | (d[pos + 2].to_int() << 16) | (d[pos + 3].to_int() << 24)
+    let hi = (d[pos + 4].to_int() << 32) | (d[pos + 5].to_int() << 40) | (d[pos + 6].to_int() << 48) | (d[pos + 7].to_int() << 56)
+    lo | hi
+}
+
+fn decode_at_u8(d: [u8], at: int, depth: int = 0) -> (TlvValue, int)! @scans {
+    if depth > TLV_MAX_DEPTH {
+        raise "TLV nesting depth exceeded"
+    }
+    let total = d.len()
+    if at < 0 || at >= total {
+        raise "unexpected EOF reading TLV byte"
+    }
+    let tag = d[at].to_int()
+    let pos = at + 1
+    match tag {
+        0x00 => (TlvValue::Null, pos)
+        0x01 => {
+            if pos >= total { raise "unexpected EOF reading TLV bool" }
+            let b = d[pos].to_int()
+            if b > 1 { raise f"invalid TLV bool payload {b}" }
+            (TlvValue::Bool(b != 0), pos + 1)
+        }
+        0x02 => {
+            if pos + 8 > total { raise "unexpected EOF reading TLV i64" }
+            (TlvValue::I64(fast_i64_le(d, pos)), pos + 8)
+        }
+        0x03 => {
+            if pos + 8 > total { raise "unexpected EOF reading TLV f64" }
+            let chunk = bytes::from_u8_list(d.slice(pos, pos + 8))
+            match chunk {
+                <<x:64-little-float>> => (TlvValue::F64(x), pos + 8)
+                _ => raise "unexpected EOF reading TLV f64"
+            }
+        }
+        0x04 => {
+            if pos + 4 > total { raise "unexpected EOF reading TLV string len" }
+            let n = fast_u32_le(d, pos)
+            let start = pos + 4
+            if n > total - start { raise "truncated TLV UTF-8 string" }
+            let s = bytes::from_u8_list(d.slice(start, start + n)).to_utf8()?
+            (TlvValue::Utf8(s), start + n)
+        }
+        0x05 => {
+            if pos + 4 > total { raise "unexpected EOF reading TLV bytes len" }
+            let n = fast_u32_le(d, pos)
+            let start = pos + 4
+            if n > total - start { raise "truncated TLV bytes" }
+            (TlvValue::Bytes(bytes::from_u8_list(d.slice(start, start + n))), start + n)
+        }
+        0x06 => {
+            if pos + 6 > total { raise "unexpected EOF reading TLV handle" }
+            let htag = fast_u16_le(d, pos)
+            let slot = fast_u32_le(d, pos + 2)
+            (TlvValue::Handle { tag: htag, slot }, pos + 6)
+        }
+        0x07 => {
+            if pos + 4 > total { raise "unexpected EOF reading TLV list len" }
+            let count = fast_u32_le(d, pos)
+            let cur = pos + 4
+            if count > total - cur { raise "truncated TLV list" }
+            let items: [TlvValue] = []
+            for _ in 0..count {
+                let (it, next_cur) = decode_at_u8(d, cur, depth + 1)?
+                items.push(it)
+                cur = next_cur
+            }
+            (TlvValue::List(items), cur)
+        }
+        0x08 => {
+            if pos + 4 > total { raise "unexpected EOF reading TLV dict len" }
+            let count = fast_u32_le(d, pos)
+            let cur = pos + 4
+            if count * 2 > total - cur { raise "truncated TLV dict" }
+            let entries: [KvEntry] = []
+            for _ in 0..count {
+                let (k, c1) = decode_at_u8(d, cur, depth + 1)?
+                let (val, c2) = decode_at_u8(d, c1, depth + 1)?
+                entries.push(KvEntry { key: k, val })
+                cur = c2
+            }
+            (TlvValue::Dict(entries), cur)
+        }
+        0x09 => {
+            if pos + 6 > total { raise "unexpected EOF reading TLV struct header" }
+            let type_id = fast_u32_le(d, pos)
+            let nf = fast_u16_le(d, pos + 4)
+            let cur = pos + 6
+            if nf > total - cur { raise "truncated TLV struct" }
+            let fields: [TlvValue] = []
+            for _ in 0..nf {
+                let (f, next_cur) = decode_at_u8(d, cur, depth + 1)?
+                fields.push(f)
+                cur = next_cur
+            }
+            (TlvValue::Struct { type_id, fields }, cur)
+        }
+        0x0A => {
+            if pos + 6 > total { raise "unexpected EOF reading TLV variant header" }
+            let enum_id = fast_u32_le(d, pos)
+            let discr = fast_u16_le(d, pos + 4)
+            let (inner, next_cur) = decode_at_u8(d, pos + 6, depth + 1)?
+            (TlvValue::Variant { enum_id, discr, payload: [inner] }, next_cur)
+        }
+        0x0B => {
+            if pos + 9 > total { raise "unexpected EOF reading TLV BulkSpan" }
+            let elem_kind = d[pos].to_int()
+            if elem_kind < BULK_ELEM_U8 || elem_kind > BULK_ELEM_F64 {
+                raise f"unknown TLV BulkSpan element kind {elem_kind}"
+            }
+            let byte_off = fast_u32_le(d, pos + 1)
+            let elem_len = fast_u32_le(d, pos + 5)
+            (TlvValue::BulkSpan { elem_kind, byte_off, elem_len }, pos + 9)
+        }
+        _ => raise f"unknown TLV tag {tag}"
+    }
+}
+
+/// Zero-copy offset-cursor TLV decoder (byte-for-byte identical to `decode_prefix`,
+/// without allocating tail slices on each recursive step).
+pub fn decode_at(buf: Bytes, at: int, depth: int = 0) -> (TlvValue, int)! @scans {
+    decode_at_u8(buf.to_u8_list(), at, depth)
+}
+
+/// Zero-copy offset-cursor TLV decoder (rejects trailing bytes).
+pub fn decode_fast(buf: Bytes) -> TlvValue! {
+    let raw = buf.to_u8_list()
+    let (val, end) = decode_at_u8(raw, 0, 0)?
+    if end != raw.len() {
+        raise f"trailing {raw.len() - end} byte(s) after TLV value"
+    }
+    val
+}
+
+// ── 3. Zero-Copy `BulkSpan` (`0x0B`) Aligned Arena Transfer ────────────────
+
+/// Packs an `int` list >= `TLV_BULK_THRESHOLD` (`64`) into an 8-byte-aligned
+/// `bulk` arena as `BULK_ELEM_I64`, matching `lina/vm/tlv.blood`.
+pub fn pack_i64_bulk(xs: [int], bulk_in: Bytes) -> (TlvValue, Bytes) {
+    if xs.len() < TLV_BULK_THRESHOLD {
+        let items: [TlvValue] = []
+        for x in xs { items.push(TlvValue::I64(x)) }
+        return (TlvValue::List(items), bulk_in)
+    }
+    let rem = bulk_in.len() % 8
+    let pad = if rem == 0 { 0 } else { 8 - rem }
+    let chunks: [Bytes] = [bulk_in]
+    if pad > 0 { chunks.push(bytes::zeros(pad)) }
+    let off = bulk_in.len() + pad
+    for x in xs {
+        chunks.push(<<x:64-little-signed>>)
+    }
+    (
+        TlvValue::BulkSpan { elem_kind: BULK_ELEM_I64, byte_off: off, elem_len: xs.len() },
+        bytes::join(chunks),
+    )
+}
+
+/// Materializes a `BULK_ELEM_I64` `BulkSpan` from `bulk`.
+pub fn unpack_i64_bulk(span: TlvValue, bulk: Bytes) -> [int]! {
+    match span {
+        TlvValue::BulkSpan { elem_kind, byte_off, elem_len } => {
+            if elem_kind != BULK_ELEM_I64 {
+                raise f"expected BULK_ELEM_I64 (3), got {elem_kind}"
+            }
+            if byte_off < 0 || elem_len < 0 || byte_off + elem_len * 8 > bulk.len() {
+                raise "BulkSpan exceeds bulk buffer"
+            }
+            let out: [int] = []
+            for i in 0..elem_len {
+                out.push(bulk.read_i64_le(byte_off + i * 8)?)
+            }
+            out
+        }
+        _ => raise "expected BulkSpan"
+    }
+}
+
+/// Packs a `float` list >= `TLV_BULK_THRESHOLD` (`64`) into an 8-byte-aligned
+/// `bulk` arena as `BULK_ELEM_F64`, matching `lina/vm/tlv.blood`.
+pub fn pack_f64_bulk(xs: [float], bulk_in: Bytes) -> (TlvValue, Bytes) {
+    if xs.len() < TLV_BULK_THRESHOLD {
+        let items: [TlvValue] = []
+        for x in xs { items.push(TlvValue::F64(x)) }
+        return (TlvValue::List(items), bulk_in)
+    }
+    let rem = bulk_in.len() % 8
+    let pad = if rem == 0 { 0 } else { 8 - rem }
+    let chunks: [Bytes] = [bulk_in]
+    if pad > 0 { chunks.push(bytes::zeros(pad)) }
+    let off = bulk_in.len() + pad
+    for x in xs {
+        chunks.push(<<x:64-little-float>>)
+    }
+    (
+        TlvValue::BulkSpan { elem_kind: BULK_ELEM_F64, byte_off: off, elem_len: xs.len() },
+        bytes::join(chunks),
+    )
+}
+
+/// Materializes a `BULK_ELEM_F64` `BulkSpan` from `bulk`.
+pub fn unpack_f64_bulk(span: TlvValue, bulk: Bytes) -> [float]! {
+    match span {
+        TlvValue::BulkSpan { elem_kind, byte_off, elem_len } => {
+            if elem_kind != BULK_ELEM_F64 {
+                raise f"expected BULK_ELEM_F64 (5), got {elem_kind}"
+            }
+            if byte_off < 0 || elem_len < 0 || byte_off + elem_len * 8 > bulk.len() {
+                raise "BulkSpan exceeds bulk buffer"
+            }
+            let out: [float] = []
+            for i in 0..elem_len {
+                out.push(bulk.read_f64_le(byte_off + i * 8)?)
+            }
+            out
+        }
+        _ => raise "expected BulkSpan"
+    }
+}
+
+/// Unpacks any of the 5 `BulkSpan` element kinds (`U8`, `I32`, `I64`, `F32`, `F64`)
+/// into a `[TlvValue]` list, matching `lina/vm/tlv.blood:tlv_to_vm_value`.
+pub fn unpack_bulk_values(span: TlvValue, bulk: Bytes) -> [TlvValue]! {
+    match span {
+        TlvValue::BulkSpan { elem_kind, byte_off, elem_len } => {
+            let stride = match elem_kind {
+                1 => 1
+                2 => 4
+                3 => 8
+                4 => 4
+                5 => 8
+                _ => raise f"unsupported BulkSpan element kind {elem_kind}"
+            }
+            if byte_off < 0 || elem_len < 0 || byte_off > bulk.len() || elem_len * stride > bulk.len() - byte_off {
+                raise "BulkSpan exceeds bulk buffer"
+            }
+            let out: [TlvValue] = []
+            for i in 0..elem_len {
+                let off = byte_off + i * stride
+                if elem_kind == BULK_ELEM_U8 {
+                    out.push(TlvValue::I64(bulk.read_u8(off)?))
+                } else if elem_kind == BULK_ELEM_I32 {
+                    out.push(TlvValue::I64(bulk.read_i32_le(off)?))
+                } else if elem_kind == BULK_ELEM_I64 {
+                    out.push(TlvValue::I64(bulk.read_i64_le(off)?))
+                } else if elem_kind == BULK_ELEM_F32 {
+                    out.push(TlvValue::F64(bulk.read_f32_le(off)?))
+                } else {
+                    out.push(TlvValue::F64(bulk.read_f64_le(off)?))
+                }
+            }
+            out
+        }
+        _ => raise "expected BulkSpan"
+    }
+}
+
+// ── 4. Verification Checks (All 12 Tags, Golden Hex, Malformed, BulkSpan) ──
+
+check {
+    // Golden byte-for-byte wire vectors matching `lina/vm/tlv.blood`
+    let c0 = encode(TlvValue::Null)!.to_hex() == "00"
+    let c1 = encode(TlvValue::Bool(false))!.to_hex() == "0100"
+    let c2 = encode(TlvValue::Bool(true))!.to_hex() == "0101"
+    let c3 = encode(TlvValue::I64(-1))!.to_hex() == "02ffffffffffffffff"
+    let c4 = encode(TlvValue::I64(0x01020304))!.to_hex() == "020403020100000000"
+    let c5 = encode(TlvValue::F64(-3.141592653589793))!.to_hex() == "03182d4454fb2109c0"
+    let c6 = encode(TlvValue::Utf8("hi λ"))!.to_hex() == "0405000000686920cebb"
+    let c7 = encode(TlvValue::Bytes(bytes::from_list([0, 1, 127, 255])!))!.to_hex() == "050400000000017fff"
+    let c8 = encode(TlvValue::Handle { tag: 29, slot: 424242 })!.to_hex() == "061d0032790600"
+    let c9 = encode(TlvValue::BulkSpan { elem_kind: BULK_ELEM_F64, byte_off: 16, elem_len: 128 })!.to_hex() == "0b051000000080000000"
+    c0 && c1 && c2 && c3 && c4 && c5 && c6 && c7 && c8 && c9
+}
+
+check {
+    // Full 12-tag round-trip + differential parity between `encode`/`decode` (`<<...>>`)
+    // and `encode_fast`/`decode_fast` (zero-copy `u8` cursor).
+    let samples: [TlvValue] = [
+        TlvValue::Null,
+        TlvValue::Bool(false),
+        TlvValue::Bool(true),
+        TlvValue::I64(-4242424242),
+        TlvValue::F64(-3.141592653589793),
+        TlvValue::Utf8("hello λ memex"),
+        TlvValue::Bytes(bytes::from_list([0, 1, 127, 255])!),
+        TlvValue::Handle { tag: 29, slot: 424242 },
+        TlvValue::List([TlvValue::I64(1), TlvValue::Utf8("two"), TlvValue::Bool(true)]),
+        TlvValue::Dict([
+            KvEntry { key: TlvValue::Utf8("a"), val: TlvValue::I64(10) },
+            KvEntry { key: TlvValue::Utf8("b"), val: TlvValue::F64(2.5) },
+        ]),
+        TlvValue::Struct {
+            type_id: 7,
+            fields: [TlvValue::Utf8("ada"), TlvValue::I64(99), TlvValue::Handle { tag: 1, slot: 3 }],
+        },
+        TlvValue::Variant {
+            enum_id: 4,
+            discr: 2,
+            payload: [TlvValue::List([TlvValue::I64(5), TlvValue::Bool(false)])],
+        },
+        TlvValue::BulkSpan { elem_kind: BULK_ELEM_F64, byte_off: 16, elem_len: 128 },
+    ]
+    let ok = true
+    for v in samples {
+        let w1 = encode(v)!
+        let w2 = encode_fast(v)!
+        let d1 = decode(w1)!
+        let d2 = decode_fast(w2)!
+        if !w1.eq(w2) || !tlv_eq(d1, v) || !tlv_eq(d2, v) {
+            ok = false
+        }
+    }
+    ok
+}
+
+check {
+    // Argument list framing: empty, counted vector, and single `0x07 List` frame
+    let empty_ok = decode_args(bytes::empty())!.len() == 0
+    let args = [TlvValue::I64(7), TlvValue::Utf8("cap"), TlvValue::Handle { tag: 11, slot: 1048576 }]
+    let wire = encode_args(args)!
+    let dec = decode_args(wire)!
+    let list_wire = encode(TlvValue::List(args))!
+    let dec_list = decode_args(list_wire)!
+    empty_ok && dec.len() == 3 && tlv_eq(dec[0], args[0]) && tlv_eq(dec[2], args[2])
+        && dec_list.len() == 3 && tlv_eq(dec_list[1], args[1])
+}
+
+check {
+    // Malformed / truncated inputs fail closed on BOTH `decode` and `decode_fast`
+    let bad: [Bytes] = [
+        bytes::empty(),
+        bytes::from_list([0xFF])!,
+        bytes::from_list([TLV_BOOL, 2])!,
+        bytes::from_list([TLV_I64, 1, 2])!,
+        bytes::from_list([TLV_F64, 1, 2, 3])!,
+        bytes::from_list([TLV_NULL, 0])!,
+        bytes::from_list([TLV_UTF8, 4, 0, 0, 0, 65, 66])!,
+        bytes::from_list([TLV_UTF8, 1, 0, 0, 0, 0xFF])!,
+        bytes::from_list([TLV_BYTES, 3, 0, 0, 0, 1])!,
+        bytes::from_list([TLV_HANDLE, 1, 0, 2])!,
+        bytes::from_list([TLV_LIST, 5, 0, 0, 0, 0])!,
+        bytes::from_list([TLV_BULK_SPAN, 0, 0, 0, 0, 0, 0, 0, 0, 0])!,
+        bytes::from_list([TLV_BULK_SPAN, 99, 0, 0, 0, 0, 0, 0, 0, 0])!,
+    ]
+    let ok = true
+    for frame in bad {
+        let r1 = (decode(frame) catch TlvValue::I64(-999))
+        let r2 = (decode_fast(frame) catch TlvValue::I64(-999))
+        if !(r1 is TlvValue::I64) || !(r2 is TlvValue::I64) {
+            ok = false
+        }
+    }
+    ok
+}
+
+check {
+    // 8-byte aligned BulkSpan arena transfer (f64 + i64)
+    let fs: [float] = []
+    let is: [int] = []
+    for i in 0..80 {
+        fs.push(i.to_float() * 0.5)
+        is.push(i * 10 - 500)
+    }
+    let (f_span, bulk1) = pack_f64_bulk(fs, bytes::from_list([0xAA, 0xBB, 0xCC])!)
+    let (i_span, bulk2) = pack_i64_bulk(is, bulk1)
+    let f_out = unpack_f64_bulk(f_span, bulk2)!
+    let i_out = unpack_i64_bulk(i_span, bulk2)!
+    let f_ok = f_out.len() == 80 && f_out[0] == 0.0 && f_out[79] == 39.5
+    let i_ok = i_out.len() == 80 && i_out[0] == -500 && i_out[79] == 290
+    let off_ok = match f_span {
+        TlvValue::BulkSpan { byte_off, elem_len, .. } => byte_off == 8 && elem_len == 80
+        _ => false
+    }
+    f_ok && i_ok && off_ok && bulk2.len() == 1288
+}
