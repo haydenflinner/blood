@@ -45,6 +45,8 @@ priv struct Builder {
     priv enums: Vec<u64> = []
     priv functions: Vec<u64> = []
     priv environments: Map<u32, Vec<u32>> = Map.new()
+    priv pact_defaults: Vec<(u32, u32)> = []
+    priv pact_self: Option<lina.check.Ty> = .None
     priv entries: Vec<Entry>
     priv entry_names: Vec<str> = []
     priv entry_spans: Vec<lina.syntax.Span> = []
@@ -513,6 +515,35 @@ priv fn function(mut b: Builder, f: u32, captures: [Place]) -> Place fails { Ref
     pack_values(mut b, captures, 2, f.to_i64())?
 }
 
+priv fn invoke_pact(mut b: Builder, c: lina.check.Checked, index: u32, method: u32, inputs: [Place], at: lina.syntax.Span) -> Place fails { Refusal } {
+    let impl_info = c.pact_impls[index]
+    if impl_info.method_fns[method] is .Some(f) {
+        let fn_value = function(mut b, f, [])?
+        return invoke(mut b, c, .Fn(f), fn_value, inputs)?
+    }
+    let sig = c.pacts[impl_info.pact].methods[method]
+    if !sig.has_body || inputs.len() != sig.params.len() || !impl_info.impl_params.is_empty() {
+        fail unsupported(at, "default pact method")
+    }
+    let first = c.fns.len() + c.closures.len() + c.inline_closures.len()
+    let slot = b.pact_defaults.len()
+    for i in 0..b.pact_defaults.len() {
+        if b.pact_defaults[i] == (index, method) {
+            slot = i
+            break
+        }
+    }
+    if slot == b.pact_defaults.len() {
+        b.pact_defaults.push((index, method))
+        b.entries.push(Entry { pc: 0, cells: 0, local_rows: false, writes_env: false })
+        b.entry_names.push("")
+        b.entry_spans.push(sig.span)
+        b.entry_locals.push([])
+    }
+    let fn_value = function(mut b, (first + slot).to_u32(), [])?
+    invoke(mut b, c, .PactMethod(impl_info.pact, method), fn_value, inputs)?
+}
+
 priv fn sqlite_cell(mut b: Builder, c: lina.check.Checked, ty: lina.check.Ty, v: Place, at: lina.syntax.Span) -> Place fails { Refusal } {
     match c.unwrap_refined(ty) {
         .Null => pack_values(mut b, [], 3, 0)?
@@ -727,25 +758,23 @@ priv fn call(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, targe
     if target is .PactMethod(pact, method) {
         if inputs.is_empty() || !c.pacts[pact].type_params.is_empty() { fail unsupported(at, "generic pact") }
         let ty = if recv is .Some((_, t)) { t } else { c.expr_ty[args[0].value.raw] }
+        if ty is .Param { id: 0, .. } && b.pact_self is .Some(self_ty) { ty = self_ty }
         if !(ty is .Param { .. }) {
             let index = lina.check.find_pact_impl_for_ty(c, pact, ty) ?? fail unsupported(at, "pact implementation")
-            let f = c.pact_impls[index].method_fns[method] ?? fail unsupported(at, "default pact method")
-            let fn_value = function(mut b, f, [])?
-            return invoke(mut b, c, .Fn(f), fn_value, inputs)?
+            return invoke_pact(mut b, c, index, method, inputs, at)?
         }
         let tag = reserve(mut b)?
         put(mut b, .Tag, tag.start, inputs[0].start, 0, true)
         let d = reserve(mut b)?
         let done: Vec<u64> = []
-        for impl_info in c.pact_impls {
+        for index in 0..c.pact_impls.len() {
+            let impl_info = c.pact_impls[index]
             if impl_info.pact != pact { continue }
             let .Struct(owner) = impl_info.target else { fail unsupported(at, "non-struct pact dispatch") }
-            let f = impl_info.method_fns[method] ?? fail unsupported(at, "default pact method")
             let expected = literal(mut b, owner.to_i64() + 1)?
             let ok = binary(mut b, .Eq, tag, expected, false, at)?
             let next = branch(mut b, .Unless, ok.start)
-            let fn_value = function(mut b, f, [])?
-            let result = invoke(mut b, c, .Fn(f), fn_value, inputs)?
+            let result = invoke_pact(mut b, c, index.to_u32(), method, inputs, at)?
             copy_into(mut b, d, result)?
             done.push(branch(mut b, .Jump))
             patch(mut b, next)
@@ -812,6 +841,14 @@ priv fn invoke(mut b: Builder, c: lina.check.Checked, target: lina.check.Target,
     if target is .Fn(f) {
         for i in 0..inputs.len() {
             if c.fns[f].params[i].inout || lina.check.is_callback_param(c, c.fns[f].params[i].slot) {
+                put(mut b, .Copy, inputs[i].start, params.start + i.to_i64())
+                write_back(mut b, inputs[i])
+            }
+        }
+    } else if target is .PactMethod(pact, method) {
+        let sig = c.pacts[pact].methods[method]
+        for i in 0..inputs.len() {
+            if sig.params[i].inout {
                 put(mut b, .Copy, inputs[i].start, params.start + i.to_i64())
                 write_back(mut b, inputs[i])
             }
@@ -2693,7 +2730,22 @@ priv fn lower(m: lina.syntax.Module, c: lina.check.Checked, session_mode: bool =
         let prev_span = b.cur_span
         let local_rows = false
         let writes_env = false
-        let result = if f.to_u64() < c.fns.len() {
+        let result = if f.to_u64() >= total_entries {
+            let (index, method) = b.pact_defaults[f.to_u64() - total_entries]
+            let impl_info = c.pact_impls[index]
+            let pact = c.pacts[impl_info.pact]
+            let sig = pact.methods[method]
+            b.owner = "${pact.name}::${sig.name}"
+            b.entry_names[f] = b.owner.clone()
+            b.cur_span = sig.span
+            for param in sig.param_slots {
+                b.locals[param] = .Some(reserve(mut b)?)
+            }
+            b.pact_self = .Some(lina.check.pact_target_ty(impl_info.target, impl_info.impl_params))
+            let returned = block(mut b, m, c, sig.body)? ?? literal(mut b, 0)?
+            b.pact_self = .None
+            returned
+        } else if f.to_u64() < c.fns.len() {
             local_rows = !c.world.fn_access[f].is_write()
             let .Fn(def) = m.items[b.functions[f]] else { fail Refusal { at: 0, reason: "function definition" } }
             b.entry_spans[f] = def.span
