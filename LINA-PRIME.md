@@ -260,6 +260,35 @@ boundary takes over the other's piece.
   with its typed key (`claim_existing_kit_registry`). That reads the layout
   of a `std.hot` handle, which `std.hot` does not promise. Remove it when
   the build uses the fork's own std: add a lookup by key to `std.hot`.
+- **Open: a `let` takes its type from its value only.** Lina also reads a
+  `let`'s type from its later use; Lina′ does not, so a `let` whose value
+  leaves a type parameter open (four in dsa's `memex_tui_chrome.lina`) must
+  write its type. The owner deferred the inference until after Wave 3.
+- **Effect pacts have no Blood trait.** A Blood trait method declares no
+  `needs`, so a pact with an impl method that reaches a host effect or a
+  hidden hub (`Checked.effect_pacts`) is emitted as its impls' own functions
+  and a closed enum for `with`. A direct call goes to the impl of the
+  receiver's type, and a generic function that calls the pact is written
+  once for each concrete type. Such a function declares what any impl needs,
+  so a program that only uses `MemoryTty` behind `<D: Tty>` still declares
+  the terminal capability. Open: a pact with type parameters, associated
+  types or a generic impl keeps its trait and is still refused by Blood when
+  an impl has an effect; a default body with an effect of its own that no
+  impl has is refused too; a method without `self` (`T::make()`) cannot
+  choose its impl.
+- **Two generic `inout` parameters mean one copy for each type.** Blood lets
+  a `mut` argument of a generic type hold a view of another one, so both
+  stay borrowed after the call. A generic function with two or more `inout`
+  parameters of generic types is therefore written once for each concrete
+  type. (The copy-in/copy-out tuple it used before did not build with a
+  return value and could not return early.)
+- **Open: only the native `lina-vm` reaches the terminal.** `lina-vm` binds
+  `lina.sysx.tty`. `liblina_vm.a` and `vm.wasm` bind no host function at
+  all, and refuse a program at compile time when a `@blood` function is
+  reachable, also through an impl the program never constructs
+  (`SystemTty` behind `Tty`). A host that wants a terminal there registers
+  its own `/std/tty.lina` kit (and `/std/tui.lina`) whose primitives are
+  `@host` functions.
 
 ## 7a. Differences from Lina on purpose (the list for corpus migration)
 
