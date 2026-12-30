@@ -95,6 +95,12 @@ the public key alongside the private key.
 
 ## Libraries and WebAssembly modules
 
+The VM distribution compiles `std::tlv` to Blood once and stages the same
+codec for the CLI, static library, and WebAssembly module. From the checkout,
+`blood run lina.vm.build.main -- --emit-tlv OUTPUT.blood` writes the codec
+without building the distribution. To benchmark the VM adapter, build
+`vm.tlv_bench.main` from the distribution's `native/` workspace.
+
 A function marked `@export("name")` is callable from C or JavaScript, and an `extern service` block names functions the host supplies:
 
 ```sh
