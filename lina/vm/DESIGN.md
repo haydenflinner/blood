@@ -166,10 +166,27 @@ Explicit method implementations on concrete structs can dispatch through
 a pact bound.
 
 `vm.lina` owns execution. A register carries a scalar or a handle into
-the evaluation's row arena. List appends and dictionary updates can mutate private rows in place until
+the evaluation's row arena. List appends, indexed list writes, struct field writes and dictionary
+updates can mutate private rows in place until
 a copy, call or store publishes its handle. Subsequent writes allocate
 new rows along the modified path. This preserves nested value semantics
-and iteration snapshots. After a scalar return, a function with no world writes or `inout`
+and iteration snapshots.
+
+**Writes in place.** A row is private when exactly one register holds its
+handle and no row does. The first write to a shared row copies it, and the
+copy is private. `share` ends that whenever a list, struct or dictionary
+handle is copied: into another register, into a row, into a call, a return
+or a closure. So a row inside another row is never private, and a write
+through a field (`self.cells[i] = v`) copies the inner list every time.
+Making such a path write in place needs all of these to hold: a projection
+for a write must keep the child private only while its parent is; every
+step that copies a row (slice, concat, the copy made by a write) must end
+the privacy of the children it duplicates; the write-back of the same
+handle must not count as a copy; an `inout` argument must pass as a move;
+and a frame that releases its rows on return must not have written a
+younger handle into an older row.
+
+After a scalar return, a function with no world writes or `inout`
 parameters releases its temporary rows. Top-level checks also reclaim
 their temporary rows after world restoration. At the next allocation
 threshold the VM traces rows reachable from registers, compacts them in

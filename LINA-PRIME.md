@@ -304,6 +304,17 @@ boundary takes over the other's piece.
   dependency. `lina-vm` does not bind it: a `lina-vm` that linked
   `libduckdb` would not start on a machine without the library. A program
   that uses it is refused there by name.
+- **Open: on `lina/vm`, a write through a field copies the whole list.**
+  The VM writes in place only into a row that no other value can see, and
+  it knows that only for a row held by one register. `xs[i] = v` and
+  `xs.push(v)` on a local list are in place. `self.cells[i] = v` and
+  `b.items.push(v)` reach the list through a struct, so each write copies
+  the list, and a pass over n cells costs n squared. `std::tui` redraws
+  this way (`Buffer.clear`, `render_view`, `diff_to_ansi`), which is why
+  a 120x34 frame takes hundreds of milliseconds on `liblina_vm.a`. Native
+  builds are not affected. The fix is an ownership rule for write paths
+  and `inout` arguments in `lina/vm/vm.lina`; the conditions it has to
+  keep are in `lina/vm/DESIGN.md` under "Writes in place".
 
 ## 7a. Differences from Lina on purpose (the list for corpus migration)
 

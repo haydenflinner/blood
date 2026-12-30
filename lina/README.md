@@ -64,6 +64,12 @@ check (parse_port("http") catch 8080) == 8080
 
 Also in the language: enums with `match` that must cover every case, tuples, generics, pacts (`pact Priced { fn price(self) -> usd }`, `impl Priced for Book`, `fn total<T: Priced>(xs: [T])`), dicts, closures, `for .. collect`, f-strings, `where` and `ensures` on functions, top-level state, and fixed-width numbers, `span<T>` and SIMD for code at the machine boundary.
 
+Unit types and glued literal suffixes can group factors, as in `m^3/(kg*s^2)`
+and `16.0(m/s)^2`. A dimensional quantity raised with `.pow(k)` or `^ k`
+takes a signed integer literal. The power multiplies each dimension exponent
+by `k` and yields a plain float when the dimension cancels. See
+[`dimensional_math.lina`](examples/dimensional_math.lina).
+
 ## Programs that talk to the system
 
 ```sh
@@ -71,6 +77,21 @@ lina run lina/examples/wordcount.lina -- README.md   # arguments after -- reach 
 ```
 
 `print`, `sys::args`, `sys::stdin`, `sys::exit`, `fs::read`, `fs::write`, `fs::exists` and `int::random` are available; a function that reaches none of them cannot touch the system.
+
+## Ed25519 signatures
+
+`std::crypto` accepts raw `std::bytes::Bytes` for Ed25519 keys, messages,
+and signatures. Derive a public key or sign with a 32-byte seed. Verification
+takes a 32-byte public key and a 64-byte signature and returns false on
+malformed input or a signature mismatch. See [the RFC vector example](examples/ed25519.lina).
+
+These operations run without capabilities in native AOT and the native
+`lina-vm`. The browser VM and `tsgen` do not expose these Blood bindings.
+For browser applications, keep the signing key in the host and obtain signatures
+through an explicit async host boundary. A host using WebCrypto can import an
+Ed25519 private key as PKCS#8 for signing and a raw public key for verification.
+WebCrypto does not directly derive a public key from a raw seed, so provision
+the public key alongside the private key.
 
 ## Libraries and WebAssembly modules
 
