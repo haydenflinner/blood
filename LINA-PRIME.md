@@ -254,6 +254,12 @@ boundary takes over the other's piece.
   refuses a group. Remove it when the build uses the fork's own std: add a
   group signal to `std.sys.Process` and call that. (The fork has issues
   turned off, so the debt is recorded here and beside the function.)
+- **Debt: the VM kit registry finds its box by scanning.**
+  `lina_vm_register_kit` takes no handle, so `lina/vm/session.blood` keeps
+  one `KitRegistry` in `std.hot` and finds it again by trying slot numbers
+  with its typed key (`claim_existing_kit_registry`). That reads the layout
+  of a `std.hot` handle, which `std.hot` does not promise. Remove it when
+  the build uses the fork's own std: add a lookup by key to `std.hot`.
 
 ## 7a. Differences from Lina on purpose (the list for corpus migration)
 
