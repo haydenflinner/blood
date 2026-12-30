@@ -83,6 +83,7 @@ priv struct Builder {
     priv collectors: Vec<Place> = []
     priv loop_defer_marks: Vec<u64> = []
     priv defers: Vec<Cleanup> = []
+    priv coverage: CoveragePlan = CoveragePlan {}
 }
 
 priv fn trim_attr_quotes(s: str) -> str {
@@ -481,6 +482,7 @@ priv fn write_back(mut b: Builder, p: Place) {
     let current = p
     while b.parents.lookup(current.start) is .Some(pair) {
         let temporary = b.tape[pair.2].count == 3
+        probe_field_write(mut b, current)
         put(mut b, .Store, pair.0.start, current.start, pair.1.start, true, if temporary { 2 } else { 1 })
         current = pair.0
     }
@@ -1006,6 +1008,7 @@ priv fn call(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, targe
                 let ret_ty = c.fns[f].ret.clone()
                 b.host_sites.push(HostSite { mod_id, fn_id, param_tys, open_args, ret_ty: ret_ty.clone() })
                 let d = reserve(mut b)?
+                probe_call(mut b, c, target, at)
                 put(mut b, .HostCall, d.start, params.start, site_idx, ret_ty is .Fallible(_), params.size)
                 return d
             }
@@ -1028,6 +1031,7 @@ priv fn call(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, targe
             let site_idx = b.host_sites.len().to_i64()
             b.host_sites.push(HostSite { mod_id, fn_id, param_tys, ret_ty: .Fallible(.Str) })
             let raw_json = reserve(mut b)?
+            probe_call(mut b, c, target, at)
             put(mut b, .HostCall, raw_json.start, params.start, site_idx, true, params.size)
             let d = snapshot(mut b, raw_json)?
             let ok = unary(mut b, .Success, raw_json)?
@@ -1064,6 +1068,8 @@ priv fn invoke(mut b: Builder, c: lina.check.Checked, target: lina.check.Target,
     }
     let result = reserve(mut b)?
     let width = b.cells - c.globals.len().to_i64()
+    let call_span = b.cur_span
+    probe_call(mut b, c, target, call_span)
     put(mut b, .Call, result.start, params.start, callee.start, has_move || !loans.is_empty(), params.size, width.to_f64())
     if inout_mask != 0 {
         for i in 0..inputs.len() {
@@ -1265,10 +1271,17 @@ priv fn remap_union(mut b: Builder, c: lina.check.Checked, from: u32, to: u32, v
 priv fn expression(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, id: lina.syntax.ExprId, read_path: bool = false) -> Place fails { Refusal } {
     if b.evaluated.lookup(id.raw) is .Some(p) { return p }
     let prev = b.cur_span
-    b.cur_span = m.expr(id).span
+    let expr = m.expr(id)
+    b.cur_span = expr.span
+    let decision: Option<DecisionLowering> = if b.coverage.enabled && expr.kind is .Binary { op, .. } && (op is .And || op is .Or) {
+        probe_decision_start(mut b, m, id, "bool")
+    } else { .None }
     let res = try expression_inner(mut b, m, c, id, read_path)
     b.cur_span = prev
-    res?
+    let place = res?
+    probe_leaf(mut b, id, place)
+    probe_decision_end(mut b, decision, place)
+    place
 }
 
 // Save keys without taking a handle to any of the rows on the path.
@@ -1295,9 +1308,19 @@ priv fn lower_record_literal(mut b: Builder, m: lina.syntax.Module, c: lina.chec
         _ => fail unsupported(at, "record type")
     }
     let layout = c.structs[owner]
-    if layout.prelude { return record(mut b, m, c, layout.fields, [], fields, 0, owner.to_i64() + 1)? }
-    let .Struct(def) = m.items[b.structs[owner]] else { fail unsupported(at, "struct definition") }
-    record(mut b, m, c, layout.fields, def.fields, fields, 0, owner.to_i64() + 1)?
+    let defs: Vec<lina.syntax.FieldDef> = if layout.prelude { [] } else {
+        let .Struct(def) = m.items[b.structs[owner]] else { fail unsupported(at, "struct definition") }
+        def.fields.clone()
+    }
+    let result = record(mut b, m, c, layout.fields, defs, fields, 0, owner.to_i64() + 1)?
+    if b.coverage.enabled {
+        let pc = b.tape.len() - 1
+        for field in fields {
+            let site = probe_site(b, field.span, "write", "${layout.name}.${field.name}")
+            probe_hit(mut b, pc, site)
+        }
+    }
+    result
 }
 
 priv fn record(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, layout: [lina.check.FieldInfo], defs: [lina.syntax.FieldDef], fields: [lina.syntax.FieldInit], kind: i64, tag: i64) -> Place fails { Refusal } {
@@ -2082,7 +2105,11 @@ priv fn optional(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, i
     let d = snapshot(mut b, p)?
     let done = branch(mut b, .Unless, present.start)
     let item = match e.kind {
-        .OptionalField { name, .. } | .Field { name, .. } => field(mut b, c, ty, p, name, at)?
+        .OptionalField { name, .. } | .Field { name, .. } => {
+            let field = field(mut b, c, ty, p, name, at)?
+            probe_field(mut b, c, id, ty, name, field, at)
+            field
+        }
         .OptionalIndex { index, .. } | .Index { index, .. } => {
             let key = expression(mut b, m, c, index)?
             let container = if lina.check.is_bytes_struct(c, c.unwrap_refined(ty)).is_some() {
@@ -2426,6 +2453,8 @@ priv fn raw_expr(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, i
                 let next = expression(mut b, m, c, rhs)?
                 let left = if (flags[i] & lina.check.CHAIN_WIDEN_LHS) != 0 { unary(mut b, .Widen, x)? } else { x }
                 let right = if (flags[i] & lina.check.CHAIN_WIDEN_RHS) != 0 { unary(mut b, .Widen, next)? } else { next }
+                let span = m.expr(lhs).span.join(m.expr(rhs).span)
+                probe_compare(mut b, id, steps[i].op, left, right, span)
                 let pair = binary(mut b, steps[i].op, left, right, flags[i] != 0 || floating(c, lhs), at)?
                 copy_into(mut b, d, pair)?
                 if i + 1 < steps.len() { done.push(branch(mut b, .Unless, d.start)) }
@@ -2485,6 +2514,7 @@ priv fn raw_expr(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, i
                 return d
             }
             let y = expression(mut b, m, c, rhs)?
+            probe_compare(mut b, id, op, x, y, at)
             if target is .PactMethod(pact, method) {
                 let result = if c.op_pact_impls.lookup(id.raw) is .Some(index) {
                     invoke_pact(mut b, c, index, method, [x, y], at)?
@@ -2556,9 +2586,10 @@ priv fn raw_expr(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, i
                     let saved = b.locals.clone()
                     pattern(mut b, m, c, scope, pat, c.expr_ty[scrutinee.raw], x, mut reject)?
                     if arm.guard is .Some(g) {
-                        let ok = expression(mut b, m, c, g)?
+                        let ok = coverage_condition(mut b, m, c, g, "guard")?
                         reject.push(branch(mut b, .Unless, ok.start))
                     }
+                    probe_here(mut b, arm.span, "arm")
                     let v = expression(mut b, m, c, arm.body)?
                     copy_into(mut b, d, v)?
                     done.push(branch(mut b, .Jump))
@@ -2587,12 +2618,13 @@ priv fn raw_expr(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, i
                 } else {
                     pattern(mut b, m, c, scope, pat, ty, x, mut reject)?
                 }
+                probe_pattern_decision(mut b, m.expr(cond).span, "if_let", reject)
             } else {
                 if c.narrow_flips.lookup(id.raw) is .Some(name) { bind_narrow(mut b, m, c, cond, at, name) }
                 if !b.block_scopes.is_empty() && c.narrow_exits.lookup(id.raw) is .Some(name) {
                     bind_narrow(mut b, m, c, cond, b.block_scopes[b.block_scopes.len() - 1], name)
                 }
-                let test_value = expression(mut b, m, c, cond)?
+                let test_value = coverage_condition(mut b, m, c, cond, "if")?
                 reject.push(branch(mut b, .Unless, test_value.start))
             }
             let yes = block(mut b, m, c, then)?
@@ -2907,6 +2939,7 @@ priv fn raw_expr(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, i
             if read_path && result.start != x.start && b.parents.lookup(result.start) is .Some((parent, _, pc)) && parent.start == x.start {
                 borrow_read_input(mut b, x, first, pc)
             }
+            probe_field(mut b, c, id, c.expr_ty[base.raw], name, result, at)
             result
         }
         .Range { start: .Some(_), end: .Some(_), .. } => for_loop(mut b, m, c, id, .RangeValues, .None, false, at)?
@@ -3095,7 +3128,11 @@ priv fn block(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, id: 
         result = .Some(loop_res?)
     } else {
         for s in body.stmts { statement(mut b, m, c, s)? }
-        if body.tail is .Some(t) { result = .Some(expression(mut b, m, c, t)?) }
+        if body.tail is .Some(t) {
+            let pc = b.tape.len()
+            result = .Some(expression(mut b, m, c, t)?)
+            probe_statement(mut b, pc, m.expr(t).span)
+        }
     }
     if b.defers.len() > mark {
         if result is .Some(p) { result = .Some(snapshot(mut b, p)?) }
@@ -3210,7 +3247,7 @@ priv fn for_loop(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, i
         b.continues.push(skip)
     }
     if guard is .Some(g) {
-        let ok = expression(mut b, m, c, g)?
+        let ok = coverage_condition(mut b, m, c, g, "guard")?
         let skip = branch(mut b, .Unless, ok.start)
         b.continues.push(skip)
     }
@@ -3297,10 +3334,12 @@ priv fn for_loop(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, i
 
 priv fn while_block(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, cond: lina.syntax.ExprId, body: lina.syntax.BlockId, pat: Option<lina.syntax.Pat> = .None) fails { Refusal } {
     let top = b.tape.len().to_i64()
-    let condition = expression(mut b, m, c, cond)?
+    let condition = if pat.is_some() { expression(mut b, m, c, cond)? }
+        else { coverage_condition(mut b, m, c, cond, "while")? }
     let rejects: Vec<u64> = []
     if pat is .Some(p) {
         pattern(mut b, m, c, m.block(body).span, p, c.expr_ty[cond.raw], condition, mut rejects)?
+        probe_pattern_decision(mut b, m.expr(cond).span, "while_let", rejects)
     } else {
         rejects.push(branch(mut b, .Unless, condition.start))
     }
@@ -3365,10 +3404,13 @@ priv fn continue_loop(mut b: Builder, m: lina.syntax.Module, c: lina.check.Check
 
 priv fn statement(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, id: lina.syntax.StmtId) fails { Refusal } {
     let prev = b.cur_span
-    b.cur_span = m.stmt(id).span
+    let span = m.stmt(id).span
+    let pc = b.tape.len()
+    b.cur_span = span
     let res = try statement_inner(mut b, m, c, id)
     b.cur_span = prev
     res?
+    probe_statement(mut b, pc, span)
 }
 
 priv fn statement_inner(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, id: lina.syntax.StmtId) fails { Refusal } {
@@ -3439,7 +3481,10 @@ priv fn statement_inner(mut b: Builder, m: lina.syntax.Module, c: lina.check.Che
                 }
             } else { x }
             let first = b.cells
+            let previous_target = b.coverage.write_target
+            b.coverage.write_target = .Some(target.raw)
             let p = expression(mut b, m, c, target)?
+            b.coverage.write_target = previous_target
             prepare_write(mut b, p, first)
             for key in keys { let _ = b.evaluated.remove(key) }
             copy_into(mut b, p, x)?
@@ -3451,7 +3496,7 @@ priv fn statement_inner(mut b: Builder, m: lina.syntax.Module, c: lina.check.Che
             b.defers.push(.Expr(e))
         }
         .Check(e) => {
-            let p = expression(mut b, m, c, e)?
+            let p = coverage_condition(mut b, m, c, e, "check")?
             b.sites.insert(s.span.start, Site { span: m.expr(e).span, owner: b.owner.clone() })
             if !b.tape.is_empty() && b.tape[b.tape.len() - 1].kind is .Equal && b.tape[b.tape.len() - 1].dst == p.start {
                 let comparison = b.tape[b.tape.len() - 1]
@@ -3526,6 +3571,7 @@ priv fn lower(m: lina.syntax.Module, c: lina.check.Checked, session_mode: bool =
         fixed_entries: total_entries
         locals: Vec.filled(c.locals.len(), .None)
         json: JsonDefs { structs: c.structs.clone(), enums: c.enums.clone(), refined: c.refined.clone() }
+        coverage: CoveragePlan { enabled: session_mode }
     }
     for i in 0..c.mono_json_fns.len() {
         b.json_entries.insert(c.mono_json_fns[i].name.clone(), (json_start + i).to_u32())
@@ -3566,8 +3612,11 @@ priv fn lower(m: lina.syntax.Module, c: lina.check.Checked, session_mode: bool =
             _ => fail Refusal { at: 0, reason: "module item" }
         }
         if init is .Some(id) {
+            let pc = b.tape.len()
             let p = expression(mut b, m, c, id)?
             init_global(mut b, p)?
+            let span = if item is .Stmt(s) { m.stmt(s).span } else { m.expr(id).span }
+            probe_statement(mut b, pc, span)
         }
     }
     // Only isolated checks run against snapshots of the final world.
@@ -3613,6 +3662,7 @@ priv fn lower(m: lina.syntax.Module, c: lina.check.Checked, session_mode: bool =
         i += 1
         let pc = b.tape.len().to_i64()
         b.parents = Map.new()
+        b.coverage.fields.clear()
         b.locals = Vec.filled(c.locals.len(), .None)
         b.cells = c.globals.len().to_i64()
         b.const_body = f.to_u64() >= callable_count && f.to_u64() < json_start
@@ -4404,9 +4454,10 @@ priv fn lower_bit_match(
             pattern(mut b, m, c, scope, arm.pat, scrut_ty, scrut, mut reject)?
         }
         if arm.guard is .Some(g) {
-            let ok = expression(mut b, m, c, g)?
+            let ok = coverage_condition(mut b, m, c, g, "guard")?
             reject.push(branch(mut b, .Unless, ok.start))
         }
+        probe_here(mut b, arm.span, "arm")
         let v = expression(mut b, m, c, arm.body)?
         copy_into(mut b, d, v)?
         done.push(branch(mut b, .Jump))

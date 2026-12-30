@@ -1,0 +1,248 @@
+namespace vm
+
+priv const COVERAGE_SAMPLE_LIMIT: u64 = 4096u64
+
+@derive(Eq, Hash, std.Json)
+priv struct ConditionRow {
+    priv decision: u32
+    priv mask: Vec<i8>
+    priv outcome: bool
+}
+
+@derive(std.Json)
+priv struct ComparisonSample {
+    priv probe: u32
+    priv lhs: str
+    priv rhs: str
+    priv distance: Option<f64>
+    priv to_true: Option<f64>
+    priv to_false: Option<f64>
+}
+
+@derive(Copy, std.Json)
+priv struct ProbeHits {
+    priv id: u32
+    priv hits: u64 = 0
+    priv yes: u64 = 0
+    priv no: u64 = 0
+}
+
+priv struct CoverageRun {
+    priv enabled: bool = false
+    priv hits: Vec<ProbeHits> = []
+    priv open: Map<(u32, i64), Vec<i8>> = Map.new()
+    priv seen: Set<ConditionRow> = Set.new()
+    priv rows: Vec<ConditionRow> = []
+    priv dropped_rows: u64 = 0
+    priv comparisons: Vec<ComparisonSample> = []
+    priv comparison_count: u64 = 0
+}
+
+priv fn blank_coverage(probes: u64, enabled: bool) -> CoverageRun {
+    let run = CoverageRun { enabled }
+    for i in 0..probes { run.hits.push(ProbeHits { id: i.to_u32() }) }
+    run
+}
+
+priv fn count_outcome(mut run: CoverageRun, id: u32, outcome: bool) {
+    let at = id.to_u64()
+    run.hits[at].hits += 1
+    if outcome { run.hits[at].yes += 1 }
+    else { run.hits[at].no += 1 }
+}
+
+priv fn comparison_distances(kind: str, order: Ordering, gap: f64) -> (Option<f64>, Option<f64>) {
+    if !gap.is_finite() { return (.None, .None) }
+    let open = gap + 0.000000001
+    let (yes, no) = match kind {
+        "eq" => (gap, if order is .Equal { open } else { 0.0 })
+        "ne" => (if order is .Equal { open } else { 0.0 }, gap)
+        "lt" => (if order is .Less { 0.0 } else { open }, if order is .Less { gap } else { 0.0 })
+        "le" => (if order is .Greater { gap } else { 0.0 }, if order is .Greater { 0.0 } else { open })
+        "gt" => (if order is .Greater { 0.0 } else { open }, if order is .Greater { gap } else { 0.0 })
+        "ge" => (if order is .Less { gap } else { 0.0 }, if order is .Less { 0.0 } else { open })
+        _ => return (.None, .None)
+    }
+    (.Some(yes), .Some(no))
+}
+
+priv fn record_comparison(mut run: CoverageRun, id: u32, label: str, left: Value, right: Value) {
+    run.hits[id.to_u64()].hits += 1
+    if !(left.kind is .Whole || left.kind is .Real) || !(right.kind is .Whole || right.kind is .Real) { return }
+    let a = if left.kind is .Whole { left.n.to_f64() } else { left.x }
+    let b = if right.kind is .Whole { right.n.to_f64() } else { right.x }
+    let whole = left.kind is .Whole && right.kind is .Whole
+    let order: Ordering = if whole { left.n.cmp(right.n) } else if a < b { .Less } else if a > b { .Greater } else { .Equal }
+    let gap = if whole {
+        let high = std.num.max(left.n, right.n).to_u64() ^ (1u64 << 63u64)
+        let low = std.num.min(left.n, right.n).to_u64() ^ (1u64 << 63u64)
+        (high - low).to_f64()
+    } else { (a - b).abs() }
+    let (to_true, to_false) = comparison_distances(label, order, gap)
+    let lhs = if left.kind is .Whole { "${left.n}" } else { "$a" }
+    let rhs = if right.kind is .Whole { "${right.n}" } else { "$b" }
+    let sample = ComparisonSample {
+        probe: id, lhs, rhs, distance: if gap.is_finite() { .Some(gap) } else { .None }, to_true, to_false
+    }
+    if run.comparisons.len() < COVERAGE_SAMPLE_LIMIT { run.comparisons.push(move sample) }
+    else { run.comparisons[run.comparison_count % COVERAGE_SAMPLE_LIMIT] = move sample }
+    run.comparison_count += 1
+}
+
+priv fn coverage_step(plan: CoveragePlan, mut run: CoverageRun, pc: i64, base: i64, depth: i64, regs: [Value], globals: i64) {
+    let .Some(actions) = plan.at_pc.get_view(pc) else { return }
+    for action in actions {
+        match action {
+            .Hit(id) => { run.hits[id.to_u64()].hits += 1 }
+            .Begin(id) => { run.open.insert((id, depth), Vec.filled(plan.probes[id.to_u64()].conditions.len(), -1i8)) }
+            .Leaf(id, slot, reg) => {
+                let key = (id, depth)
+                if run.open.remove(key) is .Some(mask) {
+                    let bit = if regs[address(reg, base, globals).to_u64()].n == 0 { 0i8 } else { 1i8 }
+                    mask[slot.to_u64()] = bit
+                    run.open.insert(key, move mask)
+                }
+            }
+            .End(id, reg) => {
+                let outcome = regs[address(reg, base, globals).to_u64()].n != 0
+                count_outcome(mut run, id, outcome)
+                if run.open.remove((id, depth)) is .Some(mask) {
+                    let row = ConditionRow { decision: id, mask, outcome }
+                    if run.rows.len() < COVERAGE_SAMPLE_LIMIT {
+                        if run.seen.insert(row.clone()) { run.rows.push(move row) }
+                    } else if !run.seen.contains(row) { run.dropped_rows += 1 }
+                }
+            }
+            .Accept(id) => count_outcome(mut run, id, true)
+            .Reject(id, reg) => {
+                if regs[address(reg, base, globals).to_u64()].n == 0 { count_outcome(mut run, id, false) }
+            }
+            .Compare(id, lhs, rhs) => record_comparison(mut run, id, plan.probes[id.to_u64()].site.detail,
+                regs[address(lhs, base, globals).to_u64()], regs[address(rhs, base, globals).to_u64()])
+        }
+    }
+}
+
+@derive(std.Json)
+priv struct ProbeSpan {
+    priv path: str
+    priv start: u32
+    priv end: u32
+    priv line: u64
+}
+
+@derive(std.Json)
+priv struct ProbeJson {
+    priv id: u32
+    priv kind: str
+    priv function: str
+    priv detail: str
+    priv span: ProbeSpan
+    priv conditions: Vec<ProbeSpan>
+    priv decision: Option<u32>
+    priv condition: Option<u32>
+}
+
+@derive(std.Json)
+priv struct CoveragePlanJson {
+    priv schema_version: u32 = 1u32
+    priv probes: Vec<ProbeJson>
+}
+
+@derive(std.Json)
+priv struct CoverageReportJson {
+    priv schema_version: u32 = 1u32
+    priv hits: Vec<ProbeHits>
+    priv rows: Vec<ConditionRow>
+    priv dropped_rows: u64
+    priv comparisons: Vec<ComparisonSample>
+    priv dropped_comparisons: u64
+}
+
+priv fn coverage_span(map: lina.load.SourceMap, lines: [Vec<u64>], span: lina.syntax.Span) -> ProbeSpan {
+    if map.file_index_at(span.start) is .Some(idx) {
+        let file = map.files[idx]
+        let start = std.num.min(span.start - file.base, file.len)
+        let end = std.num.min(span.end - file.base, file.len)
+        let (line, _) = lina.syntax.indexed_line_col(lines[idx], file.len.to_u64(), start)
+        return ProbeSpan { path: file.path.clone(), start, end, line }
+    }
+    ProbeSpan { path: "", start: span.start, end: span.end, line: 0 }
+}
+
+priv fn coverage_plan_text(s: VmSession) -> str {
+    let probes: Vec<ProbeJson> = []
+    let lines: Vec<Vec<u64>> = []
+    for file in s.source_map.files { lines.push(lina.syntax.line_starts(file.text)) }
+    for i in 0..s.program.coverage.probes.len() {
+        let p = s.program.coverage.probes[i]
+        let site = p.site
+        let span = lina.syntax.Span { start: site.start, end: site.end }
+        let conditions: Vec<ProbeSpan> = []
+        for c in p.conditions { conditions.push(coverage_span(s.source_map, lines, c)) }
+        probes.push(ProbeJson {
+            id: i.to_u32(), kind: site.kind.clone(), function: site.owner.clone(), detail: site.detail.clone(),
+            span: coverage_span(s.source_map, lines, span), conditions,
+            decision: site.decision, condition: site.condition
+        })
+    }
+    std.json.encode(CoveragePlanJson { probes })
+}
+
+priv fn coverage_report_text(s: VmSession) -> str {
+    let run = s.coverage
+    let samples: Vec<ComparisonSample> = []
+    let dropped = run.comparison_count - run.comparisons.len()
+    for i in 0..run.comparisons.len() {
+        samples.push(run.comparisons[(dropped + i) % COVERAGE_SAMPLE_LIMIT].clone())
+    }
+    std.json.encode(CoverageReportJson {
+        hits: run.hits.clone(), rows: run.rows.clone(), dropped_rows: run.dropped_rows,
+        comparisons: samples, dropped_comparisons: dropped
+    })
+}
+
+priv fn coverage_text(vm_id: u64, mut out: [u8], plan: bool) -> i32 {
+    let .Some(boxed) = std.hot.try_box_take<SessionBox>(vm_id) else { return -1 }
+    let n = if boxed.slots.is_empty() { -1 } else {
+        let s = boxed.slots[0]
+        let text = if plan { coverage_plan_text(s) } else { coverage_report_text(s) }
+        write_exact_or_zero(mut out, std.bytes.of_str(text))
+    }
+    let _ = std.hot.try_box_put<SessionBox>(vm_id, move boxed)
+    n
+}
+
+/// Returns the versioned structural plan, including probes with no hits.
+/// Positive means bytes written, zero means short output, and -1 means an unavailable session.
+@export("lina_vm_coverage_plan_json")
+pub fn vm_coverage_plan_json(vm_id: u64, mut out: [u8]) -> i32 {
+    coverage_text(vm_id, mut out, true)
+}
+
+/// Returns current probe counts, condition rows, and comparison samples.
+/// Reading the report does not drain it. Return codes match the plan export.
+@export("lina_vm_coverage_report_json")
+pub fn vm_coverage_report_json(vm_id: u64, mut out: [u8]) -> i32 {
+    coverage_text(vm_id, mut out, false)
+}
+
+/// Sets capture and optionally clears observations. Both flags accept 0 or 1.
+/// Returns 0 on success, -1 for an unavailable session, or -2 for invalid flags.
+@export("lina_vm_coverage_control")
+pub fn vm_coverage_control(vm_id: u64, enable: u32, reset: u32) -> i32 {
+    if enable > 1 || reset > 1 { return -2 }
+    let .Some(boxed) = std.hot.try_box_take<SessionBox>(vm_id) else { return -1 }
+    let result = if boxed.slots.is_empty() { -1 } else {
+        if reset != 0 {
+            let count = boxed.slots[0].program.coverage.probes.len()
+            boxed.slots[0].coverage = blank_coverage(count, enable != 0)
+        } else {
+            boxed.slots[0].coverage.enabled = enable != 0
+            if enable == 0 { boxed.slots[0].coverage.open.clear() }
+        }
+        0
+    }
+    let _ = std.hot.try_box_put<SessionBox>(vm_id, move boxed)
+    result
+}

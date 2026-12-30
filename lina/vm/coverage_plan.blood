@@ -1,0 +1,198 @@
+namespace vm
+
+@derive(Eq, Hash)
+priv struct ProbeSite {
+    priv start: u32
+    priv end: u32
+    priv owner: str
+    priv kind: str
+    priv detail: str
+    priv decision: Option<u32> = .None
+    priv condition: Option<u32> = .None
+}
+
+priv struct Probe {
+    priv site: ProbeSite
+    priv conditions: Vec<lina.syntax.Span> = []
+}
+
+@derive(Copy)
+priv enum ProbeAction {
+    Hit(u32)
+    Begin(u32)
+    Leaf(u32, u32, i64)
+    End(u32, i64)
+    Accept(u32)
+    Reject(u32, i64)
+    Compare(u32, i64, i64)
+}
+
+priv struct CoveragePlan {
+    priv enabled: bool = false
+    priv probes: Vec<Probe> = []
+    priv sites: Map<ProbeSite, u32> = Map.new()
+    priv at_pc: Map<i64, Vec<ProbeAction>> = Map.new()
+    priv active: Set<u32> = Set.new()
+    priv leaves: Map<u32, (u32, u32)> = Map.new()
+    priv fields: Map<i64, ProbeSite> = Map.new()
+    priv write_target: Option<u32> = .None
+}
+
+priv fn probe_site(b: Builder, span: lina.syntax.Span, kind: str, detail: str = "") -> ProbeSite {
+    ProbeSite { start: span.start, end: span.end, owner: b.owner.clone(), kind: kind.clone(), detail: detail.clone() }
+}
+
+priv fn probe_index(mut b: Builder, site: ProbeSite, conditions: [lina.syntax.Span] = []) -> u32 {
+    if b.coverage.sites.lookup(site) is .Some(id) { return id }
+    let id = b.coverage.probes.len().to_u32()
+    b.coverage.sites.insert(site.clone(), id)
+    b.coverage.probes.push(Probe { site: site.clone(), conditions: conditions.to_vec() })
+    id
+}
+
+priv fn probe_at(mut b: Builder, pc: u64, action: ProbeAction) {
+    b.coverage.at_pc.push_entry(pc.to_i64(), action)
+}
+
+priv fn probe_hit(mut b: Builder, pc: u64, site: ProbeSite) {
+    if !b.coverage.enabled || site.start >= site.end { return }
+    let id = probe_index(mut b, site)
+    probe_at(mut b, pc, .Hit(id))
+}
+
+priv fn probe_here(mut b: Builder, span: lina.syntax.Span, kind: str, detail: str = "") {
+    if !b.coverage.enabled { return }
+    let pc = b.tape.len()
+    let site = probe_site(b, span, kind, detail)
+    probe_hit(mut b, pc, site)
+}
+
+priv fn probe_statement(mut b: Builder, pc: u64, span: lina.syntax.Span) {
+    if !b.coverage.enabled || pc == b.tape.len() { return }
+    let site = probe_site(b, span, "statement")
+    probe_hit(mut b, pc, site)
+}
+
+priv fn probe_call(mut b: Builder, c: lina.check.Checked, checked: lina.check.Target, at: lina.syntax.Span) {
+    if !b.coverage.enabled { return }
+    if checked is .Fn(f) {
+        let name = fn_qualified_name(c, f.to_u64())
+        probe_here(mut b, at, "call", name)
+    }
+}
+
+priv fn field_symbol(c: lina.check.Checked, ty: lina.check.Ty, name: str) -> Option<str> {
+    match c.unwrap_refined(ty) {
+        .Struct(owner) | .Draft(owner) | .GenericStruct { idx: owner, .. } => .Some("${c.structs[owner].name}.$name")
+        .EnumVariant(owner, variant) => .Some("${c.enums[owner].name}::${c.enums[owner].variants[variant].name}.$name")
+        _ => .None
+    }
+}
+
+priv fn probe_field(mut b: Builder, c: lina.check.Checked, id: lina.syntax.ExprId, owner: lina.check.Ty, name: str, place: Place, span: lina.syntax.Span) {
+    if !b.coverage.enabled { return }
+    let symbol = field_symbol(c, owner, name) ?? return
+    let .Some((_, _, pc)) = b.parents.lookup(place.start) else { return }
+    let write = probe_site(b, span, "write", symbol)
+    b.coverage.fields.insert(place.start, move write)
+    if b.coverage.write_target != .Some(id.raw) {
+        let read = probe_site(b, span, "read", symbol)
+        probe_hit(mut b, pc, read)
+    }
+}
+
+priv fn probe_field_write(mut b: Builder, place: Place) {
+    if !b.coverage.enabled { return }
+    if b.coverage.fields.lookup(place.start) is .Some(site) {
+        let pc = b.tape.len()
+        probe_hit(mut b, pc, site)
+    }
+}
+
+priv struct DecisionLowering {
+    priv probe: u32
+    priv nodes: Vec<u32>
+    priv leaves: Vec<lina.syntax.ExprId>
+}
+
+priv fn collect_conditions(m: lina.syntax.Module, id: lina.syntax.ExprId, mut nodes: Vec<u32>, mut leaves: Vec<lina.syntax.ExprId>) {
+    nodes.push(id.raw)
+    if m.expr(id).kind is .Binary { op, lhs, rhs } && (op is .And || op is .Or) {
+        collect_conditions(m, lhs, mut nodes, mut leaves)
+        collect_conditions(m, rhs, mut nodes, mut leaves)
+    } else { leaves.push(id) }
+}
+
+priv fn probe_decision_start(mut b: Builder, m: lina.syntax.Module, id: lina.syntax.ExprId, kind: str) -> Option<DecisionLowering> {
+    if !b.coverage.enabled || b.coverage.active.contains(id.raw) { return .None }
+    let nodes: Vec<u32> = []
+    let leaves: Vec<lina.syntax.ExprId> = []
+    collect_conditions(m, id, mut nodes, mut leaves)
+    let spans: Vec<lina.syntax.Span> = []
+    for leaf in leaves { spans.push(m.expr(leaf).span) }
+    let site = probe_site(b, m.expr(id).span, "decision", kind)
+    let probe = probe_index(mut b, site, spans)
+    for node in nodes { let _ = b.coverage.active.insert(node) }
+    for i in 0..leaves.len() { b.coverage.leaves.insert(leaves[i].raw, (probe, i.to_u32())) }
+    let pc = b.tape.len()
+    probe_at(mut b, pc, .Begin(probe))
+    .Some(DecisionLowering { probe, nodes, leaves })
+}
+
+priv fn probe_leaf(mut b: Builder, id: lina.syntax.ExprId, value: Place) {
+    if !b.coverage.enabled { return }
+    if b.coverage.leaves.lookup(id.raw) is .Some((decision, leaf)) {
+        let pc = b.tape.len()
+        probe_at(mut b, pc, .Leaf(decision, leaf, value.start))
+    }
+}
+
+priv fn probe_decision_end(mut b: Builder, scope: Option<DecisionLowering>, result: Place) {
+    if scope is .Some(decision) {
+        let pc = b.tape.len()
+        probe_at(mut b, pc, .End(decision.probe, result.start))
+        for node in decision.nodes { let _ = b.coverage.active.remove(node) }
+        for leaf in decision.leaves { let _ = b.coverage.leaves.remove(leaf.raw) }
+    }
+}
+
+priv fn coverage_condition(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, id: lina.syntax.ExprId, kind: str) -> Place fails { Refusal } {
+    let scope = probe_decision_start(mut b, m, id, kind)
+    let result = expression(mut b, m, c, id)?
+    probe_decision_end(mut b, scope, result)
+    result
+}
+
+priv fn probe_pattern_decision(mut b: Builder, span: lina.syntax.Span, kind: str, rejects: [u64]) {
+    if !b.coverage.enabled { return }
+    let site = probe_site(b, span, "decision", kind)
+    let probe = probe_index(mut b, site)
+    for pc in rejects {
+        let check = b.tape[pc]
+        if check.kind is .Unless { probe_at(mut b, pc, .Reject(probe, check.a)) }
+    }
+    let pc = b.tape.len()
+    probe_at(mut b, pc, .Accept(probe))
+}
+
+priv fn probe_compare(mut b: Builder, id: lina.syntax.ExprId, op: lina.syntax.BinOp, lhs: Place, rhs: Place, span: lina.syntax.Span) {
+    if !b.coverage.enabled { return }
+    let label = match op {
+        .Eq => "eq"
+        .Ne => "ne"
+        .Lt => "lt"
+        .Le => "le"
+        .Gt => "gt"
+        .Ge => "ge"
+        .Approx => "approx"
+        _ => return
+    }
+    let site = probe_site(b, span, "comparison", label)
+    if b.coverage.leaves.lookup(id.raw) is .Some((decision, leaf)) {
+        site.decision = .Some(decision)
+        site.condition = .Some(leaf)
+    }
+    let probe = probe_index(mut b, site)
+    let pc = b.tape.len()
+    probe_at(mut b, pc, .Compare(probe, lhs.start, rhs.start))
+}
