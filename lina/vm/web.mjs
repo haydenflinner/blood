@@ -83,6 +83,8 @@ assert.equal(child.ok, true)
 assert.equal(child.checks_passed, 4)
 
 assert.deepEqual(source(example("quantity_pacts")), {ok: true, message: "ok: 9 checks\n"})
+assert.deepEqual(source(example("indirect_inout")), {ok: true, message: "ok: 3 checks\n"})
+assert.deepEqual(source(example("polars_cell_compare")), {ok: true, message: "ok: 8 checks\n"})
 const genericSum = "fn sum<T: Add<Out = T>>(a: T, b: T) -> T { a + b }\n"
 for (const operands of ["1.0px, 1.0s", "1.0px↔, 1.0px↕"]) {
     assert.equal(source.check(genericSum + `let bad = sum(${operands})`).ok, false)

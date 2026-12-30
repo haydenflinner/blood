@@ -1043,14 +1043,15 @@ priv fn call(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, targe
     let mut_callee = if target is .CallValue && recv is .Some((_, callee_ty)) {
         lina.check.fn_type_is_mut(c, callee_ty)
     } else { false }
-    let res = invoke(mut b, c, target, callee, inputs, mut_callee, false, loans)?
+    let inout_mask = if target is .CallValue && recv is .Some((_, .Fn { inout, .. })) { inout } else { 0u64 }
+    let res = invoke(mut b, c, target, callee, inputs, mut_callee, false, loans, inout_mask)?
     for (pos, syncs) in cb_syncs {
         sync_closure_captures(mut b, inputs[pos], syncs)?
     }
     res
 }
 
-priv fn invoke(mut b: Builder, c: lina.check.Checked, target: lina.check.Target, callee: Place, inputs: [Place], mut_callee: bool = false, mut_receiver: bool = false, loans: [bool] = []) -> Place fails { Refusal } {
+priv fn invoke(mut b: Builder, c: lina.check.Checked, target: lina.check.Target, callee: Place, inputs: [Place], mut_callee: bool = false, mut_receiver: bool = false, loans: [bool] = [], inout_mask: u64 = 0) -> Place fails { Refusal } {
     let params = reserve(mut b, inputs.len().to_i64())?
     let movable = if target is .Fn(f) { !c.world.fn_access[f].needs_world() } else { false }
     let has_move = false
@@ -1064,6 +1065,14 @@ priv fn invoke(mut b: Builder, c: lina.check.Checked, target: lina.check.Target,
     let result = reserve(mut b)?
     let width = b.cells - c.globals.len().to_i64()
     put(mut b, .Call, result.start, params.start, callee.start, has_move || !loans.is_empty(), params.size, width.to_f64())
+    if inout_mask != 0 {
+        for i in 0..inputs.len() {
+            if i < 64 && (inout_mask >> i) & 1u64 != 0 {
+                put(mut b, .Copy, inputs[i].start, params.start + i.to_i64())
+                write_back(mut b, inputs[i])
+            }
+        }
+    }
     if target is .Fn(f) {
         for i in 0..inputs.len() {
             if c.fns[f].params[i].inout || lina.check.is_callback_param(c, c.fns[f].params[i].slot) {
@@ -1528,15 +1537,9 @@ priv fn method(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, res
         return host_call(mut b, member.function, params)?
     }
     if target is .CallValue {
-        if c.field_fn_has_inout(ty, name) { fail unsupported(at, "a call through a function value with an `inout` parameter") }
-        let inputs: Vec<Place> = []
-        for arg in args {
-            let x = expression(mut b, m, c, arg.value)?
-            inputs.push(snapshot(mut b, x)?)
-        }
+        let ft = lina.check.lookup_field_fn_ty(c, ty, name) ?? fail unsupported(at, "function-valued field")
         let callback = field(mut b, c, ty, p, name, at)?
-        let mut_callee = lina.check.lookup_field_fn_ty(c, ty, name) is .Some(ft) && lina.check.fn_type_is_mut(c, ft)
-        return invoke(mut b, c, target, callback, inputs, mut_callee)?
+        return call(mut b, m, c, target, .Some((callback, ft)), args, at)?
     }
     if ty is .Selectable(_) {
         let zero = literal(mut b, 0)?
@@ -2093,7 +2096,6 @@ priv fn optional(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, i
             method(mut b, m, c, c.expr_ty[id.raw], c.target[id.raw], base, p, ty, name, args, at)?
         }
         .OptionalCall { args, .. } => {
-            if lina.check.fn_has_inout(ty) { fail unsupported(at, "a call through a function value with an `inout` parameter") }
             call(mut b, m, c, .CallValue, .Some((p, ty.clone())), args, at)?
         }
         .MethodCall { name, args, .. } | .GenericMethodCall { name, args, .. } => method(mut b, m, c, c.expr_ty[id.raw], c.target[id.raw], base, p, ty, name, args, at)?
@@ -2437,12 +2439,20 @@ priv fn raw_expr(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, i
             let (callee, args) = lina.check.pipe_parts(m, lhs, rhs)
             if target is .Fn(_) || target is .PactMethod(_, _) {
                 call(mut b, m, c, target, .None, args, at, .Some(c.expr_ty[id.raw].clone()))?
-            } else if target is .CallValue && !lina.check.fn_has_inout(c.expr_ty[callee.raw]) && c.local_calls.lookup(id.raw).is_none() {
+            } else if target is .CallValue && c.local_calls.lookup(id.raw).is_none() {
                 let p = expression(mut b, m, c, callee)?
                 call(mut b, m, c, target, .Some((p, c.expr_ty[callee.raw].clone())), args, at)?
             } else { fail unsupported(at, "call") }
         }
         .Binary { op, lhs, rhs } => {
+            if c.polars_cell_comparisons.lookup(id.raw) is .Some(plan) {
+                let left = polars_cell_input(mut b, m, c, lhs, plan.owner, plan.left_box)?
+                let right = polars_cell_input(mut b, m, c, rhs, plan.owner, plan.right_box)?
+                let compare = function(mut b, plan.compare, [])?
+                let result = invoke(mut b, c, .Fn(plan.compare), compare, [left, right])?
+                let zero = literal(mut b, 0)?
+                return binary(mut b, op, result, zero, false, at)?
+            }
             if c.polars_string_comparisons.lookup(id.raw) is .Some(plan) {
                 let a = expression(mut b, m, c, lhs)?
                 let convert = function(mut b, plan.literal, [])?
@@ -2698,20 +2708,24 @@ priv fn raw_expr(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, i
                 if decode { decode_failure(mut b, c, at, d)? } else { d }
             }
             .CallValue => {
-                if lina.check.fn_has_inout(c.expr_ty[callee.raw]) { fail unsupported(at, "a call through a function value with an `inout` parameter") }
                 if c.local_calls.lookup(id.raw) is .Some(k) {
                     // A non-escaping closure reads the caller's live slots at
                     // each call. Changed slots return like inout arguments.
                     let inputs: Vec<Place> = []
                     for arg in args {
-                        let value = expression(mut b, m, c, arg.value)?
-                        inputs.push(snapshot(mut b, value)?)
+                        if m.expr(arg.value).kind is .Unary { op: .Borrow, operand } {
+                            inputs.push(expression(mut b, m, c, operand)?)
+                        } else {
+                            let value = expression(mut b, m, c, arg.value)?
+                            inputs.push(snapshot(mut b, value)?)
+                        }
                     }
                     for slot in c.closures[k].captures {
                         inputs.push(b.locals[slot] ?? fail unsupported(at, "local capture"))
                     }
                     let fn_value = function(mut b, c.fns.len().to_u32() + k, [])?
-                    return invoke(mut b, c, .Closure(k), fn_value, inputs)?
+                    let inout_mask = if c.expr_ty[callee.raw] is .Fn { inout, .. } { inout } else { 0u64 }
+                    return invoke(mut b, c, .Closure(k), fn_value, inputs, false, false, [], inout_mask)?
                 }
                 let p = expression(mut b, m, c, callee)?
                 call(mut b, m, c, target, .Some((p, c.expr_ty[callee.raw].clone())), args, at)?
