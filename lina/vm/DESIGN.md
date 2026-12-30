@@ -178,11 +178,13 @@ copy is private. `share` ends that whenever a list, struct or dictionary
 handle is copied: into another register, into a row, into a call, a return
 or a closure. So a row inside another row is never private, and a write
 through a field (`self.cells[i] = v`) copies the inner list every time.
+A write-back that finds the same handle already in the slot leaves the
+parent unchanged.
 Making such a path write in place needs all of these to hold: a projection
 for a write must keep the child private only while its parent is; every
 step that copies a row (slice, concat, the copy made by a write) must end
-the privacy of the children it duplicates; the write-back of the same
-handle must not count as a copy; an `inout` argument must pass as a move;
+the privacy of the children it duplicates; write-backs must retire any
+temporary aliases; an `inout` argument must pass as a move;
 and a frame that releases its rows on return must not have written a
 younger handle into an older row.
 
