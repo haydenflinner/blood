@@ -1,0 +1,926 @@
+namespace lina.tsgen
+
+// Lina values are copies: after `let b = a`, a change to `b` is not a change to `a`. A JS array
+// or object is shared instead. Most Lina programs never see the difference, because nothing
+// changes a value that has two names. This pass finds the places where something would, and the
+// emitter copies there. The rule is: storage that a binding changes in place has no other name.
+//
+// Only a module that Lina can also run gets copies. A JS program in Lina syntax shares as JS
+// does. Such a module uses names only this emitter knows (`js_at`, `JsAny`, `@ts(import, ..)`),
+// or has a lost change, which the checker refuses: it writes to a parameter or a loop item to
+// change the caller's object.
+//
+// The pass reads syntax, annotations and literals. A value of unknown type is not copied.
+
+/// Deeper than any copy needs to go: the whole value.
+priv const WHOLE: u64 = 99
+
+priv struct Copies {
+    /// Copied on entry, by the start of the parameter's span: the caller keeps its own value.
+    priv params: Map<u32, u64> = Map.new()
+    /// Copied where they are read, by `ExprId.raw`.
+    priv exprs: Map<u32, u64> = Map.new()
+}
+
+/// One step from a value to a part of it, taken by a pattern or a loop.
+priv enum Part {
+    Item
+    Slot(u64)
+    Named(str)
+    Payload { variant: str, slot: u64 }
+    PayloadField { variant: str, name: str }
+}
+
+/// Where the value of a binding comes from.
+@derive(Default)
+priv struct Origin {
+    priv ty: Option<lina.syntax.TypeId> = .None
+    priv from: Option<lina.syntax.ExprId> = .None
+    priv parts: Vec<Part> = []
+    priv param: bool = false
+    priv inout: bool = false
+}
+
+/// What the syntax says about the type of an expression.
+priv enum Known {
+    Nothing
+    Type(lina.syntax.TypeId)
+    Record(str)
+    /// A list, tuple or dictionary whose items are like this expression, when there is one.
+    Items(Option<lina.syntax.ExprId>)
+}
+
+/// A binding and how many containers lie between it and the place.
+@derive(Copy)
+priv struct Place {
+    priv root: u32
+    priv level: u64
+}
+
+/// `root` is changed in place, `depth` containers deep, by the code from byte `from` to `at`.
+@derive(Copy)
+priv struct Change {
+    priv root: u32
+    priv depth: u64
+    priv from: u32
+    priv at: u32
+    /// The parameter a borrowed place is passed to, whose own depth adds to `depth`.
+    priv callee: Option<u32> = .None
+}
+
+/// Storage that a value being stored would share.
+@derive(Copy)
+priv struct Shared {
+    /// The expression to copy.
+    priv site: lina.syntax.ExprId
+    priv place: Option<Place>
+    /// How far inside the stored value the site lies.
+    priv inner: u64
+    /// The outermost containers of the site that are already new.
+    priv fresh: u64
+    /// A call result: any part of the place may be in it.
+    priv anywhere: bool
+}
+
+priv struct Flow {
+    priv names: lina.check.NameBindings
+    priv origins: Vec<Origin>
+    priv changes: Vec<Change> = []
+    /// How deep each binding is changed in place anywhere.
+    priv depths: Vec<u64>
+    /// Loops and closures, whose bodies can run again after what follows them in the text.
+    priv again: Vec<lina.syntax.Span> = []
+    /// Reads of each binding, by the start of the name.
+    priv reads: Vec<Vec<u32>>
+    priv owned: Vec<bool>
+    /// Functions of this module whose result shares nothing with their arguments.
+    priv makers: Set<str> = Set.new()
+}
+
+priv fn find_copies(m: Source) -> Copies {
+    let out = Copies {}
+    if m.svelte { return out }
+    let names = lina.check.name_bindings(m.tree)
+    if uses_js_names(m, names) || !lina.check.find_lost_changes_parsed(m.tree).is_empty() { return out }
+    let count = names.defs.len()
+    let flow = Flow { names, origins: [], depths: [], reads: [], owned: [] }
+    for _ in 0..count {
+        flow.origins.push(Origin {})
+        flow.depths.push(0)
+        flow.reads.push([])
+        flow.owned.push(false)
+    }
+    find_origins(m, mut flow)
+    find_changes(m, mut flow)
+    if !(flow.depths.any { d => d > 0 }) { return out }
+    for e in m.tree.exprs {
+        match e.kind {
+            .Lambda { .. } | .TypedLambda { .. } | .For { .. } | .While { .. } | .WhileLet { .. } | .Loop(_) => flow.again.push(e.span)
+            _ => ()
+        }
+    }
+    for st in m.tree.stmts {
+        match st.kind {
+            .For { .. } | .ForCollect { .. } | .While { .. } | .WhileLet { .. } | .Loop(_) => flow.again.push(st.span)
+            _ => ()
+        }
+    }
+    for (id, binding) in flow.names.uses.entries() { flow.reads[binding].push(m.tree.exprs[id].span.start) }
+    find_owned(m, mut flow)
+    for i in 0..count {
+        let origin = flow.origins[i]
+        if !origin.param || origin.inout || flow.depths[i] == 0 { continue }
+        let layers = storage_layers(m, flow, binding_type(m, flow, i.to_u32(), 0))
+        if layers == 0 { continue }
+        out.params.insert(flow.names.defs[i].at.start, if flow.depths[i] < layers { flow.depths[i] } else { layers })
+    }
+    for store in stores(m, flow) {
+        for shared in store.values {
+            let what = known(m, flow, shared.site, 0)
+            if !holds_storage(m, what) { continue }
+            let depth = copy_depth(m, flow, store, shared, storage_layers(m, flow, what))
+            if depth <= shared.fresh { continue }
+            let before = out.exprs.lookup(shared.site.raw) ?? 0
+            if depth > before { out.exprs.insert(shared.site.raw, depth) }
+        }
+    }
+    for st in m.tree.stmts {
+        if st.kind is .For { iter, inout: false, .. } | .ForCollect { iter, .. } { snapshot(m, flow, iter, st.span, mut out) }
+    }
+    for e in m.tree.exprs {
+        if e.kind is .For { iter, .. } { snapshot(m, flow, iter, e.span, mut out) }
+    }
+    out
+}
+
+/// A loop visits the items its list had at the start, also when the body changes the list.
+priv fn snapshot(m: Source, flow: Flow, iter: lina.syntax.ExprId, loop_span: lina.syntax.Span, mut out: Copies) {
+    let .Some(p) = place(m, flow, iter) else { return }
+    if out.exprs.contains(iter.raw) || !holds_storage(m, known(m, flow, iter, 0)) { return }
+    if (flow.changes.any { c => c.root == p.root && c.depth > p.level && c.from > loop_span.start && c.at <= loop_span.end }) {
+        out.exprs.insert(iter.raw, 1)
+    }
+}
+
+/// Whether the module names a function, type or declaration that only this emitter gives a
+/// meaning to, so that Lina itself cannot run it.
+priv fn uses_js_names(m: Source, names: lina.check.NameBindings) -> bool {
+    for item in m.tree.items {
+        let attrs: [lina.syntax.Attr] = match item {
+            .Fn(f) => f.attrs
+            .Const(c) => c.attrs
+            .Struct(s) => s.attrs
+            .Enum(e) => e.attrs
+            .TypeAlias(a) => a.attrs
+            _ => []
+        }
+        for kind in ["import", "default_import", "ns_import", "global", "class", "raw_type", "mutable", "init"] {
+            if marked(attrs, kind) { return true }
+        }
+    }
+    for t in m.tree.types {
+        if t.kind is .Name(n) | .Generic { name: n, .. } {
+            if n == "JsAny" || n == "JsUnknown" || n == "Undef" { return true }
+        }
+    }
+    let declared: Set<str> = Set.new()
+    for item in m.tree.items {
+        if item is .Fn(f) { let _ = declared.insert(f.name.clone()) }
+        if item is .Const(c) { let _ = declared.insert(c.name.clone()) }
+    }
+    for i in 0..m.tree.exprs.len() {
+        let .Name(n) = m.tree.exprs[i].kind else { continue }
+        if names.uses.contains(i.to_u32()) || declared.contains(n) { continue }
+        for prefix in ["js_", "sv_", "obj_", "arr_", "json_is_"] { if n.starts_with(prefix) { return true } }
+        match n {
+            "undefined" | "Math" | "Object" | "Array" | "map_of" | "map_new" | "set_of" | "set_new" | "error_new" | "re_new"
+            | "str_of" | "num_of" | "bool_of" => return true
+            _ => ()
+        }
+    }
+    false
+}
+
+priv fn binding_at(flow: Flow, at: u32, name: str) -> Option<u32> {
+    for i in 0..flow.names.defs.len() {
+        if flow.names.defs[i].at.start == at && flow.names.defs[i].name == name { return .Some(i.to_u32()) }
+    }
+    .None
+}
+
+priv fn set_origin(mut flow: Flow, at: u32, name: str, move origin: Origin) {
+    if binding_at(flow, at, name) is .Some(b) { flow.origins[b] = origin }
+}
+
+priv fn with_part(parts: [Part], move part: Part) -> Vec<Part> {
+    let out: Vec<Part> = []
+    for p in parts { out.push(p.clone()) }
+    out.push(part)
+    out
+}
+
+/// The names a pattern binds, each with the way from the matched value to it.
+priv fn pattern_origins(mut flow: Flow, pat: lina.syntax.Pat, from: lina.syntax.ExprId, parts: [Part]) {
+    match pat {
+        .Bind { name, span } | .Optional { name, span } => {
+            set_origin(mut flow, span.start, name, Origin { from: .Some(from), parts: parts.to_vec() })
+        }
+        .Tuple { elems, .. } => {
+            for i in 0..elems.len() { pattern_origins(mut flow, elems[i], from, with_part(parts, .Slot(i))) }
+        }
+        .List { elems, .. } => {
+            for elem in elems { pattern_origins(mut flow, elem, from, with_part(parts, .Item)) }
+        }
+        .Variant { name, args, .. } => {
+            for i in 0..args.len() {
+                pattern_origins(mut flow, args[i], from, with_part(parts, .Payload { variant: name.clone(), slot: i }))
+            }
+        }
+        .Struct { owner, name, fields, .. } => {
+            for f in fields {
+                let part: Part = if owner.is_some() { .PayloadField { variant: name.clone(), name: f.name.clone() } } else { .Named(f.name.clone()) }
+                let path = with_part(parts, part)
+                if f.pat is .Some(inner) { pattern_origins(mut flow, inner, from, path) }
+                else { set_origin(mut flow, f.span.start, f.name, Origin { from: .Some(from), parts: path }) }
+            }
+        }
+        _ => ()
+    }
+}
+
+priv fn loop_origins(mut flow: Flow, at: u32, binders: [str], iter: lina.syntax.ExprId, inout: bool) {
+    // `for (key, item) in xs`: only the item is part of the list.
+    if binders.is_empty() { return }
+    set_origin(mut flow, at, binders[binders.len() - 1], Origin { from: .Some(iter), parts: [.Item], inout })
+}
+
+priv fn find_origins(m: Source, mut flow: Flow) {
+    for item in m.tree.items {
+        if item is .Fn(f) {
+            for p in f.params {
+                set_origin(mut flow, p.span.start, p.name, Origin { ty: p.ty, param: p.name != "self", inout: p.inout })
+            }
+        }
+    }
+    for st in m.tree.stmts {
+        match st.kind {
+            .Let { name, ty, value, .. } => set_origin(mut flow, st.span.start, name, Origin { ty, from: .Some(value) })
+            .LetPat { pat, value, .. } | .WhileLet { pat, value, .. } => pattern_origins(mut flow, pat, value, [])
+            .For { binders, iter, inout, .. } => loop_origins(mut flow, st.span.start, binders, iter, inout)
+            .ForCollect { binders, iter, .. } => loop_origins(mut flow, st.span.start, binders, iter, false)
+            _ => ()
+        }
+    }
+    for e in m.tree.exprs {
+        match e.kind {
+            .TypedLambda { params, .. } => {
+                for p in params { set_origin(mut flow, p.span.start, p.name, Origin { ty: p.ty, param: true, inout: p.inout }) }
+            }
+            .IfLet { pat, value, .. } | .WhileLet { pat, value, .. } => pattern_origins(mut flow, pat, value, [])
+            .Match { scrutinee, arms, .. } => { for arm in arms { pattern_origins(mut flow, arm.pat, scrutinee, []) } }
+            .For { binders, iter, .. } => loop_origins(mut flow, e.span.start, binders, iter, false)
+            .MethodCall { recv, name, args } => {
+                for i in 0..args.len() {
+                    let f = m.tree.expr(args[i].value)
+                    let .Lambda { params, .. } = f.kind else { continue }
+                    for k in 0..params.len() {
+                        let folded = i == 1 && k == 0 && (name == "fold" || name == "reduce")
+                        let from = if folded { args[0].value } else { recv }
+                        let parts: Vec<Part> = if folded { [] } else { [.Item] }
+                        set_origin(mut flow, f.span.start, params[k], Origin { from: .Some(from), parts })
+                    }
+                }
+            }
+            _ => ()
+        }
+    }
+}
+
+priv fn record_is_value(m: Source, name: str) -> bool {
+    if m.imported_records.contains(name) { return true }
+    for item in m.tree.items {
+        if item is .Struct(s) && s.name == name { return is_lina_value_type(m, name) }
+    }
+    if enum_info(m, name) is .Some(def) {
+        return !marked(def.attrs, "string_union") && (def.variants.any { v => !v.payload.is_empty() || !v.named_fields.is_empty() })
+    }
+    false
+}
+
+/// The type itself, without `?`, `!`, `where` and local aliases.
+priv fn bare_type(m: Source, ty: lina.syntax.TypeId, fuel: u64 = 8) -> lina.syntax.TypeId {
+    if fuel == 0 { return ty }
+    match m.tree.type_expr(ty).kind {
+        .Nullable(inner) | .Fallible(inner) | .Refined { base: inner, .. } => bare_type(m, inner, fuel - 1)
+        .Name(n) => {
+            for item in m.tree.items {
+                if item is .TypeAlias(a) && a.name == n && !marked(a.attrs, "raw_type") && !marked(a.attrs, "import") {
+                    return bare_type(m, a.ty, fuel - 1)
+                }
+            }
+            ty
+        }
+        _ => ty
+    }
+}
+
+/// Whether a value of this type is Lina data that JS would share: a list, dictionary, tuple,
+/// record or enum. False for numbers and text, and when the type is a JS one or unknown.
+priv fn holds_storage(m: Source, what: Known) -> bool {
+    match what {
+        .Nothing => false
+        .Items(_) => true
+        .Record(name) => record_is_value(m, name)
+        .Type(ty) => match m.tree.type_expr(bare_type(m, ty)).kind {
+            .List(_) | .Map { .. } | .Set(_) | .Array { .. } => true
+            .Tuple(elems) => !elems.is_empty()
+            .Name(n) => record_is_value(m, n)
+            .Generic { owner: .None, name, .. } => name == "Map" || name == "Set" || record_is_value(m, name)
+            .Generic { name, .. } => record_is_value(m, name)
+            .Union(parts) => parts.any { p => holds_storage(m, .Type(p)) }
+            _ => false
+        }
+    }
+}
+
+/// How many containers deep a value of this type can go: 1 for `[int]`, 2 for `[[int]]`.
+/// `outer` holds the records around it: one that comes back holds itself, to any depth.
+priv fn storage_layers(m: Source, flow: Flow, what: Known, outer: [str] = []) -> u64 {
+    match what {
+        .Nothing => WHOLE
+        .Items(.Some(first)) => {
+            let item = known(m, flow, first, 0)
+            deeper(1, storage_layers(m, flow, item, outer))
+        }
+        .Items(.None) => WHOLE
+        .Record(name) => record_layers(m, flow, name, outer)
+        .Type(id) => {
+            let ty = bare_type(m, id)
+            match m.tree.type_expr(ty).kind {
+                .List(inner) | .Set(inner) | .Map { value: inner, .. } | .Array { elem: inner, .. } =>
+                    deeper(1, storage_layers(m, flow, .Type(inner), outer))
+                .Tuple(elems) => {
+                    let most: u64 = 0
+                    for elem in elems { most = larger(most, storage_layers(m, flow, .Type(elem), outer)) }
+                    if elems.is_empty() { 0 } else { deeper(1, most) }
+                }
+                .Name("int" | "float" | "str" | "bool" | "char" | "Bytes" | "u8" | "u16" | "u32" | "i8" | "i16" | "i32" | "f32") => 0
+                .Name(n) => {
+                    let name = n.clone()
+                    if is_unit_type_id(m, ty) { 0 } else { record_layers(m, flow, name, outer) }
+                }
+                .UnitQuotient { .. } | .UnitProduct { .. } | .UnitPow { .. } | .FixedLit(_) => 0
+                _ => WHOLE
+            }
+        }
+    }
+}
+
+priv fn record_layers(m: Source, flow: Flow, name: str, outer: [str]) -> u64 {
+    if (outer.any { n => n == name }) { return WHOLE }
+    let inside: Vec<str> = []
+    for n in outer { inside.push(n.clone()) }
+    inside.push(name.clone())
+    let parts: Vec<lina.syntax.TypeId> = []
+    let found = false
+    for item in m.tree.items {
+        if item is .Struct(s) && s.name == name {
+            found = true
+            for f in s.fields { parts.push(f.ty) }
+        }
+        if item is .Enum(def) && def.name == name {
+            found = true
+            for v in def.variants {
+                for ty in v.payload { parts.push(ty) }
+                for f in v.named_fields { parts.push(f.ty) }
+            }
+            if parts.is_empty() { return 0 }
+        }
+    }
+    if !found { return WHOLE }
+    let most: u64 = 0
+    for ty in parts {
+        most = larger(most, storage_layers(m, flow, .Type(ty), inside))
+        if most == WHOLE { break }
+    }
+    deeper(1, most)
+}
+
+priv fn larger(a: u64, b: u64) -> u64 { if a > b { a } else { b } }
+
+priv fn typed(ty: Option<lina.syntax.TypeId>) -> Known {
+    if ty is .Some(t) { .Type(t) } else { .Nothing }
+}
+
+priv fn item_type(m: Source, flow: Flow, what: Known, fuel: u64) -> Known {
+    match what {
+        .Items(.Some(first)) => known(m, flow, first, fuel + 1)
+        .Type(ty) => match m.tree.type_expr(bare_type(m, ty)).kind {
+            .List(inner) | .Set(inner) | .Map { value: inner, .. } | .Array { elem: inner, .. } => .Type(inner)
+            .Generic { name, args, .. } if name == "Map" && args.len() == 2 => .Type(args[1])
+            _ => .Nothing
+        }
+        _ => .Nothing
+    }
+}
+
+priv fn type_owner(m: Source, what: Known) -> str {
+    match what {
+        .Record(name) => name.clone()
+        .Type(ty) => match m.tree.type_expr(bare_type(m, ty)).kind {
+            .Name(n) | .Generic { name: n, .. } => n.clone()
+            _ => ""
+        }
+        _ => ""
+    }
+}
+
+priv fn slot_type(m: Source, what: Known, slot: u64) -> Known {
+    if what is .Type(ty) && m.tree.type_expr(bare_type(m, ty)).kind is .Tuple(elems) && slot < elems.len() { return .Type(elems[slot]) }
+    .Nothing
+}
+
+priv fn field_type(m: Source, what: Known, name: str) -> Known {
+    let slot: Option<u64> = try std.num.parse_u64(name)
+    if slot is .Some(i) { return slot_type(m, what, i) }
+    let owner = type_owner(m, what)
+    for item in m.tree.items {
+        if item is .Struct(s) && s.name == owner {
+            for f in s.fields { if f.name == name { return .Type(f.ty) } }
+        }
+    }
+    named_shape(m, m.imported_shapes.lookup_str("$owner.$name") ?? "")
+}
+
+/// Reads the outline kept for a field or function of an imported module.
+priv fn named_shape(m: Source, shape: str) -> Known {
+    match shape {
+        "list" | "map" | "set" | "dict" => .Items(.None)
+        _ => if record_is_value(m, shape) { .Record(shape.clone()) } else { .Nothing }
+    }
+}
+
+priv fn payload_type(m: Source, what: Known, variant: str, slot: u64, field: str) -> Known {
+    let owner = type_owner(m, what)
+    for item in m.tree.items {
+        let .Enum(def) = item else { continue }
+        if def.name != owner { continue }
+        for v in def.variants {
+            if v.name != variant { continue }
+            for f in v.named_fields { if f.name == field { return .Type(f.ty) } }
+            if field.is_empty() && slot < v.payload.len() { return .Type(v.payload[slot]) }
+        }
+    }
+    .Nothing
+}
+
+priv fn binding_type(m: Source, flow: Flow, binding: u32, fuel: u64) -> Known {
+    if fuel > 24 { return .Nothing }
+    let origin = flow.origins[binding]
+    if origin.ty is .Some(ty) { return .Type(ty) }
+    let .Some(from) = origin.from else { return .Nothing }
+    let what = known(m, flow, from, fuel + 1)
+    for part in origin.parts {
+        what = match part {
+            .Item => item_type(m, flow, what, fuel + 1)
+            .Slot(i) => slot_type(m, what, i)
+            .Named(name) => field_type(m, what, name)
+            .Payload { variant, slot } => payload_type(m, what, variant, slot, "")
+            .PayloadField { variant, name } => payload_type(m, what, variant, 0, name)
+        }
+    }
+    what
+}
+
+priv fn known(m: Source, flow: Flow, id: lina.syntax.ExprId, fuel: u64) -> Known {
+    if fuel > 24 { return .Nothing }
+    match m.tree.expr(id).kind {
+        .Name(n) => {
+            if flow.names.uses.lookup(id.raw) is .Some(b) { return binding_type(m, flow, b, fuel + 1) }
+            for item in m.tree.items {
+                if item is .Const(c) && c.name == n {
+                    if c.ty is .Some(ty) { return .Type(ty) }
+                    return known(m, flow, c.value, fuel + 1)
+                }
+            }
+            .Nothing
+        }
+        .StructLit { name, .. } | .PathStructLit { owner: name, .. } => .Record(name.clone())
+        .ListLit(items) => .Items(if items.is_empty() { .None } else { .Some(items[0]) })
+        .Tuple(items) => if items.is_empty() { .Nothing } else { .Items(.None) }
+        .MapLit(items) => .Items(if items.is_empty() { .None } else { .Some(items[0].value) })
+        .For { is_collect: true, body, .. } => .Items(.Some(body))
+        .Field { base, name } => field_type(m, known(m, flow, base, fuel + 1), name)
+        .Index { base, .. } => item_type(m, flow, known(m, flow, base, fuel + 1), fuel)
+        .Try(x) | .Unwrap(x) | .Unary { op: .Borrow, operand: x } => known(m, flow, x, fuel + 1)
+        .Block(b) => if m.tree.block(b).tail is .Some(x) { known(m, flow, x, fuel + 1) } else { .Nothing }
+        .If { then, otherwise, .. } | .IfLet { then, otherwise, .. } => {
+            if m.tree.block(then).tail is .Some(x) {
+                let what = known(m, flow, x, fuel + 1)
+                if holds_storage(m, what) { return what }
+            }
+            if otherwise is .Some(x) { known(m, flow, x, fuel + 1) } else { .Nothing }
+        }
+        .Match { arms, .. } => {
+            for arm in arms {
+                let what = known(m, flow, arm.body, fuel + 1)
+                if holds_storage(m, what) { return what }
+            }
+            .Nothing
+        }
+        .Binary { op, lhs, rhs } if op is .Coalesce || op is .Add || op is .Sub => {
+            let what = known(m, flow, lhs, fuel + 1)
+            if holds_storage(m, what) { what } else { known(m, flow, rhs, fuel + 1) }
+        }
+        .Catch { body, .. } => known(m, flow, body, fuel + 1)
+        .Call { callee, .. } | .GenericCall { callee, .. } => match m.tree.expr(callee).kind {
+            .Name(n) => {
+                for item in m.tree.items {
+                    if item is .Fn(f) && f.name == n && f.owner.is_none() { return typed(f.ret) }
+                }
+                if record_is_value(m, n) { return .Record(n.clone()) }
+                named_shape(m, m.imported_shapes.lookup_str(n) ?? "")
+            }
+            .Path { owner, .. } => {
+                if owner == "dict" { return .Items(.None) }
+                if record_is_value(m, owner) { .Record(owner.clone()) } else { .Nothing }
+            }
+            _ => .Nothing
+        }
+        .MethodCall { recv, name, .. } | .GenericMethodCall { recv, name, .. } => {
+            let what = known(m, flow, recv, fuel + 1)
+            if !holds_storage(m, what) { return .Nothing }
+            if gives_item(name) { return item_type(m, flow, what, fuel) }
+            if keeps_items(name) { what } else if name == "map" || name == "values" || name == "enumerate" || name == "entries" { .Items(.None) } else { .Nothing }
+        }
+        _ => .Nothing
+    }
+}
+
+/// List and dictionary methods whose result is one of the items.
+priv fn gives_item(name: str) -> bool {
+    match name {
+        "pop" | "first" | "last" | "get" | "find" | "remove" | "remove_at" | "min_by" | "max_by" => true
+        _ => false
+    }
+}
+
+/// List methods whose result is a new list of the same items.
+priv fn keeps_items(name: str) -> bool {
+    match name {
+        "slice" | "clone" | "filter" | "sorted" | "sort_by" | "take" | "drop" | "concat" | "unique" | "reversed" => true
+        _ => false
+    }
+}
+
+/// The binding that `id` is a part of.
+priv fn place(m: Source, flow: Flow, id: lina.syntax.ExprId) -> Option<Place> {
+    match m.tree.expr(id).kind {
+        .Name(_) => if flow.names.uses.lookup(id.raw) is .Some(root) { .Some(Place { root, level: 0 }) } else { .None }
+        .Field { base, .. } | .Index { base, .. } => {
+            let inner = place(m, flow, base) ?? return .None
+            .Some(Place { root: inner.root, level: inner.level + 1 })
+        }
+        .Unwrap(x) | .Unary { op: .Borrow, operand: x } => place(m, flow, x)
+        _ => .None
+    }
+}
+
+priv fn deeper(a: u64, b: u64) -> u64 {
+    if a + b > WHOLE { WHOLE } else { a + b }
+}
+
+priv fn borrow_changes(m: Source, mut flow: Flow, callee: Option<lina.syntax.FnDef>, args: [lina.syntax.Arg], by: lina.syntax.Span) {
+    for i in 0..args.len() {
+        if !(m.tree.expr(args[i].value).kind is .Unary { op: .Borrow, .. }) { continue }
+        let .Some(p) = place(m, flow, args[i].value) else { continue }
+        let target: Option<u32> = if callee is .Some(f) && i < f.params.len() { binding_at(flow, f.params[i].span.start, f.params[i].name) } else { .None }
+        flow.changes.push(Change { root: p.root, depth: if target.is_some() { p.level } else { WHOLE }, from: by.start, at: by.end, callee: target })
+    }
+}
+
+priv fn find_changes(m: Source, mut flow: Flow) {
+    for st in m.tree.stmts {
+        match st.kind {
+            .Assign { target, .. } => {
+                if place(m, flow, target) is .Some(p) && p.level > 0 {
+                    flow.changes.push(Change { root: p.root, depth: p.level, from: st.span.start, at: st.span.end })
+                }
+            }
+            .For { binders, iter, inout: true, .. } if binders.len() == 1 => {
+                if place(m, flow, iter) is .Some(p) {
+                    flow.changes.push(Change { root: p.root, depth: p.level + 1, from: st.span.start, at: st.span.end, callee: binding_at(flow, st.span.start, binders[0]) })
+                }
+            }
+            _ => ()
+        }
+    }
+    for e in m.tree.exprs {
+        match e.kind {
+            .MethodCall { recv, name, args } | .GenericMethodCall { recv, name, args, .. } => {
+                if lina.check.is_mutating_member_name(name) && place(m, flow, recv) is .Some(p)
+                    && holds_storage(m, known(m, flow, recv, 0)) {
+                    flow.changes.push(Change { root: p.root, depth: p.level + 1, from: e.span.start, at: e.span.end })
+                }
+                borrow_changes(m, mut flow, .None, args, e.span)
+            }
+            .Call { callee, args } | .GenericCall { callee, args, .. } => {
+                let target: Option<lina.syntax.FnDef> = .None
+                if m.tree.expr(callee).kind is .Name(n) {
+                    for item in m.tree.items {
+                        if item is .Fn(f) && f.name == n && f.owner.is_none() { target = .Some(f.clone()) }
+                    }
+                }
+                borrow_changes(m, mut flow, target, args, e.span)
+            }
+            _ => ()
+        }
+    }
+    // A borrowed place changes as deep as the callee changes its parameter. Recursion that goes
+    // deeper on every call has no bound, so it ends at the whole value.
+    let round: u64 = 0
+    let changed = true
+    while changed {
+        changed = false
+        round += 1
+        for c in flow.changes {
+            let depth = if c.callee is .Some(b) {
+                if flow.depths[b] == 0 && !(flow.origins[b].parts.any { p => p is .Item }) { 0 } else { deeper(c.depth, flow.depths[b]) }
+            } else { c.depth }
+            if depth > flow.depths[c.root] {
+                flow.depths[c.root] = if round > 8 { WHOLE } else { depth }
+                changed = true
+            }
+        }
+    }
+    let settled: Vec<Change> = []
+    for c in flow.changes {
+        let depth = if c.callee is .Some(b) {
+            if flow.depths[b] == 0 && !(flow.origins[b].parts.any { p => p is .Item }) { 0 } else { deeper(c.depth, flow.depths[b]) }
+        } else { c.depth }
+        settled.push(Change { root: c.root, depth, from: c.from, at: c.at })
+    }
+    flow.changes = settled
+}
+
+/// One value on its way into a binding or a place inside one.
+priv struct Store {
+    /// None when what happens to the destination is unknown or nothing.
+    priv into: Option<u32>
+    /// Containers between the binding and the stored value; for a name that a pattern binds,
+    /// `outer` counts the containers of the value around it instead.
+    priv level: u64 = 0
+    priv outer: u64 = 0
+    priv values: Vec<Shared>
+}
+
+priv fn stores(m: Source, flow: Flow) -> Vec<Store> {
+    let out: Vec<Store> = []
+    for i in 0..flow.origins.len() {
+        let origin = flow.origins[i]
+        let .Some(from) = origin.from else { continue }
+        if origin.inout { continue }
+        if !holds_storage(m, binding_type(m, flow, i.to_u32(), 0)) { continue }
+        out.push(Store { into: .Some(i.to_u32()), outer: origin.parts.len(), values: shared_parts(m, flow, from, 0) })
+    }
+    for st in m.tree.stmts {
+        let .Assign { target, op, value } = st.kind else { continue }
+        let .Some(p) = place(m, flow, target) else { continue }
+        if op.is_none() {
+            out.push(Store { into: .Some(p.root), level: p.level, values: shared_parts(m, flow, value, 0) })
+        } else if op is .Some(.Add) && holds_storage(m, known(m, flow, target, 0)) {
+            let list = shape(m, value) == "list"
+            let values = shared_parts(m, flow, value, 0)
+            if list { for i in 0..values.len() { if values[i].fresh == 0 { values[i].fresh = 1 } } }
+            out.push(Store { into: .Some(p.root), level: if list { p.level } else { p.level + 1 }, values })
+        }
+    }
+    for e in m.tree.exprs {
+        let .MethodCall { recv, name, args } = e.kind else { continue }
+        if !lina.check.is_mutating_member_name(name) || !holds_storage(m, known(m, flow, recv, 0)) { continue }
+        let .Some(p) = place(m, flow, recv) else { continue }
+        for arg in args {
+            if name == "extend" || arg.spread {
+                let values = shared_parts(m, flow, arg.value, 0)
+                for i in 0..values.len() { if values[i].fresh == 0 { values[i].fresh = 1 } }
+                out.push(Store { into: .Some(p.root), level: p.level, values })
+            } else {
+                out.push(Store { into: .Some(p.root), level: p.level + 1, values: shared_parts(m, flow, arg.value, 0) })
+            }
+        }
+    }
+    out
+}
+
+/// The parts of `id` that JS would share with another name. `inner` is how deep `id` lies in
+/// the value being stored.
+priv fn shared_parts(m: Source, flow: Flow, id: lina.syntax.ExprId, inner: u64) -> Vec<Shared> {
+    let out: Vec<Shared> = []
+    collect_shared(m, flow, id, inner, 0, mut out)
+    out
+}
+
+priv fn collect_shared(m: Source, flow: Flow, id: lina.syntax.ExprId, inner: u64, fresh: u64, mut out: Vec<Shared>) {
+    match m.tree.expr(id).kind {
+        .Name(_) | .Field { .. } | .Index { .. } => out.push(Shared { site: id, place: place(m, flow, id), inner, fresh, anywhere: false })
+        .Unwrap(x) | .Try(x) => {
+            // `f(x)!` is copied inside the check, where the call is.
+            collect_shared(m, flow, x, inner, fresh, mut out)
+        }
+        .StructLit { fields, base, .. } | .PathStructLit { fields, base, .. } => {
+            for f in fields { collect_shared(m, flow, f.value, inner + 1, 0, mut out) }
+            if base is .Some(b) { collect_shared(m, flow, b, inner, 1, mut out) }
+        }
+        .ListLit(items) | .Tuple(items) => { for x in items { collect_shared(m, flow, x, inner + 1, 0, mut out) } }
+        .MapLit(items) => {
+            for item in items {
+                if item.spread { collect_shared(m, flow, item.value, inner, 1, mut out) }
+                else { collect_shared(m, flow, item.value, inner + 1, 0, mut out) }
+            }
+        }
+        .Block(b) => { if m.tree.block(b).tail is .Some(x) { collect_shared(m, flow, x, inner, fresh, mut out) } }
+        .If { then, otherwise, .. } | .IfLet { then, otherwise, .. } => {
+            if m.tree.block(then).tail is .Some(x) { collect_shared(m, flow, x, inner, fresh, mut out) }
+            if otherwise is .Some(x) { collect_shared(m, flow, x, inner, fresh, mut out) }
+        }
+        .Match { arms, .. } => { for arm in arms { collect_shared(m, flow, arm.body, inner, fresh, mut out) } }
+        .Catch { body, handler, .. } => {
+            collect_shared(m, flow, body, inner, fresh, mut out)
+            collect_shared(m, flow, handler, inner, fresh, mut out)
+        }
+        .For { is_collect: true, body, .. } => collect_shared(m, flow, body, inner + 1, 0, mut out)
+        .Binary { op: .Coalesce, lhs, rhs } => {
+            collect_shared(m, flow, lhs, inner, fresh, mut out)
+            collect_shared(m, flow, rhs, inner, fresh, mut out)
+        }
+        .Binary { op, lhs, rhs } if op is .Add || op is .Sub => {
+            for side in [lhs, rhs] {
+                if shape(m, side) == "list" { collect_shared(m, flow, side, inner, 1, mut out) }
+                else if op is .Add { collect_shared(m, flow, side, inner + 1, 0, mut out) }
+            }
+        }
+        .Call { callee, args } => {
+            let constructor = match m.tree.expr(callee).kind {
+                .Path { owner, .. } => record_is_value(m, owner)
+                .Name(n) => m.tree.items.any { item => item is .Struct(s) && s.name == n }
+                _ => false
+            }
+            if constructor {
+                for a in args { collect_shared(m, flow, a.value, inner + 1, 0, mut out) }
+                return
+            }
+            if !holds_storage(m, known(m, flow, id, 0)) { return }
+            if m.tree.expr(callee).kind is .Name(n) && flow.makers.contains(n) { return }
+            for a in args { shared_with_call(m, flow, id, a.value, inner, mut out) }
+        }
+        .MethodCall { recv, name, args } => {
+            if !holds_storage(m, known(m, flow, id, 0)) { return }
+            if gives_item(name) || keeps_items(name) {
+                let from: Vec<Shared> = shared_parts(m, flow, recv, 0)
+                for s in from {
+                    let part: Option<Place> = if s.place is .Some(p) { .Some(Place { root: p.root, level: if gives_item(name) { p.level + 1 } else { p.level } }) } else { .None }
+                    out.push(Shared { site: id, place: part, inner, fresh: if gives_item(name) { 0 } else { 1 }, anywhere: s.anywhere })
+                }
+            }
+            for a in args {
+                if m.tree.expr(a.value).kind is .Lambda { body, .. } | .TypedLambda { body, .. } {
+                    collect_shared(m, flow, body, inner + 1, 0, mut out)
+                } else if name == "concat" { collect_shared(m, flow, a.value, inner, 1, mut out) }
+            }
+        }
+        _ => ()
+    }
+}
+
+/// The result of a call may be, hold or be held by any argument that holds storage.
+priv fn shared_with_call(m: Source, flow: Flow, call_id: lina.syntax.ExprId, arg: lina.syntax.ExprId, inner: u64, mut out: Vec<Shared>) {
+    let from: Vec<Shared> = shared_parts(m, flow, if m.tree.expr(arg).kind is .Unary { op: .Borrow, operand } { operand } else { arg }, 0)
+    for s in from {
+        if !holds_storage(m, known(m, flow, s.site, 0)) { continue }
+        out.push(Shared { site: call_id, place: if s.place is .Some(p) { .Some(Place { root: p.root, level: p.level }) } else { .None }, inner, fresh: 0, anywhere: true })
+    }
+}
+
+/// Whether code at `then` can run after code at `now`, for a binding declared at `declared`.
+priv fn follows(flow: Flow, declared: u32, now: u32, then: u32) -> bool {
+    if then > now { return true }
+    for span in flow.again {
+        if span.start > declared && span.start <= now && now <= span.end && span.start <= then && then <= span.end { return true }
+    }
+    false
+}
+
+/// How deep the value read at `now` must be copied so that later changes to its source do not
+/// show in it, and changes to where it is stored do not show in the source.
+priv fn copy_depth(m: Source, flow: Flow, store: Store, shared: Shared, layers: u64) -> u64 {
+    let now = m.tree.expr(shared.site).span.end
+    let need: u64 = 0
+    if shared.place is .Some(p) {
+        let declared = flow.names.defs[p.root].at.start
+        for c in flow.changes {
+            if c.root != p.root || c.depth <= p.level || !follows(flow, declared, now, c.at) { continue }
+            let depth = if shared.anywhere || c.depth - p.level > layers { layers } else { c.depth - p.level }
+            if depth > need { need = depth }
+        }
+    }
+    let .Some(into) = store.into else { return need }
+    // What the caller does with an `inout` parameter later is not visible here.
+    let changed = if flow.origins[into].inout { WHOLE } else { flow.depths[into] }
+    let level = store.level + shared.inner
+    let wanted = if changed == 0 { 0 } else if changed == WHOLE { WHOLE } else if changed + store.outer > level { changed + store.outer - level } else { 0 }
+    if wanted > layers { wanted = layers }
+    if wanted > need && !moves(flow, shared, now, wanted) { need = wanted }
+    need
+}
+
+/// Whether the source is a local that owns the storage and is not read again.
+priv fn moves(flow: Flow, shared: Shared, now: u32, wanted: u64) -> bool {
+    let .Some(p) = shared.place else { return false }
+    if !flow.owned[p.root] && (flow.origins[p.root].from.is_none() || p.level + wanted > flow.depths[p.root]) { return false }
+    !read_again(flow, p.root, now)
+}
+
+priv fn read_again(flow: Flow, binding: u32, now: u32) -> bool {
+    let declared = flow.names.defs[binding].at.start
+    flow.reads[binding].any { at => follows(flow, declared, now, at) }
+}
+
+/// Finds the locals that own all of their value, because everything stored in them is new, and
+/// the functions that return only such values. Each round can prove more of both.
+priv fn find_owned(m: Source, mut flow: Flow) {
+    for _ in 0..4 {
+        for i in 0..flow.origins.len() {
+            let origin = flow.origins[i]
+            flow.owned[i] = origin.from.is_some() && origin.parts.is_empty() && !origin.inout
+        }
+        for store in stores(m, flow) {
+            let .Some(into) = store.into else { continue }
+            if (store.values.any { v => !shares_nothing(m, flow, v) }) { flow.owned[into] = false }
+        }
+        let makers: Set<str> = Set.new()
+        for item in m.tree.items {
+            let .Fn(f) = item else { continue }
+            if f.owner.is_some() || !f.has_body || f.is_async { continue }
+            let results: Vec<lina.syntax.ExprId> = []
+            if m.tree.block(f.body).tail is .Some(x) { results.push(x) }
+            for st in m.tree.stmts {
+                if st.span.start >= f.span.start && st.span.end <= f.span.end && st.kind is .Return(.Some(x)) { results.push(x) }
+            }
+            // `return` can also stand where an expression does; leave those functions out.
+            let plain = !(m.tree.exprs.any { e => e.kind is .Return(.Some(_)) && e.span.start >= f.span.start && e.span.end <= f.span.end })
+            if plain && !(results.any { x => shared_parts(m, flow, x, 0).any { v => !shares_nothing(m, flow, v) } }) { let _ = makers.insert(f.name.clone()) }
+        }
+        if makers.len() == flow.makers.len() { return }
+        flow.makers = makers
+    }
+}
+
+/// Whether the value holds no storage, or is the last read of a local that owns all of its own.
+priv fn shares_nothing(m: Source, flow: Flow, shared: Shared) -> bool {
+    let what = known(m, flow, shared.site, 0)
+    if what is .Nothing { return false }
+    if storage_layers(m, flow, what) <= shared.fresh { return true }
+    if shared.anywhere { return false }
+    if shared.place is .Some(p) { flow.owned[p.root] && !read_again(flow, p.root, m.tree.expr(shared.site).span.end) } else { false }
+}
+
+/// The entry copies of parameters that the body changes in place.
+priv fn copied_params(m: Source, params: [lina.syntax.Param]) -> str {
+    let out = ""
+    for p in params {
+        let .Some(depth) = m.copies.params.lookup(p.span.start) else { continue }
+        // The array of a rest parameter is already new.
+        if p.rest && depth == 1 { continue }
+        out.push("${ident(p.name)} = __linaCopy(${ident(p.name)}, $depth);\n")
+    }
+    out
+}
+
+priv fn copy_helper(ts: bool) -> str {
+    let sig = if ts { "<T>(value: T, depth: number): T" } else { "(value, depth)" }
+    let any = if ts { ": any" } else { "" }
+    """
+    function __linaCopy$sig {
+        const copy = (v$any, n$any)$any => {
+            if (n < 1 || typeof v !== 'object' || v === null) return v;
+            const part = (x$any) => copy(x, n - 1);
+            if (Array.isArray(v)) return v.map(part);
+            const proto = Object.getPrototypeOf(v);
+            if (proto === Map.prototype) return new Map(Array.from(v, ([k, x]$any) => [k, part(x)]));
+            if (proto === Set.prototype) return new Set(v);
+            if (proto !== null && proto !== Object.prototype) return v;
+            const ordered = v[Symbol.for('lina.dict')];
+            if (ordered) return ordered(part);
+            const out = Object.create(proto);
+            for (const k of Reflect.ownKeys(v)) {
+                const own$any = Object.getOwnPropertyDescriptor(v, k);
+                if ('value' in own) own.value = part(own.value);
+                Object.defineProperty(out, k, own);
+            }
+            return out;
+        };
+        return copy(value, depth);
+    }
+
+    """
+}

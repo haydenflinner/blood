@@ -63,12 +63,33 @@ entry per job and a summary. Independent jobs continue after a refusal.
 Exit codes are 0 for success, 1 for stale or refused inputs and 2 for
 usage or job I/O errors.
 
+## Values and sharing
+
+A Lina value is a copy, while a JS array or object is shared. The emitter
+finds each value that changes in place while another name can still see it,
+and writes `__linaCopy(value, depth)` there. `depth` is the number of
+containers the change goes through, so `xs.push(1)` copies one list.
+`fixtures/value_copies.lina` holds the cases. Its checks pass with
+`lina test` and in the emitted Node suite.
+
+Copies cost time in proportion to the copied containers, on every call. A
+function that changes a large parameter runs faster with `inout`.
+
+Only a module that Lina can also run gets copies. These keep JS sharing:
+
+- a module that uses a name only this emitter knows, such as `js_at`,
+  `obj_keys`, `JsAny` or `@ts(import, ..)`
+- a module with a lost change, which `lina check` refuses
+- Svelte components and stores
+- a value whose type the annotations and literals do not show
+- a variable that a closure captures
+
 ## Limits
 
 Successful emission does not guarantee that imports resolve, strict
 TypeScript accepts the project or a browser can execute the result.
 Type selection uses annotations and syntax, so overloaded calls,
-object versus dictionary literals, aliasing and custom methods still
+object versus dictionary literals and custom methods still
 need verification. JS numbers lose precision outside the safe integer
 range. Some TS-only helpers erase their type arguments. Run strict
 `tsc --noEmit`, the Node suites and the Svelte compiler before using
