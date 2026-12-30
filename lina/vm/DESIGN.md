@@ -117,6 +117,19 @@ parameter and result types, `@hub` usage and exact set of `@needs` capabilities.
 These annotations describe the required host services. The native CLI
 grants them. Neither a child VM nor an embedded source call receives the
 native dispatch callback. The Wasm build excludes `lina.sys` entirely.
+
+The allowlist has two halves. The pure half holds the `lina.rt` helpers
+that take no hub and declare no `@needs` (the functions behind `std::bits`
+and `std::unicode`, for example). Every build has it, and every run may
+call it: a child VM, a session, the embeddable library and the Wasm module.
+It also holds the `lina.rt` function of each method of `str`, `int` and
+`float` in the runtime catalog. A method with no step of its own
+(`"日本".display_width()`) lowers to a call of that function, the same
+function a native build calls.
+The native half holds the bindings that reach the system, and only the
+native CLI has it. The embeddable library and the Wasm module hold no
+capability, so a host that wants a terminal, files or a network there
+registers a kit whose primitives are `@host` functions.
 The existing extern service ABI remains available for column and UI calls.
 
 Each native run creates one `lina.sys.Hub`, one `lina.sysx.sqlite.Hub`,

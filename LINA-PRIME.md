@@ -287,11 +287,15 @@ boundary takes over the other's piece.
   and `std::unicode`. `liblina_vm.a` and `vm.wasm` stay free of
   capabilities: all access to the system crosses `lina_host_call`. A host
   that wants a terminal there registers its own `/std/tty.lina` kit whose
-  primitives are `@host` functions. Open: those two builds bind no `@blood`
-  function at all today, the pure `lina.rt` helpers included, and refuse a
-  program at compile time when one is reachable, also through an impl the
-  program never constructs (`SystemTty` behind `Tty`); and no VM build
-  lowers `str.graphemes()`, which `std::tui` uses.
+  primitives are `@host` functions. Every VM build runs the pure `lina.rt`
+  helpers (no hub, no `@needs`), `str.graphemes()`, and each method of
+  `str`, `int` and `float` that has no VM step through its `lina.rt`
+  function, so `std::bits`, `std::unicode` and the drawing half of
+  `std::tui` run there. Open: those two builds refuse a program at compile
+  time when a `@blood` function that reaches the system is reachable, also
+  through an impl the program never constructs: a function with a `Tty`
+  bound is refused for `MemoryTty` too, because the bundled `SystemTty` is
+  behind the same pact.
 
 ## 7a. Differences from Lina on purpose (the list for corpus migration)
 
