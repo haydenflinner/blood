@@ -306,6 +306,72 @@ test "wal concurrency: busy_timeout retries a live WAL write lock and times out 
     }
 }
 
+/// Hold the whole file against every other opener for `hold_ns`.
+priv fn wc_file_holder(path: str, dir: str, ready: std.sync.Atomic<u32>, hold_ns: u64) -> bool needs { std.sys.Fs } {
+    let db = match (try Database.open_writer(path, dir)) {
+        .Ok(d) => d,
+        .Err(_) => { ready.store(2u32, std.sync.Ordering.Release); return false },
+    }
+    let held = (try db.exec("BEGIN EXCLUSIVE; UPDATE t SET v=9 WHERE k=1")) is .Ok
+    ready.store(1u32, std.sync.Ordering.Release)
+    let nap = std.sync.WaitFlag.new()
+    let _ = nap.wait_timeout(hold_ns)
+    std.sync.WaitFlag.close(move nap)
+    let ended = (try db.exec("COMMIT")) is .Ok
+    Database.close(move db)
+    held && ended
+}
+
+/// What an open with `timeout_ms` reads while a peer holds the file for `hold_ns`.
+priv fn wc_open_against_holder(path: str, dir: str, writable: bool, timeout_ms: i64, hold_ns: u64) -> Result<i64, Error> needs { std.sys.Fs, std.tasks.Tasks } {
+    let ready = std.sync.Atomic.new<u32>(0u32)
+    let got: Result<i64, Error> = .Err(Error.Corrupt)
+    let held = false
+    scope {
+        let t = fork { wc_file_holder(path, dir, ready, hold_ns) }
+        let spin = std.sync.WaitFlag.new()
+        for _ in 0..4000u64 {
+            if ready.load(std.sync.Ordering.Acquire) != 0u32 { break }
+            let _ = spin.wait_timeout(1_000_000u64)
+        }
+        std.sync.WaitFlag.close(move spin)
+        let timeout = std.time.millis(timeout_ms)
+        let opened = if writable { try Database.open_rw_waiting(path, timeout) } else { try Database.open_waiting(path, timeout) }
+        match move opened {
+            .Ok(db) => {
+                got = if db.session.pager.busy_timeout_ms == timeout_ms { try wc_int(mut db, "SELECT v FROM t WHERE k=1") } else { .Err(Error.Usage) }
+                Database.close(move db)
+            }
+            .Err(e) => { got = .Err(e) }
+        }
+        held = std.tasks.Task.join_ok(move t)
+    }
+    let _ = std.sync.Atomic.into_inner<u32>(move ready)
+    if held { got } else { .Err(Error.Corrupt) }
+}
+
+test "rollback concurrency: a waiting open outlasts an exclusive peer and gives up at its timeout" {
+    if std.os.target_os() == 2u8 || std.os.target_os() == 3u8 { return }
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("bsq-open-busy")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.r#test.TempDir.path(tmp)
+        let path = "$dir/db"
+        {
+            let seed = Database.open_rw(path)?
+            defer Database.close(move seed)
+            let _ = seed.exec("CREATE TABLE t(k INTEGER PRIMARY KEY, v INT); INSERT INTO t VALUES(1,0)")?
+        }
+        provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+            for writable in [false, true] {
+                assert wc_open_against_holder(path, dir, writable, 2_000i64, 120_000_000u64) == .Ok(9)
+                assert wc_open_against_holder(path, dir, writable, 40i64, 250_000_000u64) == .Err(Error.Busy)
+                assert wc_open_against_holder(path, dir, writable, 0i64, 120_000_000u64) == .Err(Error.Busy)
+            }
+        }
+    }
+}
+
 priv fn wc_read(path: str) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
     std.sys.Fs.read(path) catch { std.sys.IoError => fail Error.Io }
 }
