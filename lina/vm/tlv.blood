@@ -1,356 +1,38 @@
 namespace vm
 
-// Compact binary TLV wire codec for `lina_host_call` and `lina_vm_call`.
-// Tags (1 byte + little-endian payload):
-//   0x00 Null
-//   0x01 Bool(u8)
-//   0x02 I64(i64 LE)
-//   0x03 F64(f64 IEEE-754 LE)
-//   0x04 Utf8(u32 byte_len, bytes)
-//   0x05 Bytes(u32 byte_len, bytes)
-//   0x06 Handle(u16 tag, u32 slot)
-//   0x07 List(u32 count, items...)
-//   0x08 Dict(u32 pair_count, k0, v0, ...)
-//   0x09 Struct(u32 type_id, u16 n_fields, fields...)
-//   0x0A Variant(u32 enum_id, u16 discr, payload_tlv)
-//   0x0B BulkSpan(u8 elem_kind, u32 byte_off, u32 elem_len)
-
-priv const TLV_NULL: u8 = 0x00u8
-priv const TLV_BOOL: u8 = 0x01u8
-priv const TLV_I64: u8 = 0x02u8
-priv const TLV_F64: u8 = 0x03u8
-priv const TLV_UTF8: u8 = 0x04u8
-priv const TLV_BYTES: u8 = 0x05u8
-priv const TLV_HANDLE: u8 = 0x06u8
-priv const TLV_LIST: u8 = 0x07u8
-priv const TLV_DICT: u8 = 0x08u8
-priv const TLV_STRUCT: u8 = 0x09u8
-priv const TLV_VARIANT: u8 = 0x0Au8
-priv const TLV_BULK_SPAN: u8 = 0x0Bu8
-
-// Element kinds for `TLV_BULK_SPAN` (`0x0B`).
-priv const BULK_ELEM_U8: u8 = 1u8
-priv const BULK_ELEM_I32: u8 = 2u8
-priv const BULK_ELEM_I64: u8 = 3u8
-priv const BULK_ELEM_F32: u8 = 4u8
-priv const BULK_ELEM_F64: u8 = 5u8
-
-priv const TLV_MAX_DEPTH: u32 = 128u32
-priv const TLV_BULK_THRESHOLD: u64 = 64u64
+// Wire representation and codec are emitted from lina/std/tlv.lina by lina.vm.build.
 
 priv struct TlvError {
     priv message: str
 }
 
-priv enum TlvValue {
-    Null
-    Bool(bool)
-    I64(i64)
-    F64(f64)
-    Utf8(str)
-    Bytes(Vec<u8>)
-    Handle { tag: u16, slot: u32 }
-    List(Vec<TlvValue>)
-    Dict(Vec<(TlvValue, TlvValue)>)
-    Struct { type_id: u32, fields: Vec<TlvValue> }
-    Variant { enum_id: u32, discr: u16, payload: Box<TlvValue> }
-    BulkSpan { elem_kind: u8, byte_off: u32, elem_len: u32 }
-}
-
-priv fn tlv_clone(v: TlvValue) -> TlvValue {
-    match v {
-        .Null => .Null
-        .Bool(b) => .Bool(b)
-        .I64(n) => .I64(n)
-        .F64(x) => .F64(x)
-        .Utf8(s) => .Utf8(s.clone())
-        .Bytes(bs) => .Bytes(bs.clone())
-        .Handle { tag, slot } => .Handle { tag, slot }
-        .List(items) => {
-            let out: Vec<TlvValue> = Vec.with_capacity(items.len())
-            for it in items { out.push(tlv_clone(it)) }
-            .List(move out)
-        }
-        .Dict(entries) => {
-            let out: Vec<(TlvValue, TlvValue)> = Vec.with_capacity(entries.len())
-            for (k, val) in entries { out.push((tlv_clone(k), tlv_clone(val))) }
-            .Dict(move out)
-        }
-        .Struct { type_id, fields } => {
-            let out: Vec<TlvValue> = Vec.with_capacity(fields.len())
-            for f in fields { out.push(tlv_clone(f)) }
-            .Struct { type_id, fields: move out }
-        }
-        .Variant { enum_id, discr, payload } => {
-            .Variant { enum_id, discr, payload: Box.new(tlv_clone(payload.view())) }
-        }
-        .BulkSpan { elem_kind, byte_off, elem_len } => .BulkSpan { elem_kind, byte_off, elem_len }
+priv fn tlv_result<T>(move result: Result<T, vm.tlv.LinaError>) -> T fails { TlvError } {
+    match move result {
+        .Ok(value) => value
+        .Err(.Text(message)) => fail TlvError { message }
     }
 }
 
-priv fn tlv_put_u16_le(mut out: Vec<u8>, v: u16) {
-    let n = v.to_u32()
-    out.push((n & 0xFFu32).to_u8())
-    out.push(((n >> 8u32) & 0xFFu32).to_u8())
-}
-
-priv fn tlv_put_u32_le(mut out: Vec<u8>, v: u32) {
-    out.push((v & 0xFFu32).to_u8())
-    out.push(((v >> 8u32) & 0xFFu32).to_u8())
-    out.push(((v >> 16u32) & 0xFFu32).to_u8())
-    out.push(((v >> 24u32) & 0xFFu32).to_u8())
-}
-
-priv fn tlv_put_u64_le(mut out: Vec<u8>, v: u64) {
-    for shift in 0..8u64 {
-        out.push(((v >> (shift * 8u64)) & 0xFFu64).to_u8())
-    }
-}
-
-priv fn tlv_read_u8(buf: [u8], mut at: u64) -> u8 fails { TlvError } {
-    if at >= buf.len() { fail TlvError { message: "unexpected EOF reading TLV byte" } }
-    let b = buf[at]
-    at += 1u64
-    b
-}
-
-priv fn tlv_read_u16_le(buf: [u8], mut at: u64) -> u16 fails { TlvError } {
-    if at + 2u64 > buf.len() { fail TlvError { message: "unexpected EOF reading TLV u16" } }
-    let lo = buf[at].to_u32()
-    let hi = buf[at + 1u64].to_u32()
-    at += 2u64
-    (lo | (hi << 8u32)).to_u16()
-}
-
-priv fn tlv_read_u32_le(buf: [u8], mut at: u64) -> u32 fails { TlvError } {
-    if at + 4u64 > buf.len() { fail TlvError { message: "unexpected EOF reading TLV u32" } }
-    let b0 = buf[at].to_u32()
-    let b1 = buf[at + 1u64].to_u32()
-    let b2 = buf[at + 2u64].to_u32()
-    let b3 = buf[at + 3u64].to_u32()
-    at += 4u64
-    b0 | (b1 << 8u32) | (b2 << 16u32) | (b3 << 24u32)
-}
-
-priv fn tlv_read_u64_le(buf: [u8], mut at: u64) -> u64 fails { TlvError } {
-    if at + 8u64 > buf.len() { fail TlvError { message: "unexpected EOF reading TLV u64" } }
-    let v: u64 = 0u64
-    for i in 0..8u64 {
-        v = v | (buf[at + i].to_u64() << (i * 8u64))
-    }
-    at += 8u64
-    v
-}
-
-priv fn tlv_encode_into(v: TlvValue, mut out: Vec<u8>, depth: u32 = 0u32) fails { TlvError } {
-    if depth > TLV_MAX_DEPTH { fail TlvError { message: "TLV nesting depth exceeded" } }
-    match v {
-        .Null => out.push(TLV_NULL)
-        .Bool(b) => {
-            out.push(TLV_BOOL)
-            out.push(if b { 1u8 } else { 0u8 })
-        }
-        .I64(n) => {
-            out.push(TLV_I64)
-            tlv_put_u64_le(mut out, n.to_u64())
-        }
-        .F64(x) => {
-            out.push(TLV_F64)
-            tlv_put_u64_le(mut out, std.f64.to_bits(x))
-        }
-        .Utf8(s) => {
-            if s.len() > std.u32.MAX.to_u64() { fail TlvError { message: "TLV UTF-8 string too large" } }
-            out.push(TLV_UTF8)
-            tlv_put_u32_le(mut out, s.len().to_u32())
-            out.push_bytes(std.bytes.of_str(s))
-        }
-        .Bytes(bs) => {
-            if bs.len() > std.u32.MAX.to_u64() { fail TlvError { message: "TLV byte buffer too large" } }
-            out.push(TLV_BYTES)
-            tlv_put_u32_le(mut out, bs.len().to_u32())
-            out.push_bytes(bs)
-        }
-        .Handle { tag, slot } => {
-            out.push(TLV_HANDLE)
-            tlv_put_u16_le(mut out, tag)
-            tlv_put_u32_le(mut out, slot)
-        }
-        .List(items) => {
-            if items.len() > std.u32.MAX.to_u64() { fail TlvError { message: "TLV list too large" } }
-            out.push(TLV_LIST)
-            tlv_put_u32_le(mut out, items.len().to_u32())
-            for it in items {
-                tlv_encode_into(it, mut out, depth + 1u32)?
-            }
-        }
-        .Dict(entries) => {
-            if entries.len() > std.u32.MAX.to_u64() { fail TlvError { message: "TLV dict too large" } }
-            out.push(TLV_DICT)
-            tlv_put_u32_le(mut out, entries.len().to_u32())
-            for (k, val) in entries {
-                tlv_encode_into(k, mut out, depth + 1u32)?
-                tlv_encode_into(val, mut out, depth + 1u32)?
-            }
-        }
-        .Struct { type_id, fields } => {
-            if fields.len() > 65535u64 { fail TlvError { message: "TLV struct has too many fields" } }
-            out.push(TLV_STRUCT)
-            tlv_put_u32_le(mut out, type_id)
-            tlv_put_u16_le(mut out, fields.len().to_u16())
-            for f in fields {
-                tlv_encode_into(f, mut out, depth + 1u32)?
-            }
-        }
-        .Variant { enum_id, discr, payload } => {
-            out.push(TLV_VARIANT)
-            tlv_put_u32_le(mut out, enum_id)
-            tlv_put_u16_le(mut out, discr)
-            tlv_encode_into(payload.view(), mut out, depth + 1u32)?
-        }
-        .BulkSpan { elem_kind, byte_off, elem_len } => {
-            out.push(TLV_BULK_SPAN)
-            out.push(elem_kind)
-            tlv_put_u32_le(mut out, byte_off)
-            tlv_put_u32_le(mut out, elem_len)
-        }
-    }
-}
-
-priv fn tlv_encode(v: TlvValue) -> Vec<u8> fails { TlvError } {
+priv fn tlv_encode(v: vm.tlv.TlvValue) -> Vec<u8> fails { TlvError } {
     let out: Vec<u8> = []
-    tlv_encode_into(v, mut out)?
+    tlv_result(vm.tlv.encode_into(v, mut out, 0))?
     out
 }
 
-priv fn tlv_decode_at(buf: [u8], mut at: u64, depth: u32 = 0u32) -> TlvValue fails { TlvError } {
-    if depth > TLV_MAX_DEPTH { fail TlvError { message: "TLV nesting depth exceeded" } }
-    let tag = tlv_read_u8(buf, mut at)?
-    match tag {
-        0x00u8 => .Null
-        0x01u8 => {
-            let b = tlv_read_u8(buf, mut at)?
-            if b > 1u8 { fail TlvError { message: "invalid TLV bool payload $b" } }
-            .Bool(b != 0u8)
-        }
-        0x02u8 => {
-            let raw = tlv_read_u64_le(buf, mut at)?
-            .I64(raw.to_i64())
-        }
-        0x03u8 => {
-            let raw = tlv_read_u64_le(buf, mut at)?
-            .F64(std.f64.from_bits(raw))
-        }
-        0x04u8 => {
-            let len = tlv_read_u32_le(buf, mut at)?.to_u64()
-            if at + len > buf.len() { fail TlvError { message: "truncated TLV UTF-8 string" } }
-            let s = std.text.from_utf8_slice(buf[at..at + len]) catch {
-                std.Malformed { .. } => fail TlvError { message: "invalid UTF-8 in TLV string" }
-            }
-            at += len
-            .Utf8(move s)
-        }
-        0x05u8 => {
-            let len = tlv_read_u32_le(buf, mut at)?.to_u64()
-            if at + len > buf.len() { fail TlvError { message: "truncated TLV bytes" } }
-            let bs = buf[at..at + len].to_vec()
-            at += len
-            .Bytes(move bs)
-        }
-        0x06u8 => {
-            let htag = tlv_read_u16_le(buf, mut at)?
-            let slot = tlv_read_u32_le(buf, mut at)?
-            .Handle { tag: htag, slot }
-        }
-        0x07u8 => {
-            let count = tlv_read_u32_le(buf, mut at)?.to_u64()
-            if count > buf.len() - at { fail TlvError { message: "truncated TLV list" } }
-            let items: Vec<TlvValue> = Vec.with_capacity(count)
-            for _ in 0..count {
-                items.push(tlv_decode_at(buf, mut at, depth + 1u32)?)
-            }
-            .List(move items)
-        }
-        0x08u8 => {
-            let count = tlv_read_u32_le(buf, mut at)?.to_u64()
-            if count * 2u64 > buf.len() - at { fail TlvError { message: "truncated TLV dict" } }
-            let entries: Vec<(TlvValue, TlvValue)> = Vec.with_capacity(count)
-            for _ in 0..count {
-                let k = tlv_decode_at(buf, mut at, depth + 1u32)?
-                let val = tlv_decode_at(buf, mut at, depth + 1u32)?
-                entries.push((move k, move val))
-            }
-            .Dict(move entries)
-        }
-        0x09u8 => {
-            let type_id = tlv_read_u32_le(buf, mut at)?
-            let n_fields = tlv_read_u16_le(buf, mut at)?.to_u64()
-            if n_fields > buf.len() - at { fail TlvError { message: "truncated TLV struct" } }
-            let fields: Vec<TlvValue> = Vec.with_capacity(n_fields)
-            for _ in 0..n_fields {
-                fields.push(tlv_decode_at(buf, mut at, depth + 1u32)?)
-            }
-            .Struct { type_id, fields: move fields }
-        }
-        0x0Au8 => {
-            let enum_id = tlv_read_u32_le(buf, mut at)?
-            let discr = tlv_read_u16_le(buf, mut at)?
-            let payload = tlv_decode_at(buf, mut at, depth + 1u32)?
-            .Variant { enum_id, discr, payload: Box.new(move payload) }
-        }
-        0x0Bu8 => {
-            let elem_kind = tlv_read_u8(buf, mut at)?
-            if elem_kind < BULK_ELEM_U8 || elem_kind > BULK_ELEM_F64 {
-                fail TlvError { message: "unknown TLV BulkSpan element kind $elem_kind" }
-            }
-            let byte_off = tlv_read_u32_le(buf, mut at)?
-            let elem_len = tlv_read_u32_le(buf, mut at)?
-            .BulkSpan { elem_kind, byte_off, elem_len }
-        }
-        _ => fail TlvError { message: "unknown TLV tag $tag" }
-    }
+priv fn tlv_decode(buf: [u8]) -> vm.tlv.TlvValue fails { TlvError } {
+    tlv_result(vm.tlv.decode_fast(vm.tlv.lina_sym_bytes_u3a__u3a_Bytes { data: buf.to_vec() }))?
 }
 
-priv fn tlv_decode(buf: [u8]) -> TlvValue fails { TlvError } {
-    let at: u64 = 0u64
-    let val = tlv_decode_at(buf, mut at)?
-    if at != buf.len() {
-        fail TlvError { message: "trailing ${buf.len() - at} byte(s) after TLV value" }
-    }
-    val
+priv fn tlv_encode_args(args: Vec<vm.tlv.TlvValue>) -> Vec<u8> fails { TlvError } {
+    let encoded = tlv_result(vm.tlv.encode_args(args))?
+    move encoded.data
 }
 
-priv fn tlv_encode_args(args: [TlvValue]) -> Vec<u8> fails { TlvError } {
-    let out: Vec<u8> = []
-    if args.len() > std.u32.MAX.to_u64() { fail TlvError { message: "too many TLV arguments" } }
-    tlv_put_u32_le(mut out, args.len().to_u32())
-    for a in args {
-        tlv_encode_into(a, mut out)?
-    }
-    out
+priv fn tlv_decode_args(buf: [u8]) -> Vec<vm.tlv.TlvValue> fails { TlvError } {
+    tlv_result(vm.tlv.decode_args(vm.tlv.lina_sym_bytes_u3a__u3a_Bytes { data: buf.to_vec() }))?
 }
 
-priv fn tlv_decode_args(buf: [u8]) -> Vec<TlvValue> fails { TlvError } {
-    if buf.is_empty() { return [] }
-    let at: u64 = 0u64
-    // Accept either `[u32 count][arg0...]` or a single `TLV_LIST` (`0x07`) argument vector.
-    if buf[0] == TLV_LIST {
-        let .List(items) = tlv_decode_at(buf, mut at)? else { return [] }
-        if at == buf.len() { return items }
-        at = 0u64
-    }
-    let count = tlv_read_u32_le(buf, mut at)?.to_u64()
-    if count > buf.len() - at { fail TlvError { message: "truncated TLV argument list" } }
-    let items: Vec<TlvValue> = Vec.with_capacity(count)
-    for _ in 0..count {
-        items.push(tlv_decode_at(buf, mut at)?)
-    }
-    if at != buf.len() {
-        fail TlvError { message: "trailing bytes after TLV argument list" }
-    }
-    items
-}
-
-// --- Conversion between VM `(Value, heap)` and `TlvValue` (+ optional bulk buffer) ---
+// --- Conversion between VM `(Value, heap)` and `vm.tlv.TlvValue` (+ optional bulk buffer) ---
 
 priv fn vm_value_to_tlv(
     v: Value,
@@ -359,7 +41,7 @@ priv fn vm_value_to_tlv(
     defs: JsonDefs,
     use_bulk: bool,
     mut bulk_out: Vec<u8>,
-) -> TlvValue fails { TlvError } {
+) -> vm.tlv.TlvValue fails { TlvError } {
     let unwrapped: Option<lina.check.Ty> = if ty_opt is .Some(t) {
         match t {
             .Fallible(inner) => .Some(inner.clone())
@@ -387,7 +69,7 @@ priv fn vm_value_to_tlv(
             if v.tag < 0 || v.tag > 65535 || v.n < 0 || v.n > std.u32.MAX.to_i64() {
                 fail TlvError { message: "invalid VM handle (${v.tag}, ${v.n})" }
             }
-            .Handle { tag: v.tag.to_u16(), slot: v.n.to_u32() }
+            .Handle { tag: v.tag, slot: v.n }
         }
         .Dictionary => {
             let fields = heap[v.n.to_u64()]
@@ -395,11 +77,11 @@ priv fn vm_value_to_tlv(
                 .Some(.Dict(kt, vt)) => (.Some(kt.clone()), .Some(vt.clone()))
                 _ => (.None, .None)
             }
-            let entries: Vec<(TlvValue, TlvValue)> = Vec.with_capacity(fields.len() / 2u64)
+            let entries: Vec<vm.tlv.KvEntry> = Vec.with_capacity(fields.len() / 2u64)
             for i in 0..(fields.len() / 2u64) {
                 let tk = vm_value_to_tlv(fields[i * 2u64], heap, k_ty, defs, false, mut bulk_out)?
                 let tv = vm_value_to_tlv(fields[i * 2u64 + 1u64], heap, v_ty, defs, use_bulk, mut bulk_out)?
-                entries.push((move tk, move tv))
+                entries.push(vm.tlv.KvEntry { key: move tk, val: move tv })
             }
             .Dict(move entries)
         }
@@ -411,23 +93,23 @@ priv fn vm_value_to_tlv(
             }
             let enum_id = enum_idx ?? 0u32
             let discr = if v.tag >= 0 && v.tag <= 65535 { v.tag.to_u16() } else { 0u16 }
-            let payload: TlvValue = if fields.is_empty() {
+            let payload: vm.tlv.TlvValue = if fields.is_empty() {
                 .Null
             } else if enum_idx is .Some(e) && e.to_u64() < defs.enums.len() && discr.to_u64() < defs.enums[e].variants.len() {
                 let vinfo = defs.enums[e].variants[discr.to_u64()]
                 let args = if unwrapped is .Some(ut) { type_args(ut) } else { [] }
                 if !vinfo.fields.is_empty() {
-                    let out: Vec<TlvValue> = Vec.with_capacity(fields.len())
+                    let out: Vec<vm.tlv.TlvValue> = Vec.with_capacity(fields.len())
                     for fi in 0..fields.len() {
                         let fty: Option<lina.check.Ty> = if fi < vinfo.fields.len() { .Some(json_type(vinfo.fields[fi].ty, args)) } else { .None }
                         out.push(vm_value_to_tlv(fields[fi], heap, fty, defs, use_bulk, mut bulk_out)?)
                     }
-                    .Struct { type_id: 0u32, fields: move out }
+                    .Struct { type_id: 0i64, fields: move out }
                 } else if fields.len() == 1u64 {
                     let pty: Option<lina.check.Ty> = if !vinfo.payload.is_empty() { .Some(json_type(vinfo.payload[0], args)) } else { .None }
                     vm_value_to_tlv(fields[0], heap, pty, defs, use_bulk, mut bulk_out)?
                 } else {
-                    let out: Vec<TlvValue> = Vec.with_capacity(fields.len())
+                    let out: Vec<vm.tlv.TlvValue> = Vec.with_capacity(fields.len())
                     for pi in 0..fields.len() {
                         let pty: Option<lina.check.Ty> = if pi < vinfo.payload.len() { .Some(json_type(vinfo.payload[pi], args)) } else { .None }
                         out.push(vm_value_to_tlv(fields[pi], heap, pty, defs, use_bulk, mut bulk_out)?)
@@ -437,13 +119,13 @@ priv fn vm_value_to_tlv(
             } else if fields.len() == 1u64 {
                 vm_value_to_tlv(fields[0], heap, .None, defs, use_bulk, mut bulk_out)?
             } else {
-                let out: Vec<TlvValue> = Vec.with_capacity(fields.len())
+                let out: Vec<vm.tlv.TlvValue> = Vec.with_capacity(fields.len())
                 for item in fields {
                     out.push(vm_value_to_tlv(item, heap, .None, defs, use_bulk, mut bulk_out)?)
                 }
                 .List(move out)
             }
-            .Variant { enum_id, discr, payload: Box.new(move payload) }
+            .Variant { enum_id: enum_id.to_i64(), discr: discr.to_i64(), payload: [move payload] }
         }
         .Row => {
             let fields = heap[v.n.to_u64()]
@@ -451,7 +133,7 @@ priv fn vm_value_to_tlv(
             if v.tag > 0 {
                 let s_idx = (v.tag - 1).to_u32()
                 let args = if unwrapped is .Some(ut) { type_args(ut) } else { [] }
-                let out: Vec<TlvValue> = Vec.with_capacity(fields.len())
+                let out: Vec<vm.tlv.TlvValue> = Vec.with_capacity(fields.len())
                 for fi in 0..fields.len() {
                     let fty: Option<lina.check.Ty> = if s_idx.to_u64() < defs.structs.len() && fi < defs.structs[s_idx].fields.len() {
                         .Some(json_type(defs.structs[s_idx].fields[fi].ty, args))
@@ -460,10 +142,10 @@ priv fn vm_value_to_tlv(
                     }
                     out.push(vm_value_to_tlv(fields[fi], heap, fty, defs, use_bulk, mut bulk_out)?)
                 }
-                return .Struct { type_id: s_idx, fields: move out }
+                return .Struct { type_id: s_idx.to_i64(), fields: move out }
             }
             if unwrapped is .Some(.Tuple(elem_tys)) {
-                let out: Vec<TlvValue> = Vec.with_capacity(fields.len())
+                let out: Vec<vm.tlv.TlvValue> = Vec.with_capacity(fields.len())
                 for i in 0..fields.len() {
                     let ety: Option<lina.check.Ty> = if i < elem_tys.len() { .Some(elem_tys[i].clone()) } else { .None }
                     out.push(vm_value_to_tlv(fields[i], heap, ety, defs, use_bulk, mut bulk_out)?)
@@ -474,22 +156,22 @@ priv fn vm_value_to_tlv(
                 .Some(.List(et)) | .Some(.Span(et)) => .Some(et.clone())
                 _ => .None
             }
-            if use_bulk && fields.len() >= TLV_BULK_THRESHOLD {
+            if use_bulk && fields.len() >= vm.tlv.TLV_BULK_THRESHOLD.to_u64() {
                 if elem_ty == .Some(.Int) {
                     // Align 8-byte bulk elements inside `bulk_out`.
                     while (bulk_out.len() & 7u64) != 0u64 { bulk_out.push(0u8) }
-                    let off = bulk_out.len().to_u32()
-                    for item in fields { tlv_put_u64_le(mut bulk_out, item.n.to_u64()) }
-                    return .BulkSpan { elem_kind: BULK_ELEM_I64, byte_off: off, elem_len: fields.len().to_u32() }
+                    let off = bulk_out.len().to_i64()
+                    for item in fields { bulk_out.push_u64_le(item.n.to_u64()) }
+                    return .BulkSpan { elem_kind: vm.tlv.BULK_ELEM_I64, byte_off: off, elem_len: fields.len().to_i64() }
                 }
                 if elem_ty == .Some(.Float) {
                     while (bulk_out.len() & 7u64) != 0u64 { bulk_out.push(0u8) }
-                    let off = bulk_out.len().to_u32()
-                    for item in fields { tlv_put_u64_le(mut bulk_out, std.f64.to_bits(item.x)) }
-                    return .BulkSpan { elem_kind: BULK_ELEM_F64, byte_off: off, elem_len: fields.len().to_u32() }
+                    let off = bulk_out.len().to_i64()
+                    for item in fields { bulk_out.push_u64_le(std.f64.to_bits(item.x)) }
+                    return .BulkSpan { elem_kind: vm.tlv.BULK_ELEM_F64, byte_off: off, elem_len: fields.len().to_i64() }
                 }
             }
-            let out: Vec<TlvValue> = Vec.with_capacity(fields.len())
+            let out: Vec<vm.tlv.TlvValue> = Vec.with_capacity(fields.len())
             for item in fields {
                 out.push(vm_value_to_tlv(item, heap, elem_ty, defs, use_bulk, mut bulk_out)?)
             }
@@ -500,7 +182,7 @@ priv fn vm_value_to_tlv(
 }
 
 priv fn tlv_to_vm_value(
-    tlv: TlvValue,
+    tlv: vm.tlv.TlvValue,
     ty_opt: Option<lina.check.Ty>,
     defs: JsonDefs,
     bulk: [u8],
@@ -530,8 +212,8 @@ priv fn tlv_to_vm_value(
         .F64(x) => decimal(x)
         .Utf8(s) => string_value(s)
         .Bytes(bs) => {
-            let items: Vec<Value> = Vec.with_capacity(bs.len())
-            for b in bs { items.push(whole(b.to_i64())) }
+            let items: Vec<Value> = Vec.with_capacity(bs.data.len())
+            for b in bs.data { items.push(whole(b.to_i64())) }
             let list_val = row(mut rows, base, move items)
             if unwrapped is .Some(.Struct(si)) && si.to_u64() < defs.structs.len() && defs.structs[si].name == "Bytes" {
                 let wrap = row(mut rows, base, [list_val])
@@ -540,7 +222,7 @@ priv fn tlv_to_vm_value(
             }
             list_val
         }
-        .Handle { tag, slot } => handle_value(tag.to_i64(), slot.to_i64())
+        .Handle { tag, slot } => handle_value(tag, slot)
         .List(items) => {
             if unwrapped is .Some(.Tuple(elem_tys)) {
                 if items.len() != elem_tys.len() {
@@ -568,9 +250,9 @@ priv fn tlv_to_vm_value(
                 _ => (.None, .None)
             }
             let fields: Vec<Value> = Vec.with_capacity(entries.len() * 2u64)
-            for (k, val) in entries {
-                fields.push(tlv_to_vm_value(k, k_ty, defs, bulk, base, mut rows)?)
-                fields.push(tlv_to_vm_value(val, v_ty, defs, bulk, base, mut rows)?)
+            for entry in entries {
+                fields.push(tlv_to_vm_value(entry.key, k_ty, defs, bulk, base, mut rows)?)
+                fields.push(tlv_to_vm_value(entry.val, v_ty, defs, bulk, base, mut rows)?)
             }
             let dict = row(mut rows, base, move fields)
             dict.kind = .Dictionary
@@ -579,7 +261,7 @@ priv fn tlv_to_vm_value(
         .Struct { type_id, fields } => {
             let s_idx: Option<u32> = match unwrapped {
                 .Some(.Struct(s)) | .Some(.GenericStruct { idx: s, .. }) => .Some(s)
-                _ => if type_id.to_u64() < defs.structs.len() { .Some(type_id) } else { .None }
+                _ => if type_id.to_u64() < defs.structs.len() { .Some(type_id.to_u32()) } else { .None }
             }
             let args = if unwrapped is .Some(ut) { type_args(ut) } else { [] }
             let out: Vec<Value> = Vec.with_capacity(fields.len())
@@ -592,7 +274,7 @@ priv fn tlv_to_vm_value(
                 out.push(tlv_to_vm_value(fields[fi], fty, defs, bulk, base, mut rows)?)
             }
             let rec = row(mut rows, base, move out)
-            rec.tag = if s_idx is .Some(si) { si.to_i64() + 1 } else { type_id.to_i64() + 1 }
+            rec.tag = if s_idx is .Some(si) { si.to_i64() + 1 } else { type_id + 1 }
             rec
         }
         .Variant { enum_id, discr, payload } => {
@@ -603,8 +285,7 @@ priv fn tlv_to_vm_value(
             }
             let args = if unwrapped is .Some(ut) { type_args(ut) } else { [] }
             let fields: Vec<Value> = []
-            let inner = payload.view()
-            if !(inner is .Null) {
+            if payload.get_view(0) is .Some(inner) && !(inner is .Null) {
                 if e_idx is .Some(e) && e.to_u64() < defs.enums.len() && discr.to_u64() < defs.enums[e].variants.len() {
                     let vinfo = defs.enums[e].variants[discr.to_u64()]
                     if !vinfo.fields.is_empty() {
@@ -640,16 +321,16 @@ priv fn tlv_to_vm_value(
             }
             let var_val = row(mut rows, base, move fields)
             var_val.kind = .Variant
-            var_val.tag = discr.to_i64()
+            var_val.tag = discr
             var_val
         }
         .BulkSpan { elem_kind, byte_off, elem_len } => {
             let off = byte_off.to_u64()
             let count = elem_len.to_u64()
             let stride: u64 = match elem_kind {
-                1u8 => 1u64
-                2u8 | 4u8 => 4u64
-                3u8 | 5u8 => 8u64
+                1i64 => 1u64
+                2i64 | 4i64 => 4u64
+                3i64 | 5i64 => 8u64
                 _ => fail TlvError { message: "unsupported BulkSpan element kind $elem_kind" }
             }
             if off > bulk.len() || count * stride > bulk.len() - off {
@@ -659,29 +340,30 @@ priv fn tlv_to_vm_value(
             let cur = off
             for _ in 0..count {
                 match elem_kind {
-                    1u8 => {
-                        let b = tlv_read_u8(bulk, mut cur)?
+                    1i64 => {
+                        let b = bulk[cur]
                         items.push(whole(b.to_i64()))
                     }
-                    2u8 => {
-                        let u = tlv_read_u32_le(bulk, mut cur)?
+                    2i64 => {
+                        let u = std.bytes.load_u32_le(bulk, cur)
                         let signed: i32 = u.to_i32()
                         items.push(whole(signed.to_i64()))
                     }
-                    3u8 => {
-                        let u = tlv_read_u64_le(bulk, mut cur)?
+                    3i64 => {
+                        let u = std.bytes.load_u64_le(bulk, cur)
                         items.push(whole(u.to_i64()))
                     }
-                    4u8 => {
-                        let u = tlv_read_u32_le(bulk, mut cur)?
+                    4i64 => {
+                        let u = std.bytes.load_u32_le(bulk, cur)
                         let f = std.f32.from_bits(u)
                         items.push(decimal(f.to_f64()))
                     }
                     _ => {
-                        let u = tlv_read_u64_le(bulk, mut cur)?
+                        let u = std.bytes.load_u64_le(bulk, cur)
                         items.push(decimal(std.f64.from_bits(u)))
                     }
                 }
+                cur += stride
             }
             row(mut rows, base, move items)
         }
