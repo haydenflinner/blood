@@ -258,6 +258,9 @@ uses the same convention and emits JSON Lines.
 Tool exports in `lina/vm/exports_tools.blood` follow the same UTF-8 slice and
 `mut out: [u8]` buffer convention:
 - Hashing (`lina.hash`): `lina_fn_links_json`, `lina_pin_page_json`.
+- Desktop store extraction uses `lina_store_extract_json(source, includes_json, out)`. The input map supplies page sources by name. The result contains own `items` and a `blobs` map for the transitive scoped closure. Item records carry raw and canonical source, byte and scalar spans, inclusive line ranges, token and scoped addresses, the scoped blob key, and caller names.
+- `lina_store_callers_json(source, callee, out)` supplies caller names and inspect overlays. `lina_store_edit_json(source, name, replacement, out)` returns `start`, `delete_count`, `insert`, and `copy_name`. Both edit offsets count Unicode scalars. `lina_store_rename_json(source, old, new_name, out)` returns the renamed source as a JSON string.
+- `lina_store_link_json(address, blobs_json, out)` returns a linked `{source, items}` module from the blob map. `lina_store_deps_json(blob, out)` returns its dependency addresses in marker order.
 - `lina_shelf_fields_json(source, out)` returns shelf field objects with `schema`, `id`, `kind`, nullable `choices`, `raw`, and UTF-16 `start`. The shelf analyzer omits fields with privacy attributes or legacy privacy comments before serialization.
 - Shokado lowering & checked CPU VM (`lina.shokado`): `lina_shokado_lower_json`,
   `lina_shokado_eval_lanes_json`, `lina_shokado_ecs_fuse_json`,
