@@ -5,6 +5,8 @@ priv struct Parser {
     toks: Vec<Tok>
     synth_texts: Vec<str> = []
     macro_origins: Vec<MacroOrigin> = []
+    query_column_mode: bool = false
+    query_join_depth: Option<u64> = .None
     pos: u64 = 0
     m: Module = Module {}
     pending_doc: Option<str> = .None
@@ -3115,6 +3117,227 @@ priv fn is_await_operand(k: TokKind) -> bool {
     }
 }
 
+priv fn Parser.query_header(mut p: Parser) -> str fails { Error } {
+    if p.at(.Str) {
+        let token = p.bump()
+        return p.string_tok_text(token)
+    }
+    let token = p.field_name("a query column name")?
+    p.text(token)
+}
+
+priv fn is_query_verb(word: str) -> bool {
+    match word {
+        "filter" | "derive" | "select" | "sort" | "take" | "group" | "aggregate" | "rename" | "distinct" | "join" => true
+        _ => false
+    }
+}
+
+priv fn Parser.query_headers(mut p: Parser, weighted: bool, sort: bool = false) -> (Vec<str>, Vec<ExprId>) fails { Error } {
+    let names: Vec<str> = []
+    let descs: Vec<ExprId> = []
+    while !p.at(.RBrace) && !p.at(.LBrace) && !p.at(.Eof) && !p.at(.Semi) && !p.peek().newline_before {
+        if p.at(.Ident) && is_query_verb(p.text(p.peek())) { break }
+        if !(p.at(.Ident) || p.at(.Str) || (sort && p.at(.Minus))) { break }
+        let desc = sort && p.eat(.Minus)
+        let at = p.peek().span
+        names.push(query_name(p.query_header()?, weighted))
+        if sort { descs.push(query_expr(mut p.m, .Bool(desc), at)) }
+        let _ = p.eat(.Comma)
+    }
+    (names, descs)
+}
+
+priv fn Parser.query_read_column(mut p: Parser) -> ExprId fails { Error } {
+    let saved = p.query_column_mode
+    p.query_column_mode = true
+    let result = p.parse_expr(false)?
+    p.query_column_mode = saved
+    result
+}
+
+priv fn Parser.query_strings(mut p: Parser, names: [str], at: Span) -> ExprId {
+    let items: Vec<ExprId> = []
+    for name in names { items.push(query_expr(mut p.m, .Str(name.clone()), at)) }
+    query_expr(mut p.m, .ListLit(items), at)
+}
+
+priv fn Parser.query_derive(mut p: Parser, frame: ExprId, weighted: bool, at: Span) -> ExprId fails { Error } {
+    let braced = p.eat(.LBrace)
+    let items: Vec<ExprId> = []
+    while true {
+        let name = query_name(p.query_header()?, weighted)
+        let _ = p.expect(.Eq, "`=` after the derived column name")?
+        let raw = p.query_read_column()?
+        let more = p.eat(.Comma) && !p.at(.RBrace)
+        if p.m.expr(raw).kind is .Call { callee, args } && args.len() == 1
+            && p.m.expr(callee).kind is .Name(cast) && (cast == "cast_int" || cast == "cast_float")
+            && p.m.expr(args[0].value).kind is .Name(source)
+            && (source == name || (weighted && source == "w" && name == QUERY_WEIGHT)) {
+            if more || !items.is_empty() { fail Error { at, message: "put an in-place query cast in its own derive clause" } }
+            if braced { let _ = p.expect(.RBrace, "`}` to close query derives")? }
+            let ty = if cast == "cast_int" { "int" } else { "float" }
+            let spec = query_expr(mut p.m, .Str("${name}:$ty"), at)
+            let call = query_host(mut p.m, "schema", [frame, spec], at)
+            return query_checked(mut p.m, call, at)
+        }
+        let col = query_column(mut p.m, raw, weighted, false)?
+        let label = query_expr(mut p.m, .Str(name), at)
+        items.push(query_method(mut p.m, col, "alias", [label], at))
+        if !more { break }
+    }
+    if braced { let _ = p.expect(.RBrace, "`}` to close query derives")? }
+    let list = query_expr(mut p.m, .ListLit(items), at)
+    let call = query_method(mut p.m, frame, "mutate", [list], at)
+    query_checked(mut p.m, call, at)
+}
+
+priv fn Parser.query_distinct(mut p: Parser, frame: ExprId, weighted: bool, at: Span) -> ExprId fails { Error } {
+    let keys: Vec<str> = []
+    let keep = "first"
+    while !p.peek().newline_before && (p.at(.Ident) || p.at(.Str)) {
+        let token = p.peek()
+        if token.kind == .Ident && is_query_verb(p.text(token)) { break }
+        let name = p.query_header()?
+        let comma = p.eat(.Comma)
+        let last = p.peek().newline_before || p.at(.RBrace) || p.at(.Semi) || p.at(.Eof)
+            || (p.at(.Ident) && is_query_verb(p.text(p.peek())))
+        if !keys.is_empty() && !comma && last && token.kind == .Ident && (name == "first" || name == "last" || name == "any") {
+            keep = name
+            break
+        }
+        keys.push(query_name(name, weighted))
+    }
+    let names = p.query_strings(keys, at)
+    let policy = query_expr(mut p.m, .Str(keep), at)
+    let input = if weighted { query_method(mut p.m, frame, "unweighted", [], at) } else { frame }
+    let call = query_method(mut p.m, input, "distinct", [names, policy], at)
+    let result = query_checked(mut p.m, call, at)
+    if weighted { query_kit(mut p.m, "lift", [result], at) } else { result }
+}
+
+priv fn Parser.query_group(mut p: Parser, source: ExprId, keys: [str], weighted: bool, at: Span) -> ExprId fails { Error } {
+    let _ = p.expect(.LBrace, "`{` to open query aggregates")?
+    let values: Vec<ExprId> = []
+    while !p.at(.RBrace) {
+        let label = p.query_header()?
+        let _ = p.expect(.Eq, "`=` after aggregate column name")?
+        let raw = p.query_read_column()?
+        let value = query_column(mut p.m, raw, weighted, true)?
+        let name = query_expr(mut p.m, .Str(label), at)
+        values.push(query_method(mut p.m, value, "alias", [name], at))
+        let _ = p.eat(.Comma)
+    }
+    let _ = p.bump()
+    if values.is_empty() { fail Error { at, message: "an aggregate needs at least one column" } }
+    let frame = if weighted { query_kit(mut p.m, "consolidate", [source], at) } else { source }
+    let names = p.query_strings(keys, at)
+    let group = query_method(mut p.m, frame, "group_by", [names], at)
+    let list = query_expr(mut p.m, .ListLit(values), at)
+    let call = query_method(mut p.m, group, "agg", [list], at)
+    let result = query_checked(mut p.m, call, at)
+    if weighted { query_kit(mut p.m, "lift", [result], at) } else { result }
+}
+
+priv fn Parser.query_join(mut p: Parser, frame: ExprId, weighted: bool, at: Span) -> ExprId fails { Error } {
+    let saved = p.query_join_depth
+    p.query_join_depth = .Some(p.paren_depth)
+    let other = p.parse_unary(false)?
+    p.query_join_depth = saved
+    let left: Vec<str> = []
+    let right: Vec<str> = []
+    if p.eat(.LParen) {
+        let condition = p.parse_expr(false)?
+        let _ = p.expect(.RParen, "`)` to close join keys")?
+        if !query_join_keys(p.m, condition, mut left, mut right) {
+            fail Error { at: p.expr_span(condition), message: "a join condition needs left == right column pairs separated by &&" }
+        }
+    } else {
+        while p.at(.Ident) && !is_query_verb(p.text(p.peek())) && !p.peek().newline_before {
+            let name = p.query_header()?
+            left.push(name.clone())
+            right.push(name.clone())
+            let _ = p.eat(.Comma)
+        }
+    }
+    if left.is_empty() { fail Error { at, message: "a query join needs at least one key column" } }
+    let kind = if p.at(.Str) && !p.peek().newline_before { p.query_header()? } else { "inner" }
+    if weighted && kind != "inner" { fail Error { at, message: "weighted query joins require an inner join" } }
+    let lkeys = p.query_strings(left, at)
+    let rkeys = p.query_strings(right, at)
+    let how = query_expr(mut p.m, .Str(kind), at)
+    let z = query_expr(mut p.m, .Bool(weighted), at)
+    query_kit(mut p.m, "join_frames", [frame, other, lkeys, rkeys, how, z], at)
+}
+
+priv fn Parser.parse_query(mut p: Parser, start: Span, weighted: bool) -> ExprId fails { Error } {
+    let _ = p.expect(.LBrace, "`{` to open a query")?
+    if p.at_word("from") { let _ = p.bump() }
+    let input = p.parse_expr(false)?
+    let frame = query_kit(mut p.m, if weighted { "lift" } else { "frame" }, [input], start)
+    while !p.at(.RBrace) {
+        if p.eat(.Semi) { continue }
+        let at = p.peek().span
+        let verb = p.query_header()?
+        match verb {
+            "filter" => {
+                let raw = p.query_read_column()?
+                let pred = query_column(mut p.m, raw, weighted, false)?
+                let call = query_method(mut p.m, frame, "filter", [pred], at)
+                frame = query_checked(mut p.m, call, at)
+            }
+            "derive" => frame = p.query_derive(frame, weighted, at)?
+            "select" => {
+                let (keys, _) = p.query_headers(weighted)?
+                if keys.is_empty() { fail Error { at, message: "query select needs at least one column" } }
+                if weighted && !keys.contains(QUERY_WEIGHT) { keys.push(QUERY_WEIGHT.clone()) }
+                let items: Vec<ExprId> = []
+                for key in keys { items.push(query_col(mut p.m, key.clone(), at)) }
+                let list = query_expr(mut p.m, .ListLit(items), at)
+                let call = query_method(mut p.m, frame, "select", [list], at)
+                frame = query_checked(mut p.m, call, at)
+            }
+            "sort" => {
+                let (keys, dirs) = p.query_headers(weighted, true)?
+                if keys.is_empty() { fail Error { at, message: "query sort needs at least one column" } }
+                let list = p.query_strings(keys, at)
+                let desc = query_expr(mut p.m, .ListLit(dirs), at)
+                if weighted { frame = query_kit(mut p.m, "consolidate", [frame], at) }
+                let call = query_method(mut p.m, frame, "arrange", [list, desc], at)
+                frame = query_checked(mut p.m, call, at)
+            }
+            "take" => {
+                let n = p.parse_expr(false)?
+                if weighted { frame = query_kit(mut p.m, "consolidate", [frame], at) }
+                frame = query_method(mut p.m, frame, "take", [n], at)
+            }
+            "rename" => {
+                let old = query_expr(mut p.m, .Str(query_name(p.query_header()?, weighted)), at)
+                let _ = p.eat(.Comma)
+                let new = query_expr(mut p.m, .Str(query_name(p.query_header()?, weighted)), at)
+                let call = query_method(mut p.m, frame, "rename", [old, new], at)
+                frame = query_checked(mut p.m, call, at)
+            }
+            "distinct" => frame = p.query_distinct(frame, weighted, at)?
+            "join" => frame = p.query_join(frame, weighted, at)?
+            "group" => {
+                let (keys, _) = p.query_headers(weighted)?
+                let _ = p.expect(.LBrace, "`{` to open a query group")?
+                if !p.at_word("aggregate") { fail Error { at: p.peek().span, message: "a query group needs an aggregate block" } }
+                let _ = p.bump()
+                frame = p.query_group(frame, keys, weighted, at)?
+                let _ = p.expect(.RBrace, "`}` to close the query group")?
+            }
+            "aggregate" => frame = p.query_group(frame, [], weighted, at)?
+            _ => fail Error { at, message: "`$verb` is not a query clause" }
+        }
+    }
+    let end = p.bump().span
+    if weighted { frame = query_kit(mut p.m, "consolidate", [frame], start.join(end)) }
+    p.widen_expr(frame, start.join(end))
+    frame
+}
+
 priv fn Parser.parse_unary(mut p: Parser, no_struct: bool) -> ExprId fails { Error } {
     let t = p.peek()
     if t.kind == .Ident && p.text(t) == "move" && !p.peek_at(1).newline_before && is_move_operand(p.peek_at(1).kind) {
@@ -3315,7 +3538,8 @@ priv fn Parser.parse_postfix(mut p: Parser, no_struct: bool) -> ExprId fails { E
             let nt = p.field_name("a field or method name after `.`")?
             let name = p.text(nt)
             let open = p.peek()
-            if open.kind == .LParen && !open.newline_before {
+            let spaced_query_keys = !open.glued && p.query_join_depth == .Some(p.paren_depth)
+            if open.kind == .LParen && !open.newline_before && !spaced_query_keys {
                 let _ = p.bump()
                 let args = p.parse_args()?
                 let span = p.expr_span(e).join(p.prev_span())
@@ -3359,6 +3583,7 @@ priv fn Parser.parse_postfix(mut p: Parser, no_struct: bool) -> ExprId fails { E
             let sarg = p.add_expr(.Str(p.string_tok_text(st)), st.span)
             e = p.add_expr(.Call { callee: e, args: [Arg { name: .None, value: sarg }] }, p.expr_span(e).join(st.span))
         } else if t.kind == .LParen {
+            if !t.glued && p.query_join_depth == .Some(p.paren_depth) { break }
             let _ = p.bump()
             let args = p.parse_args()?
             let span = p.expr_span(e).join(p.prev_span())
@@ -4796,7 +5021,20 @@ priv fn Parser.lower_table_literal(mut p: Parser, table: TableLiteral) -> ExprId
 
 priv fn Parser.parse_primary(mut p: Parser, no_struct: bool) -> ExprId fails { Error } {
     let t = p.peek()
+    if !no_struct && p.at_word("query") && p.peek_at(1).kind == .Ident
+        && p.text(p.peek_at(1)) == "z" && p.peek_at(2).kind == .LBrace {
+        let _ = p.bump()
+        let _ = p.bump()
+        return p.parse_query(t.span, true)?
+    }
     match t.kind {
+        .Dollar if p.query_column_mode => {
+            let _ = p.bump()
+            p.query_column_mode = false
+            let value = p.parse_postfix(no_struct)?
+            p.query_column_mode = true
+            query_call(mut p.m, "", "__lina_query_splice", [value], t.span.join(p.expr_span(value)))
+        }
         .Int | .Float => p.parse_number()?
         .Str => {
             let _ = p.bump()
@@ -4903,6 +5141,7 @@ priv fn Parser.parse_primary(mut p: Parser, no_struct: bool) -> ExprId fails { E
             }
             if !no_struct && (p.text(t) == "query" || p.text(t) == "datalog") && p.peek_at(1).kind == .LBrace {
                 let bw = p.text(p.bump())
+                if bw == "query" { return p.parse_query(t.span, false)? }
                 let end_span = p.skip_balanced_braces(t.span)?
                 let callee = p.add_expr(.Name("__lina_block_$bw"), t.span)
                 return p.add_expr(.Call { callee, args: [] }, t.span.join(end_span))

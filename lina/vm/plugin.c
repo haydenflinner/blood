@@ -143,6 +143,20 @@ int32_t lina_host_call(
             if (req_tlv_ptr[11] != 0x06u || read_u16_le(req_tlv_ptr + 12) != 2u || read_u32_le(req_tlv_ptr + 14) != 201u) return -3;
             return write_tlv_handle(resp_tlv_out, resp_tlv_cap, resp_tlv_len_out, 1u, 102u);
         }
+        if (fn_id == 12u) {
+            if (!req_tlv_ptr || req_tlv_len != 13u || read_u32_le(req_tlv_ptr) != 1u
+                || req_tlv_ptr[4] != 2u || read_u32_le(req_tlv_ptr + 5) != 3u
+                || read_u32_le(req_tlv_ptr + 9) != 0u) return -3;
+            return write_tlv_handle(resp_tlv_out, resp_tlv_cap, resp_tlv_len_out, 2u, 206u);
+        }
+        if (fn_id == 30u) {
+            if (!req_tlv_ptr || req_tlv_len != 18u || read_u32_le(req_tlv_ptr) != 2u
+                || req_tlv_ptr[4] != 6u || read_u16_le(req_tlv_ptr + 5) != 2u
+                || read_u32_le(req_tlv_ptr + 7) != 201u
+                || req_tlv_ptr[11] != 6u || read_u16_le(req_tlv_ptr + 12) != 2u
+                || read_u32_le(req_tlv_ptr + 14) != 206u) return -3;
+            return write_tlv_handle(resp_tlv_out, resp_tlv_cap, resp_tlv_len_out, 2u, 201u);
+        }
         if (fn_id == 41u) {
             // `DataFrame.height(self) -> int`
             if (!req_tlv_ptr || req_tlv_len < 11u || req_tlv_ptr[4] != 0x06u || read_u32_le(req_tlv_ptr + 7) != 102u) return -3;
