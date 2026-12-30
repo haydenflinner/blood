@@ -42,6 +42,13 @@ const browserKits = source.report(example("browser_kits"))
 assert.equal(browserKits.ok, true)
 assert.equal(browserKits.checks_passed, 16)
 assert.equal(browserKits.events[0].name, "(v + v).x ≈ 6.0")
+for (const [name, n] of [["contextual_decimal", 13], ["decimal_type", 24]]) {
+    const result = source.report(example(name))
+    assert.equal(result.ok, true, JSON.stringify(result))
+    assert.equal(result.checks_passed, n)
+}
+const exactTs = source.ejectLive("decimal.lina", "pub fn sum(x: dec) -> dec { x + 2.20 }")
+assert.match(exactTs, /__linaDecimal\.add\(x, "2\.20"\)/)
 for (const bad of ["let =", "check 2", "check false", "print(1 ~/ 0)", "print([1][-1])"]) {
     assert.equal(source(bad).ok, false)
 }
