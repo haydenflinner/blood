@@ -33,6 +33,7 @@ function session(code, expected, checks = 0) {
             const header = hook === 75 ? [1, 0, 0, 0, 7, 2, 0, 0, 0] : [2, 0, 0, 0];
             assert.deepEqual(request, Uint8Array.of(...header, ...handle(tag, left), ...handle(tag, right)));
         }
+        if (step[2] instanceof Uint8Array) assert.deepEqual(request, step[2]);
         out.set(data);
         len(data.length);
         return 0;
@@ -82,6 +83,31 @@ session(`
     [49, handle(1)],
     [75, Uint8Array.of(7, 1, 0, 0, 0, ...handle(1))],
 ]);
+
+const textTests = [[2, handle(1)]];
+for (const [at, hook, part] of [[2, 78, "An"], [4, 79, "na"], [6, 80, "n.n"]])
+    textTests.push([10, handle(2, at), "name"], [hook, handle(2, at + 1), Uint8Array.of(2, 0, 0, 0, ...handle(2, at), ...text(part))]);
+session(`
+    use std::polars::*;
+    let df = from_json("[]")!
+    let head = col("name").str_starts_with("An")
+    let tail = col("name").str_ends_with("na")
+    let inner = col("name").str_contains("n.n")
+`, textTests);
+session(`
+    use std::polars::*;
+    fn named(df: DataFrame, tail: str) -> DataFrame {
+        query { from df filter starts_with(name, "An") filter ends_with(name, $tail) filter contains(name, "n") }
+    }
+    let result = named(from_json("[]")!, "na")
+`, [
+    [2, handle(1)],
+    [10, handle(2, 2), "name"], [78, handle(2, 3), Uint8Array.of(2, 0, 0, 0, ...handle(2, 2), ...text("An"))], [48, handle(1, 4)],
+    [10, handle(2, 5), "name"], [79, handle(2, 6), Uint8Array.of(2, 0, 0, 0, ...handle(2, 5), ...text("na"))], [48, handle(1, 7)],
+    [10, handle(2, 8), "name"], [80, handle(2, 9), Uint8Array.of(2, 0, 0, 0, ...handle(2, 8), ...text("n"))], [48, handle(1, 10)],
+]);
+
+console.log("Polars text tests reached their hooks from methods and query clauses on Wasm");
 
 console.log("Plain query splicing and Z-set lifting, projection and consolidation passed on Wasm");
 
