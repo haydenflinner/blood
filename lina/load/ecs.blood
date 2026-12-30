@@ -1,0 +1,190 @@
+namespace lina.load
+
+priv struct EcsError {
+    priv at: lina.syntax.Span
+    priv message: str
+}
+
+priv struct EcsLayout {
+    priv components: Vec<str> = []
+    priv resources: Vec<str> = []
+    priv events: Vec<str> = []
+    priv bundles: Vec<Vec<str>> = []
+}
+
+/// ECS stores are program-specific. The loader expands the kit after ordinary
+/// imports have assigned their names, so every backend checks the same program.
+pub fn has_ecs_import(m: lina.syntax.Module) -> bool {
+    for req in module_use_requests(m) {
+        if req.kind is .Std { mod_name: "ecs", .. } { return true }
+    }
+    false
+}
+
+priv fn ecs_type_index(mut types: Vec<str>, name: str) -> u64 {
+    for i in 0..types.len() { if types[i] == name { return i } }
+    let i = types.len()
+    types.push(name.clone())
+    i
+}
+
+priv fn ecs_function_name(m: lina.syntax.Module, id: lina.syntax.ExprId) -> Option<str> {
+    match m.expr(id).kind {
+        .Name(name) => .Some(name.clone())
+        .Path { owner, name } => .Some("$owner::$name")
+        _ => .None
+    }
+}
+
+priv fn ecs_function(m: lina.syntax.Module, name: str) -> Option<lina.syntax.FnDef> {
+    for item in m.items {
+        if item is .Fn(def) && def.owner.is_none() && def.name == name { return .Some(def.clone()) }
+    }
+    .None
+}
+
+priv fn ecs_bundle_ty(m: lina.syntax.Module, ty: lina.syntax.TypeId) -> Vec<str> {
+    let members: Vec<str> = []
+    if m.type_expr(ty).kind is .Tuple(items) {
+        for item in items { members.push(m.show_type(item)) }
+    } else {
+        members.push(m.show_type(ty))
+    }
+    members
+}
+
+// An explicit type argument or the declaration of a record/producer fixes
+// the layout. Ambiguous value expressions require the explicit type argument.
+priv fn ecs_argument_types(m: lina.syntax.Module, arg: lina.syntax.ExprId) -> Vec<str> {
+    match m.expr(arg).kind {
+        .StructLit { name, .. } => {
+            if m.struct_lit_type_args.lookup(arg.raw) is .Some(args) {
+                let params: Vec<str> = []
+                for ty in args { params.push(m.show_type(ty)) }
+                ["$name<${std.text.join(params, ", ")}>"]
+            } else { [name.clone()] }
+        }
+        .PathStructLit { owner, name, .. } => ["$owner::$name"]
+        .Tuple(items) => {
+            let out: Vec<str> = []
+            for item in items {
+                let member = ecs_argument_types(m, item)
+                if member.len() != 1 { return [] }
+                out.push(member[0].clone())
+            }
+            out
+        }
+        .Call { callee, .. } => {
+            if ecs_function_name(m, callee) is .Some(name) && ecs_function(m, name) is .Some(def) && def.ret is .Some(ty) {
+                return ecs_bundle_ty(m, ty)
+            }
+            []
+        }
+        _ => []
+    }
+}
+
+priv fn ecs_bundle_index(mut layout: EcsLayout, members: Vec<str>) -> u64 {
+    for i in 0..layout.bundles.len() {
+        if layout.bundles[i] == members { return i }
+    }
+    for member in members { let _ = ecs_type_index(mut layout.components, member) }
+    let i = layout.bundles.len()
+    layout.bundles.push(members.clone())
+    i
+}
+
+priv fn ecs_typed_name(base: str, t: [str], at: lina.syntax.Span, mut layout: EcsLayout) -> str fails { EcsError } {
+    if t.is_empty() {
+        fail EcsError { at, message: "ECS `$base` needs a known payload type; supply an explicit type argument" }
+    }
+    if base == "spawn" || base == "create" {
+        let seen: Set<str> = Set.new()
+        for name in t {
+            if !seen.insert(name.clone()) { fail EcsError { at, message: "duplicate component `$name` in ECS bundle" } }
+        }
+        return "${base}_${ecs_bundle_index(mut layout, t.to_vec())}"
+    }
+    if t.len() != 1 { fail EcsError { at, message: "ECS `$base` needs one payload type" } }
+    let name = t[0]
+    let i = match base {
+        "with_res" | "put_res" | "set_res" | "res" => ecs_type_index(mut layout.resources, name)
+        "send_event" | "events" => ecs_type_index(mut layout.events, name)
+        _ => ecs_type_index(mut layout.components, name)
+    }
+    "${base}_$i"
+}
+
+priv fn ecs_world_op(op: str) -> bool {
+    op == "spawn" || op == "create" || op == "with_res" || op == "put_res" || op == "send_event"
+}
+
+priv fn ecs_world_read(op: str) -> bool {
+    op == "res" || op == "query" || op == "events" || op == "column"
+}
+
+priv fn ecs_command_op(op: str) -> bool {
+    op == "spawn" || op == "insert" || op == "remove" || op == "set_res" || op == "send_event"
+}
+
+priv fn ecs_payload(m: lina.syntax.Module, explicit: [lina.syntax.TypeId], args: [lina.syntax.Arg], slot: u64) -> Vec<str> {
+    if explicit.len() == 1 { ecs_bundle_ty(m, explicit[0]) }
+    else if explicit.len() > 1 {
+        let types: Vec<str> = []
+        for ty in explicit { types.push(m.show_type(ty)) }
+        types
+    }
+    else if explicit.is_empty() && slot < args.len() { ecs_argument_types(m, args[slot].value) }
+    else { [] }
+}
+
+priv fn ecs_command_variant(op: str, typed: str) -> str {
+    let prefix = match op {
+        "spawn" => "Spawn"
+        "insert" => "Insert"
+        "remove" => "Remove"
+        "set_res" => "Resource"
+        _ => "Event"
+    }
+    "$prefix${typed[op.len()..typed.len()]}"
+}
+
+// Resolve payload layouts once, then let the ordinary checker validate each
+// specialized call against its concrete argument type.
+priv fn ecs_specialize(mut m: lina.syntax.Module, limit: u64, mut layout: EcsLayout) fails { EcsError } {
+    for i in 0..limit {
+        let e = m.exprs[i].clone()
+        let explicit: Vec<lina.syntax.TypeId> = if e.kind is .GenericCall { type_args, .. } { type_args.clone() } else { [] }
+        match e.kind {
+            .GenericMethodCall { recv, name, type_args, args } if ecs_world_read(name) || ecs_world_op(name) => {
+                let types = ecs_payload(m, type_args, args, 0)
+                if name == "query" && types.len() > 1 {
+                    let index = ecs_bundle_index(mut layout, types)
+                    m.exprs[i].kind = .MethodCall { recv, name: "query_bundle_$index", args: args.clone() }
+                } else {
+                    let target = ecs_typed_name(name, types, e.span, mut layout)?
+                    m.exprs[i].kind = .MethodCall { recv, name: target, args: args.clone() }
+                }
+            }
+            .MethodCall { recv, name, args } if ecs_world_op(name) => {
+                let types = ecs_payload(m, [], args, 0)
+                let target = ecs_typed_name(name, types, e.span, mut layout)?
+                m.exprs[i].kind = .MethodCall { recv, name: target, args: args.clone() }
+            }
+            .Call { callee, args } | .GenericCall { callee, args, .. } => {
+                if m.expr(callee).kind is .Path { owner, name } && (owner == "Cmd" || owner == "ecs::Cmd" || owner == "std::ecs::Cmd") {
+                    let variant = if name == "despawn" {
+                        "Despawn"
+                    } else if ecs_command_op(name) {
+                        let types = ecs_payload(m, explicit, args, if name == "insert" { 1 } else { 0 })
+                        let typed = ecs_typed_name(name, types, e.span, mut layout)?
+                        ecs_command_variant(name, typed)
+                    } else { continue }
+                    m.exprs[callee.raw].kind = .Path { owner: "Cmd", name: variant }
+                    m.exprs[i].kind = .Call { callee, args: args.clone() }
+                }
+            }
+            _ => {}
+        }
+    }
+}

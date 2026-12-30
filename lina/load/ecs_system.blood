@@ -1,0 +1,154 @@
+namespace lina.load
+
+priv fn ecs_key_at(store: str, index: u64) -> str { "$store:$index" }
+
+priv fn ecs_add_write(mut system: EcsSystem, key: str, at: lina.syntax.Span) fails { EcsError } {
+    if system.writes.contains(key) {
+        fail ecs_invalid_schedule(at, "system `${system.name}` writes `$key` twice")
+    }
+    system.writes.push(key.clone())
+}
+
+priv fn ecs_return(m: lina.syntax.Module, ty: lina.syntax.TypeId, value: str, level: u64, mut layout: EcsLayout, mut system: EcsSystem) fails { EcsError } {
+    let t = m.type_expr(ty)
+    if t.kind is .Tuple(parts) {
+        for i in 0..parts.len() {
+            ecs_return(m, parts[i], "$value.$i", level + 1, mut layout, mut system)?
+        }
+        return
+    }
+    if t.kind is .Nullable(inner) {
+        system.result.push("if let return_$level? = $value {\n")
+        ecs_return(m, inner, "return_$level", level + 1, mut layout, mut system)?
+        system.result.push("}\n")
+        return
+    }
+    if t.kind is .Fallible(_) { fail ecs_invalid_schedule(t.span, "a system must return an infallible value") }
+    let name = m.show_type(ty)
+    if name == "Cmd" {
+        system.result.push("pending.push($value)\n")
+    } else if name == "[Cmd]" {
+        system.result.push("for command in $value { pending.push(command) }\n")
+    } else if system.entities {
+        let slot = ecs_type_index(mut layout.components, name)
+        ecs_add_write(mut system, ecs_key_at("component", slot), t.span)?
+        system.result.push("pending.push(Cmd::Insert_$slot(e, $value))\n")
+    } else {
+        let slot = ecs_type_index(mut layout.resources, name)
+        ecs_add_write(mut system, ecs_key_at("resource", slot), t.span)?
+        system.result.push("pending.push(Cmd::Resource_$slot($value))\n")
+    }
+}
+
+priv fn ecs_writeback(mut system: EcsSystem, field: str, i: u64, entity: bool, at: lina.syntax.Span, mut entity_settle: str) fails { EcsError } {
+    if entity {
+        ecs_add_write(mut system, ecs_key_at("component", i), at)?
+        entity_settle.push("pending.push(Cmd::Insert_$i(e, $field))\n")
+    } else {
+        ecs_add_write(mut system, ecs_key_at("resource", i), at)?
+        system.settle.push("pending.push(Cmd::Resource_$i($field.value))\n")
+    }
+}
+
+priv fn ecs_system(m: lina.syntax.Module, def: lina.syntax.FnDef, index: str, mut layout: EcsLayout) -> (EcsSystem, str) fails { EcsError } {
+    if !def.type_params.is_empty() { fail ecs_invalid_schedule(def.span, "pass a concretely typed system function") }
+    let system = EcsSystem { name: def.name.clone() }
+    let entity_input = ""
+    let entity_settle = ""
+    let loans: Vec<str> = []
+    for i in 0..def.params.len() {
+        let param = def.params[i]
+        let ty = param.ty ?? fail ecs_invalid_schedule(param.span, "each system parameter needs a concrete type")
+        let text = m.show_type(ty)
+        let variable = "arg_$i"
+        if text == "Entity" {
+            if param.inout { fail ecs_invalid_schedule(param.span, "an entity ID cannot be lent") }
+            system.entities = true
+            system.arguments.push("e")
+            continue
+        }
+        if m.type_expr(ty).kind is .Generic { name, args, .. } && args.len() == 1 {
+            let inner = m.show_type(args[0])
+            if name == "Res" {
+                let slot = ecs_type_index(mut layout.resources, inner)
+                system.input.push("let value_$i = w.r$slot? else { return -1 }\nlet $variable = Res { value = value_$i }\n")
+                let key = ecs_key_at("resource", slot)
+                system.reads.push(key.clone())
+                if param.inout {
+                    loans.push(key.clone())
+                    ecs_writeback(mut system, variable, slot, false, param.span, mut entity_settle)?
+                }
+                system.arguments.push(if param.inout { "&$variable" } else { variable.clone() })
+                continue
+            }
+            if name == "Events" {
+                if param.inout { fail ecs_invalid_schedule(param.span, "events are read-only within a wave") }
+                let slot = ecs_type_index(mut layout.events, inner)
+                system.input.push("let $variable = Events { items = w.ev$slot }\n")
+                system.arguments.push(variable.clone())
+                continue
+            }
+            if name == "View" {
+                if param.inout { fail ecs_invalid_schedule(param.span, "a view cannot be lent") }
+                let types = ecs_bundle_ty(m, args[0])
+                for t in types {
+                    let component = ecs_type_index(mut layout.components, t)
+                    system.reads.push(ecs_key_at("component", component))
+                }
+                let method = if types.len() == 1 {
+                    "query_${ecs_type_index(mut layout.components, types[0])}"
+                } else { "query_bundle_${ecs_bundle_index(mut layout, types)}" }
+                system.input.push("let $variable = w.$method()\n")
+                system.arguments.push(variable.clone())
+                continue
+            }
+        }
+        system.entities = true
+        let optional = m.type_expr(ty).kind is .Nullable(_)
+        if optional && param.inout { fail ecs_invalid_schedule(param.span, "an optional component cannot be lent") }
+        let member = if m.type_expr(ty).kind is .Nullable(inner) { m.show_type(inner) } else { text.clone() }
+        let slot = ecs_type_index(mut layout.components, member)
+        let key = ecs_key_at("component", slot)
+        system.reads.push(key.clone())
+        if optional {
+            entity_input.push("let $variable = w.c$slot.get(e.slot)\n")
+        } else {
+            entity_input.push("let $variable = w.c$slot.get(e.slot)? else { continue }\n")
+        }
+        if param.inout {
+            loans.push(key.clone())
+            ecs_writeback(mut system, variable, slot, true, param.span, mut entity_settle)?
+        }
+        system.arguments.push(if param.inout { "&$variable" } else { variable.clone() })
+    }
+    for loan in loans {
+        let reads: u64 = 0
+        for key in system.reads { if key == loan { reads += 1 } }
+        if reads > 1 { fail ecs_invalid_schedule(def.span, "system `${def.name}` reads `$loan` while lending it") }
+    }
+    let filter = ""
+    for attr in def.attrs {
+        if attr.name == "changed" || attr.name == "without" || attr.name == "with" {
+            system.entities = true
+            for component in attr.args {
+                let slot = ecs_type_index(mut layout.components, component)
+                system.reads.push(ecs_key_at("component", slot))
+                match attr.name {
+                    "changed" => filter.push("if (w.epoch$slot.get(e.slot) ?? 0) <= cursor { continue }\n")
+                    "without" => filter.push("if e.slot in w.c$slot { continue }\n")
+                    _ => filter.push("if !(e.slot in w.c$slot) { continue }\n")
+                }
+            }
+        }
+    }
+    let args = std.text.join(system.arguments, ", ")
+    let invoke = "${def.name}($args)"
+    let call = if def.ret is .Some(ty) && m.show_type(ty) != "()" {
+        ecs_return(m, ty, "returned", 0, mut layout, mut system)?
+        "let returned = $invoke\n${system.result}"
+    } else { "$invoke\n" }
+    let run = if system.entities {
+        "let count = 0\nfor e in w.order {\n$filter$entity_input$call$entity_settle\ncount += 1\n}\n${system.settle}count"
+    } else { "$call${system.settle}0" }
+    (system, "fn __ecs_run_$index(w: World, cursor: int, pending: inout [Cmd]) -> int {\n${system.input}$run\n}\n")
+}
