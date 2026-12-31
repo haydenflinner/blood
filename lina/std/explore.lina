@@ -690,6 +690,290 @@ fn replay_choices(run: ([int]) -> ChoiceRun, token: str, program: str = "model")
 }
 
 
+// ── exploring endpoints that talk over bounded queues ─────────────────────
+//
+// `channels` checks the endpoints of a protocol together. Each endpoint is its own state
+// machine, there is one first-in-first-out queue for each ordered pair of endpoints, and the
+// search takes the steps of all of them in every order.
+
+/// One thing an endpoint can do next, with the state it is in afterwards.
+enum Act<S> {
+    /// Puts `msg` in the queue to the endpoint `to`. It waits while that queue is full.
+    Send { to: str, msg: str, next: S },
+    /// Takes `msg` from the queue of the endpoint `from`. It waits until `msg` is in front.
+    Receive { from: str, msg: str, next: S },
+    /// A step that no other endpoint sees, such as a decision.
+    Local { label: str, next: S },
+    /// The endpoint may end here. An endpoint with nothing to do has ended too.
+    Stop,
+}
+
+/// One endpoint of a protocol and the state it starts in.
+struct Endpoint<S> {
+    role: str,
+    start: S,
+}
+
+/// What can go wrong between endpoints.
+enum ChannelFault {
+    /// Some endpoint has not ended, and no endpoint can take a step.
+    Deadlock,
+    /// A message is left for an endpoint that has ended.
+    Orphan,
+    /// An endpoint can only receive, and no message in front of its queues is one it takes.
+    Unexpected,
+}
+
+/// The first fault that `channels` met, after the fewest steps.
+struct ChannelFinding {
+    fault: ChannelFault,
+    /// The endpoints the fault is about.
+    roles: [str],
+    /// The messages in the queues, as `a -> b: msg`, front first.
+    queued: [str],
+    /// The steps from the start: `a -> b: msg` sends, `b <- a: msg` receives, `a: label` is local.
+    trace: [str],
+}
+
+/// What `channels` saw.
+struct ChannelReport {
+    states: int,
+    steps: int,
+    /// Whether every reachable state was seen. False when `budget` ran out or a fault ended the search.
+    complete: bool,
+    finding: ChannelFinding?,
+}
+
+impl ChannelReport {
+    /// True only when every reachable state was seen and none had a fault.
+    fn holds(self) -> bool { self.complete && self.finding == null }
+}
+
+/// Endpoints that `channels` cannot run.
+struct ChannelError {
+    role: str,
+    message: str,
+}
+
+enum LinkKind { Put, Take, Own }
+
+// A step between numbered local states. `peer` and `msg` are -1 for a local step.
+struct Link { kind: LinkKind, peer: int, msg: int, next: int, label: str }
+
+// What one local state allows.
+struct Menu { links: [Link], may_stop: bool }
+
+// Every endpoint's local state and every queue, as numbers. Queue `a * n + b` goes from a to b.
+struct Joint { at: [int], queues: [[int]] }
+
+fn joint_key(j: Joint) -> str {
+    let parts: [str] = []
+    for n in j.at { parts.push(n.to_str()) }
+    for q in j.queues {
+        parts.push("/")
+        for m in q { parts.push(m.to_str()) }
+    }
+    parts.join(" ")
+}
+
+@scans
+fn number_of<T>(inout known: [T], x: T) -> int {
+    for i in 0..known.len() {
+        if known[i] == x { return i }
+    }
+    known.add(x)
+    known.len() - 1
+}
+
+fn link_open(j: Joint, me: int, link: Link, n: int, capacity: int) -> bool {
+    match link.kind {
+        LinkKind::Put => j.queues[me * n + link.peer].len() < capacity,
+        LinkKind::Take => {
+            let q = j.queues[link.peer * n + me]
+            q.len() > 0 && q[0] == link.msg
+        }
+        LinkKind::Own => true,
+    }
+}
+
+fn follow_link(j: Joint, me: int, link: Link, n: int) -> Joint {
+    let next = j
+    next.at[me] = link.next
+    match link.kind {
+        LinkKind::Put => { next.queues[me * n + link.peer].add(link.msg) }
+        LinkKind::Take => { let _ = next.queues[link.peer * n + me].remove(0) }
+        LinkKind::Own => {}
+    }
+    next
+}
+
+// An endpoint that waits for messages only, while other messages block every queue it waits for.
+// No later step can move it.
+fn refuses_all(j: Joint, me: int, menu: Menu, n: int, capacity: int) -> bool {
+    if menu.links.len() == 0 { return false }
+    for link in menu.links {
+        if !(link.kind is Take) || link_open(j, me, link, n, capacity) { return false }
+        if j.queues[link.peer * n + me].len() == 0 { return false }
+    }
+    true
+}
+
+fn has_mail(j: Joint, me: int, n: int) -> bool {
+    for peer in 0..n {
+        if j.queues[peer * n + me].len() > 0 { return true }
+    }
+    false
+}
+
+/// The fault of a joint state with the endpoints it is about, or `null`.
+fn fault_of(j: Joint, menus: [Menu], stuck: bool, capacity: int) -> (ChannelFault, [int])? {
+    let n = menus.len()
+    let refusing: [int] = []
+    let orphaned: [int] = []
+    let waiting: [int] = []
+    for me in 0..n {
+        let menu = menus[me]
+        let ended = menu.links.len() == 0
+        if refuses_all(j, me, menu, n, capacity) && !menu.may_stop { refusing.push(me) }
+        if (ended || stuck && menu.may_stop) && has_mail(j, me, n) { orphaned.push(me) }
+        if stuck && !ended && !menu.may_stop { waiting.push(me) }
+    }
+    if refusing.len() > 0 { return (ChannelFault::Unexpected, refusing) }
+    if orphaned.len() > 0 { return (ChannelFault::Orphan, orphaned) }
+    if waiting.len() > 0 { return (ChannelFault::Deadlock, waiting) }
+    null
+}
+
+/// Runs `endpoints` in every order of their steps and looks for a deadlock, a message that is
+/// left over, and a message that its receiver does not take. `moves(role, state)` gives what an
+/// endpoint can do in a state. Each queue between two endpoints holds up to `capacity` messages.
+///
+/// The search is exhaustive when the report is `complete`. It stops at the first fault, which
+/// has the shortest trace, or after `budget` joint states: use `holds()` for a proof, because no
+/// finding alone does not mean that the search saw everything. A protocol that is safe for one
+/// capacity can fail for another. An endpoint that waits forever while others go on is not a fault.
+@scans
+fn channels<S>(
+    endpoints: [Endpoint<S>],
+    moves: (str, S) -> [Act<S>],
+    capacity: int = 1,
+    budget: int = 100000,
+) -> ChannelReport!ChannelError {
+    if capacity < 1 { raise ChannelError { role: "", message: f"a queue needs room for a message, not {capacity}" } }
+    let n = endpoints.len()
+    let index: {str: int} = {:}
+    let roles: [str] = []
+    for e in endpoints {
+        if e.role in index { raise ChannelError { role: e.role, message: f"two endpoints are named `{e.role}`" } }
+        index[e.role] = roles.len()
+        roles.push(e.role)
+    }
+    let locals: [[S]] = []
+    let menus: [[Menu]] = []
+    let at: [int] = []
+    for e in endpoints {
+        locals.push([e.start])
+        menus.push([])
+        at.push(0)
+    }
+    let queues: [[int]] = []
+    for _ in 0..n * n { queues.push([]) }
+    let words: [str] = []
+    let word_ids: {str: int} = {:}
+
+    let joints: [Joint] = [Joint { at: at, queues: queues }]
+    let seen: {str: bool} = {:}
+    seen[joint_key(joints[0])] = true
+    let parents: [int] = [-1]
+    let via: [str] = [""]
+    let head = 0
+    let steps = 0
+    let complete = true
+    while head < joints.len() {
+        let idx = head
+        head += 1
+        let cur = joints[idx]
+        let now: [Menu] = []
+        for me in 0..n {
+            // A new local state gets the next number, so the menus are made in that order.
+            while menus[me].len() <= cur.at[me] {
+                let links: [Link] = []
+                let may_stop = false
+                for act in moves(roles[me], locals[me][menus[me].len()]) {
+                    let (kind, peer, text, next) = match act {
+                        Act::Send { to, msg, next } => (LinkKind::Put, to, msg, next),
+                        Act::Receive { from, msg, next } => (LinkKind::Take, from, msg, next),
+                        Act::Local { label, next } => (LinkKind::Own, "", label, next),
+                        Act::Stop => { may_stop = true; continue }
+                    }
+                    if kind is Own {
+                        let to_state = number_of(&locals[me], next)
+                        links.push(Link { kind: kind, peer: -1, msg: -1, next: to_state, label: f"{roles[me]}: {text}" })
+                        continue
+                    }
+                    let other = index.get(peer) ?? -1
+                    if other < 0 { raise ChannelError { role: roles[me], message: f"`{roles[me]}` talks to `{peer}`, which is not an endpoint" } }
+                    if !(text in word_ids) {
+                        word_ids[text] = words.len()
+                        words.push(text)
+                    }
+                    let arrow = if kind is Put { "->" } else { "<-" }
+                    let to_state = number_of(&locals[me], next)
+                    links.push(Link { kind: kind, peer: other, msg: word_ids[text]!, next: to_state, label: f"{roles[me]} {arrow} {peer}: {text}" })
+                }
+                menus[me].push(Menu { links: links, may_stop: may_stop })
+            }
+            now.push(menus[me][cur.at[me]])
+        }
+        let stuck = true
+        for me in 0..n {
+            for link in now[me].links {
+                if link_open(cur, me, link, n, capacity) { stuck = false }
+            }
+        }
+        let bad = fault_of(cur, now, stuck, capacity)
+        if bad != null {
+            let (fault, who) = bad!
+            let queued: [str] = []
+            for a in 0..n {
+                for b in 0..n {
+                    for m in cur.queues[a * n + b] { queued.push(f"{roles[a]} -> {roles[b]}: {words[m]}") }
+                }
+            }
+            return ChannelReport {
+                states: joints.len(),
+                steps: steps,
+                complete: false,
+                finding: ChannelFinding {
+                    fault: fault,
+                    roles: [roles[i] for i in who],
+                    queued: queued,
+                    trace: reconstruct(parents, via, idx),
+                },
+            }
+        }
+        for me in 0..n {
+            for link in now[me].links {
+                if !link_open(cur, me, link, n, capacity) { continue }
+                steps += 1
+                let next = follow_link(cur, me, link, n)
+                let key = joint_key(next)
+                if key in seen { continue }
+                if joints.len() >= budget {
+                    complete = false
+                    continue
+                }
+                seen[key] = true
+                joints.push(next)
+                parents.push(idx)
+                via.push(link.label)
+            }
+        }
+    }
+    ChannelReport { states: joints.len(), steps: steps, complete: complete, finding: null }
+}
+
+
 // ── checks ────────────────────────────────────────────────────────────────
 
 

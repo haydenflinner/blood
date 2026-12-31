@@ -1,0 +1,136 @@
+// Model checks the endpoints of a protocol over bounded first-in-first-out queues with
+// `explore::channels`: every order of steps, for deadlocks and messages nobody takes.
+
+use std::explore;
+use std::explore::{Act, Endpoint, ChannelFault};
+
+// ── a small endpoint language, as a choreography projects it ─────────────
+
+struct Arm { label: str, ops: [Op] }
+
+enum Op {
+    Send { to: str, what: str },
+    Recv { from: str, what: str },
+    /// This endpoint decides, and tells every role in `tell`.
+    Choose { tell: [str], arms: [Arm] },
+    /// Another endpoint decided.
+    Offer { from: str, arms: [Arm] },
+    /// Runs `body` again from the start of this step.
+    Again { body: [Op] },
+}
+
+fn then(first: [Op], rest: [Op]) -> [Op] {
+    let out = first
+    for i in 1..rest.len() { out.push(rest[i]) }
+    out
+}
+
+// The state of an endpoint is the program that it has left to run.
+fn moves(_role: str, left: [Op]) -> [Act<[Op]>] {
+    if left.len() == 0 { return [Act::Stop] }
+    let rest = then([], left)
+    match left[0] {
+        Op::Send { to, what } => [Act::Send { to: to, msg: what, next: rest }],
+        Op::Recv { from, what } => [Act::Receive { from: from, msg: what, next: rest }],
+        Op::Choose { tell, arms } => [Act::Local {
+            label: "chooses " + a.label,
+            next: then([Op::Send { to: t, what: a.label } for t in tell], [left[0]]) + then(a.ops, left),
+        } for a in arms],
+        Op::Offer { from, arms } => [Act::Receive { from: from, msg: a.label, next: then(a.ops, left) } for a in arms],
+        Op::Again { body } => [Act::Local { label: "goes on", next: then(body, [left[0]]) + left }],
+    }
+}
+
+fn run(programs: {str: [Op]}, capacity: int = 1) -> explore::ChannelReport {
+    let ends = [Endpoint { role: role, start: programs[role]! } for role in programs.keys()]
+    explore::channels(ends, moves, capacity)!
+}
+
+// ── a purchase: the buyer decides, and both others hear of it ────────────
+
+let good = run({
+    "buyer": [Op::Send { to: "shop", what: "order" }, Op::Recv { from: "shop", what: "price" },
+              Op::Choose { tell: ["shop", "bank"], arms: [
+                  Arm { label: "pay", ops: [Op::Send { to: "bank", what: "money" }, Op::Recv { from: "shop", what: "goods" }] },
+                  Arm { label: "leave", ops: [] }] }],
+    "shop": [Op::Recv { from: "buyer", what: "order" }, Op::Send { to: "buyer", what: "price" },
+             Op::Offer { from: "buyer", arms: [
+                 Arm { label: "pay", ops: [Op::Recv { from: "bank", what: "paid" }, Op::Send { to: "buyer", what: "goods" }] },
+                 Arm { label: "leave", ops: [] }] }],
+    "bank": [Op::Offer { from: "buyer", arms: [
+                 Arm { label: "pay", ops: [Op::Recv { from: "buyer", what: "money" }, Op::Send { to: "shop", what: "paid" }] },
+                 Arm { label: "leave", ops: [] }] }],
+})
+check good.holds()
+check good.states > 15
+
+// The bank is not told when the buyer leaves: it waits forever.
+let untold = run({
+    "buyer": [Op::Choose { tell: [], arms: [
+        Arm { label: "pay", ops: [Op::Send { to: "bank", what: "money" }] },
+        Arm { label: "leave", ops: [] }] }],
+    "bank": [Op::Recv { from: "buyer", what: "money" }],
+})
+check !untold.holds()
+check untold.finding?.fault == ChannelFault::Deadlock
+check untold.finding?.roles == ["bank"]
+check untold.finding?.trace == ["buyer: chooses leave"]
+
+// Both send first. With one place in each queue it works. With two messages each, it does not.
+fn swap_all(count: int, capacity: int) -> explore::ChannelReport {
+    let side = |peer: str| [Op::Send { to: peer, what: "item" } for _ in 0..count] + [Op::Recv { from: peer, what: "item" } for _ in 0..count]
+    run({"a": side("b"), "b": side("a")}, capacity)
+}
+check swap_all(1, 1).holds()
+check swap_all(2, 1).finding?.fault == ChannelFault::Deadlock
+check swap_all(2, 1).finding?.queued == ["a -> b: item", "b -> a: item"]
+check swap_all(2, 2).holds()
+
+// The second message has no reader.
+let twice = run({
+    "a": [Op::Send { to: "b", what: "bye" }, Op::Send { to: "b", what: "bye" }],
+    "b": [Op::Recv { from: "a", what: "bye" }],
+})
+check twice.finding?.fault == ChannelFault::Orphan
+check twice.finding?.queued == ["a -> b: bye"]
+check twice.finding?.trace == ["a -> b: bye", "b <- a: bye", "a -> b: bye"]
+
+// Messages in the wrong order never get past the front of the queue, even while others go on.
+let crossed = run({
+    "a": [Op::Send { to: "b", what: "one" }],
+    "b": [Op::Recv { from: "a", what: "two" }],
+    "clock": [Op::Again { body: [] }],
+})
+check crossed.finding?.fault == ChannelFault::Unexpected
+check crossed.finding?.roles == ["b"]
+
+// ── endpoints that are plain state machines ──────────────────────────────
+
+// Two clients ask one server, which may stop when nobody asks. The loop has finitely many states.
+fn service(role: str, s: int) -> [Act<int>] {
+    if role == "server" {
+        if s == 0 { return [Act::Stop, Act::Receive { from: "c1", msg: "ask", next: 1 }, Act::Receive { from: "c2", msg: "ask", next: 2 }] }
+        return [Act::Send { to: f"c{s}", msg: "answer", next: 0 }]
+    }
+    if s == 0 { [Act::Stop, Act::Send { to: "server", msg: "ask", next: 1 }] } else { [Act::Receive { from: "server", msg: "answer", next: 0 }] }
+}
+let trio = [Endpoint { role: "server", start: 0 }, Endpoint { role: "c1", start: 0 }, Endpoint { role: "c2", start: 0 }]
+let served = explore::channels(trio, service)!
+check served.holds()
+
+// A search that runs out of budget proves nothing, and says so.
+let short = explore::channels(trio, service, 1, 3)!
+check short.states == 3 && !short.complete && short.finding == null && !short.holds()
+
+// An endpoint that only counts up has no end of states.
+let endless = explore::channels([Endpoint { role: "a", start: 0 }], |_r, n| [Act::Local { label: "tick", next: n + 1 }], 1, 50)!
+check !endless.holds() && endless.states == 50
+
+fn states(ends: [Endpoint<int>], capacity: int) -> str!explore::ChannelError {
+    explore::channels(ends, service, capacity)?.states.to_str()
+}
+fn refused(ends: [Endpoint<int>], capacity: int) -> str { states(ends, capacity) catch |e| e.message }
+check refused(trio, 0) == "a queue needs room for a message, not 0"
+check refused([trio[0], trio[0]], 1) == "two endpoints are named `server`"
+check refused([trio[0]], 1) == "`server` talks to `c1`, which is not an endpoint"
+check explore::channels(trio[0..0], service)!.holds()
