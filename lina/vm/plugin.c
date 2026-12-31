@@ -130,6 +130,20 @@ int32_t lina_host_call(
             *resp_tlv_len_out = 1u;
             return 0;
         }
+        if (fn_id == 9u) {
+            // 1000 floats, half their index each, as one packed list (tag 0x0C, element kind 5).
+            uint32_t total = 6u + 8000u;
+            *resp_tlv_len_out = total;
+            if (resp_tlv_cap < total) return -3;
+            resp_tlv_out[0] = 0x0Cu;
+            resp_tlv_out[1] = 5u;
+            write_u32_le(resp_tlv_out + 2, 1000u);
+            for (uint32_t i = 0; i < 1000u; i++) {
+                double half = (double)i * 0.5;
+                memcpy(resp_tlv_out + 6u + i * 8u, &half, 8u);
+            }
+            return 0;
+        }
         return -3;
     }
 

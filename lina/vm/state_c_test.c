@@ -85,6 +85,15 @@ int main(int argc, char **argv) {
     int32_t blob = lina_vm_export_state_json(a, state, sizeof state);
     assert(blob > 0);
     assert(lina_vm_export_state_json(a, out, 1) == 0);
+    assert(lina_vm_export_state_held(a) == blob);
+    assert(lina_vm_take_reply(a, out, (size_t)blob - 1) == 0);
+    assert(lina_vm_take_reply(a, out, sizeof out) == blob && memcmp(out, state, (size_t)blob) == 0);
+    assert(lina_vm_take_reply(a, out, sizeof out) == 0);
+    assert(lina_vm_export_state_held(0) == INT32_MIN && lina_vm_take_reply(0, out, sizeof out) == -1);
+    int32_t summary = lina_vm_inspect_held(a, 0, NULL, 0);
+    assert(summary > 0 && lina_vm_take_reply(a, out, sizeof out) == summary);
+    int32_t absent = lina_vm_call_held(a, 0, TEXT("absent"), NULL, 0);
+    assert(absent < 0 && lina_vm_take_reply(a, out, sizeof out) == -absent);
     if (argc == 3) {
         FILE *portable = fopen(argv[2], "wb");
         assert(portable);

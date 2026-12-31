@@ -575,3 +575,214 @@ test "a generic host function returning `T?` gives the caller's type, null, or a
         vm_free(wrong)
     }
 }
+
+priv fn session_of(src: str) -> u64 {
+    let diag = Vec.filled<u8>(2048u64, 0u8)
+    let vm_id = vm_compile_impl(std.bytes.of_str(src), 0u32, mut diag)
+    assert vm_id != 0u64
+    vm_id
+}
+
+priv fn hash_of(vm_id: u64) -> Vec<u8> {
+    let out = Vec.filled<u8>(32, 0u8)
+    assert vm_state_hash_impl(vm_id, mut out) == 32
+    out
+}
+
+/// Restores like `lina_vm_restore` and returns how many heap rows that copied.
+priv fn rows_copied(vm_id: u64, snap_id: u64) -> u64 {
+    let .Some(snap) = std.hot.try_box_take<SnapshotBox>(snap_id) else { assert false; return 0 }
+    let .Some(session) = std.hot.try_box_take<SessionBox>(vm_id) else { assert false; return 0 }
+    let copied = restore_session(mut session.slots[0], vm_id, snap.slots[0])
+    assert std.hot.try_box_put<SessionBox>(vm_id, move session).is_none()
+    assert std.hot.try_box_put<SnapshotBox>(snap_id, move snap).is_none()
+    copied
+}
+
+test "restoring one snapshot for each widget copies no unchanged row and undoes every write" {
+    provide { Plugins, HostBridge } {
+        let src = """
+            fn yield_frame() -> () @host(900, 1) { () }
+            let rows: [[int]] = []
+            let ages: {str: int} = {:}
+            for i in 0..5000 {
+                rows.push([i, i * 2])
+                ages["k" + i.to_str()] = i
+            }
+            let frame = 0
+            while true {
+                yield_frame()
+                frame += 1
+                rows[7].push(frame)
+                rows.push([frame])
+                rows.pop()
+                ages.remove("k9")
+                ages["new"] = frame
+                let scratch: [[int]] = []
+                for i in 0..40 { scratch.push([i]) }
+            }
+            """
+        let vm_id = session_of(src)
+        defer vm_free(vm_id)
+        let out = Vec.filled<u8>(256u64, 0u8)
+        assert vm_resume(vm_id, TEST_HOST_CTX, STEP_UNTIL_YIELD, mut out) == 1
+        let snap = vm_snapshot(vm_id)
+        defer vm_snap_drop(snap)
+        let clean = hash_of(vm_id)
+        let first: Vec<u8> = []
+        for widget in 0..50 {
+            assert vm_resume(vm_id, TEST_HOST_CTX, STEP_UNTIL_YIELD, mut out) == 1
+            let dirty = hash_of(vm_id)
+            assert dirty != clean
+            if widget == 0 { first = dirty } else { assert dirty == first }
+            assert rows_copied(vm_id, snap) == 0
+            assert hash_of(vm_id) == clean
+        }
+
+        // A second session has no row of the snapshot, so it copies them all once.
+        let other = session_of(src)
+        defer vm_free(other)
+        assert rows_copied(other, snap) >= 5000
+        assert vm_resume(other, TEST_HOST_CTX, STEP_UNTIL_YIELD, mut out) == 1
+        assert hash_of(other) == first
+
+        // Going back to an older snapshot copies too, and is just as exact.
+        assert vm_resume(vm_id, TEST_HOST_CTX, STEP_UNTIL_YIELD, mut out) == 1
+        let later = vm_snapshot(vm_id)
+        defer vm_snap_drop(later)
+        assert hash_of(vm_id) == first
+        assert rows_copied(vm_id, snap) >= 5000
+        assert hash_of(vm_id) == clean
+        assert rows_copied(vm_id, later) >= 5000
+        assert hash_of(vm_id) == first
+        assert vm_restore(vm_id, later) == 0
+        assert hash_of(vm_id) == first
+    }
+}
+
+priv fn held_reply(vm_id: u64, n: i32) -> Vec<u8> {
+    let size = (if n < 0 { -n } else { n }).to_u64()
+    // A short buffer leaves the reply where it is.
+    let short = Vec.filled<u8>(size - 1, 0u8)
+    assert vm_take_reply_impl(vm_id, mut short) == 0
+    let out = Vec.filled<u8>(size, 0u8)
+    assert vm_take_reply_impl(vm_id, mut out) == size.to_i32()
+    assert vm_take_reply_impl(vm_id, mut out) == 0
+    out
+}
+
+test "a held reply gives its exact size, waits for the host, and runs its call once" {
+    provide { Plugins, HostBridge } {
+        let src = """
+            fn fail_host() -> int! @host(900, 3) { raise "host" }
+            fn big(n: int) -> str { "x".repeat(n) }
+            fn bad() -> int! { raise "no such page" }
+            let text = big(5)
+            """
+        let vm_id = session_of(src)
+        defer vm_free(vm_id)
+        let out = Vec.filled<u8>(64u64, 0u8)
+        assert vm_resume(vm_id, TEST_HOST_CTX, STEP_RUN, mut out) == 0
+        let args = tlv_encode_args([.I64(100000)])?
+        let before = std.json.decode<InspectSummaryJson>(inspect_str(vm_id, INSPECT_SUMMARY))?.ops
+        assert vm_call_held(vm_id, TEST_HOST_CTX, std.bytes.of_str("big"), args) == 100005
+        let after = std.json.decode<InspectSummaryJson>(inspect_str(vm_id, INSPECT_SUMMARY))?.ops
+        assert after > before
+        let .Utf8(text) = tlv_decode(held_reply(vm_id, 100005))? else { assert false; return }
+        assert text.len() == 100000
+        assert std.json.decode<InspectSummaryJson>(inspect_str(vm_id, INSPECT_SUMMARY))?.ops == after
+        // The older export still says what it needs and writes no reply.
+        let refused = vm_call(vm_id, TEST_HOST_CTX, std.bytes.of_str("big"), args, mut out)
+        assert refused < 0
+        assert std.text.from_utf8_slice(out[0..(-refused).to_u64()])?.starts_with("response buffer too small (100005 > 64)")
+
+        let failed = vm_call_held(vm_id, TEST_HOST_CTX, std.bytes.of_str("bad"), [])
+        assert held_reply(vm_id, failed) == std.bytes.of_str("no such page") && failed == -12
+        let missing = vm_call_held(vm_id, TEST_HOST_CTX, std.bytes.of_str("absent"), [])
+        assert held_reply(vm_id, missing) == std.bytes.of_str("no callable function `absent`")
+
+        let inspected = vm_inspect_held(vm_id, INSPECT_CALL_RESULT_TLV, [])
+        assert inspected > 0
+        assert held_reply(vm_id, inspected) == inspect_bytes(vm_id, INSPECT_CALL_RESULT_TLV, [])
+        assert vm_inspect_held(vm_id, INSPECT_GLOBAL_TLV, std.bytes.of_str("nothing")) == -2
+        let state = vm_export_state_held(vm_id)
+        assert state > 0
+        let json = held_reply(vm_id, state)
+        let direct = Vec.filled<u8>(json.len(), 0u8)
+        assert vm_export_state_json(vm_id, mut direct) == state && direct == json
+
+        assert vm_call_held(1u64, 0u64, [], []) == NO_SESSION
+        assert vm_export_state_held(1u64) == NO_SESSION
+        assert vm_inspect_held(1u64, 0u32, []) == -1
+        assert vm_take_reply(1u64, mut out) == -1
+    }
+}
+
+test "packed host numbers act as a list in every instruction that takes one" {
+    provide { Plugins, HostBridge } {
+        let src = """
+            fn halves() -> [float]! @host(900, 9) { raise "host" }
+            let hs = halves()!
+            check hs.len() == 1000
+            check hs[3] == 1.5
+            check hs.get(999) == 499.5 && hs.get(1000) == null
+            let copy = hs
+            copy[0] = 9.0
+            copy.push(1.0)
+            check hs[0] == 0.0 && hs.len() == 1000 && copy.len() == 1001 && copy[0] == 9.0
+            check hs[10..12] == [5.0, 5.5]
+            check hs[0..100].len() == 100 && hs[0..100] == [i.to_float() / 2.0 for i in 0..100]
+            fn tally(xs: [int]) -> [int] {
+                let total = 0
+                for x in xs { total += x }
+                let ys = xs
+                ys.push(4)
+                let last = ys.pop()!
+                ys.insert(0, 50)
+                let front = ys.remove(0)
+                let nested = [xs, ys]
+                let same = if nested[0] == nested[1] { 1 } else { 0 }
+                [xs.len(), total, xs.sum(), last, front, same, xs.unique().len(), xs.sorted()[0],
+                 xs.index_of(5) ?? -1, xs.reversed()[0], xs.map(|x| x + 1).sum()]
+            }
+            """
+        let vm_id = session_of(src)
+        defer vm_free(vm_id)
+        let out = Vec.filled<u8>(4096u64, 0u8)
+        assert vm_resume(vm_id, TEST_HOST_CTX, STEP_RUN, mut out) == 0
+        let summary = std.json.decode<InspectSummaryJson>(inspect_str(vm_id, INSPECT_SUMMARY))?
+        assert summary.failed == 0 && summary.passed == 6
+        for kind in [1u8, 2u8, 3u8] {
+            let frame: Vec<u8> = [1u8, 0u8, 0u8, 0u8]
+            frame.push_bytes(packed_frame(kind, 200))
+            let n = vm_call(vm_id, TEST_HOST_CTX, std.bytes.of_str("tally"), frame, mut out)
+            assert n > 0
+            let .List(got) = tlv_decode(out[0..n.to_u64()])? else { assert false; return }
+            let want: Vec<i64> = if kind == 1 {
+                [200, 19900, 19900, 4, 50, 1, 200, 0, 5, 199, 20100]
+            } else {
+                [200, -19300, -19300, 4, 50, 1, 200, -196, -1, -196, -19100]
+            }
+            for i in 0..want.len() { assert got[i] == .I64(want[i]) }
+        }
+    }
+}
+
+test "the kit registry is found again without a search of the table" {
+    provide { Plugins, HostBridge } {
+        vm_clear_kits()
+        let .Some(registry) = kit_registry() else { assert false; return }
+        let held: Vec<u64> = []
+        for _ in 0..20 { held.push(session_of("let x = 1")) }
+        assert kit_registry() == .Some(registry)
+        assert vm_register_kit(std.bytes.of_str("/host/answer.lina"), std.bytes.of_str("pub fn answer() -> int { 42 }")) == 0
+        assert kit_registry() == .Some(registry)
+        let vm_id = session_of("use answer;\nlet x = answer::answer()\n")
+        let out = Vec.filled<u8>(64u64, 0u8)
+        assert vm_resume(vm_id, 0u64, STEP_RUN, mut out) == 0
+        assert tlv_decode(inspect_bytes(vm_id, INSPECT_GLOBAL_TLV, "x"))? is .I64(42)
+        vm_free(vm_id)
+        for id in held { vm_free(id) }
+        vm_clear_kits()
+    }
+}
