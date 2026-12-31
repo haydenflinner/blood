@@ -44,6 +44,8 @@ priv enum Cleanup {
 priv struct Builder {
     priv source_base: u32 = 0
     priv narrowed: Map<str, Place> = Map.new()
+    /// The narrowed places that the program reads.
+    priv narrow_uses: Set<str> = Set.new()
     priv sites: Map<u32, Site> = Map.new()
     priv owner: str = ""
     priv cur_span: lina.syntax.Span = lina.syntax.Span { start: 0, end: 0 }
@@ -479,6 +481,9 @@ priv fn pack_values(mut b: Builder, fields: [Place], kind: i64 = 0, tag: i64 = 0
     d
 }
 
+/// The kind `Pack` takes for a tuple. Its row looks like a list to all but formatting.
+priv const TUPLE_KIND: i64 = -1
+
 /// The tag of a row that holds a set. The VM compares such rows without regard to order.
 priv const SET_TAG: i64 = -1
 
@@ -599,7 +604,22 @@ priv fn borrows_in_place(mut b: Builder, m: lina.syntax.Module, c: lina.check.Ch
     true
 }
 
+/// Lets each parent on the path of `p` stay in its register, where a write through `p` goes back
+/// to it. Until something writes to it, a narrowed dictionary entry takes away the projections it
+/// was read through.
+priv fn keep_parents(mut b: Builder, p: Place) {
+    let current = p
+    while b.parents.lookup(current.start) is .Some((parent, _, pc)) {
+        if (b.tape[pc].kind is .Lookup | .Index) && b.tape[pc].count == 2 {
+            b.tape[pc].count = 0
+            if b.parents.lookup(parent.start) is .Some((_, _, producer)) { b.tape[producer].real = false }
+        }
+        current = parent
+    }
+}
+
 priv fn write_back(mut b: Builder, p: Place) {
+    keep_parents(mut b, p)
     let current = p
     while b.parents.lookup(current.start) is .Some(pair) {
         let temporary = b.tape[pair.2].count == 3
@@ -612,6 +632,7 @@ priv fn write_back(mut b: Builder, p: Place) {
 /// `write_back` for the argument at `position` of a call that returns several places. An
 /// earlier one can have replaced a parent they share, so its projections are read again.
 priv fn return_place(mut b: Builder, place: Place, position: u64) {
+    keep_parents(mut b, place)
     if position > 0 {
         let path: Vec<(Place, Place, Place, u64)> = []
         let current = if b.parents.lookup(place.start) is .Some((parent, _, _)) { parent } else { place }
@@ -1934,7 +1955,7 @@ priv fn method(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, res
         let y = reserve(mut b)?
         put(mut b, .Index, x.start, left.start, i.start)
         put(mut b, .Index, y.start, right.start, i.start)
-        let pair = pack_values(mut b, [x, y])?
+        let pair = pack_values(mut b, [x, y], TUPLE_KIND)?
         put(mut b, .Append, rows.start, pair.start)
         put(mut b, .Add, i.start, i.start, one.start)
         put(mut b, .Jump, top)
@@ -2522,11 +2543,16 @@ priv fn raw_expr(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, i
     let site = c.narrow_place_conds.lookup(id.raw)
     if site.is_none() { site = c.narrow_place_exits.lookup(id.raw) }
     if site.is_none() { site = c.narrow_place_flips.lookup(id.raw) }
-    if site is .Some(probe) {
-        let source = expression(mut b, m, c, probe.target)?
+    // Reading the place here shares it with the narrowed value, which costs the next write to it
+    // a copy. A test whose narrowed value nothing reads takes no such value.
+    if site is .Some(probe) && b.narrow_uses.contains(probe.shadow) {
+        let first = b.cells
+        let source = expression(mut b, m, c, probe.target, probe.key.is_some())?
         if probe.key is .Some(key_id) {
             let key = expression(mut b, m, c, key_id)?
-            source = project(mut b, source, key, true)?
+            let entry = project(mut b, source, key, true)?
+            borrow_read_input(mut b, source, first, b.tape.len() - 1)
+            source = entry
         }
         b.narrowed.insert(probe.shadow.clone(), source)
     }
@@ -3117,7 +3143,7 @@ priv fn raw_expr(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, i
                 let y = expression(mut b, m, c, args[1].value, true)?
                 let q = binary(mut b, .IntDiv, x, y, false, at)?
                 let r = binary(mut b, .Rem, x, y, false, at)?
-                pack_values(mut b, [q, r])?
+                pack_values(mut b, [q, r], TUPLE_KIND)?
             }
             .Builtin(.DraftNew) => {
                 let .Draft(owner) = c.expr_ty[id.raw] else { fail unsupported(at, "draft") }
@@ -3262,7 +3288,7 @@ priv fn raw_expr(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, i
                 let x = expression(mut b, m, c, item, true)?
                 fields.push(snapshot(mut b, x)?)
             }
-            pack_values(mut b, fields)?
+            pack_values(mut b, fields, TUPLE_KIND)?
         }
         .MapLit(items) => {
             if c.struct_calls.get_cloned(id.raw) is .Some(fields) {
@@ -3533,7 +3559,7 @@ priv fn for_loop(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, i
         let key = project(mut b, p, offset)?
         let next_slot = binary(mut b, .Add, offset, one, false, at)?
         let item = project(mut b, p, next_slot)?
-        pack_values(mut b, [key, item])?
+        pack_values(mut b, [key, item], TUPLE_KIND)?
     } else if items is .Some(p) {
         let item = reserve(mut b)?
         put(mut b, .Index, item.start, p.start, i.start)
@@ -3886,6 +3912,7 @@ priv fn lower(m: lina.syntax.Module, c: lina.check.Checked, session_mode: bool =
         json: JsonDefs { structs: c.structs.clone(), enums: c.enums.clone(), refined: c.refined.clone() }
         coverage: CoveragePlan { enabled: session_mode }
     }
+    c.narrow_reads.for_each { _, shadow => let _ = b.narrow_uses.insert(shadow.clone()) }
     for i in 0..c.mono_json_fns.len() {
         b.json_entries.insert(c.mono_json_fns[i].name.clone(), (json_start + i).to_u32())
     }

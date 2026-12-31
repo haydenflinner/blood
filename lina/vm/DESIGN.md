@@ -217,9 +217,15 @@ value before evaluating the right-hand side. A write projection preserves
 a child's private mark only when its parent is private. A write-back to a
 private parent can move a temporary value into its slot. Persistent loop
 binders still share on write-back. A write-back of the same handle leaves
-the slot alone. A mutating list method whose argument is evaluated after the
+the slot alone. `if key in self.d` borrows the dictionary, and reads the
+entry only when the block uses the narrowed `self.d[key]`: a second handle on
+the field would make the next write copy the whole row. A mutating list method whose argument is evaluated after the
 receiver (a closure or an explicit borrow) projects its receiver the ordinary
 shared way, since that argument may capture the parent.
+
+A tuple row has `TUPLE_MARK` in the number of its handle, which equality, keys
+and hashes do not read, so a value of any type parameter formats as native
+code formats it: `(1, 2)`, not `[1, 2]`.
 
 A dictionary row is a list of keys and values in insertion order. After
 lookups have read a row of 32 or more cells eight times over, the machine

@@ -1,9 +1,11 @@
-// `std::explore`: pure-Lina generic state-space explorer with BFS, seeded random
-// walks, coarse-then-1-minimal shrinking, and `lx1` replay tokens matching
-// `lina.explore` byte-for-byte.
+// `std::explore`: the one state-space search engine of Lina'. `search`, `holds`, `channels`,
+// `choices` and `run_machine` (what a `machine` block runs) are built on `Session`, and so is
+// `lina explore` for views: `lina/explore/engine.blood` is this file, emitted to Blood.
 //
-// Uses `std::bits` for 64-bit wrapping arithmetic and logical shifts (FNV-1a
-// and xorshift64*). States and actions are compared by value (`==`).
+// `Session` keeps the reached states and hands out the next one to expand; `Shrinker` hands out
+// shorter traces to try. Neither calls back, so a driver written in Blood can use them too.
+//
+// Uses `std::bits` for 64-bit wrapping arithmetic and logical shifts (FNV-1a and xorshift64*).
 
 use std::bits;
 
@@ -17,6 +19,8 @@ const FNV_PRIME: int = 1099511628211
 const ZERO_SEED: int = -7046029254386353131
 // xorshift64* output multiplier (0x2545f4914f6cdd1d).
 const XORSHIFT_MUL: int = 2685821657736338717
+// The depth of a search that only its budget bounds.
+const NO_LIMIT: int = 9223372036854775807
 
 /// Decoded contents of an `lx1` replay token.
 struct ReplayToken {
@@ -24,18 +28,6 @@ struct ReplayToken {
     scenario: str,
     meta: str,
     steps: [str],
-}
-
-/// Counterexample returned by `explore::search` or `explore::replay`.
-struct Finding<S, A> {
-    scenario: str,
-    pass_name: str,
-    states_seen: int,
-    bfs_states: int,
-    walk_states: int,
-    actions: [A],
-    states: [S],
-    token: str,
 }
 
 fn fnv1a_str(s: str) -> int {
@@ -178,7 +170,7 @@ fn split_dots(s: str) -> [str] {
 }
 
 /// Encodes `(program_id, scenario, meta, steps)` into a deterministic `lx1` token
-/// matching `lina.explore.encode_token` byte-for-byte.
+/// of plain letters, digits, `_`, `-` and `.`.
 fn encode_token(program_id: str, scenario: str, meta: str, steps: [str]) -> str {
     let tag = program_tag(program_id)
     let body = f"{TOKEN_VERSION}.{tag}.{encode_atom(scenario)}.{encode_atom(meta)}"
@@ -188,50 +180,202 @@ fn encode_token(program_id: str, scenario: str, meta: str, steps: [str]) -> str 
     let chk = checksum_of(body)
     f"{body}.{chk}"
 }
+/// Why a replay token was refused.
+enum TokenError {
+    Empty,
+    BadPrefix { got: str },
+    Truncated,
+    BadProgramTag { tag: str },
+    BadChecksum { expected: str, got: str },
+    BadEncoding { segment: str },
+    WrongProgram { expected: str, got: str },
+}
 
-/// Decodes and checksum-verifies an `lx1` replay token. Returns `null` if malformed.
-fn decode_token(raw: str) -> ReplayToken? {
+impl TokenError {
+    /// The reason as a sentence for the user.
+    fn message(self) -> str {
+        match self {
+            TokenError::Empty => "replay token is empty",
+            TokenError::BadPrefix { got } => f"replay token must start with `lx1.` (got `{got}`)",
+            TokenError::Truncated => "replay token is truncated: expected `lx1.<program>.<scenario>.<meta>[.<step>...].<checksum>`",
+            TokenError::BadProgramTag { tag } => f"replay token has invalid program tag `{tag}` (expected 8 hex digits)",
+            TokenError::BadChecksum { expected, got } => f"replay token checksum mismatch: expected `{expected}`, got `{got}` (the token may be corrupted or edited)",
+            TokenError::BadEncoding { segment } => f"replay token has an invalid encoded segment `{segment}`",
+            TokenError::WrongProgram { expected, got } => f"replay token is for a different program (expected tag `{expected}`, got `{got}`)",
+        }
+    }
+}
+
+fn read_atom(seg: str) -> str!TokenError {
+    if let text? = decode_atom(seg) { return text }
+    raise TokenError::BadEncoding { segment: seg }
+}
+
+/// Decodes an `lx1` replay token and verifies its checksum, or raises why it is refused.
+/// With `program`, a token of any other program is refused as well.
+fn read_token(raw: str, program: str? = null) -> ReplayToken!TokenError {
     let trimmed = raw.trim()
-    if trimmed.len() == 0 { return null }
+    if trimmed.len() == 0 { raise TokenError::Empty }
     let parts = split_dots(trimmed)
-    if parts.len() < 5 || parts[0] != TOKEN_VERSION { return null }
+    if parts[0] != TOKEN_VERSION { raise TokenError::BadPrefix { got: parts[0] } }
+    if parts.len() < 5 { raise TokenError::Truncated }
     let tag = parts[1]
-    if !is_hex_str(tag, 8) { return null }
+    if !is_hex_str(tag, 8) { raise TokenError::BadProgramTag { tag: tag } }
     let last_ix = parts.len() - 1
-    let got_chk = parts[last_ix]
     let body = parts[0]
     for i in 1..last_ix {
         body += f".{parts[i]}"
     }
-    if got_chk != checksum_of(body) { return null }
-    let scenario = decode_atom(parts[2])?
-    let meta = decode_atom(parts[3])?
+    let expected = checksum_of(body)
+    if parts[last_ix] != expected { raise TokenError::BadChecksum { expected: expected, got: parts[last_ix] } }
+    let scenario = read_atom(parts[2])?
+    let meta = read_atom(parts[3])?
     let steps: [str] = []
     for i in 4..last_ix {
-        steps.add(decode_atom(parts[i])?)
+        steps.add(read_atom(parts[i])?)
+    }
+    if let id? = program {
+        let want = program_tag(id)
+        if tag != want { raise TokenError::WrongProgram { expected: want, got: tag } }
     }
     ReplayToken { program: tag, scenario: scenario, meta: meta, steps: steps }
 }
 
-/// Deterministic xorshift64* step matching `lina.explore.Rng`.
-fn rng_next(state: int) -> int {
-    let x = state
-    x = x xor bits::ushr(x, 12)
-    x = x xor bits::shl(x, 25)
-    x = x xor bits::ushr(x, 27)
-    x
+/// `read_token` for a caller that does not need the reason: `null` when the token is refused.
+fn decode_token(raw: str) -> ReplayToken? {
+    read_token(raw) catch null
 }
 
-fn rng_bounded(state: int, limit: int) -> int {
-    if limit <= 0 { return 0 }
-    let raw = bits::wrapping_mul(state, XORSHIFT_MUL)
-    let pos = bits::ushr(raw, 1)
-    pos % limit
+// ── the engine ────────────────────────────────────────────────────────────
+
+/// Deterministic xorshift64* numbers: one seed gives one sequence on every machine.
+struct Rng { state: int }
+
+impl Rng {
+    /// A generator that starts from `seed`. Seed 0 stands for a fixed other seed.
+    fn seeded(seed: int) -> Rng { Rng { state: if seed == 0 { ZERO_SEED } else { seed } } }
+
+    /// The next number in `0..limit`, or 0 when `limit` is not positive.
+    fn next_bounded(inout self, limit: int) -> int {
+        let x = self.state
+        x = x xor bits::ushr(x, 12)
+        x = x xor bits::shl(x, 25)
+        x = x xor bits::ushr(x, 27)
+        self.state = x
+        if limit <= 0 { return 0 }
+        bits::ushr(bits::wrapping_mul(x, XORSHIFT_MUL), 1) % limit
+    }
 }
 
-/// The state `search` compares in place of `s`: `key(s)` when a key is given, else `s` itself.
-fn project<S>(s: S, key: ((S) -> S)?) -> S {
-    if let k? = key { k(s) } else { s }
+/// One reached state: how many steps it is from a start, the node it was reached from
+/// (-1 for a start), and the step that reached it.
+struct Node<S, A> {
+    state: S,
+    depth: int,
+    parent: int,
+    via: A?,
+}
+
+/// The states a search has reached. `K` is what two states are compared by.
+///
+/// A driver adds the starts with `add(-1, …)`, takes `next()` until it is `null`, and adds each
+/// successor. Random walks record the keys they pass with `visit`.
+struct Session<S, A, K> {
+    nodes: [Node<S, A>],
+    /// The node of each key, or -1 for a key that only a random walk reached.
+    ids: {K: int},
+    head: int,
+    rng: Rng,
+    budget: int,
+    max_depth: int,
+    /// States that walks reached and the breadth-first search did not.
+    walk_states: int,
+    walks_run: int,
+    /// Steps taken, to new and to known states.
+    edges: int,
+    /// The most steps from a start that any search went.
+    deepest: int,
+    /// Whether a new state was refused because `budget` states were held.
+    hit_budget: bool,
+}
+
+impl<S, A, K> Session<S, A, K> {
+    /// A session that holds up to `budget` states and expands those less than `max_depth`
+    /// steps from a start.
+    fn new(budget: int, max_depth: int, seed: int = 1) -> Session<S, A, K> {
+        Session {
+            nodes: [],
+            ids: {:},
+            head: 0,
+            rng: Rng::seeded(seed),
+            budget: if budget < 1 { 1 } else { budget },
+            max_depth: max_depth,
+            walk_states: 0,
+            walks_run: 0,
+            edges: 0,
+            deepest: 0,
+            hit_budget: false,
+        }
+    }
+
+    /// Records the step `via` from the node `parent` (-1 for a start) to `state`, and returns
+    /// the number of the new node. Returns `null` for a known key, and for a new one past the
+    /// budget, which sets `hit_budget`.
+    fn add(inout self, parent: int, via: A?, state: S, key: K) -> int? {
+        if parent >= 0 { self.edges += 1 }
+        if key in self.ids { return null }
+        let ix = self.nodes.len()
+        if ix >= self.budget {
+            self.hit_budget = true
+            return null
+        }
+        let depth = if parent < 0 { 0 } else { self.nodes[parent].depth + 1 }
+        if depth > self.deepest { self.deepest = depth }
+        self.ids[key] = ix
+        self.nodes.add(Node { state: state, depth: depth, parent: parent, via: via })
+        ix
+    }
+
+    /// The next node to expand, nearest to a start first, or `null` when none is left.
+    fn next(inout self) -> int? {
+        while self.head < self.nodes.len() {
+            let ix = self.head
+            self.head += 1
+            if self.nodes[ix].depth < self.max_depth { return ix }
+        }
+        null
+    }
+
+    /// Records a random-walk step to `key`, `depth` steps from the start. Returns whether no
+    /// search reached it before.
+    fn visit(inout self, key: K, depth: int) -> bool {
+        self.edges += 1
+        if depth > self.deepest { self.deepest = depth }
+        if key in self.ids { return false }
+        self.ids[key] = -1
+        self.walk_states += 1
+        true
+    }
+
+    /// The nodes from a start to `leaf`, both included.
+    fn path_to(self, leaf: int) -> [int] {
+        let rev: [int] = []
+        let cur = leaf
+        while cur >= 0 {
+            rev.add(cur)
+            cur = self.nodes[cur].parent
+        }
+        rev.reversed()
+    }
+
+    /// The steps from a start to `leaf`.
+    fn trace_to(self, leaf: int) -> [A] {
+        let out: [A] = []
+        for ix in self.path_to(leaf) {
+            if let a? = self.nodes[ix].via { out.add(a) }
+        }
+        out
+    }
 }
 
 @scans
@@ -245,14 +389,73 @@ fn without_range<A>(xs: [A], from: int, to: int) -> [A] {
     out
 }
 
-fn run_trace<S, A>(start: S, trace: [A], step: (S, A) -> S) -> [S] {
-    let cur = start
-    let states: [S] = [cur]
-    for a in trace {
-        cur = step(cur, a)
-        states.add(cur)
+/// Makes a failing trace shorter: `next()` gives a trace to try, `report` says whether it still
+/// fails, and `best` is the shortest that does. It drops runs of steps first, which is fast on
+/// a long random walk, and then single steps until none can go.
+struct Shrinker<A> {
+    best: [A],
+    tried: [A],
+    size: int,
+    at: int,
+    removed: bool,
+}
+
+impl<A> Shrinker<A> {
+    /// A shrinker for `trace`, which fails.
+    fn new(trace: [A]) -> Shrinker<A> {
+        let half = (trace.len() / 2).to_int()
+        Shrinker {
+            best: trace,
+            tried: [],
+            size: if trace.len() > 2 && half > 1 { half } else { 1 },
+            at: 0,
+            removed: false,
+        }
     }
-    states
+
+    /// The next trace to try, or `null` when no single step can go.
+    fn next(inout self) -> [A]? {
+        if self.at >= self.best.len() {
+            if self.size == 1 { return null }
+            if !self.removed { self.size = (self.size / 2).to_int() }
+            if self.best.len() <= 2 { self.size = 1 }
+            self.at = 0
+            self.removed = false
+            if self.best.len() == 0 { return null }
+        }
+        self.tried = without_range(self.best, self.at, self.at + self.size)
+        self.tried
+    }
+
+    /// Says whether the trace that `next` gave still fails.
+    fn report(inout self, fails: bool) {
+        if !fails {
+            self.at += self.size
+            return
+        }
+        self.best = self.tried
+        self.removed = true
+        if self.size == 1 { self.at = 0 }
+    }
+}
+
+// ── searching a step function ─────────────────────────────────────────────
+
+/// Counterexample returned by `explore::search` or `explore::replay`.
+struct Finding<S, A> {
+    scenario: str,
+    pass_name: str,
+    states_seen: int,
+    bfs_states: int,
+    walk_states: int,
+    actions: [A],
+    states: [S],
+    token: str,
+}
+
+/// The state `search` compares in place of `s`: `key(s)` when a key is given, else `s` itself.
+fn project<S>(s: S, key: ((S) -> S)?) -> S {
+    if let k? = key { k(s) } else { s }
 }
 
 /// Whether `trace` is still a counterexample: every action is enabled (in `actions(cur)`)
@@ -267,76 +470,42 @@ fn still_fails<S, A>(start: S, trace: [A], actions: (S) -> [A], step: (S, A) -> 
     !invariant(cur)
 }
 
-fn shrink_trace<S, A>(start: S, trace: [A], actions: (S) -> [A], step: (S, A) -> S, invariant: (S) -> bool) -> [A] {
-    let cur = trace
-    // Coarse chunk deletion keeps shrinking fast on long random walks.
-    let chunk = (cur.len() / 2).to_int()
-    while chunk > 1 && cur.len() > 2 {
-        let removed = false
-        let pos = 0
-        while pos < cur.len() {
-            let end = if pos + chunk <= cur.len() { pos + chunk } else { cur.len() }
-            let cand = without_range(cur, pos, end)
-            if still_fails(start, cand, actions, step, invariant) {
-                cur = cand
-                removed = true
-            } else {
-                pos += chunk
-            }
-        }
-        if !removed { chunk = (chunk / 2).to_int() }
-    }
-    // Exact 1-minimal deletion pass.
-    let improved = true
-    while improved && cur.len() > 0 {
-        improved = false
-        let i = 0
-        while i < cur.len() {
-            let cand = without_range(cur, i, i + 1)
-            if still_fails(start, cand, actions, step, invariant) {
-                cur = cand
-                improved = true
-                break
-            }
-            i += 1
-        }
-    }
-    cur
-}
-
-fn action_indices<S, A>(start: S, trace: [A], actions: (S) -> [A], step: (S, A) -> S) -> [str] {
-    let cur = start
-    let codes: [str] = []
-    for a in trace {
-        let choices = actions(cur)
-        let ix = -1
-        for i in 0..choices.len() {
-            if choices[i] == a {
-                ix = i
-                break
-            }
-        }
-        codes.add(f"{ix}")
-        cur = step(cur, a)
-    }
-    codes
-}
-
+/// The finding for `trace`, which `pass_name` met with the counts in `s`: shrunk, with the
+/// states it goes through and its replay token.
 @scans
-fn reconstruct<A>(parents: [int], via: [A], leaf: int) -> [A] {
-    let rev: [A] = []
-    let cur = leaf
-    while cur > 0 {
-        rev.add(via[cur])
-        cur = parents[cur]
+fn finding_of<S, A>(
+    s: Session<S, A, S>,
+    pass_name: str,
+    trace: [A],
+    start: S,
+    actions: (S) -> [A],
+    step: (S, A) -> S,
+    invariant: (S) -> bool,
+    scenario: str,
+    program: str,
+) -> Finding<S, A> {
+    let shrinker = Shrinker::new(trace)
+    while let shorter? = shrinker.next() {
+        shrinker.report(still_fails(start, shorter, actions, step, invariant))
     }
-    let out: [A] = []
-    let k = rev.len()
-    while k > 0 {
-        k -= 1
-        out.add(rev[k])
+    let cur = start
+    let states: [S] = [start]
+    let codes: [str] = []
+    for a in shrinker.best {
+        codes.add(f"{actions(cur).index_of(a) ?? -1}")
+        cur = step(cur, a)
+        states.add(cur)
     }
-    out
+    Finding {
+        scenario: scenario,
+        pass_name: pass_name,
+        states_seen: s.nodes.len() + s.walk_states,
+        bfs_states: s.nodes.len(),
+        walk_states: s.walk_states,
+        actions: shrinker.best,
+        states: states,
+        token: encode_token(program, scenario, "", codes),
+    }
 }
 
 /// Explores reachable states from `start` via BFS (up to `max_depth` and `budget`),
@@ -349,8 +518,8 @@ fn reconstruct<A>(parents: [int], via: [A], leaf: int) -> [A] {
 /// log) or interchangeable parts put in one order (worker ids). Steps and `invariant` still see
 /// the whole state, so a key must keep every field that decides them.
 ///
-/// Reached states are kept in a `Set`, so a state holds only what hashes: no float, dict or set.
-/// Use a whole number of small units for a float, and a sorted list of pairs for a dict.
+/// Reached states are kept by their hash, so a state holds only what hashes: no float, dict or
+/// set. Use a whole number of small units for a float, and a sorted list of pairs for a dict.
 fn search<S, A>(
     start: S,
     actions: (S) -> [A],
@@ -365,106 +534,38 @@ fn search<S, A>(
     program: str = "model",
     key: ((S) -> S)? = null,
 ) -> Finding<S, A>? {
+    let s: Session<S, A, S> = Session::new(budget, max_depth, seed)
+    let _ = s.add(-1, null, start, project(start, key))
     if !invariant(start) {
-        let empty_a: [A] = []
-        let empty_s: [str] = []
-        let tok = encode_token(program, scenario, "", empty_s)
-        return Finding {
-            scenario: scenario,
-            pass_name: "bfs",
-            states_seen: 1,
-            bfs_states: 1,
-            walk_states: 0,
-            actions: empty_a,
-            states: [start],
-            token: tok,
-        }
+        return finding_of(s, "bfs", [], start, actions, step, invariant, scenario, program)
     }
-    let seen: [S] = [start]
-    let known: Set<S> = {project(start, key),}
-    let depths: [int] = [0]
-    let parents: [int] = [-1]
-    let dummy_seed = actions(start)
-    let has_dummy = dummy_seed.len() > 0
-    let via: [A] = if has_dummy { [dummy_seed[0]] } else { [] }
-    let head = 0
-    let bfs_states = 1
-    let walk_states = 0
-    let hit_budget = false
-    while head < seen.len() && !hit_budget {
-        let idx = head
-        head += 1
-        let cur = seen[idx]
-        let depth = depths[idx]
-        if depth >= max_depth { continue }
-        let choices = actions(cur)
-        for a in choices {
+    while let ix? = s.next() {
+        let cur = s.nodes[ix].state
+        for a in actions(cur) {
             let next = step(cur, a)
-            let next_key = project(next, key)
-            if known.contains(next_key) { continue }
-            if bfs_states >= budget {
-                hit_budget = true
+            if let at? = s.add(ix, a, next, project(next, key)) {
+                if !invariant(next) {
+                    return finding_of(s, "bfs", s.trace_to(at), start, actions, step, invariant, scenario, program)
+                }
+            } else if s.hit_budget {
                 break
             }
-            let next_idx = seen.len()
-            seen.add(next)
-            let _ = known.insert(next_key)
-            depths.add(depth + 1)
-            parents.add(idx)
-            via.add(a)
-            bfs_states += 1
-            if !invariant(next) {
-                let raw = reconstruct(parents, via, next_idx)
-                let shrunk = shrink_trace(start, raw, actions, step, invariant)
-                let states = run_trace(start, shrunk, step)
-                let codes = action_indices(start, shrunk, actions, step)
-                let tok = encode_token(program, scenario, "", codes)
-                return Finding {
-                    scenario: scenario,
-                    pass_name: "bfs",
-                    states_seen: bfs_states,
-                    bfs_states: bfs_states,
-                    walk_states: 0,
-                    actions: shrunk,
-                    states: states,
-                    token: tok,
-                }
-            }
         }
+        if s.hit_budget { break }
     }
-    let rng = if seed == 0 { ZERO_SEED } else { seed }
-    for _wi in 0..walks {
+    for _ in 0..walks {
+        s.walks_run += 1
         let cur = start
         let path: [A] = []
-        for _si in 0..walk_len {
+        for i in 0..walk_len {
             let choices = actions(cur)
             if choices.len() == 0 { break }
-            rng = rng_next(rng)
-            let pick = rng_bounded(rng, choices.len())
-            let a = choices[pick]
-            let next = step(cur, a)
+            let a = choices[s.rng.next_bounded(choices.len())]
+            cur = step(cur, a)
             path.add(a)
-            let next_key = project(next, key)
-            if known.insert(next_key) {
-                walk_states += 1
-                if !invariant(next) {
-                    let shrunk = shrink_trace(start, path, actions, step, invariant)
-                    let states = run_trace(start, shrunk, step)
-                    let codes = action_indices(start, shrunk, actions, step)
-                    let tok = encode_token(program, scenario, "", codes)
-                    return Finding {
-                        scenario: scenario,
-                        pass_name: "random_walk",
-                        states_seen: bfs_states + walk_states,
-                        bfs_states: bfs_states,
-                        walk_states: walk_states,
-                        actions: shrunk,
-                        states: states,
-                        token: tok,
-                    }
-                }
+            if s.visit(project(cur, key), i + 1) && !invariant(cur) {
+                return finding_of(s, "random_walk", path, start, actions, step, invariant, scenario, program)
             }
-            cur = next
         }
     }
     null
@@ -535,6 +636,189 @@ fn replay<S, A>(
     }
 }
 
+// ── bounded machines ──────────────────────────────────────────────────────
+//
+// `run_machine` is what a `machine` block runs: named starts and steps, invariants on every
+// state, and goals that every run must reach in the end.
+
+/// How the check of a machine ended.
+enum MachineStatus {
+    /// Every state within the bounds was seen, and every invariant and goal held.
+    Passed,
+    /// An invariant is false in a reachable state.
+    InvariantViolated,
+    /// A cycle of reachable states never reaches a goal.
+    EventuallyViolated,
+    /// A bound stopped the search first. This is never reported as `Passed`.
+    Capped,
+}
+
+/// What `run_machine` saw.
+struct MachineReport<S> {
+    status: MachineStatus,
+    /// The invariant or goal that failed, or "".
+    property: str,
+    /// The bound that stopped the search, such as `max_states=5`, or "".
+    cap_reason: str,
+    states: int,
+    deepest: int,
+    /// The steps to the failure, each with the state after it. The first is the start.
+    trace: [(str, S)],
+    /// Where in `trace` the cycle starts that never reaches the goal.
+    cycle_start: int?,
+}
+
+// A step to the state `to`.
+struct Edge { action: str, to: int }
+
+// A path of states that ends where it already was, at `back_to`. `actions[i]` leads from
+// `path[i]` to `path[i + 1]`.
+struct Lasso { path: [int], actions: [str], back_to: int }
+
+/// A cycle that a run from one of the first `starts` states can go round without meeting a state
+/// in `good`, or `null`. A step that changes nothing is a cycle too.
+fn find_lasso(edges: [[Edge]], starts: int, good: [bool]) -> Lasso? {
+    let done = [false for _ in edges]
+    // Where each state is on the path, or -1.
+    let place = [-1 for _ in edges]
+    for root in 0..starts {
+        if good[root] { continue }
+        let path = [root]
+        let tried = [0]
+        let actions: [str] = []
+        place[root] = 0
+        while path.len() > 0 {
+            let top = path.len() - 1
+            let cur = path[top]
+            if tried[top] >= edges[cur].len() {
+                place[cur] = -1
+                done[cur] = true
+                let _ = path.pop()
+                let _ = tried.pop()
+                if actions.len() > 0 { let _ = actions.pop() }
+                continue
+            }
+            let edge = edges[cur][tried[top]]
+            tried[top] += 1
+            if good[edge.to] || done[edge.to] { continue }
+            let back_to = place[edge.to]
+            path.add(edge.to)
+            actions.add(edge.action)
+            if back_to >= 0 { return Lasso { path: path, actions: actions, back_to: back_to } }
+            place[edge.to] = top + 1
+            tried.add(0)
+        }
+    }
+    null
+}
+
+/// The first of `names` whose property `ok(index, state)` is false, or `null`.
+fn broken_property<S>(names: [str], ok: (int, S) -> bool, state: S) -> str? {
+    for i in 0..names.len() {
+        if !ok(i, state) { return names[i] }
+    }
+    null
+}
+
+/// The report of a search that a broken invariant ended at the node `leaf`.
+fn broken_report<S, K>(s: Session<S, str, K>, leaf: int, property: str) -> MachineReport<S> {
+    MachineReport {
+        status: MachineStatus::InvariantViolated,
+        property: property,
+        cap_reason: "",
+        states: s.nodes.len(),
+        deepest: s.deepest,
+        trace: [(s.nodes[ix].via ?? "init", s.nodes[ix].state) for ix in s.path_to(leaf)],
+        cycle_start: null,
+    }
+}
+
+/// Explores a machine from its named `inits`: the step `steps[i]` takes a state to `apply(i, state)`.
+/// `invariant(i, state)` is the invariant `invariants[i]`, which every reached state must satisfy, and
+/// `goal(i, state)` is the goal `goals[i]`, which every endless run must meet. States with
+/// equal `key`s are one state.
+@scans
+fn run_machine<S, K>(
+    inits: [(str, S)],
+    steps: [str],
+    apply: (int, S) -> S,
+    invariants: [str],
+    invariant: (int, S) -> bool,
+    goals: [str],
+    goal: (int, S) -> bool,
+    key: (S) -> K,
+    budget: int,
+    max_depth: int,
+) -> MachineReport<S> {
+    let s: Session<S, str, K> = Session::new(budget, max_depth)
+    for (name, state) in inits {
+        if let ix? = s.add(-1, name, state, key(state)) {
+            if let bad? = broken_property(invariants, invariant, state) { return broken_report(s, ix, bad) }
+        } else if s.hit_budget {
+            break
+        }
+    }
+    let starts = s.nodes.len()
+    let edges: [[Edge]] = []
+    while let cur? = s.next() {
+        if s.hit_budget { break }
+        let state = s.nodes[cur].state
+        let out: [Edge] = []
+        for i in 0..steps.len() {
+            let next = apply(i, state)
+            let next_key = key(next)
+            if let ix? = s.add(cur, steps[i], next, next_key) {
+                out.add(Edge { action: steps[i], to: ix })
+                if let bad? = broken_property(invariants, invariant, next) { return broken_report(s, ix, bad) }
+            } else if let known? = s.ids.get(next_key) {
+                out.add(Edge { action: steps[i], to: known })
+            } else {
+                break
+            }
+        }
+        edges.add(out)
+    }
+    let cap_reason = if s.hit_budget { f"max_states={s.budget}" } else { "" }
+    // States that were not expanded: the deepest ones, or those that `budget` left over.
+    for ix in edges.len()..s.nodes.len() {
+        edges.add([])
+        if cap_reason != "" { continue }
+        for i in 0..steps.len() {
+            if !(key(apply(i, s.nodes[ix].state)) in s.ids) {
+                cap_reason = f"max_depth={max_depth}"
+                break
+            }
+        }
+    }
+    for g in 0..goals.len() {
+        let good = [goal(g, node.state) for node in s.nodes]
+        if let lasso? = find_lasso(edges, starts, good) {
+            let first = s.nodes[lasso.path[0]]
+            let trace = [(first.via ?? "init", first.state)]
+            for i in 0..lasso.actions.len() {
+                trace.add((lasso.actions[i], s.nodes[lasso.path[i + 1]].state))
+            }
+            return MachineReport {
+                status: MachineStatus::EventuallyViolated,
+                property: goals[g],
+                cap_reason: "",
+                states: s.nodes.len(),
+                deepest: s.deepest,
+                trace: trace,
+                cycle_start: lasso.back_to,
+            }
+        }
+    }
+    MachineReport {
+        status: if cap_reason == "" { MachineStatus::Passed } else { MachineStatus::Capped },
+        property: "",
+        cap_reason: cap_reason,
+        states: s.nodes.len(),
+        deepest: s.deepest,
+        trace: [],
+        cycle_start: null,
+    }
+}
 
 // ── exploring the choices a program makes ─────────────────────────────────
 //
@@ -682,7 +966,6 @@ fn replay_choices(run: ([int]) -> ChoiceRun, token: str, program: str = "model")
     if run(picks).ok { return null }
     ChoiceFinding { scenario: tok.scenario, picks: picks, runs: 1, token: token }
 }
-
 
 // ── exploring endpoints that talk over bounded queues ─────────────────────
 //
@@ -869,17 +1152,11 @@ fn channels<S>(
     let words: [str] = []
     let word_ids: {str: int} = {:}
 
-    let joints: [Joint] = [Joint { at: at, queues: queues }]
-    let seen: Set<Joint> = {joints[0],}
-    let parents: [int] = [-1]
-    let via: [str] = [""]
-    let head = 0
-    let steps = 0
-    let complete = true
-    while head < joints.len() {
-        let idx = head
-        head += 1
-        let cur = joints[idx]
+    let origin = Joint { at: at, queues: queues }
+    let joints: Session<Joint, str, Joint> = Session::new(budget, NO_LIMIT)
+    let _ = joints.add(-1, null, origin, origin)
+    while let idx? = joints.next() {
+        let cur = joints.nodes[idx].state
         let now: [Menu] = []
         for me in 0..n {
             // A new local state gets the next number, so the menus are made in that order.
@@ -928,40 +1205,29 @@ fn channels<S>(
                 }
             }
             return ChannelReport {
-                states: joints.len(),
-                steps: steps,
+                states: joints.nodes.len(),
+                steps: joints.edges,
                 complete: false,
                 finding: ChannelFinding {
                     fault: fault,
                     roles: [roles[i] for i in who],
                     queued: queued,
-                    trace: reconstruct(parents, via, idx),
+                    trace: joints.trace_to(idx),
                 },
             }
         }
         for me in 0..n {
             for link in now[me].links {
                 if !link_open(cur, me, link, n, capacity) { continue }
-                steps += 1
                 let next = follow_link(cur, me, link, n)
-                if seen.contains(next) { continue }
-                if joints.len() >= budget {
-                    complete = false
-                    continue
-                }
-                let _ = seen.insert(next)
-                joints.push(next)
-                parents.push(idx)
-                via.push(link.label)
+                let _ = joints.add(idx, link.label, next, next)
             }
         }
     }
-    ChannelReport { states: joints.len(), steps: steps, complete: complete, finding: null }
+    ChannelReport { states: joints.nodes.len(), steps: joints.edges, complete: !joints.hit_budget, finding: null }
 }
 
-
 // ── checks ────────────────────────────────────────────────────────────────
-
 
 enum TestStep { IncA, IncB, Noop }
 

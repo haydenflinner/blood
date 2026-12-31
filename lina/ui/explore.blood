@@ -1,9 +1,9 @@
 /// UI driver over [[lina.explore]]: explores value-semantic `ui::Face` models with BFS and
 /// seeded random walks, shrinks failing traces, and mints/replays deterministic `lx1` tokens.
 ///
-/// The search, shrinker, PRNG, and token codec live in the pure `lina.explore` package (zero
-/// dependency on `pkg/ui`). This file supplies the four UI callbacks (`list_steps`, `apply_step`,
-/// `key_fn`, `judge_fn`) plus the `TraceStep` encoding used inside replay tokens.
+/// The search, shrinker, random numbers, and token codec are `std::explore`, which `lina.explore`
+/// holds as Blood. This file supplies the steps that a frame offers, the findings of a frame, and
+/// the `TraceStep` encoding used inside replay tokens.
 namespace lina.ui
 
 /// A named model predicate declared by `ui::invariant(name, |m| ...)`.
@@ -70,11 +70,20 @@ pub struct TraceStep {
     pub scroll_y: f64 = 0.0f64
 }
 
+/// Which exploration pass found a failure.
+@derive(Copy, Eq, Show)
+pub enum Pass {
+    /// The breadth-first search.
+    Bfs
+    /// A seeded random walk.
+    RandomWalk
+}
+
 /// Outcome of exploring one scenario.
 pub struct ExploreOutcome<T> {
     pub scenario: str
     pub ok: bool
-    pub failed_in: Option<lina.explore.Pass> = .None
+    pub failed_in: Option<Pass> = .None
     pub states_seen: u64
     pub bfs_states: u64 = 0u64
     pub walk_states: u64 = 0u64
@@ -480,7 +489,7 @@ pub fn encode_ui_token(
 ) -> str {
     let encoded: Vec<str> = []
     for st in steps { encoded.push(encode_step(st)) }
-    lina.explore.encode_token(program_id, scenario, explore_meta(width, height, theme), encoded.view_of())
+    lina.explore.encode_token(program_id, scenario, explore_meta(width, height, theme), encoded)
 }
 
 /// Error returned when a UI replay token cannot be decoded or does not match the program.
@@ -491,11 +500,10 @@ pub struct ReplayError {
 
 /// Decodes and program-checks a UI replay token, returning `(scenario, meta, steps)`.
 pub fn decode_ui_token(raw: str, program_id: str) -> (str, str, Vec<TraceStep>) fails { ReplayError } {
-    let tok = lina.explore.decode_token(raw) catch {
-        err => fail ReplayError { message: err.message() }
-    }
-    lina.explore.check_token_program(tok, program_id) catch {
-        err => fail ReplayError { message: err.message() }
+    let tok = match lina.explore.read_token(raw, .Some(program_id.clone())) {
+        .Ok(tok) => tok
+        .Err(.Err_e_TokenError(err)) => fail ReplayError { message: err.message() }
+        .Err(err) => fail ReplayError { message: lina.rt.ErrorText.error_text(err) }
     }
     let steps: Vec<TraceStep> = []
     for enc in tok.steps {
@@ -562,19 +570,19 @@ priv fn judge_ui_state<T, H>(
     findings
 }
 
-priv fn to_core_finding(f: FrameFinding) -> lina.explore.Finding {
-    lina.explore.Finding {
-        kind: f.kind.slug()
-        subject: f.control.clone()
-        message: f.message.clone()
-        advice: f.advice
-    }
+// Whether one of `findings` fails the search: advice does only under `strict`.
+priv fn has_failure(findings: [FrameFinding], strict: bool) -> bool {
+    std.slice.any(findings) { f => strict || !f.advice }
 }
 
-priv fn to_core_findings(findings: [FrameFinding]) -> Vec<lina.explore.Finding> {
-    let out: Vec<lina.explore.Finding> = []
-    for f in findings { out.push(to_core_finding(f)) }
-    out
+// The kind and control of the failure that a shorter trace has to reproduce, or `None` when
+// nothing failed. A failure that is not advice comes first.
+priv fn failure_to_keep(findings: [FrameFinding], strict: bool) -> Option<(str, str)> {
+    for f in findings {
+        if !f.advice { return .Some((f.kind.slug(), f.control.clone())) }
+    }
+    if strict && !findings.is_empty() { return .Some((findings[0].kind.slug(), findings[0].control.clone())) }
+    .None
 }
 
 /// Replays `steps` directly from `start` (honoring `scroll_to` steps) and returns
@@ -600,8 +608,7 @@ pub fn replay_ui_steps<T: std.Storable + std.Clone, H: std.Storable>(
         }
     }
     let findings = judge_ui_state(cur, scenario, view_fn, invariants, config)
-    let core = to_core_findings(findings.view_of())
-    let failed = lina.explore.has_failure(core.view_of(), config.strict)
+    let failed = has_failure(findings.view_of(), config.strict)
     (models, findings, failed)
 }
 
@@ -616,13 +623,12 @@ priv fn shrink_ui_trace<T: std.Storable + std.Clone, H: std.Storable>(
     invariants: [ModelInvariant<T>],
     config: ExploreConfig,
 ) -> (Vec<TraceStep>, Vec<T>, Vec<FrameFinding>) {
-    let sh = lina.explore.Shrinker.open(move steps)
+    let sh = lina.explore.Shrinker.new(steps)
     while sh.next() is .Some(cand) {
         let (_, fs, _) = replay_ui_steps(scenario, start.clone(), cand.view_of(), view_fn, apply_fn, invariants, config)
-        let core = to_core_findings(fs.view_of())
-        sh.report(lina.explore.has_locked_finding(core.view_of(), lock_kind, lock_subject))
+        sh.report(std.slice.any(fs) { f => f.kind.slug() == lock_kind && f.control == lock_subject })
     }
-    let best = sh.finish()
+    let best = move sh.best
     let (models, findings, _) = replay_ui_steps(scenario, start.clone(), best.view_of(), view_fn, apply_fn, invariants, config)
     (best, models, findings)
 }
@@ -641,22 +647,14 @@ pub fn explore_model<T: std.Storable + std.Clone, H: std.Storable>(
     config: ExploreConfig = ExploreConfig {},
     program_id: str = "",
 ) -> ExploreOutcome<T> {
-    let scfg = lina.explore.SearchConfig {
-        max_depth: config.max_depth
-        max_states: config.max_states
-        walks: config.walks
-        seed: config.seed
-        walk_len: config.walk_len
-        strict: config.strict
-    }
     let vp = ui.Rect.new(0.0, 0.0, config.width, config.height)
     let start_s = UiScrollState { model: start.clone(), scroll_y: 0.0 }
-    let sess: lina.explore.Session<UiScrollState<T>, TraceStep> = lina.explore.Session.open(
-        scenario.clone(), start_s, ui_scroll_key(key_fn(start), 0.0), scfg,
+    let sess: lina.explore.Session<UiScrollState<T>, TraceStep, str> = lina.explore.Session.new(
+        config.max_states.cast_signed(), config.max_depth.cast_signed(), config.seed.cast_signed(),
     )
+    let _ = sess.add(-1, .None, start_s, ui_scroll_key(key_fn(start), 0.0))
     let (init_findings, init_controls) = judge_ui_state_with_controls(start, scenario, view_fn, invariants, config)
-    let init_core = to_core_findings(init_findings.view_of())
-    if lina.explore.has_failure(init_core.view_of(), config.strict) {
+    if has_failure(init_findings.view_of(), config.strict) {
         let token = if !program_id.is_empty() {
             encode_ui_token(program_id, scenario, config.width, config.height, config.theme, [])
         } else { "" }
@@ -664,8 +662,8 @@ pub fn explore_model<T: std.Storable + std.Clone, H: std.Storable>(
             scenario: scenario.clone()
             ok: false
             failed_in: .Some(.Bfs)
-            states_seen: sess.bfs_states
-            bfs_states: sess.bfs_states
+            states_seen: 1u64
+            bfs_states: 1u64
             walk_states: 0u64
             walks_run: 0u64
             edges_explored: 0u64
@@ -680,7 +678,9 @@ pub fn explore_model<T: std.Storable + std.Clone, H: std.Storable>(
     let node_controls: Vec<Vec<ControlInfo>> = [init_controls.clone()]
     let model_ctrls: std.Map<str, u64> = std.Map.new<str, u64>()
     let _ = model_ctrls.insert(key_fn(start), 0u64)
-    while sess.next_bfs() is .Some((idx, cur_state)) {
+    while !sess.hit_budget && sess.next() is .Some(node) {
+        let cur_state = sess.nodes[node.cast_unsigned()].state.clone()
+        let idx = node.cast_unsigned()
         let cur_ctrls = node_controls[idx].view_of()
         let steps = actions_for_frame(cur_ctrls, vp, cur_state.scroll_y)
         for si in 0..steps.len() {
@@ -688,7 +688,7 @@ pub fn explore_model<T: std.Storable + std.Clone, H: std.Storable>(
             if st.scroll_to {
                 let next_state = UiScrollState { model: cur_state.model.clone(), scroll_y: st.scroll_y.to_f32() }
                 let k = ui_scroll_key(key_fn(next_state.model), next_state.scroll_y)
-                if sess.push_bfs(idx, st, next_state, k) is .Some(_) {
+                if sess.add(node, .Some(st), next_state, k) is .Some(_) {
                     // Model unchanged, so reuse the laid-out controls for the scrolled state.
                     node_controls.push(node_controls[idx].clone())
                 }
@@ -697,7 +697,7 @@ pub fn explore_model<T: std.Storable + std.Clone, H: std.Storable>(
                 let next_state = UiScrollState { model: next_model.clone(), scroll_y: cur_state.scroll_y }
                 let base_k = key_fn(next_model)
                 let k = ui_scroll_key(base_k, next_state.scroll_y)
-                if sess.push_bfs(idx, st, next_state, k) is .Some(next_idx) {
+                if sess.add(node, .Some(st), next_state, k) is .Some(next_idx) {
                     if (try model_ctrls.get(base_k)) is .Ok(cix) {
                         node_controls.push(node_controls[cix].clone())
                     } else {
@@ -705,8 +705,7 @@ pub fn explore_model<T: std.Storable + std.Clone, H: std.Storable>(
                         let cix = node_controls.len()
                         node_controls.push(next_ctrls)
                         let _ = model_ctrls.insert(base_k, cix)
-                        let core = to_core_findings(findings.view_of())
-                        if lina.explore.pick_lock(core.view_of(), config.strict) is .Some((lock_kind, lock_subject)) {
+                        if failure_to_keep(findings.view_of(), config.strict) is .Some((lock_kind, lock_subject)) {
                             let raw = sess.trace_to(next_idx)
                             let (shrunk, models, final_findings) = shrink_ui_trace(
                                 scenario, start.clone(), move raw, lock_kind, lock_subject,
@@ -719,12 +718,12 @@ pub fn explore_model<T: std.Storable + std.Clone, H: std.Storable>(
                                 scenario: scenario.clone()
                                 ok: false
                                 failed_in: .Some(.Bfs)
-                                states_seen: sess.bfs_states + sess.walk_states
-                                bfs_states: sess.bfs_states
-                                walk_states: sess.walk_states
-                                walks_run: sess.walks_run
-                                edges_explored: sess.edges_explored
-                                max_depth_reached: sess.max_depth_reached
+                                states_seen: sess.nodes.len() + sess.walk_states.cast_unsigned()
+                                bfs_states: sess.nodes.len()
+                                walk_states: sess.walk_states.cast_unsigned()
+                                walks_run: sess.walks_run.cast_unsigned()
+                                edges_explored: sess.edges.cast_unsigned()
+                                max_depth_reached: sess.deepest.cast_unsigned()
                                 hit_budget: false
                                 trace: shrunk
                                 trace_models: models
@@ -739,7 +738,7 @@ pub fn explore_model<T: std.Storable + std.Clone, H: std.Storable>(
         }
     }
     for _wi in 0..config.walks {
-        sess.walks_run += 1u64
+        sess.walks_run += 1
         let cur_model = start.clone()
         let cur_scroll_y: f32 = 0.0
         let cur_ctrls = init_controls.clone()
@@ -747,19 +746,19 @@ pub fn explore_model<T: std.Storable + std.Clone, H: std.Storable>(
         for step_i in 0..config.walk_len {
             let choices = actions_for_frame(cur_ctrls.view_of(), vp, cur_scroll_y)
             if choices.len() == 0u64 { break }
-            let pick = sess.rng.next_bounded(choices.len())
+            let pick = sess.rng.next_bounded(choices.len().cast_signed()).cast_unsigned()
             let st = choices[pick].clone()
             if st.scroll_to {
                 cur_scroll_y = st.scroll_y.to_f32()
                 path.push(st)
                 let k = ui_scroll_key(key_fn(cur_model), cur_scroll_y)
-                let _ = sess.visit_walk(k, step_i + 1u64)
+                let _ = sess.visit(k, step_i.cast_signed() + 1)
             } else {
                 let next_model = step_model(cur_model.clone(), st.path.view_of(), st.event.clone(), view_fn, apply_fn)
                 path.push(st)
                 let base_k = key_fn(next_model)
                 let k = ui_scroll_key(base_k, cur_scroll_y)
-                let is_new = sess.visit_walk(k, step_i + 1u64)
+                let is_new = sess.visit(k, step_i.cast_signed() + 1)
                 if (try model_ctrls.get(base_k)) is .Ok(cix) {
                     cur_ctrls = node_controls[cix].clone()
                 } else if is_new {
@@ -767,8 +766,7 @@ pub fn explore_model<T: std.Storable + std.Clone, H: std.Storable>(
                     let cix = node_controls.len()
                     node_controls.push(next_ctrls.clone())
                     let _ = model_ctrls.insert(base_k, cix)
-                    let core = to_core_findings(findings.view_of())
-                    if lina.explore.pick_lock(core.view_of(), config.strict) is .Some((lock_kind, lock_subject)) {
+                    if failure_to_keep(findings.view_of(), config.strict) is .Some((lock_kind, lock_subject)) {
                         let (shrunk, models, final_findings) = shrink_ui_trace(
                             scenario, start.clone(), move path, lock_kind, lock_subject,
                             view_fn, apply_fn, invariants, config,
@@ -780,12 +778,12 @@ pub fn explore_model<T: std.Storable + std.Clone, H: std.Storable>(
                             scenario: scenario.clone()
                             ok: false
                             failed_in: .Some(.RandomWalk)
-                            states_seen: sess.bfs_states + sess.walk_states
-                            bfs_states: sess.bfs_states
-                            walk_states: sess.walk_states
-                            walks_run: sess.walks_run
-                            edges_explored: sess.edges_explored
-                            max_depth_reached: sess.max_depth_reached
+                            states_seen: sess.nodes.len() + sess.walk_states.cast_unsigned()
+                            bfs_states: sess.nodes.len()
+                            walk_states: sess.walk_states.cast_unsigned()
+                            walks_run: sess.walks_run.cast_unsigned()
+                            edges_explored: sess.edges.cast_unsigned()
+                            max_depth_reached: sess.deepest.cast_unsigned()
                             hit_budget: sess.hit_budget
                             trace: shrunk
                             trace_models: models
@@ -809,12 +807,12 @@ pub fn explore_model<T: std.Storable + std.Clone, H: std.Storable>(
         scenario: scenario.clone()
         ok: true
         failed_in: .None
-        states_seen: sess.bfs_states + sess.walk_states
-        bfs_states: sess.bfs_states
-        walk_states: sess.walk_states
-        walks_run: sess.walks_run
-        edges_explored: sess.edges_explored
-        max_depth_reached: sess.max_depth_reached
+        states_seen: sess.nodes.len() + sess.walk_states.cast_unsigned()
+        bfs_states: sess.nodes.len()
+        walk_states: sess.walk_states.cast_unsigned()
+        walks_run: sess.walks_run.cast_unsigned()
+        edges_explored: sess.edges.cast_unsigned()
+        max_depth_reached: sess.deepest.cast_unsigned()
         hit_budget: sess.hit_budget
         trace: []
         trace_models: []

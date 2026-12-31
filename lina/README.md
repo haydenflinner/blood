@@ -129,6 +129,12 @@ codec for the CLI, static library, and WebAssembly module. From the checkout,
 without building the distribution. To benchmark the VM adapter, build
 `vm.tlv_bench.main` from the distribution's `native/` workspace.
 
+`std::explore` is the one search engine: `machine` blocks, `lina explore` and
+the VM all run it. `lina/explore/engine.blood` is its Blood form. After a
+change to `lina/std/explore.lina`, write it again with
+`blood run lina.vm.build.main -- --emit-explore lina/explore/engine.blood`;
+a test in `lina/vm/build` fails while the two differ.
+
 A function marked `@export("name")` is callable from C or JavaScript, and an `extern service` block names functions the host supplies:
 
 ```sh
