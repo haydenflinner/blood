@@ -128,17 +128,26 @@ priv fn print_mapped_refusals(refusals: [Refusal], texts: [str], compact: bool) 
 
 /// Loads a root file and all its `use "..."` and `use std::<mod>` kit includes from disk.
 priv fn load_program_from_disk(path: str, text: str, std_dir: Option<str>) -> lina.load.LoadedProgram needs { std.sys.Fs } {
+    load_program(path, text, std_dir, mut Session.new())
+}
+
+/// `load_program_from_disk` with the parsed includes of `session`, which also notes each file read.
+priv fn load_program(path: str, text: str, std_dir: Option<str>, mut session: Session) -> lina.load.LoadedProgram needs { std.sys.Fs } {
     let std_kits = list_std_kits(std_dir)
     let loader = lina.load.Loader.new_with_std_kits(path, text, std_dir, std_kits)
+    loader.parses = std.mem.take(mut session.parses)
     while loader.next_request() is .Some(req_path) {
         let found: Option<str> = if (try std.sys.Fs.exists(req_path)) is .Ok(true) {
             try std.sys.Fs.read_text(req_path)
         } else {
             .None
         }
+        let _ = session.loaded.insert(req_path.clone())
         loader.supply(req_path, found)
     }
-    loader.finish()
+    let prog = loader.finish()
+    session.parses = std.mem.take(mut loader.parses)
+    prog
 }
 
 /// Result of parsing, checking, and elaborating a program (one file or multi-file).
@@ -146,6 +155,23 @@ priv enum CompileOutcome {
     /// `sources` holds the resolved path of every file the program was loaded from.
     Ok { emitted: lina.elab.Emitted, window: lina.elab.WindowOptions = lina.elab.WindowOptions {}, sources: Vec<str> = [], warnings: Vec<Refusal> = [], warning_texts: Vec<str> = [] }
     Refused { refusals: Vec<Refusal>, texts: Vec<str> = [], warnings: Vec<Refusal> = [], warning_texts: Vec<str> = [] }
+}
+
+/// A program that passed the checker, before a generated package is named and written for it.
+priv struct FrontProgram {
+    module: lina.syntax.Module
+    checked: lina.check.Checked
+    /// Where the text of the root file starts in the merged module.
+    root_base: u32
+    sources: Vec<str>
+    warnings: Vec<Refusal>
+    warning_texts: Vec<str>
+}
+
+priv enum FrontOutcome {
+    Ok(FrontProgram)
+    /// Always `CompileOutcome.Refused`.
+    Refused(CompileOutcome)
 }
 
 priv fn aot_refusal(path: str, text: str, c: lina.check.Checked) -> Option<Refusal> {
@@ -161,9 +187,10 @@ priv fn aot_refusal_mapped(sm: lina.load.SourceMap, c: lina.check.Checked) -> Op
     .Some((make_refusal(loc.file, loc.text, loc.span, move msg, .None), loc.text))
 }
 
-priv fn compile_collect(path: str, text: str, allow_vm_only: bool, ns_override: Option<str> = .None, built: bool = false) -> CompileOutcome needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+/// Loads and checks a program. `allow_vm_only` lets one pass that only the VM engine can run.
+priv fn check_program(path: str, text: str, allow_vm_only: bool, mut session: Session) -> FrontOutcome needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     let std_dir = find_std_dir()
-    let prog = load_program_from_disk(path, text, std_dir)
+    let prog = load_program(path, text, std_dir, mut session)
     if prog.diags.len() > 0 {
         let refusals: Vec<Refusal> = []
         let texts: Vec<str> = []
@@ -171,7 +198,7 @@ priv fn compile_collect(path: str, text: str, allow_vm_only: bool, ns_override: 
             refusals.push(make_refusal(d.file, d.text, d.at, d.message.clone(), .None))
             texts.push(d.text.clone())
         }
-        return .Refused { refusals, texts }
+        return .Refused(CompileOutcome.Refused { refusals, texts })
     }
     let m = prog.module
     let sm = prog.source_map
@@ -202,23 +229,37 @@ priv fn compile_collect(path: str, text: str, allow_vm_only: bool, ns_override: 
             refusals.push(make_refusal(loc.file, loc.text, loc.span, d.message.clone(), d.help))
             texts.push(loc.text)
         }
-        return .Refused { refusals, texts, warnings: warn_refs, warning_texts: warn_texts }
+        return .Refused(CompileOutcome.Refused { refusals, texts, warnings: warn_refs, warning_texts: warn_texts })
     }
     if !allow_vm_only {
         if aot_refusal_mapped(sm, c) is .Some((r, src)) {
-            return .Refused { refusals: [r], texts: [src], warnings: warn_refs, warning_texts: warn_texts }
+            return .Refused(CompileOutcome.Refused { refusals: [r], texts: [src], warnings: warn_refs, warning_texts: warn_texts })
         }
     }
     let root_base: u32 = if sm.files.len() > 0 { sm.files[sm.files.len() - 1].base } else { 0u32 }
-    let ns = if ns_override is .Some(n) { n } else { resolved_namespace_of(path) }
-    let emitted = lina.elab.emit_at(m, c, ns, path, text, root_base, !built)
-    let window = lina.elab.std_ui_window_options(m)
-    .Ok { emitted, window, sources: source_paths, warnings: warn_refs, warning_texts: warn_texts }
+    .Ok(FrontProgram { module: m, checked: c, root_base, sources: source_paths, warnings: warn_refs, warning_texts: warn_texts })
+}
+
+/// Elaborates a checked program into the generated package `ns`.
+priv fn emit_program(path: str, text: str, p: FrontProgram, ns: str, built: bool = false) -> lina.elab.Emitted {
+    lina.elab.emit_at(p.module, p.checked, ns, path, text, p.root_base, !built)
+}
+
+priv fn compile_collect(path: str, text: str, mut session: Session, ns_override: Option<str> = .None, built: bool = false) -> CompileOutcome needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    match check_program(path, text, false, mut session) {
+        .Refused(refused) => refused
+        .Ok(p) => {
+            let ns = if ns_override is .Some(n) { n } else { resolved_namespace_of(path) }
+            let emitted = emit_program(path, text, p, ns, built)
+            let window = lina.elab.std_ui_window_options(p.module)
+            .Ok { emitted, window, sources: p.sources, warnings: p.warnings, warning_texts: p.warning_texts }
+        }
+    }
 }
 
 /// Parses, checks and elaborates `text`, returning its window options as well.
-priv fn compile_with_opts(path: str, text: str, compact: bool, built: bool = false, ns_override: Option<str> = .None) -> Option<(lina.elab.Emitted, lina.elab.WindowOptions, Vec<str>)> needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
-    match compile_collect(path, text, false, ns_override, built) {
+priv fn compile_with_opts(path: str, text: str, compact: bool, mut session: Session, built: bool = false, ns_override: Option<str> = .None) -> Option<(lina.elab.Emitted, lina.elab.WindowOptions, Vec<str>)> needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    match compile_collect(path, text, mut session, ns_override, built) {
         .Ok { emitted, window, sources } => .Some((emitted, window, sources))
         .Refused { refusals, texts } => {
             if texts.len() > 0 {
@@ -390,7 +431,7 @@ priv fn check_for_core(path: str, text: str) -> Option<(lina.syntax.Module, lina
 /// Parses, checks and elaborates `text`. Prints each refusal and answers `None` when the
 /// file does not pass.
 priv fn compile(path: str, text: str, compact: bool) -> Option<lina.elab.Emitted> needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
-    match compile_collect(path, text, false) {
+    match compile_collect(path, text, mut Session.new()) {
         .Ok { emitted, .. } => .Some(emitted)
         .Refused { refusals, texts } => {
             if texts.len() > 0 {
@@ -622,33 +663,56 @@ priv fn run_host_test_batch(
         return
     }
     let batch_ns = batch_host_ns(taken_ns)
-    let batch_dir = std.path.join(std.path.join(root, "gen"), batch_ns)
-    std.sys.Fs.make_dir_all(batch_dir)?
+    let dir = std.path.join(std.path.join(root, "gen"), batch_ns)
+    std.sys.Fs.make_dir_all(dir)?
     defer remove_runner_dir(root, batch_ns)
     let bin_dir = std.path.join(root, ".bin")
     std.sys.Fs.make_dir_all(bin_dir)?
     let bin_path = std.path.join(bin_dir, "$batch_ns.bin")
+    let runner = BatchRunner { ns: batch_ns.clone(), dir, bin_path }
+    let splits = batch_splits(active.len())
+    let groups: Vec<Vec<PreparedHostBatch>> = [active]
+    while !groups.is_empty() {
+        let group = groups.pop() catch { NotFound { .. } => return }
+        let left = host_group(root, runner, move group, jobs, mut outcomes)?
+        let singles: Vec<HostTestInput> = []
+        let alone = split_batch(move left, mut groups, mut splits)
+        for p in move alone { singles.push(move p.input) }
+        run_host_items_individually(root, move singles, opts, mut outcomes)?
+    }
+}
+
+/// The generated package that runs the checks of several host-test packages, and its binary.
+priv struct BatchRunner {
+    ns: str
+    dir: str
+    bin_path: str
+}
+
+/// Builds `runner` for the packages of `active` and runs each one's checks. Returns
+/// the ones that have no outcome yet, when the build failed and names no package of the batch.
+priv fn host_group(
+    root: str,
+    runner: BatchRunner,
+    move active: Vec<PreparedHostBatch>,
+    jobs: u64,
+    mut outcomes: Vec<Option<FileTestOutcome>>,
+) -> Vec<PreparedHostBatch> needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Env, std.sys.Clock } fails { std.sys.IoError } {
     let sibling_retries: u64 = 0
     while active.len() > 0 {
-        if active.len() == 1 {
-            let only = std.mem.take(mut active)
-            let singles: Vec<HostTestInput> = []
-            for p in move only { singles.push(move p.input) }
-            run_host_items_individually(root, singles, opts, mut outcomes)?
-            return
-        }
+        if active.len() == 1 { return active }
         let specs: Vec<HostBatchSpec> = []
         for p in active { specs.push(p.spec.clone()) }
-        let _ = write_if_changed(std.path.join(batch_dir, "package.blood"), host_batch_package_file(batch_ns, specs))?
-        let _ = write_if_changed(std.path.join(batch_dir, "main.blood"), host_batch_main_file(batch_ns, specs))?
+        let _ = write_if_changed(std.path.join(runner.dir, "package.blood"), host_batch_package_file(runner.ns, specs))?
+        let _ = write_if_changed(std.path.join(runner.dir, "main.blood"), host_batch_main_file(runner.ns, specs))?
         let bt0 = std.sys.Clock.now()
-        let build_args: Vec<str> = ["build", "--dev", "$batch_ns.main", "-o", bin_path.clone()]
+        let build_args: Vec<str> = ["build", "--dev", "${runner.ns}.main", "-o", runner.bin_path.clone()]
         let built = run_blood(root, build_args)?
         let build_elapsed = std.sys.Clock.now() - bt0
         if built.exit_code == 0u8 {
             let caller_cwd = std.path.resolve(".")?
             let rt0 = std.sys.Clock.now()
-            let results = run_host_batch_commands(bin_path, caller_cwd, active.len(), jobs)?
+            let results = run_host_batch_commands(runner.bin_path, caller_cwd, active.len(), jobs)?
             let run_elapsed = std.sys.Clock.now() - rt0
             let share = (build_elapsed + run_elapsed) / active.len()
             for i in 0..active.len() {
@@ -657,7 +721,7 @@ priv fn run_host_test_batch(
                 let elapsed = p.input.front_ns + share
                 outcomes[fidx] = .Some(host_test_outcome_from_run(p.input, elapsed, results[i], p.is_seq_runner))
             }
-            return
+            return []
         }
         let msg = if built.stderr.trim().len() > 0 { built.stderr } else { built.stdout }
         if is_blood_refusal(msg) {
@@ -691,7 +755,7 @@ priv fn run_host_test_batch(
             if sibling_retries < 4 {
                 let moved_sibling = false
                 for pkg in bad {
-                    if pkg != batch_ns && quarantine_gen_package(root, pkg) is .Some(_) {
+                    if pkg != runner.ns && quarantine_gen_package(root, pkg) is .Some(_) {
                         moved_sibling = true
                     }
                 }
@@ -701,12 +765,9 @@ priv fn run_host_test_batch(
                 }
             }
         }
-        let fallback_items = std.mem.take(mut active)
-        let singles: Vec<HostTestInput> = []
-        for p in move fallback_items { singles.push(move p.input) }
-        run_host_items_individually(root, singles, opts, mut outcomes)?
-        return
+        return active
     }
+    []
 }
 
 /// Runs `blood` in `place.root`, quarantining any stale sibling package under `gen/`
@@ -758,10 +819,28 @@ priv fn run_check_batch(
     rt_src: str,
     items: [BatchItem],
     opts: RunOptions,
+    mut session: Session,
     mut outcomes: Vec<Option<FileTestOutcome>>,
 ) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
-    if items.len() == 0 { return }
-    let active: Vec<BatchItem> = items.to_vec()
+    if items.is_empty() { return }
+    let groups: Vec<Vec<BatchItem>> = [items.to_vec()]
+    let splits = batch_splits(items.len())
+    while !groups.is_empty() {
+        let group = groups.pop() catch { NotFound { .. } => return }
+        let left = check_group(root, move group, mut outcomes)?
+        for it in split_batch(move left, mut groups, mut splits) {
+            outcomes[it.file_idx] = .Some(test_one_file(it.path, root, rt_src, opts, mut session, false)?)
+        }
+    }
+}
+
+/// Checks the packages of `active` with one `blood check`. Returns the ones that have no outcome
+/// yet, when the run failed and names no package of the batch.
+priv fn check_group(
+    root: str,
+    move active: Vec<BatchItem>,
+    mut outcomes: Vec<Option<FileTestOutcome>>,
+) -> Vec<BatchItem> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
     let sibling_retries: u64 = 0
     while active.len() > 0 {
         let bt0 = std.sys.Clock.now()
@@ -774,7 +853,7 @@ priv fn run_check_batch(
             for it in active {
                 outcomes[it.file_idx] = .Some(make_pass_outcome(it, it.front_ns + share))
             }
-            return
+            return []
         }
         let msg = if ran.stderr.trim().len() > 0 { ran.stderr } else { ran.stdout }
         if is_blood_refusal(msg) {
@@ -815,11 +894,9 @@ priv fn run_check_batch(
                 }
             }
         }
-        for it in active {
-            outcomes[it.file_idx] = .Some(test_one_file(it.path, root, rt_src, opts, false)?)
-        }
-        return
+        return active
     }
+    []
 }
 
 priv fn run_test_batch(
@@ -827,10 +904,29 @@ priv fn run_test_batch(
     rt_src: str,
     items: [BatchItem],
     opts: RunOptions,
+    mut session: Session,
     mut outcomes: Vec<Option<FileTestOutcome>>,
 ) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
-    if items.len() == 0 { return }
-    let active: Vec<BatchItem> = items.to_vec()
+    if items.is_empty() { return }
+    let groups: Vec<Vec<BatchItem>> = [items.to_vec()]
+    let splits = batch_splits(items.len())
+    while !groups.is_empty() {
+        let group = groups.pop() catch { NotFound { .. } => return }
+        let left = test_group(root, move group, opts, mut outcomes)?
+        for it in split_batch(move left, mut groups, mut splits) {
+            outcomes[it.file_idx] = .Some(test_one_file(it.path, root, rt_src, opts, mut session, false)?)
+        }
+    }
+}
+
+/// Tests the packages of `active` with one `blood test`. Returns the ones that have no outcome
+/// yet, when the run failed and names no package of the batch.
+priv fn test_group(
+    root: str,
+    move active: Vec<BatchItem>,
+    opts: RunOptions,
+    mut outcomes: Vec<Option<FileTestOutcome>>,
+) -> Vec<BatchItem> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
     let sibling_retries: u64 = 0
     while active.len() > 0 {
         let bt0 = std.sys.Clock.now()
@@ -856,7 +952,7 @@ priv fn run_test_batch(
                 }
                 outcomes[it.file_idx] = .Some(outcome)
             }
-            return
+            return []
         }
         let combined = ""
         if ran.stdout.len() > 0 { combined.push(ran.stdout) }
@@ -902,10 +998,7 @@ priv fn run_test_batch(
                     continue
                 }
             }
-            for it in active {
-                outcomes[it.file_idx] = .Some(test_one_file(it.path, root, rt_src, opts, false)?)
-            }
-            return
+            return active
         }
         let matched_any_fail = for it in active {
             if extract_pkg_failure_block(combined, it.ns) is .Some(_) {
@@ -915,10 +1008,7 @@ priv fn run_test_batch(
             false
         }
         if !matched_any_fail {
-            for it in active {
-                outcomes[it.file_idx] = .Some(test_one_file(it.path, root, rt_src, opts, false)?)
-            }
-            return
+            return active
         }
         let share = batch_elapsed / active.len()
         for it in active {
@@ -949,8 +1039,9 @@ priv fn run_test_batch(
                 outcomes[it.file_idx] = .Some(outcome)
             }
         }
-        return
+        return []
     }
+    []
 }
 
 priv fn make_sealed_denied_outcome(path: str, sites: [lina.elab.CheckSite], denied: [str]) -> FileTestOutcome {
@@ -1039,10 +1130,10 @@ priv fn write_sealed_report_file(report_path: str, rep: SealedReport) needs { st
     std.sys.write_text(report_path, format_sealed_report(rep))?
 }
 
-priv fn test_one_file(path: str, root: str, rt_src: str, opts: RunOptions, emit_output: bool = true) -> FileTestOutcome needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+priv fn test_one_file(path: str, root: str, rt_src: str, opts: RunOptions, mut session: Session, emit_output: bool = true) -> FileTestOutcome needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
     let t0 = std.sys.Clock.now()
     let text = if path == "-" { std.sys.Stdio.read_all_bytes(std.u64.MAX)?.to_str()? } else { std.sys.Fs.read_text(path)? }
-    let out = match compile_collect(path, text, false) {
+    let out = match compile_collect(path, text, mut session) {
         .Ok { emitted } => emitted
         .Refused { refusals, texts } => {
             if emit_output && !opts.json {
@@ -1072,7 +1163,8 @@ priv fn test_one_file(path: str, root: str, rt_src: str, opts: RunOptions, emit_
     let tests_src = if need_cwd { out.tests.clone() } else { "" }
     let prints_in_tests = out.tests.contains("SystemStdio")
     let place = place_of(ns, out.uses_ui, root)
-    let gen_dir = sync_workspace(place, rt_src, ns, out, false)?
+    sync_workspace_once(mut session, place.root, rt_src, workspace_flags_of(out))?
+    let gen_dir = write_generated_package(place, ns, out, false)?
     let stale_runner = std.path.join(gen_dir, "lina_test_runner.blood")
     if !need_cwd && std.sys.Fs.exists(stale_runner)? { std.sys.Fs.remove(stale_runner)? }
     if checks == 0 {
@@ -1129,7 +1221,7 @@ priv fn test_one_file(path: str, root: str, rt_src: str, opts: RunOptions, emit_
     FileTestOutcome { code, refusals, checks: records, machines, sites, completed, error, passed, failed, stdout, stderr }
 }
 
-priv fn exec_check(paths: [str], opts: RunOptions) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+priv fn exec_check(paths: [str], opts: RunOptions, mut session: Session) -> u8 needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
     let t0 = std.sys.Clock.now()
     let files = expand_paths(paths)?
     if files.len() == 0 {
@@ -1155,8 +1247,8 @@ priv fn exec_check(paths: [str], opts: RunOptions) -> u8 needs { std.sys.Process
     let failed: u64 = 0
     for f in files {
         let text = std.sys.Fs.read_text(f)?
-        match compile_collect(f, text, true) {
-            .Ok { warnings, warning_texts, .. } => {
+        match check_program(f, text, true, mut session) {
+            .Ok(FrontProgram { warnings, warning_texts, .. }) => {
                 if !opts.json {
                     if warnings.len() > 0 { print_mapped_refusals(warnings, warning_texts, opts.compact) }
                     std.sys.Stdio.write_out("ok: $f\n")?
@@ -1164,7 +1256,8 @@ priv fn exec_check(paths: [str], opts: RunOptions) -> u8 needs { std.sys.Process
                 for w in move warnings { all_warnings.push(move w) }
                 passed += 1
             }
-            .Refused { refusals, texts, warnings, warning_texts } => {
+            .Refused(.Ok { .. }) => {}
+            .Refused(.Refused { refusals, texts, warnings, warning_texts }) => {
                 if !opts.json {
                     if warnings.len() > 0 { print_mapped_refusals(warnings, warning_texts, opts.compact) }
                     if texts.len() > 0 {
@@ -1214,7 +1307,14 @@ priv fn exec_check(paths: [str], opts: RunOptions) -> u8 needs { std.sys.Process
     }
 }
 
-priv fn exec_test(paths: [str], opts: RunOptions) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, DarwinHostInfo } fails { std.sys.IoError, std.Malformed } {
+/// `base` the first time it is asked for, then `<base>_2`, `<base>_3` and so on.
+priv fn unique_ns(mut seen: Map<str, u64>, base: str) -> str {
+    let n = (seen.lookup(base) ?? 0) + 1
+    seen.insert(base.clone(), n)
+    if n == 1 { base.clone() } else { "${base}_$n" }
+}
+
+priv fn exec_test(paths: [str], opts: RunOptions, mut session: Session) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, DarwinHostInfo } fails { std.sys.IoError, std.Malformed } {
     let .Some(rt_src) = find_runtime_dir() else {
         std.sys.Stdio.eprintln(MISSING_RT_MSG)
         return 2
@@ -1258,7 +1358,7 @@ priv fn exec_test(paths: [str], opts: RunOptions) -> u8 needs { std.sys.Fs, std.
     if files.len() == 1 {
         let f = files[0]
         let solo_root = std.path.join(std.path.join(root, "solo"), namespace_of(f))
-        let out = test_one_file(f, solo_root, rt_src, opts)?
+        let out = test_one_file(f, solo_root, rt_src, opts, mut session)?
         if opts.report is .Some(rep_path) {
             write_sealed_report_file(rep_path, sealed_report_of(f, out))?
         }
@@ -1293,89 +1393,39 @@ priv fn exec_test(paths: [str], opts: RunOptions) -> u8 needs { std.sys.Fs, std.
             let f = files[idx]
             let ft0 = std.sys.Clock.now()
             let text = std.sys.Fs.read_text(f)?
-            let base_ns = resolved_namespace_of(f)
-            let ns = base_ns.clone()
-            let ns_override: Option<str> = match seen_ns.lookup(base_ns) {
-                .Some(prev) => {
-                    let next = prev + 1
-                    seen_ns.insert(base_ns.clone(), next)
-                    let unique = "${base_ns}_$next"
-                    ns = unique.clone()
-                    .Some(unique)
-                }
-                .None => {
-                    seen_ns.insert(base_ns.clone(), 1)
-                    .None
-                }
-            }
-            let out = match compile_collect(f, text, false, ns_override) {
-                .Ok { emitted } => emitted
-                .Refused { refusals, texts } => {
+            let front = match check_program(f, text, false, mut session) {
+                .Ok(p) => p
+                .Refused(.Ok { .. }) => continue
+                .Refused(.Refused { refusals, texts }) => {
                     refusal_texts[idx] = text
                     refusal_sources[idx] = texts
                     outcomes[idx] = .Some(FileTestOutcome { code: 1, refusals, checks: [], completed: false, error: .Some("the file does not compile"), passed: 0, failed: 0 })
                     continue
                 }
             }
+            // UI packages live in `<root>-ui`, so keep their namespaces independent of plain
+            // packages (e.g. `ui/timer.lina` stays `lina_timer` in both folder and full-dir runs).
+            // The checked program already tells which it is, so its package is named once.
+            let base_ns = resolved_namespace_of(f)
+            let ns = if lina.elab.uses_ui(front.checked) { unique_ns(mut seen_ui_ns, base_ns) } else { unique_ns(mut seen_ns, base_ns) }
+            let out = emit_program(f, text, front, ns)
             if opts.sealed && out.reached_host_caps.len() > 0 {
                 outcomes[idx] = .Some(make_sealed_denied_outcome(f, out.check_sites, out.reached_host_caps))
                 continue
             }
-            // UI packages live in `<root>-ui`, so keep their namespaces independent of plain
-            // packages (e.g. `ui/timer.lina` stays `lina_timer` in both folder and full-dir runs).
-            if out.uses_ui {
-                let ui_ns = base_ns.clone()
-                let ui_override: Option<str> = match seen_ui_ns.lookup(base_ns) {
-                    .Some(prev) => {
-                        let next = prev + 1
-                        seen_ui_ns.insert(base_ns.clone(), next)
-                        let unique = "${base_ns}_$next"
-                        ui_ns = unique.clone()
-                        .Some(unique)
-                    }
-                    .None => {
-                        seen_ui_ns.insert(base_ns, 1)
-                        .None
-                    }
-                }
-                if ui_ns != ns {
-                    if compile_collect(f, text, false, ui_override) is .Ok { emitted: re_emitted } {
-                        out = re_emitted
-                        ns = ui_ns
-                    }
-                }
-            }
             let front_ns = std.sys.Clock.now() - ft0
             if out.uses_ui {
-                ui_flags.sys = ui_flags.sys || out.uses_sys
-                ui_flags.regex = ui_flags.regex || out.uses_regex
-                ui_flags.crypto = ui_flags.crypto || out.uses_crypto
-                ui_flags.archive = ui_flags.archive || out.uses_archive
-                ui_flags.http = ui_flags.http || out.uses_http
-                ui_flags.sqlite = ui_flags.sqlite || out.uses_sqlite
-                ui_flags.duckdb = ui_flags.duckdb || out.uses_duckdb
-                ui_flags.tty = ui_flags.tty || out.uses_tty
-                ui_flags.time = ui_flags.time || out.uses_time
-                ui_flags.explore = ui_flags.explore || out.uses_explore
+                ui_flags = ui_flags.union(workspace_flags_of(out))
                 ui_prepared.push(PreparedTest { file_idx: idx, path: f.clone(), ns, front_ns, out })
             } else {
-                plain_flags.sys = plain_flags.sys || out.uses_sys
-                plain_flags.regex = plain_flags.regex || out.uses_regex
-                plain_flags.crypto = plain_flags.crypto || out.uses_crypto
-                plain_flags.archive = plain_flags.archive || out.uses_archive
-                plain_flags.http = plain_flags.http || out.uses_http
-                plain_flags.sqlite = plain_flags.sqlite || out.uses_sqlite
-                plain_flags.duckdb = plain_flags.duckdb || out.uses_duckdb
-                plain_flags.tty = plain_flags.tty || out.uses_tty
-                plain_flags.time = plain_flags.time || out.uses_time
-                plain_flags.explore = plain_flags.explore || out.uses_explore
+                plain_flags = plain_flags.union(workspace_flags_of(out))
                 plain_prepared.push(PreparedTest { file_idx: idx, path: f.clone(), ns, front_ns, out })
             }
         }
         let jobs = resolve_test_jobs(opts.jobs, HOST_TEST_CHILD_PEAK_BYTES)
         let taken_ns: Vec<str> = []
         if plain_prepared.len() > 0 {
-            sync_workspace_shared(root, rt_src, plain_flags)?
+            sync_workspace_once(mut session, root, rt_src, plain_flags)?
             let check_items: Vec<BatchItem> = []
             let test_items: Vec<BatchItem> = []
             let host_items: Vec<HostTestInput> = []
@@ -1427,13 +1477,13 @@ priv fn exec_test(paths: [str], opts: RunOptions) -> u8 needs { std.sys.Fs, std.
                 }
                 if item.checks == 0 { check_items.push(item) } else { test_items.push(item) }
             }
-            run_check_batch(root, rt_src, check_items, opts, mut outcomes)?
-            run_test_batch(root, rt_src, test_items, opts, mut outcomes)?
+            run_check_batch(root, rt_src, check_items, opts, mut session, mut outcomes)?
+            run_test_batch(root, rt_src, test_items, opts, mut session, mut outcomes)?
             run_host_test_batch(root, host_items, opts, jobs, taken_ns, mut outcomes)?
         }
         if ui_prepared.len() > 0 {
             let ui_root = "${root}-ui"
-            sync_workspace_shared(ui_root, rt_src, ui_flags)?
+            sync_workspace_once(mut session, ui_root, rt_src, ui_flags)?
             let check_items: Vec<BatchItem> = []
             let test_items: Vec<BatchItem> = []
             let host_items: Vec<HostTestInput> = []
@@ -1485,8 +1535,8 @@ priv fn exec_test(paths: [str], opts: RunOptions) -> u8 needs { std.sys.Fs, std.
                 }
                 if item.checks == 0 { check_items.push(item) } else { test_items.push(item) }
             }
-            run_check_batch(ui_root, rt_src, check_items, opts, mut outcomes)?
-            run_test_batch(ui_root, rt_src, test_items, opts, mut outcomes)?
+            run_check_batch(ui_root, rt_src, check_items, opts, mut session, mut outcomes)?
+            run_test_batch(ui_root, rt_src, test_items, opts, mut session, mut outcomes)?
             run_host_test_batch(ui_root, host_items, opts, jobs, taken_ns, mut outcomes)?
         }
         for idx in 0..files.len() {
@@ -1638,7 +1688,7 @@ priv fn build_shared_program(place: Place, rt_src: str, pkg: str, ns: str, out: 
     build_run_program(place, rt_src, pkg, ns, out)?
 }
 
-priv fn exec_run_or_build(path: str, is_build: bool, output: Option<str>, target: Option<str>, emit_opt: Option<str>, run_args: [str], reload: Reload) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, DarwinHostInfo } fails { std.sys.IoError, std.Malformed } {
+priv fn exec_run_or_build(path: str, is_build: bool, output: Option<str>, target: Option<str>, emit_opt: Option<str>, run_args: [str], reload: Reload, mut session: Session) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, DarwinHostInfo } fails { std.sys.IoError, std.Malformed } {
     if !is_build {
         if run_if_fresh(path, run_args)? is .Some(code) { return code }
     }
@@ -1646,7 +1696,7 @@ priv fn exec_run_or_build(path: str, is_build: bool, output: Option<str>, target
     // `ns` names the files of this program, `pkg` the generated package that holds its code.
     let ns = resolved_namespace_of(path)
     let pkg = if is_build { ns.clone() } else { run_package_of(path) }
-    let .Some((out, win_opts, sources)) = compile_with_opts(path, text, false, is_build, .Some(pkg.clone())) else { return 1 }
+    let .Some((out, win_opts, sources)) = compile_with_opts(path, text, false, mut session, is_build, .Some(pkg.clone())) else { return 1 }
     let uses_ui = out.uses_ui
     let resolved_target = blood_target(target)
     let kind: Artifact = if is_build { artifact_of(out, resolved_target, emit_opt) } else { .Program }
@@ -1655,7 +1705,7 @@ priv fn exec_run_or_build(path: str, is_build: bool, output: Option<str>, target
         // `lina run x.test.lina` is how the owner's test runners start a suite.
         if !is_build && out.checks > 0 {
             let only: Vec<str> = [path.clone()]
-            return exec_test(only, RunOptions {})?
+            return exec_test(only, RunOptions {}, mut session)?
         }
         let verb = if is_build { "build" } else { "run" }
         std.sys.Stdio.eprintln("lina: $path has no top-level statements to $verb")
@@ -1720,7 +1770,8 @@ priv fn exec_run_or_build(path: str, is_build: bool, output: Option<str>, target
 
 priv fn watch_loop(paths: [str], is_test: bool, options: RunOptions) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, DarwinHostInfo } fails { std.sys.IoError, std.Malformed } {
     let tty = std.sys.Stdio.is_tty(1)
-    let snap = snapshot_paths(paths)
+    let session = Session.new()
+    let watch = FileWatch.new(paths)
     let label = std.text.join(paths.to_vec(), " ")
     let run_once = RunOptions { compact: options.compact, json: options.json, watch: false, jobs: options.jobs, sealed: options.sealed, report: options.report.clone() }
     loop {
@@ -1729,23 +1780,17 @@ priv fn watch_loop(paths: [str], is_test: bool, options: RunOptions) -> u8 needs
         }
         let t0 = std.sys.Clock.now()
         let code = if is_test {
-            exec_test(paths, run_once)?
+            exec_test(paths, run_once, mut session)?
         } else {
-            exec_check(paths, run_once)?
+            exec_check(paths, run_once, mut session)?
         }
         let elapsed = std.sys.Clock.now() - t0
         if !options.json {
             let status = if code == 0u8 { "pass" } else { "fail" }
-            std.sys.Stdio.write_out("watch: $status in ${format_verdict_time(elapsed)} (watching $label, poll ${WATCH_POLL_MS}ms)\n")?
+            std.sys.Stdio.write_out("watch: $status in ${format_verdict_time(elapsed)} (watching $label)\n")?
         }
-        loop {
-            std.sys.Clock.sleep(std.time.millis(WATCH_POLL_MS))
-            let next = snapshot_paths(paths)
-            if stamps_changed(snap, next) {
-                snap = next
-                break
-            }
-        }
+        watch.wait(session.loaded)
+        session.next_run()
     }
     0
 }
@@ -1754,23 +1799,18 @@ priv fn watch_loop(paths: [str], is_test: bool, options: RunOptions) -> u8 needs
 /// gets the next build number, which an open page watches for.
 priv fn build_watch_loop(path: str, output: Option<str>, target: Option<str>, emit_opt: Option<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, DarwinHostInfo } fails { std.sys.IoError, std.Malformed } {
     let paths: Vec<str> = [path.clone()]
-    let snap = snapshot_paths(paths)
+    let session = Session.new()
+    let watch = FileWatch.new(paths)
     let build: u64 = 0
     loop {
         build += 1
         let t0 = std.sys.Clock.now()
-        let code = exec_run_or_build(path, true, output, target, emit_opt, [], .OnRebuild { build })?
+        let code = exec_run_or_build(path, true, output, target, emit_opt, [], .OnRebuild { build }, mut session)?
         let elapsed = std.sys.Clock.now() - t0
         let status = if code == 0u8 { "built" } else { "failed" }
-        std.sys.Stdio.write_out("watch: $status in ${format_verdict_time(elapsed)} (watching $path, poll ${WATCH_POLL_MS}ms)\n")?
-        loop {
-            std.sys.Clock.sleep(std.time.millis(WATCH_POLL_MS))
-            let next = snapshot_paths(paths)
-            if stamps_changed(snap, next) {
-                snap = next
-                break
-            }
-        }
+        std.sys.Stdio.write_out("watch: $status in ${format_verdict_time(elapsed)} (watching $path)\n")?
+        watch.wait(session.loaded)
+        session.next_run()
     }
     0
 }
@@ -1778,7 +1818,7 @@ priv fn build_watch_loop(path: str, output: Option<str>, target: Option<str>, em
 priv fn exec_eval(code: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process } fails { std.sys.IoError, std.Malformed } {
     let path = "<eval>"
     let ns = "eval"
-    let out = match compile_collect(path, code, false, .Some(ns.clone())) {
+    let out = match compile_collect(path, code, mut Session.new(), .Some(ns.clone())) {
         .Ok { emitted, .. } => emitted
         .Refused { refusals, texts } => {
             if texts.len() > 0 {
@@ -1813,7 +1853,7 @@ priv fn exec_eval(code: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdi
     run_stream_stderr(bin_path, [], ns, path, line_table, test_line_table)?
 }
 
-priv fn dispatch(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, DarwinHostInfo } fails { std.sys.IoError, std.Malformed } {
+priv fn dispatch(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Poll, DarwinHostInfo } fails { std.sys.IoError, std.Malformed } {
     let parsed = try parse_args(args)
     let .Ok(cmd) = parsed else {
         if parsed is .Err(e) { std.sys.Stdio.eprintln("lina: $e") }
@@ -1831,7 +1871,7 @@ priv fn dispatch(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Std
         }
         .Meta { args: meta_args } => exec_meta(meta_args)?
         .Check { paths, options } => {
-            if options.watch { watch_loop(paths, false, options)? } else { exec_check(paths, options)? }
+            if options.watch { watch_loop(paths, false, options)? } else { exec_check(paths, options, mut Session.new())? }
         }
         .Core { paths, census } => {
             if census {
@@ -1856,7 +1896,7 @@ priv fn dispatch(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Std
                 std.sys.Stdio.eprintln("lina: `test -` cannot watch standard input")
                 return 2
             }
-            if options.watch { watch_loop(paths, true, options)? } else { exec_test(paths, options)? }
+            if options.watch { watch_loop(paths, true, options)? } else { exec_test(paths, options, mut Session.new())? }
         }
         .Run { path, args: run_args, engine, json } => {
             // The native build is the default: it is kept, so a tool that is run often pays
@@ -1876,11 +1916,11 @@ priv fn dispatch(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Std
                 for arg in run_args { argv.push(arg.clone()) }
                 return run_inherit(vm, argv)?
             }
-            exec_run_or_build(path, false, .None, .None, .None, run_args, .Never)?
+            exec_run_or_build(path, false, .None, .None, .None, run_args, .Never, mut Session.new())?
         }
         .Eval { code } => exec_eval(code)?
         .Build { path, output, target, emit, watch } => {
-            if watch { build_watch_loop(path, output, target, emit)? } else { exec_run_or_build(path, true, output, target, emit, [], .Never)? }
+            if watch { build_watch_loop(path, output, target, emit)? } else { exec_run_or_build(path, true, output, target, emit, [], .Never, mut Session.new())? }
         }
         .New { name, with_ui } => {
             match (try create_starter(name, with_ui)) {
@@ -1897,7 +1937,7 @@ priv fn dispatch(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Std
         .Migrate { paths, write } => exec_migrate(paths, write)?
         .Sheet { path, output, font, scale } => exec_sheet(path, output, font, scale)?
         .Explore { path, options } => exec_explore(path, options)?
-        .Lsp => lina.lsp.run_stdio_with_std(find_std_dir())?
+        .Lsp => lina.lsp.run_stdio(find_std_dir())?
     }
 }
 
