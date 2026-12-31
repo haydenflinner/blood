@@ -62,6 +62,13 @@ entry per job and a summary. Independent jobs continue after a refusal.
 Exit codes are 0 for success, 1 for stale or refused inputs and 2 for
 usage or job I/O errors.
 
+## Dictionaries
+
+`{T}` is a JS object and `{K: V}` is a `Map`, so `.keys()`, `.len()` and `.get(k)` differ.
+The emitter picks the form from written types: a parameter, an annotated `let`, a field, a
+function result, and what `d.get(k) ?? {:}` finds in a dictionary of such a type
+(`fixtures/dict_fallback.lina`).
+
 ## Values and sharing
 
 A Lina value is a copy, while a JS array or object is shared. The emitter
