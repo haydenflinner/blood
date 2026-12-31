@@ -1,0 +1,525 @@
+// `std::xml`: a well-formed XML 1.0 document as a tree, with namespaces.
+//
+//   let doc = xml::parse("<D:multistatus xmlns:D=\"DAV:\"><D:href>/a%20b</D:href></D:multistatus>")?
+//   xml::find_all(doc, "href", "DAV:").map(|e| xml::text_content(e))     ["/a%20b"]
+//   xml::attr(e, "href", "http://www.w3.org/1999/xlink")
+//   f"<p title=\"{xml::escape(title)}\">{xml::escape(body)}</p>"
+//
+// Search by the name after the prefix, and by namespace when it matters: the writer of a document
+// chooses the prefixes, so `D:href`, `d:href` and `href` can be the same element.
+//
+// A document that is not well formed is refused with the place: a tag that is not closed or closes
+// another one, a cut-off file, two roots, a repeated attribute, a prefix with no namespace, an
+// unknown entity. A `<!DOCTYPE ..>` is read over and its entities are not known, so a document
+// cannot grow while it is read or name other files. Elements go at most 200 deep.
+//
+// Plain Lina: the same answer in a native build, the VM, WebAssembly and `tsgen` output.
+
+/// Why a document was refused. `line` and `col` count from 1, and `col` counts characters.
+/// `message` is the whole text to show, and says the place too.
+pub struct XmlError { line: int, col: int, message: str }
+
+impl Show for XmlError { fn show(self) -> str { self.message } }
+
+/// `name` is as written (`xlink:href`), `local` is the part after the prefix, and `space` is the
+/// namespace, or "" for none. An attribute with no prefix is in no namespace. `xmlns` attributes
+/// are in the list too, in `http://www.w3.org/2000/xmlns/`.
+pub struct Attr { name: str, space: str, local: str, value: str }
+
+/// `nodes` has the text as well as the elements inside, in order.
+pub struct Element { name: str, space: str, local: str, attrs: [Attr], nodes: [Node] }
+
+/// Text has its entities decoded and its line breaks as `\n`. `CDATA` is text, and no two texts
+/// are next to each other. `Pi` is the target and the data of a `<?target data?>`.
+pub enum Node {
+    Elem(Element)
+    Text(str)
+    Comment(str)
+    Pi(str, str)
+}
+
+const XML_SPACE: str = "http://www.w3.org/XML/1998/namespace"
+const XMLNS_SPACE: str = "http://www.w3.org/2000/xmlns/"
+/// A function that calls itself for each level then fits in the 256 calls that the VM allows.
+const MAX_DEPTH: int = 200
+
+const LT: int = 60
+const GT: int = 62
+const SLASH: int = 47
+const BANG: int = 33
+const ASK: int = 63
+const AMP: int = 38
+const ENTITIES: [(str, int)] = [("lt", LT), ("gt", GT), ("amp", AMP), ("quot", 34), ("apos", 39)]
+
+// ── Parsing ──────────────────────────────────────────────────────────
+
+/// An element that is not closed yet, and what a tag inside it can see.
+struct Open { elem: Element, at: int, spaces: [(str, str)], text: [str] }
+
+/// The attributes of a tag and the place after it.
+struct Tag { name: str, attrs: [Attr], closed: bool, end: int }
+
+/// The root element of `text`. Comments and `<?..?>` outside the root are read over.
+pub fn parse(text: str) -> Element!XmlError {
+    let bs = text.bytes()
+    let n = bs.len()
+    check_characters(bs)?
+    let first = after_mark(bs)
+    let i = first
+    let open: [Open] = []
+    let root: Element? = null
+    let doctype = false
+    while i < n {
+        if bs[i] != LT {
+            let end = i
+            while end < n && bs[end] != LT { end += 1 }
+            if open.len() == 0 {
+                for k in i..end { if !is_space(bs[k]) { raise refused(bs, k, "text outside the root element") } }
+            } else {
+                let piece = decoded(bs, i, end, false)?
+                open[open.len() - 1].text.push(piece)
+            }
+            i = end
+        } else if starts(bs, i, "<!--") {
+            let end = find(bs, i + 4, "--")
+            if end < 0 { raise refused(bs, i, "this comment is not closed") }
+            if end + 2 >= n || bs[end + 2] != GT { raise refused(bs, end, "`--` inside a comment") }
+            if open.len() > 0 { add(&open, Node::Comment(lines(bs, i + 4, end))) }
+            i = end + 3
+        } else if starts(bs, i, "<![CDATA[") {
+            if open.len() == 0 { raise refused(bs, i, "text outside the root element") }
+            let end = find(bs, i + 9, "]]>")
+            if end < 0 { raise refused(bs, i, "this `<![CDATA[` is not closed") }
+            open[open.len() - 1].text.push(lines(bs, i + 9, end))
+            i = end + 3
+        } else if starts(bs, i, "<!DOCTYPE") {
+            if doctype || root != null || open.len() > 0 { raise refused(bs, i, "a `<!DOCTYPE` comes once, before the root element") }
+            doctype = true
+            i = after_doctype(bs, i)?
+        } else if starts(bs, i, "<?") {
+            let end = find(bs, i + 2, "?>")
+            if end < 0 { raise refused(bs, i, "this `<?` is not closed") }
+            let stop = name_end(bs, i + 2)
+            if stop == i + 2 || (stop != end && !is_space(bs[stop])) { raise refused(bs, i, "`<?` needs a name after it") }
+            let target = utf8(bs, i + 2, stop)
+            if target.to_lower() == "xml" && (i != first || target != "xml") {
+                raise refused(bs, i, "`<?xml` can only be the first thing in the document")
+            }
+            if open.len() > 0 { add(&open, Node::Pi(target, lines(bs, past_space(bs, stop).min(end), end))) }
+            i = end + 2
+        } else if starts(bs, i, "</") {
+            let stop = name_end(bs, i + 2)
+            let end = past_space(bs, stop)
+            if end >= n { raise refused(bs, i, "this tag has no `>`") }
+            if stop == i + 2 || bs[end] != GT { raise refused(bs, i, "a closing tag is `</name>`") }
+            let name = utf8(bs, i + 2, stop)
+            if open.len() == 0 { raise refused(bs, i, f"`</{name}>` closes nothing") }
+            flush(&open)
+            let done = open.pop()!
+            if done.elem.name != name {
+                raise refused(bs, i, f"`</{name}>` comes before the end of `<{done.elem.name}>` from line {place(bs, done.at).0}")
+            }
+            if open.len() == 0 { root = done.elem } else { open[open.len() - 1].elem.nodes.push(Node::Elem(done.elem)) }
+            i = end + 1
+        } else {
+            if root != null { raise refused(bs, i, "a document has one root element, and this is a second") }
+            if open.len() == MAX_DEPTH { raise refused(bs, i, f"elements are more than {MAX_DEPTH} deep") }
+            let tag = read_tag(bs, i)?
+            let outer: [(str, str)] = if open.len() == 0 { [("xml", XML_SPACE), ("xmlns", XMLNS_SPACE)] } else { open[open.len() - 1].spaces }
+            let spaces = with_declared(bs, i, outer, tag.attrs)?
+            let elem = named(bs, i, tag, spaces)?
+            if open.len() > 0 { flush(&open) }
+            if !tag.closed {
+                open.push(Open { elem, at: i, spaces, text: [] })
+            } else if open.len() == 0 {
+                root = elem
+            } else {
+                open[open.len() - 1].elem.nodes.push(Node::Elem(elem))
+            }
+            i = tag.end
+        }
+    }
+    if open.len() > 0 {
+        let last = open[open.len() - 1]
+        raise refused(bs, last.at, f"`<{last.elem.name}>` is not closed")
+    }
+    if root == null { raise refused(bs, n, "there is no root element") }
+    root!
+}
+
+/// Puts `node` in the innermost open element, after the text before it.
+fn add(inout open: [Open], node: Node) {
+    flush(&open)
+    open[open.len() - 1].elem.nodes.push(node)
+}
+
+/// Makes one text of the pieces since the last node.
+fn flush(inout open: [Open]) {
+    let top = open.len() - 1
+    if open[top].text.len() == 0 { return }
+    let whole = open[top].text.join("")
+    if whole != "" { open[top].elem.nodes.push(Node::Text(whole)) }
+    open[top].text = []
+}
+
+/// The tag at `at`, up to its `>` or `/>`. The attributes have no namespaces yet.
+@scans
+fn read_tag(bs: [int], at: int) -> Tag!XmlError {
+    let n = bs.len()
+    let i = name_end(bs, at + 1)
+    if i == at + 1 { raise refused(bs, at, "`<` starts a tag; write the character as `&lt;`") }
+    let name = utf8(bs, at + 1, i)
+    let attrs: [Attr] = []
+    while true {
+        let from = past_space(bs, i)
+        if from >= n { raise refused(bs, at, "this tag has no `>`") }
+        if bs[from] == GT { return Tag { name, attrs, closed: false, end: from + 1 } }
+        if bs[from] == SLASH {
+            if from + 1 >= n { raise refused(bs, at, "this tag has no `>`") }
+            if bs[from + 1] != GT { raise refused(bs, from, "`/` in a tag comes just before the `>`") }
+            return Tag { name, attrs, closed: true, end: from + 2 }
+        }
+        let stop = name_end(bs, from)
+        if stop == from { raise refused(bs, from, "this character cannot be in a tag") }
+        if from == i { raise refused(bs, from, "a space comes before each attribute") }
+        let key = utf8(bs, from, stop)
+        let eq = past_space(bs, stop)
+        if eq < n && bs[eq] != 61 { raise refused(bs, from, f"the attribute `{key}` has no value") }
+        let quote = past_space(bs, eq + 1)
+        if quote >= n { raise refused(bs, at, "this tag has no `>`") }
+        if bs[quote] != 34 && bs[quote] != 39 { raise refused(bs, quote, "the value of an attribute is in quotes") }
+        let end = quote + 1
+        while end < n && bs[end] != bs[quote] {
+            if bs[end] == LT { raise refused(bs, end, "`<` in an attribute; write it as `&lt;`") }
+            end += 1
+        }
+        if end == n { raise refused(bs, quote, "this quote is not closed") }
+        let value = decoded(bs, quote + 1, end, true)?
+        attrs.push(Attr { name: key, space: "", local: key, value })
+        i = end + 1
+    }
+    raise refused(bs, at, "this tag has no `>`")
+}
+
+/// `outer` with the prefixes that `attrs` declare. The last one of a prefix counts. "" is the
+/// prefix of elements that have none.
+fn with_declared(bs: [int], at: int, outer: [(str, str)], attrs: [Attr]) -> [(str, str)]!XmlError {
+    let declares = false
+    for a in attrs { if a.name == "xmlns" || a.name.starts_with("xmlns:") { declares = true } }
+    if !declares { return outer }
+    let out: [(str, str)] = []
+    for s in outer { out.push(s) }
+    for a in attrs {
+        if a.name != "xmlns" && !a.name.starts_with("xmlns:") { continue }
+        let prefix = if a.name == "xmlns" { "" } else { a.name.strip_prefix("xmlns:") ?? "" }
+        if a.value == "" && prefix != "" { raise refused(bs, at, f"the prefix `{prefix}` has an empty namespace") }
+        if prefix == "xmlns" || (prefix == "xml") != (a.value == XML_SPACE) || a.value == XMLNS_SPACE {
+            raise refused(bs, at, f"`{a.name}` cannot have this namespace")
+        }
+        out.push((prefix, a.value))
+    }
+    out
+}
+
+/// The element of `tag`, with the namespace of each name.
+fn named(bs: [int], at: int, tag: Tag, spaces: [(str, str)]) -> Element!XmlError {
+    let whole = split_name(bs, at, tag.name)?
+    let space = space_of(bs, at, whole.0, spaces)?
+    let attrs: [Attr] = []
+    let seen: {str: bool} = {:}
+    for a in tag.attrs {
+        let part = split_name(bs, at, a.name)?
+        // `xmlns` alone is in the same namespace as `xmlns:p`.
+        let own = if a.name == "xmlns" { XMLNS_SPACE } else if part.0 == "" { "" } else { space_of(bs, at, part.0, spaces)? }
+        let key = f"{own} {part.1}"
+        if seen.contains_key(key) { raise refused(bs, at, f"`<{tag.name}>` has the attribute `{a.name}` twice") }
+        seen[key] = true
+        attrs.push(Attr { name: a.name, space: own, local: part.1, value: a.value })
+    }
+    Element { name: tag.name, space, local: whole.1, attrs, nodes: [] }
+}
+
+/// The prefix, or "", and the rest.
+fn split_name(bs: [int], at: int, name: str) -> (str, str)!XmlError {
+    if !name.contains(":") { return ("", name) }
+    let parts = name.split(":")
+    if parts.len() != 2 || parts[0] == "" || parts[1] == "" { raise refused(bs, at, f"`{name}` is not a name with one prefix") }
+    (parts[0], parts[1])
+}
+
+fn space_of(bs: [int], at: int, prefix: str, spaces: [(str, str)]) -> str!XmlError {
+    let k = spaces.len() - 1
+    while k >= 0 {
+        if spaces[k].0 == prefix { return spaces[k].1 }
+        k -= 1
+    }
+    if prefix != "" { raise refused(bs, at, f"the prefix `{prefix}` has no namespace (`xmlns:{prefix}`)") }
+    ""
+}
+
+/// The place after a `<!DOCTYPE ..>`. Its declarations can be in `[ ]`, with quotes and comments.
+@scans
+fn after_doctype(bs: [int], at: int) -> int!XmlError {
+    let n = bs.len()
+    let i = at + 9
+    if i < n && !is_space(bs[i]) { raise refused(bs, at, "`<!DOCTYPE` needs a name after it") }
+    let inside = false
+    while i < n {
+        let b = bs[i]
+        let end = i
+        if b == GT && !inside { return i + 1 }
+        if b == 91 { inside = true }
+        if b == 93 { inside = false }
+        if b == 34 || b == 39 {
+            end = i + 1
+            while end < n && bs[end] != b { end += 1 }
+        } else if b == LT && starts(bs, i, "<!--") {
+            end = find(bs, i + 4, "-->")
+        } else if b == LT && starts(bs, i, "<?") {
+            end = find(bs, i + 2, "?>")
+        }
+        if end < 0 { raise refused(bs, i, "this is not closed") }
+        i = end + 1
+    }
+    raise refused(bs, at, "this `<!DOCTYPE` is not closed")
+}
+
+// ── Text ─────────────────────────────────────────────────────────────
+
+/// The text of `from..to` with entities decoded. In an attribute a line break or a tab is a space.
+@scans
+fn decoded(bs: [int], from: int, to: int, attr: bool) -> str!XmlError {
+    let plain = true
+    for i in from..to {
+        let b = bs[i]
+        if b == AMP || b == 13 || (attr && b < 32) { plain = false }
+        if b == GT && !attr && i >= from + 2 && bs[i - 1] == 93 && bs[i - 2] == 93 {
+            raise refused(bs, i - 2, "`]]>` outside a `CDATA`; write it as `]]&gt;`")
+        }
+    }
+    if plain { return utf8(bs, from, to) }
+    let out: [int] = []
+    let i = from
+    while i < to {
+        let b = bs[i]
+        if b == AMP {
+            let end = i + 1
+            while end < to && bs[end] != 59 && end - i < 12 { end += 1 }
+            if end >= to || bs[end] != 59 { raise refused(bs, i, "`&` starts an entity; write the character as `&amp;`") }
+            for v in entity(bs, i, end)? { out.push(v) }
+            i = end + 1
+        } else {
+            // `\r\n` and a `\r` alone are one line break.
+            if b != 13 || i + 1 >= to || bs[i + 1] != 10 { out.push(if b >= 32 { b } else if attr { 32 } else if b == 13 { 10 } else { b }) }
+            i += 1
+        }
+    }
+    utf8(out, 0, out.len())
+}
+
+/// The bytes of the entity `&..;` from `at` to the `;` at `end`.
+@scans
+fn entity(bs: [int], at: int, end: int) -> [int]!XmlError {
+    let name = utf8(bs, at + 1, end)
+    for known in ENTITIES { if name == known.0 { return [known.1] } }
+    if !name.starts_with("#") { raise refused(bs, at, f"the entity `&{name};` is not known") }
+    let hex = name.starts_with("#x")
+    let from = if hex { at + 3 } else { at + 2 }
+    let cp = if from < end { 0 } else { -1 }
+    for i in from..end {
+        let v = digit(bs[i])
+        if v < 0 || (!hex && v > 9) || cp < 0 { cp = -1 } else { cp = (cp * (if hex { 16 } else { 10 }) + v).min(1114112) }
+    }
+    let fine = cp == 9 || cp == 10 || cp == 13 || (cp >= 32 && cp < 55296) || (cp >= 57344 && cp < 65534) || (cp >= 65536 && cp < 1114112)
+    if !fine { raise refused(bs, at, f"`&{name};` is not a character") }
+    encoded(cp)
+}
+
+fn encoded(cp: int) -> [int] {
+    if cp < 128 { return [cp] }
+    if cp < 2048 { return [192 + cp div 64, 128 + cp mod 64] }
+    if cp < 65536 { return [224 + cp div 4096, 128 + cp div 64 mod 64, 128 + cp mod 64] }
+    [240 + cp div 262144, 128 + cp div 4096 mod 64, 128 + cp div 64 mod 64, 128 + cp mod 64]
+}
+
+/// `text` for an element or a quoted attribute. `\r` is written as `&#13;`, since a reader takes a
+/// plain one for a line break. In an attribute a reader makes a space of `\n` and tab.
+pub fn escape(text: str) -> str {
+    text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;").replace("'", "&#39;").replace("\r", "&#13;")
+}
+
+// ── Reading a tree ───────────────────────────────────────────────────
+
+/// All text inside `e`, in order, also that of the elements inside.
+pub fn text_content(e: Element) -> str {
+    let out: [str] = []
+    add_text(e, &out)
+    out.join("")
+}
+
+fn add_text(e: Element, inout out: [str]) {
+    for node in e.nodes {
+        match node {
+            Node::Elem(inner) => { add_text(inner, &out) }
+            Node::Text(t) => { out.push(t) }
+            _ => {}
+        }
+    }
+}
+
+/// The value of the attribute `local` in the namespace `space`, which is none for most.
+pub fn attr(e: Element, local: str, space: str = "") -> str? {
+    for a in e.attrs { if a.local == local && a.space == space { return a.value } }
+    null
+}
+
+/// The elements just inside `e`: those named `local`, in the namespace `space` or, if that is
+/// null, in any.
+pub fn children(e: Element, local: str, space: str? = null) -> [Element] {
+    let out: [Element] = []
+    for node in e.nodes {
+        match node {
+            Node::Elem(inner) => { if is_named(inner, local, space) { out.push(inner) } }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// The first of `children`.
+pub fn child(e: Element, local: str, space: str? = null) -> Element? {
+    for node in e.nodes {
+        match node {
+            Node::Elem(inner) => { if is_named(inner, local, space) { return inner } }
+            _ => {}
+        }
+    }
+    null
+}
+
+/// The elements at any depth inside `e`, in the order of their start tags. `e` is not one.
+pub fn find_all(e: Element, local: str, space: str? = null) -> [Element] {
+    let out: [Element] = []
+    add_found(e, local, space, &out)
+    out
+}
+
+fn add_found(e: Element, local: str, space: str?, inout out: [Element]) {
+    for node in e.nodes {
+        match node {
+            Node::Elem(inner) => {
+                if is_named(inner, local, space) { out.push(inner) }
+                add_found(inner, local, space, &out)
+            }
+            _ => {}
+        }
+    }
+}
+
+fn is_named(e: Element, local: str, space: str?) -> bool { e.local == local && (space == null || e.space == space!) }
+
+// ── Bytes ────────────────────────────────────────────────────────────
+
+fn check_characters(bs: [int]) -> ()!XmlError {
+    for i in 0..bs.len() {
+        let b = bs[i]
+        if (b < 32 && !is_space(b)) || (b >= 190 && b < 192 && i >= 2 && bs[i - 1] == 191 && bs[i - 2] == 239) {
+            raise refused(bs, if b < 32 { i } else { i - 2 }, "a character that XML does not allow")
+        }
+    }
+}
+
+fn is_space(b: int) -> bool { b == 32 || b == 10 || b == 9 || b == 13 }
+
+@scans
+fn past_space(bs: [int], from: int) -> int {
+    let i = from
+    while i < bs.len() && is_space(bs[i]) { i += 1 }
+    i
+}
+
+/// The end of the name that starts at `from`, or `from` if none does.
+@scans
+fn name_end(bs: [int], from: int) -> int {
+    let i = from
+    while i < bs.len() {
+        let b = bs[i]
+        if b < 128 {
+            let letter = (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || b == 95 || b == 58
+            if !letter && (i == from || !((b >= 48 && b <= 57) || b == 45 || b == 46)) { return i }
+            i += 1
+        } else {
+            let size = if b < 224 { 2 } else if b < 240 { 3 } else { 4 }
+            let cp = if size == 2 { b - 192 } else if size == 3 { b - 224 } else { b - 240 }
+            for k in 1..size { cp = cp * 64 + bs[i + k] - 128 }
+            if !name_character(cp, i == from) { return i }
+            i += size
+        }
+    }
+    i
+}
+
+fn name_character(cp: int, first: bool) -> bool {
+    if !first && (cp == 183 || (cp >= 768 && cp <= 879) || cp == 8255 || cp == 8256) { return true }
+    (cp >= 192 && cp <= 767 && cp != 215 && cp != 247) || (cp >= 880 && cp <= 8191 && cp != 894)
+        || cp == 8204 || cp == 8205 || (cp >= 8304 && cp <= 8591) || (cp >= 11264 && cp <= 12271)
+        || (cp >= 12289 && cp <= 55295) || (cp >= 63744 && cp <= 64975) || (cp >= 65008 && cp <= 65533)
+        || (cp >= 65536 && cp <= 983039)
+}
+
+fn digit(b: int) -> int {
+    if b >= 48 && b <= 57 { return b - 48 }
+    if b >= 65 && b <= 70 { return b - 55 }
+    if b >= 97 && b <= 102 { return b - 87 }
+    -1
+}
+
+@scans
+fn starts(bs: [int], at: int, word: str) -> bool {
+    let w = word.bytes()
+    if at + w.len() > bs.len() { return false }
+    for k in 0..w.len() { if bs[at + k] != w[k] { return false } }
+    true
+}
+
+/// The first place of `word` from `from` on, or -1.
+@scans
+fn find(bs: [int], from: int, word: str) -> int {
+    let w = word.bytes()
+    let i = from
+    while i + w.len() <= bs.len() {
+        if bs[i] == w[0] {
+            let k = 1
+            while k < w.len() && bs[i + k] == w[k] { k += 1 }
+            if k == w.len() { return i }
+        }
+        i += 1
+    }
+    -1
+}
+
+fn after_mark(bs: [int]) -> int { if bs.len() >= 3 && bs[0] == 239 && bs[1] == 187 && bs[2] == 191 { 3 } else { 0 } }
+
+/// The text of `from..to`, which starts and ends between characters.
+fn utf8(bs: [int], from: int, to: int) -> str { if from >= to { "" } else { str::from_bytes(bs.slice(from, to)) ?? "" } }
+
+/// The text of `from..to` with each line break as `\n`.
+fn lines(bs: [int], from: int, to: int) -> str { utf8(bs, from, to).replace("\r\n", "\n").replace("\r", "\n") }
+
+/// The line and the column of byte `at`.
+fn place(bs: [int], at: int) -> (int, int) {
+    let line = 1
+    let col = 1
+    for i in after_mark(bs)..at {
+        if bs[i] == 10 {
+            line += 1
+            col = 1
+        } else if bs[i] < 128 || bs[i] >= 192 { col += 1 }
+    }
+    (line, col)
+}
+
+fn refused(bs: [int], at: int, why: str) -> XmlError {
+    let p = place(bs, at)
+    XmlError { line: p.0, col: p.1, message: f"xml: line {p.0}, column {p.1}: {why}" }
+}

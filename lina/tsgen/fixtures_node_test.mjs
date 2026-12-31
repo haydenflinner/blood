@@ -4,7 +4,7 @@
 //   node lina/tsgen/fixtures_node_test.mjs TSGEN
 //
 // TSGEN is the emitter (`blood build lina.tsgen.main -o TSGEN`). The script emits each
-// fixture and then checks seven things.
+// fixture and then checks eight things.
 //
 // 1. Every check of every fixture holds in Node. `fixtures/int_bits.lina`,
 //    `fixtures/lists.lina` and `fixtures/value_copies.lina` hold the same checks under
@@ -22,6 +22,9 @@
 // 6. `std::diff` passes `lina/examples/diff_laws.lina`, names no BigInt, and its time does not
 //    grow with the square of the length.
 // 7. `absolve` lets a bug in the program through and absorbs a failure of the outside world.
+// 8. `std::csv`, `std::html`, `std::url`, `std::xml` and the division of `std::Decimal` pass their
+//    laws in `lina/examples`. The four kits name no BigInt, their time does not grow with the
+//    square of the length, and `std::html` knows every entity of `pkg/html`.
 import { execFileSync, spawnSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -38,7 +41,7 @@ const expect = (ok, what) => { if (!ok) { failed++; console.error('FAIL ' + what
 try {
     // 1. Emit, and run the suites.
     const emitted = {};
-    for (const name of ['int_bits', 'int_bits_web', 'js_forms', 'lists', 'value_copies', 'absolve_bugs']) {
+    for (const name of ['int_bits', 'int_bits_web', 'js_forms', 'lists', 'value_copies', 'absolve_bugs', 'typed_raise']) {
         const source = join(here, 'fixtures', name + '.lina');
         execFileSync(tsgen, [source, join(out, name + '.mjs')], { stdio: 'inherit' });
         execFileSync(tsgen, ['--tests-only', source, join(out, name + '.test.mjs')], { stdio: 'inherit' });
@@ -283,6 +286,43 @@ try {
     const merge = time(() => diff.merge3(old.join(''), ours, theirs));
     console.log(`merge3 of 5000 lines: ${merge.toFixed(2)} ms`);
     expect(merge < 500, `a merge of 5000 lines takes ${merge} ms`);
+
+    // 8. The text kits and the division of decimals.
+    for (const name of ['csv', 'html', 'url', 'xml', 'decimal_div']) {
+        const source = join(here, '..', 'examples', name + '_laws.lina');
+        execFileSync(tsgen, [source, join(out, name + '_laws.mjs')], { stdio: 'inherit' });
+        execFileSync(tsgen, ['--tests-only', source, join(out, name + '_laws.test.mjs')], { stdio: 'inherit' });
+        const run = spawnSync(process.execPath, ['--test', join(out, name + '_laws.test.mjs')], { encoding: 'utf8' });
+        expect(run.status === 0, name + '_laws: the emitted suite fails in Node\n' + run.stdout + run.stderr);
+        if (name === 'decimal_div') continue;
+        const text = readFileSync(join(out, '.lina-std', name + '.gen.mjs'), 'utf8');
+        expect(!/BigInt|\b[0-9]+n\b/.test(text), 'the ' + name + ' kit uses BigInt');
+    }
+    const [csv, html, url, xml] = await Promise.all(['csv', 'html', 'url', 'xml'].map((name) =>
+        import(pathToFileURL(join(out, '.lina-std', name + '.gen.mjs')).href)));
+    const long = [
+        ['csv', (n) => 'a,"b, ""c""",é\r\n'.repeat(n), (t) => csv.parseRows(t)],
+        ['html', (n) => '<p class=a>é &amp; <a href=/x>y</a>'.repeat(n), (t) => html.parseFragment(t)],
+        ['url', (n) => 'é a%'.repeat(n), (t) => url.decodeComponent(url.encodeComponent(t))],
+        ['xml', (n) => '<r>' + '<a b="1">é &amp;</a>'.repeat(n) + '</r>', (t) => xml.parse(t)],
+    ];
+    for (const [name, make, read] of long) {
+        const few = make(5000), many = make(20000);
+        const small = time(() => read(few)), large = time(() => read(many));
+        console.log(`${name}: ${few.length} characters ${small.toFixed(2)} ms, ${many.length} characters ${large.toFixed(2)} ms`);
+        expect(large <= Math.max(small, 1) * 10, `${name} is not linear: ${small} ms, then ${large} ms`);
+    }
+    // The kit has its own copy of the table of `pkg/html`, since a kit in Lina cannot read it.
+    const table = readFileSync(join(here, '..', '..', 'pkg', 'html', 'entity', 'table.blood'), 'utf8');
+    const listed = (name) => [...table.match(new RegExp('const ' + name + '[^=]*= \\[([\\s\\S]*?)\\n\\]'))[1].matchAll(/"([^"]*)"/g)]
+        .map((m) => m[1].replace(/\\u\{(\w+)\}/g, (_, hex) => String.fromCodePoint(parseInt(hex, 16))));
+    const names = listed('ENT_NAMES'), decodes = listed('ENT_VALUES'), bare = listed('NO_SEMI_NAMES');
+    expect(names.length === 2125 && decodes.length === 2125 && bare.length === 106, 'the entity table of pkg/html has another form');
+    names.forEach((name, i) => {
+        expect(html.unescape('&' + name + ';') === decodes[i], `std::html reads &${name}; as ${html.unescape('&' + name + ';')}`);
+        const open = html.unescape('&' + name + ' ') !== '&' + name + ' ';
+        expect(open === bare.some((o) => name.startsWith(o)), `std::html: &${name} with no semicolon`);
+    });
     console.log(`${compared} helper answers compared`);
 } finally {
     rmSync(out, { recursive: true, force: true });

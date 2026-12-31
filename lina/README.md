@@ -84,7 +84,8 @@ by `k` and yields a plain float when the dimension cancels. See
 Use `dec` (also spelled `Decimal`) for exact base-10 arithmetic. A number in
 a decimal slot takes its value and scale from the literal, so `let price: dec = 1.10`
 keeps two fractional digits. For example, `check price + 2.20 == 3.30` compares the
-exact values.
+exact values. A quotient is rounded half to even to 28 significant digits, or to as many as
+the longer operand has, so `a * b / b == a` holds for numbers of any length.
 
 ## Compiler tables
 
@@ -205,6 +206,35 @@ let text = diff::merged_text(m) ?? diff::conflict_text(m)         // or read `m.
 which holds the lines of all three texts. The kit is plain Lina′, so a native build, the VM,
 WebAssembly and `tsgen` output give the same edits. `lina/examples/diff_laws.lina` checks its
 laws, and `lina/bench/diff_lines.lina` times it on 5,000 and 20,000 lines.
+
+## CSV, XML, HTML and URLs
+
+```lina
+use std::csv;
+use std::html;
+use std::url;
+use std::xml;
+
+let rows = csv::parse_records("id,name\n7,\"Zoë, K\"\n") catch |e| { print(e.message); [] }
+print(csv::format_rows([["a", "b, c"]], ";"))
+
+let doc = xml::parse(answer)?                                     // tags, namespaces, CDATA, comments
+for e in xml::find_all(doc, "href", "DAV:") { print(xml::text_content(e)) }
+
+let page = html::parse_fragment("<ul><li>One<li>Two &amp; three</ul>")   // never fails
+for e in html::find_all(page, "li") { print(html::text_content(e)) }
+print(html::escape("<b> & \"c\"") + html::unescape("caf&eacute; &#x1F600;"))
+
+let u = url::parse("http://localhost:3000/a?q=caf%C3%A9")?
+if url::is_loopback(u) { print(url::decode_query(u.query ?? "")?) }
+print("/search?" + url::encode_query([("q", "a b")]))
+```
+
+`csv`, `xml` and `url` refuse a text that is cut off or not well formed. The error is a struct
+(`CsvError` and `XmlError` have `line` and `col`, `UrlError` has `at`) and its `message` says
+the place too. The kits are plain Lina′ with one answer in a native build, the VM, WebAssembly
+and `tsgen` output, where `catch |e|` reads the same fields. The laws are in
+`lina/examples/{csv,html,url,xml}_laws.lina`.
 
 ## Warnings
 

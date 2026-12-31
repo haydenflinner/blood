@@ -1,0 +1,385 @@
+// `std::url`: percent-encoding, query strings, and the parts of a URL (RFC 3986).
+//
+//   url::encode_component("50% café")                   "50%25%20caf%C3%A9"
+//   url::decode_component("caf%C3%A9")?                 "café"
+//   url::encode_query([("q", "a b"), ("page", "2")])    "q=a%20b&page=2"
+//   let u = url::parse("https://example.com:8443/a?q=1#top")?
+//   u.host, u.port, url::is_loopback(u), url::format(u)
+//
+// A text that is not right is refused with a `UrlError`: a `%` with no two hex digits after it,
+// escapes that are not UTF-8, a space, a character that needs an escape, a port over 65535, a
+// host that some programs read as an address and others as a name.
+//
+// Plain Lina: the same answer in a native build, the VM, WebAssembly and `tsgen` output.
+
+/// Why a text was refused. `at` counts characters from 0. `message` is the whole text to show,
+/// and says the place too.
+pub struct UrlError { at: int, message: str }
+
+impl Show for UrlError { fn show(self) -> str { self.message } }
+
+/// The parts of a URL. `scheme` and `host` are in lower case, and the host of `http://[::1]/` is
+/// `::1`. `path`, `query`, `user` and `fragment` keep their escapes: a decoded `%2F` could not be
+/// told from a `/`. `host` is null with no `//` (`mailto:a@b.c`) and empty in `file:///tmp/x`.
+/// `query` is null with no `?` and empty with nothing after it; `fragment` likewise.
+pub struct Url { scheme: str, user: str?, host: str?, port: int?, path: str, query: str?, fragment: str? }
+
+const HEX: [str] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "A", "B", "C", "D", "E", "F"]
+
+/// The schemes that need a host. A browser reads `http:/evil.com` and `http:evil.com` as if they
+/// had the `//`, so `parse` refuses both.
+const WEB: [str] = ["http", "https", "ws", "wss", "ftp"]
+
+// ── Escapes ──────────────────────────────────────────────────────────
+
+/// `text` as one piece of a URL. Letters, digits and `-._~` stay, and each other byte becomes
+/// `%XX`. JS `encodeURIComponent` also keeps `!*'()`; both decode to the same text.
+pub fn encode_component(text: str) -> str {
+    let bs = text.bytes()
+    let out: [str] = []
+    let run = 0
+    for i in 0..bs.len() {
+        if !is_unreserved(bs[i]) {
+            if run < i { out.push(utf8(bs.slice(run, i))) }
+            out.push("%")
+            out.push(HEX[bs[i] div 16])
+            out.push(HEX[bs[i] mod 16])
+            run = i + 1
+        }
+    }
+    if run == 0 { return text }
+    if run < bs.len() { out.push(utf8(bs.slice(run, bs.len()))) }
+    out.join("")
+}
+
+/// The text that `encode_component` made `text` from. A `+` stays a `+`; `decode_query` reads it
+/// as a space.
+pub fn decode_component(text: str) -> str!UrlError {
+    let bs = text.bytes()
+    decode_range(bs, 0, bs.len(), false)
+}
+
+/// Names and values as a query string, with no `?` in front. A space is `%20`, which every
+/// reader takes.
+pub fn encode_query(pairs: [(str, str)]) -> str {
+    let out: [str] = []
+    for p in pairs { out.push(f"{encode_component(p.0)}={encode_component(p.1)}") }
+    out.join("&")
+}
+
+/// The names and values of a query string, in order, with names that repeat. `+` is a space. A
+/// part with no `=` has the value "", and an empty part (`a=1&&b=2`) is skipped.
+pub fn decode_query(query: str) -> [(str, str)]!UrlError {
+    let bs = query.bytes()
+    let out: [(str, str)] = []
+    let from = 0
+    while from < bs.len() {
+        let to = from
+        let eq = -1
+        while to < bs.len() && bs[to] != 38 {
+            if bs[to] == 61 && eq < 0 { eq = to }
+            to += 1
+        }
+        if to > from {
+            if eq < 0 { eq = to }
+            let name = decode_range(bs, from, eq, true)?
+            let value = decode_range(bs, (eq + 1).min(to), to, true)?
+            out.push((name, value))
+        }
+        from = to + 1
+    }
+    out
+}
+
+/// The text of the bytes `from..to` with its escapes decoded, and `+` as a space if `plus`.
+@scans
+fn decode_range(bs: [int], from: int, to: int, plus: bool) -> str!UrlError {
+    let out: [int] = []
+    let first = -1
+    let i = from
+    while i < to {
+        let b = bs[i]
+        if b == 37 {
+            if i + 2 >= to || hex_value(bs[i + 1]) < 0 || hex_value(bs[i + 2]) < 0 {
+                raise refused(bs, i, "`%` needs two hex digits after it")
+            }
+            if first < 0 { first = i }
+            out.push(hex_value(bs[i + 1]) * 16 + hex_value(bs[i + 2]))
+            i += 3
+        } else {
+            out.push(if plus && b == 43 { 32 } else { b })
+            i += 1
+        }
+    }
+    let made = str::from_bytes(out)
+    if made == null { raise refused(bs, first, "the escapes from here on do not make UTF-8 text") }
+    made!
+}
+
+// ── URLs ─────────────────────────────────────────────────────────────
+
+/// The parts of an absolute URL. A character outside ASCII has to be written as escapes, and a
+/// host as its ASCII form (`xn--`). `[` and `]` are taken as they are in a query or fragment.
+pub fn parse(raw: str) -> Url!UrlError {
+    let bs = raw.bytes()
+    let n = bs.len()
+    for i in 0..n {
+        let b = bs[i]
+        if b <= 32 || b >= 127 || b == 34 || b == 60 || b == 62 || b == 92 || b == 94 || b == 96 || (b >= 123 && b <= 125) {
+            raise refused(bs, i, f"{shown(bs, i)} has to be written as an escape (`url::encode_component`)")
+        }
+        if b == 37 && (i + 2 >= n || hex_value(bs[i + 1]) < 0 || hex_value(bs[i + 2]) < 0) {
+            raise refused(bs, i, "`%` needs two hex digits after it")
+        }
+    }
+    let colon = 0
+    while colon < n && (is_alnum(bs[colon]) || bs[colon] == 43 || bs[colon] == 45 || bs[colon] == 46) { colon += 1 }
+    if colon == n || bs[colon] != 58 || colon == 0 || is_digit(bs[0]) || !is_alnum(bs[0]) {
+        raise refused(bs, 0, "a URL starts with a scheme such as `https:`")
+    }
+    let scheme = utf8(bs.slice(0, colon)).to_lower()
+    let web = WEB.contains(scheme)
+    let at = colon + 1
+    let user: str? = null
+    let host: str? = null
+    let port: int? = null
+    if at + 1 < n && bs[at] == 47 && bs[at + 1] == 47 {
+        let from = at + 2
+        let end = until(bs, from, 47, 63, 35)
+        let sign = until(bs, from, 64, 47, 63)
+        if sign < end {
+            user = utf8(bs.slice(from, sign))
+            from = sign + 1
+        }
+        let name_end = end
+        if from < end && bs[from] == 91 {
+            let close = until(bs, from, 93, 47, 63)
+            if close >= end { raise refused(bs, from, "`[` has no `]`") }
+            let groups = v6_groups(utf8(bs.slice(from + 1, close)))
+            if groups.len() != 8 { raise refused(bs, from, "this is not an IPv6 address") }
+            host = v6_text(groups)
+            name_end = close + 1
+        } else {
+            name_end = until(bs, from, 58, 47, 63).min(end)
+            check_host(bs, from, name_end)?
+            host = utf8(bs.slice(from, name_end)).to_lower()
+        }
+        if name_end < end {
+            if bs[name_end] != 58 { raise refused(bs, name_end, "only a port can come after `]`") }
+            port = port_of(bs, name_end + 1, end)?
+        }
+        if host == "" && (web || user != null || name_end < end) { raise refused(bs, from, "there is no host") }
+        at = end
+    } else if web {
+        raise refused(bs, at, f"`//` comes after `{scheme}:`")
+    }
+    let path_end = until(bs, at, 63, 35, 35)
+    for i in at..path_end {
+        if bs[i] == 91 || bs[i] == 93 {
+            raise refused(bs, i, f"{shown(bs, i)} has to be written as an escape (`url::encode_component`)")
+        }
+    }
+    let path = utf8(bs.slice(at, path_end))
+    let query: str? = null
+    let fragment: str? = null
+    at = path_end
+    if at < n && bs[at] == 63 {
+        let end = until(bs, at, 35, 35, 35)
+        query = utf8(bs.slice(at + 1, end))
+        at = end
+    }
+    if at < n {
+        for i in at + 1..n { if bs[i] == 35 { raise refused(bs, i, "a URL has one `#`; write a second one as `%23`") } }
+        fragment = utf8(bs.slice(at + 1, n))
+    }
+    Url { scheme, user, host, port, path, query, fragment }
+}
+
+/// The text of a URL. `format(parse(t)?)` is `t`, with the scheme and the host in lower case.
+pub fn format(u: Url) -> str {
+    let out = [u.scheme, ":"]
+    let host = u.host
+    if host != null {
+        out.push("//")
+        if u.user != null { out.push(f"{u.user!}@") }
+        out.push(if host!.contains(":") { f"[{host!}]" } else { host! })
+        if u.port != null { out.push(f":{u.port!}") }
+    }
+    out.push(u.path)
+    if u.query != null { out.push(f"?{u.query!}") }
+    if u.fragment != null { out.push(f"#{u.fragment!}") }
+    out.join("")
+}
+
+/// True when the host is this computer: `localhost`, a name under it, `127.x.x.x` or `::1`. Only
+/// the text of the host counts, so a name that some DNS server points at `127.0.0.1` is not one.
+pub fn is_loopback(u: Url) -> bool {
+    if u.host == null { return false }
+    let host = u.host!
+    if host.contains(":") {
+        let g = v6_groups(host)
+        if g.len() != 8 || g[0] + g[1] + g[2] + g[3] + g[4] != 0 { return false }
+        return (g[5] == 0 && g[6] == 0 && g[7] == 1) || (g[5] == 65535 && g[6] div 256 == 127)
+    }
+    let v4 = v4_parts(host)
+    if v4.len() == 4 { return v4[0] == 127 }
+    host == "localhost" || host == "localhost." || host.ends_with(".localhost") || host.ends_with(".localhost.")
+}
+
+fn check_host(bs: [int], from: int, to: int) -> ()!UrlError {
+    for i in from..to {
+        if !is_unreserved(bs[i]) { raise refused(bs, i, f"{shown(bs, i)} cannot be in a host") }
+        if bs[i] == 46 && (i == from || bs[i - 1] == 46) { raise refused(bs, i, "a part of the host is empty") }
+    }
+    // Some programs read `127.1`, `0x7f.1` and `2130706433` as an address, and others as a name.
+    let end = if to > from && bs[to - 1] == 46 { to - 1 } else { to }
+    let last = end
+    while last > from && bs[last - 1] != 46 { last -= 1 }
+    let hex = last + 1 < end && bs[last] == 48 && (bs[last + 1] == 120 || bs[last + 1] == 88)
+    let number = last < end
+    for i in (if hex { last + 2 } else { last })..end {
+        if !(is_digit(bs[i]) || (hex && hex_value(bs[i]) >= 0)) { number = false }
+    }
+    if number && v4_parts(utf8(bs.slice(from, to))).len() != 4 {
+        raise refused(bs, from, "a host that ends in a number is an address of four numbers up to 255, such as `127.0.0.1`")
+    }
+}
+
+fn port_of(bs: [int], from: int, to: int) -> int?!UrlError {
+    if from == to { return null }
+    let port = 0
+    for i in from..to {
+        if !is_digit(bs[i]) { raise refused(bs, i, "a port is a number") }
+        port = port * 10 + bs[i] - 48
+        if port > 65535 { raise refused(bs, from, "a port is at most 65535") }
+    }
+    port
+}
+
+/// The four numbers of `127.0.0.1`, or an empty list.
+fn v4_parts(host: str) -> [int] {
+    let out: [int] = []
+    for part in host.split(".") {
+        let v = v4_part(part)
+        if v < 0 { return [] }
+        out.push(v)
+    }
+    if out.len() == 4 { out } else { [] }
+}
+
+/// The value of one number of the address, or -1. A zero in front would be octal to some.
+fn v4_part(part: str) -> int {
+    let bs = part.bytes()
+    if bs.len() == 0 || bs.len() > 3 || (bs.len() > 1 && bs[0] == 48) { return -1 }
+    let v = 0
+    for b in bs {
+        if !is_digit(b) { return -1 }
+        v = v * 10 + b - 48
+    }
+    if v > 255 { -1 } else { v }
+}
+
+/// The eight groups of an IPv6 address, or an empty list.
+fn v6_groups(text: str) -> [int] {
+    let halves = text.split("::")
+    if halves.len() > 2 { return [] }
+    let left: [int] = []
+    let right: [int] = []
+    for h in 0..halves.len() {
+        if halves[h] == "" { if halves.len() == 1 { return [] } else { continue } }
+        let parts = halves[h].split(":")
+        for k in 0..parts.len() {
+            let v4 = if h == halves.len() - 1 && k == parts.len() - 1 { v4_parts(parts[k]) } else { [] }
+            let more = if v4.len() == 4 { [v4[0] * 256 + v4[1], v4[2] * 256 + v4[3]] } else { [hex_group(parts[k])] }
+            for g in more {
+                if g < 0 { return [] }
+                if h == 0 { left.push(g) } else { right.push(g) }
+            }
+        }
+    }
+    if halves.len() == 1 { return if left.len() == 8 { left } else { [] } }
+    if left.len() + right.len() > 7 { return [] }
+    let out: [int] = []
+    for g in left { out.push(g) }
+    for _ in 0..8 - left.len() - right.len() { out.push(0) }
+    for g in right { out.push(g) }
+    out
+}
+
+fn hex_group(part: str) -> int {
+    let bs = part.bytes()
+    if bs.len() == 0 || bs.len() > 4 { return -1 }
+    let v = 0
+    for b in bs {
+        if hex_value(b) < 0 { return -1 }
+        v = v * 16 + hex_value(b)
+    }
+    v
+}
+
+/// One text for each address (RFC 5952): lower case, and `::` for the first longest run of zeros.
+fn v6_text(groups: [int]) -> str {
+    let best = 0
+    let best_len = 0
+    let run = 0
+    for i in 0..8 {
+        run = if groups[i] == 0 { run + 1 } else { 0 }
+        if run > best_len {
+            best = i - run + 1
+            best_len = run
+        }
+    }
+    if best_len < 2 { return groups_text(groups) }
+    f"{groups_text(groups.slice(0, best))}::{groups_text(groups.slice(best + best_len, 8))}"
+}
+
+fn groups_text(groups: [int]) -> str {
+    let out: [str] = []
+    for g in groups { out.push(hex_text(g)) }
+    out.join(":")
+}
+
+fn hex_text(n: int) -> str {
+    let digit = HEX[n mod 16].to_lower()
+    if n < 16 { digit } else { hex_text(n div 16) + digit }
+}
+
+// ── Bytes ────────────────────────────────────────────────────────────
+
+/// The first place from `from` on with the byte `a`, `b` or `c`, or the end.
+fn until(bs: [int], from: int, a: int, b: int, c: int) -> int {
+    let i = from
+    while i < bs.len() && bs[i] != a && bs[i] != b && bs[i] != c { i += 1 }
+    i
+}
+
+fn is_digit(b: int) -> bool { b >= 48 && b <= 57 }
+
+fn is_alnum(b: int) -> bool { is_digit(b) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) }
+
+fn is_unreserved(b: int) -> bool { is_alnum(b) || b == 45 || b == 46 || b == 95 || b == 126 }
+
+fn hex_value(b: int) -> int {
+    if b >= 48 && b <= 57 { return b - 48 }
+    if b >= 65 && b <= 70 { return b - 55 }
+    if b >= 97 && b <= 102 { return b - 87 }
+    -1
+}
+
+/// The text of bytes that came from a `str` and are cut between characters.
+fn utf8(bs: [int]) -> str { str::from_bytes(bs) ?? "" }
+
+/// The character at byte `i`, for a message.
+fn shown(bs: [int], i: int) -> str {
+    if bs[i] == 32 { return "a space" }
+    if bs[i] < 32 || bs[i] == 127 { return "a control character" }
+    let end = i + 1
+    while end < bs.len() && bs[end] >= 128 && bs[end] < 192 { end += 1 }
+    f"`{utf8(bs.slice(i, end))}`"
+}
+
+fn refused(bs: [int], i: int, why: str) -> UrlError {
+    let at = 0
+    for k in 0..i { if bs[k] < 128 || bs[k] >= 192 { at += 1 } }
+    UrlError { at, message: f"url: character {at}: {why}" }
+}

@@ -90,7 +90,7 @@ tuple or a type parameter the file gets a `__LinaMap`, a `Map` that finds a key 
 contents. A type parameter hides a unit of the same name, such as `K` or `V`.
 
 `std::zset`, which `query delta` uses, is written to `.lina-std/zset.gen.ts` beside the
-output, as `std::tlv` and `std::diff` are. The header of a `.lina-std` file names the kit, not the folder
+output, as `std::tlv`, `std::diff`, `std::csv`, `std::html`, `std::url` and `std::xml` are. The header of a `.lina-std` file names the kit, not the folder
 of the dist, so a newer dist replaces the file. A file without that header is refused. A closure and its copies share one state in JS, so make one view
 for each table instead of copying a view. `==` between two structs compares identity here
 unless one side has a type parameter as its type; put the rows in a Z-set to compare them.
@@ -131,7 +131,8 @@ them on a path of 53 bits or fewer:
 which also passes `lina test` and the VM, it compares each helper with
 64-bit two's complement, and it fails when the emitted SHA-256 names
 BigInt or falls under 1/16 of the speed of plain JS operators.
-It also runs `lina/examples/diff_laws.lina` and times `std::diff`.
+It also runs `lina/examples/diff_laws.lina` and times `std::diff`, and does the same for
+the laws of `std::csv`, `std::html`, `std::url` and `std::xml`.
 `fixtures/lists.lina` covers the lists of the next section, and
 `fixtures/js_forms.lina` holds forms that JS reads differently from
 Lina: a list that spreads bytes, `eq` on an object from JS, and a
@@ -159,6 +160,12 @@ output calls `__linaBug`, which rethrows a Lina fault, a `ReferenceError`, a
 bytes that a fatal `TextDecoder` refuses, are a `TypeError` in JS too; the message
 tells them apart, and they are still handled. Code
 that runs a JS program from a user must catch that program's errors in JS.
+
+`raise` with a text throws a JS `Error`. `raise` with a struct throws an `Error` that has the
+fields of the struct, so `catch |e| e.line` and `f"{e}"` give what they give in the VM. The
+struct needs `message: str` and `impl Show` with the body `{ self.message }`, as `CsvError`,
+`UrlError` and `XmlError` have. Other structs, enums, `catch { Pattern => .. }` and a
+`return` out of a `catch` handler are refused.
 
 ## Limits
 
