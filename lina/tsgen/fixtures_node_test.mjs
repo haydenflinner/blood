@@ -25,6 +25,8 @@
 // 8. `std::csv`, `std::html`, `std::url`, `std::xml` and the division of `std::Decimal` pass their
 //    laws in `lina/examples`. The four kits name no BigInt, their time does not grow with the
 //    square of the length, and `std::html` knows every entity of `pkg/html`.
+// 9. Loading a module puts its `@ts(browser)` functions in `globalThis.__memexBrowserRpc`, beside
+//    those of other modules.
 import { execFileSync, spawnSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -41,7 +43,7 @@ const expect = (ok, what) => { if (!ok) { failed++; console.error('FAIL ' + what
 try {
     // 1. Emit, and run the suites.
     const emitted = {};
-    for (const name of ['int_bits', 'int_bits_web', 'js_forms', 'lists', 'value_copies', 'absolve_bugs', 'typed_raise']) {
+    for (const name of ['int_bits', 'int_bits_web', 'js_forms', 'lists', 'value_copies', 'absolve_bugs', 'typed_raise', 'browser_rpc']) {
         const source = join(here, 'fixtures', name + '.lina');
         execFileSync(tsgen, [source, join(out, name + '.mjs')], { stdio: 'inherit' });
         execFileSync(tsgen, ['--tests-only', source, join(out, name + '.test.mjs')], { stdio: 'inherit' });
@@ -323,6 +325,14 @@ try {
         const open = html.unescape('&' + name + ' ') !== '&' + name + ' ';
         expect(open === bare.some((o) => name.startsWith(o)), `std::html: &${name} with no semicolon`);
     });
+    // 9. The registry of browser functions.
+    globalThis.__memexBrowserRpc = { other: { hash: 'x', fn: () => 1 } };
+    await import(pathToFileURL(join(out, 'browser_rpc.mjs')).href);
+    const rpc = globalThis.__memexBrowserRpc;
+    expect(Object.keys(rpc).join() === 'other,sum_scores,wait_for', 'the registry has ' + Object.keys(rpc));
+    expect(rpc.sum_scores?.fn([1, 2], 5) === 8 && rpc.sum_scores?.fn([1]) === 4, 'sum_scores through the registry');
+    expect(await rpc.wait_for?.fn(1) === 2, 'wait_for through the registry');
+    expect(/^[0-9a-f]{16}$/.test(rpc.sum_scores?.hash) && rpc.sum_scores.hash !== rpc.wait_for.hash, 'the hashes of the registry');
     console.log(`${compared} helper answers compared`);
 } finally {
     rmSync(out, { recursive: true, force: true });

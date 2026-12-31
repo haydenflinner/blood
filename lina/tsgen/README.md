@@ -167,6 +167,22 @@ struct needs `message: str` and `impl Show` with the body `{ self.message }`, as
 `UrlError` and `XmlError` have. Other structs, enums, `catch { Pattern => .. }` and a
 `return` out of a `catch` handler are refused.
 
+## Statements outside functions
+
+A module whose source has a `check` leaves out the top-level statements that only its checks
+need: each `check`, a `let` that no function reads, and a statement that changes such a `let`.
+Any other top-level statement that it would leave out is refused, such as `start();` or
+`js_as(window, "any").go = go;`. Put it in a function that the page calls, or move the checks
+to a file for `--tests-only`. A `let` with a name that nothing reads is left out with no message.
+
+## Functions that a page test calls
+
+`@ts(browser)` on a function adds it to `globalThis.__memexBrowserRpc` when the module loads,
+under its Lina name: `{ hash, fn }`. A test that drives the page finds it there. `hash` is 16
+hex digits that change with the source of the function, and not with the functions it calls.
+The module must be imported by the page. The mark is refused on an imported function, in a
+component, and on anything that is not a function.
+
 ## Limits
 
 Successful emission does not guarantee that imports resolve, strict
