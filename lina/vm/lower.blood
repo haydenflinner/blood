@@ -88,6 +88,8 @@ priv struct Builder {
     priv collectors: Vec<Place> = []
     priv loop_defer_marks: Vec<u64> = []
     priv defers: Vec<Cleanup> = []
+    priv lent_param_regs: Vec<i64> = []
+    priv move_arg_expr: Option<u32> = .None
     priv coverage: CoveragePlan = CoveragePlan {}
 }
 
@@ -475,7 +477,18 @@ priv fn pack_values(mut b: Builder, fields: [Place], kind: i64 = 0, tag: i64 = 0
     let p = reserve(mut b, fields.len().to_i64())?
     for i in 0..fields.len() { put(mut b, .Copy, p.start + i.to_i64(), fields[i].start) }
     let d = reserve(mut b)?
-    put(mut b, .Pack, d.start, p.start, kind, false, p.size, tag.to_f64())
+    put(mut b, .Pack, d.start, p.start, kind, fields.is_empty(), p.size, tag.to_f64())
+    d
+}
+
+priv fn pack_owned_values(mut b: Builder, fields: [(Place, bool)], kind: i64 = 0, tag: i64 = 0) -> Place fails { Refusal } {
+    let p = reserve(mut b, fields.len().to_i64())?
+    for i in 0..fields.len() {
+        let (f, is_temp) = fields[i]
+        put(mut b, .Copy, p.start + i.to_i64(), f.start, 0, is_temp, 1)
+    }
+    let d = reserve(mut b)?
+    put(mut b, .Pack, d.start, p.start, kind, true, p.size, tag.to_f64())
     d
 }
 
@@ -1085,17 +1098,76 @@ priv fn local_argument(m: lina.syntax.Module, c: lina.check.Checked, id: lina.sy
     }
 }
 
+priv fn expr_safe_from_local(m: lina.syntax.Module, c: lina.check.Checked, id: lina.syntax.ExprId, slot: u32) -> bool {
+    match m.expr(id).kind {
+        .Int(_) | .Float(_) | .Bool(_) | .Str(_) | .Null | .Atom(_) | .Unit => true
+        .Name(_) => !(c.target[id.raw] is .Local(s) && s == slot)
+        .Unary { operand, .. } => expr_safe_from_local(m, c, operand, slot)
+        .Binary { lhs, rhs, .. } => expr_safe_from_local(m, c, lhs, slot) && expr_safe_from_local(m, c, rhs, slot)
+        .Field { base, .. } => expr_safe_from_local(m, c, base, slot)
+        .Index { base, index } => expr_safe_from_local(m, c, base, slot) && expr_safe_from_local(m, c, index, slot)
+        .Tuple(items) | .ListLit(items) => {
+            for item in items { if !expr_safe_from_local(m, c, item, slot) { return false } }
+            true
+        }
+        .Call { callee, args } => {
+            if !expr_safe_from_local(m, c, callee, slot) { return false }
+            for a in args { if !expr_safe_from_local(m, c, a.value, slot) { return false } }
+            true
+        }
+        .MethodCall { recv, args, .. } => {
+            if !expr_safe_from_local(m, c, recv, slot) { return false }
+            for a in args { if !expr_safe_from_local(m, c, a.value, slot) { return false } }
+            true
+        }
+        .StructLit { fields, base, .. } => {
+            if base is .Some(b) && !expr_safe_from_local(m, c, b, slot) { return false }
+            for f in fields { if !expr_safe_from_local(m, c, f.value, slot) { return false } }
+            true
+        }
+        _ => false
+    }
+}
+
+/// Returns the argument expression id that can be moved into `value` when `target = value`
+/// overwrites a local variable with the result of a pure direct call taking that same local
+/// as a mutated value parameter (e.g. `c = with_item(c, x)`).
+priv fn self_reassign_move_arg(m: lina.syntax.Module, c: lina.check.Checked, target: lina.syntax.ExprId, value: lina.syntax.ExprId) -> Option<u32> {
+    if !(m.expr(target).kind is .Name(_)) { return .None }
+    let .Local(target_slot) = c.target[target.raw] else { return .None }
+    let .Call { args, .. } = m.expr(value).kind else { return .None }
+    let .Fn(f) = c.target[value.raw] else { return .None }
+    if c.world.fn_access[f].needs_world() || c.fns[f].ret is .Fallible(_) { return .None }
+    if lina.check.has_named_arg(args) || args.len() != c.fns[f].params.len() { return .None }
+    let found: Option<u64> = .None
+    for i in 0..args.len() {
+        let arg_id = args[i].value
+        if m.expr(arg_id).kind is .Name(_) && c.target[arg_id.raw] is .Local(s) && s == target_slot {
+            if found.is_some() { return .None }
+            let param = c.fns[f].params[i]
+            if param.inout || !c.locals[param.slot].mutated || lina.check.is_callback_param(c, param.slot) { return .None }
+            if lina.check.is_sqlite_coerced_arg(c, f, c.expr_ty[arg_id.raw], param.ty).is_some() { return .None }
+            found = .Some(i)
+        } else if c.expr_ty[arg_id.raw] is .Fn { .. } || !expr_safe_from_local(m, c, arg_id, target_slot) {
+            return .None
+        }
+    }
+    if found is .Some(idx) { .Some(args[idx].value.raw) } else { .None }
+}
+
 priv fn call(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, target: lina.check.Target, recv: Option<(Place, lina.check.Ty)>, args: [lina.syntax.Arg], at: lina.syntax.Span, call_ret_ty: Option<lina.check.Ty> = .None, entry: Option<u32> = .None) -> Place fails { Refusal } {
     let inputs: Vec<Place> = []
     let cb_syncs: Vec<(u64, Vec<(u64, Place)>)> = []
     let callee: Place = Place { start: 0 }
     let loans: Vec<bool> = []
+    let moved_inputs: Vec<bool> = []
     let lend = false
     if target is .Fn(f) && !c.world.fn_access[f].needs_world() && recv.is_none() && args.len() == c.fns[f].params.len() {
         lend = true
         for i in 0..args.len() {
             if args[i].name.is_some() || !local_argument(m, c, args[i].value)
-                || c.fns[f].params[i].inout || lina.check.is_callback_param(c, c.fns[f].params[i].slot)
+                || c.fns[f].params[i].inout || c.locals[c.fns[f].params[i].slot].mutated
+                || lina.check.is_callback_param(c, c.fns[f].params[i].slot)
                 || lina.check.is_sqlite_coerced_arg(c, f, c.expr_ty[args[i].value.raw], c.fns[f].params[i].ty).is_some() {
                 lend = false
             }
@@ -1103,7 +1175,10 @@ priv fn call(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, targe
     }
     let skip: u64 = if recv.is_some() && !(target is .CallValue) { 1 } else { 0 }
     if recv is .Some((p, _)) {
-        if target is .CallValue { callee = p } else { inputs.push(p) }
+        if target is .CallValue { callee = p } else {
+            inputs.push(p)
+            moved_inputs.push(false)
+        }
     }
     let held: Vec<u32> = []
     let in_place = if target is .Fn(f) && recv.is_none() && !c.world.fn_access[f].needs_world() {
@@ -1126,14 +1201,17 @@ priv fn call(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, targe
         if coerced_sql {
             let p = sqlite_arg(mut b, m, c, arg.value, at)?
             inputs.push(snapshot(mut b, p)?)
+            moved_inputs.push(false)
         } else if m.expr(arg.value).kind is .Unary { op: .Borrow, operand } {
             let first = b.cells
             let p = expression(mut b, m, c, operand)?
             if in_place { prepare_write(mut b, p, first) }
             inputs.push(p)
+            moved_inputs.push(false)
         } else if is_cb && param_pos is .Some(pos) {
             let (p, syncs) = callable_arg(mut b, m, c, arg.value, at)?
             inputs.push(p)
+            moved_inputs.push(false)
             if !syncs.is_empty() { cb_syncs.push((pos, syncs)) }
         } else if lend {
             let first = b.cells
@@ -1144,9 +1222,24 @@ priv fn call(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, targe
             }
             loans.push(temporary)
             inputs.push(p)
-        } else {
+            moved_inputs.push(false)
+        } else if b.move_arg_expr == .Some(arg.value.raw) {
+            b.move_arg_expr = .None
             let p = expression(mut b, m, c, arg.value, true)?
-            inputs.push(snapshot(mut b, p)?)
+            inputs.push(p)
+            moved_inputs.push(true)
+        } else {
+            let first = b.cells
+            let p = expression(mut b, m, c, arg.value, true)?
+            if p.start >= first {
+                let slot = reserve(mut b, p.size)?
+                put(mut b, .Copy, slot.start, p.start, 0, true, p.size)
+                inputs.push(slot)
+                moved_inputs.push(true)
+            } else {
+                inputs.push(snapshot(mut b, p)?)
+                moved_inputs.push(false)
+            }
         }
     }
     for key in held { let _ = b.evaluated.remove(key) }
@@ -1157,20 +1250,29 @@ priv fn call(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, targe
     if target is .Fn(f) && (named || inputs.len() < c.fns[f].params.len()) {
         let skip = inputs.len() - args.len()
         let slots: Vec<Option<Place>> = Vec.filled(c.fns[f].params.len(), .None)
-        if skip == 1 { slots[0] = .Some(inputs[0]) }
+        let moved_slots: Vec<bool> = Vec.filled(c.fns[f].params.len(), false)
+        if skip == 1 {
+            slots[0] = .Some(inputs[0])
+            moved_slots[0] = moved_inputs[0]
+        }
         for i in 0..args.len() {
             let pos = if args[i].name is .Some(name) {
                 lina.check.find_param_slot(c.fns[f].params, skip, name) ?? fail unsupported(at, "named parameter")
             } else { i + skip }
             slots[pos] = .Some(inputs[i + skip])
+            moved_slots[pos] = moved_inputs[i + skip]
         }
         inputs.clear()
+        moved_inputs.clear()
         for i in 0..slots.len() {
-            if slots[i] is .Some(value) { inputs.push(value) }
-            else {
+            if slots[i] is .Some(value) {
+                inputs.push(value)
+                moved_inputs.push(moved_slots[i])
+            } else {
                 let raw = c.fns[f].params[i].default ?? fail unsupported(at, "missing argument")
                 let value = expression(mut b, m, c, lina.syntax.ExprId { raw })?
                 inputs.push(snapshot(mut b, value)?)
+                moved_inputs.push(false)
             }
         }
     }
@@ -1258,19 +1360,19 @@ priv fn call(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, targe
         lina.check.fn_ty_or_mono_is_mut(c, callee_ty)
     } else { false }
     let inout_mask = if target is .CallValue && recv is .Some((_, .Fn { inout, .. })) { inout } else { 0u64 }
-    let res = invoke(mut b, c, target, callee, inputs, mut_callee, false, loans, inout_mask)?
+    let res = invoke(mut b, c, target, callee, inputs, mut_callee, false, loans, inout_mask, moved_inputs)?
     for (pos, syncs) in cb_syncs {
         sync_closure_captures(mut b, inputs[pos], syncs)?
     }
     res
 }
 
-priv fn invoke(mut b: Builder, c: lina.check.Checked, target: lina.check.Target, callee: Place, inputs: [Place], mut_callee: bool = false, mut_receiver: bool = false, loans: [bool] = [], inout_mask: u64 = 0) -> Place fails { Refusal } {
+priv fn invoke(mut b: Builder, c: lina.check.Checked, target: lina.check.Target, callee: Place, inputs: [Place], mut_callee: bool = false, mut_receiver: bool = false, loans: [bool] = [], inout_mask: u64 = 0, moved_inputs: [bool] = []) -> Place fails { Refusal } {
     let params = reserve(mut b, inputs.len().to_i64())?
     let movable = if target is .Fn(f) { !c.world.fn_access[f].needs_world() } else { false }
     let has_move = false
     for i in 0..inputs.len() {
-        let moving = movable && target is .Fn(f) && c.fns[f].params[i].inout
+        let moving = movable && target is .Fn(f) && (c.fns[f].params[i].inout || (i < moved_inputs.len() && moved_inputs[i]))
         let loan = i < loans.len()
         let temporary = loan && loans[i]
         put(mut b, .Copy, params.start + i.to_i64(), inputs[i].start, 0, moving || temporary, if loan { 0 } else { 1 })
@@ -1342,9 +1444,10 @@ priv fn emit_defers(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked
 }
 
 priv fn return_value(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, p: Place) fails { Refusal } {
+    let can_move = b.defers.is_empty() && p.start >= c.globals.len().to_i64() && !b.lent_param_regs.contains(p.start)
     let value = if b.defers.is_empty() { p } else { snapshot(mut b, p)? }
     emit_defers(mut b, m, c, 0)?
-    put(mut b, .Return, 0, value.start)
+    put(mut b, .Return, 0, value.start, 0, can_move)
 }
 
 priv fn propagate(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, p: Place) fails { Refusal } {
@@ -1534,15 +1637,19 @@ priv fn lower_record_literal(mut b: Builder, m: lina.syntax.Module, c: lina.chec
 }
 
 priv fn record(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, layout: [lina.check.FieldInfo], defs: [lina.syntax.FieldDef], fields: [lina.syntax.FieldInit], kind: i64, tag: i64) -> Place fails { Refusal } {
-    let values: Vec<Place> = []
+    let values: Vec<(Place, bool)> = []
     for i in 0..layout.len() {
         let def = layout[i]
         let init: Option<lina.syntax.ExprId> = if def.has_default { defs[i].default } else { .None }
         for f in fields { if f.name == def.name { init = .Some(f.value) } }
+        let f_first = b.cells
         let value = if init is .Some(id) { expression(mut b, m, c, id, true)? } else { literal(mut b, 0, 0.0, false, 0)? }
-        values.push(snapshot(mut b, value)?)
+        let is_temp = value.start >= f_first
+        let slot = reserve(mut b, value.size)?
+        put(mut b, .Copy, slot.start, value.start, 0, is_temp, value.size)
+        values.push((slot, true))
     }
-    pack_values(mut b, values, kind, tag)?
+    pack_owned_values(mut b, values, kind, tag)?
 }
 
 priv fn init_global(mut b: Builder, p: Place) fails { Refusal } {
@@ -3731,6 +3838,7 @@ priv fn statement_inner(mut b: Builder, m: lina.syntax.Module, c: lina.check.Che
     match s.kind {
         .Let { value, otherwise, .. } => {
             let .Some(slot) = c.let_slot[id.raw] else { fail unsupported(s.span, "local binding") }
+            let first_val = b.cells
             let p = expression(mut b, m, c, value, true)?
             if otherwise is .Some(fallback) {
                 let present = unary(mut b, .Present, p)?
@@ -3739,7 +3847,8 @@ priv fn statement_inner(mut b: Builder, m: lina.syntax.Module, c: lina.check.Che
                 let _ = block(mut b, m, c, fallback)?
                 patch(mut b, ok)
             }
-            let local = snapshot(mut b, p)?
+            let local = reserve(mut b, p.size)?
+            put(mut b, .Copy, local.start, p.start, 0, p.start >= first_val, p.size)
             b.locals[slot] = .Some(local)
         }
         .LetPat { pat, value, unwrap, otherwise, .. } => {
@@ -3779,7 +3888,13 @@ priv fn statement_inner(mut b: Builder, m: lina.syntax.Module, c: lina.check.Che
                 let place = expression(mut b, m, c, target, true)?
                 .Some(snapshot(mut b, place)?)
             } else { .None }
+            let first_rhs = b.cells
+            let prev_move = b.move_arg_expr
+            if op.is_none() && b.defers.is_empty() {
+                b.move_arg_expr = self_reassign_move_arg(m, c, target, value)
+            }
             let x = expression(mut b, m, c, value, true)?
+            b.move_arg_expr = prev_move
             let x = if op is .Some(bin) && old is .Some(before) {
                 if c.assign_op_methods.lookup(id.raw) is .Some(info) {
                     let callee = function(mut b, info.fn_idx, [])?
@@ -3800,7 +3915,12 @@ priv fn statement_inner(mut b: Builder, m: lina.syntax.Module, c: lina.check.Che
             b.coverage.write_target = previous_target
             prepare_write(mut b, p, first)
             for key in keys { let _ = b.evaluated.remove(key) }
-            copy_into(mut b, p, x)?
+            if op.is_none() && x.start >= first_rhs && b.parents.lookup(p.start).is_none() {
+                if p.size != x.size { fail Refusal { at: 0, reason: "variable-width assignment" } }
+                put(mut b, .Copy, p.start, x.start, 0, true, x.size)
+            } else {
+                copy_into(mut b, p, x)?
+            }
             write_back(mut b, p)
         }
         .Expr(e) => { let _ = expression(mut b, m, c, e)? }
@@ -3978,6 +4098,8 @@ priv fn lower(m: lina.syntax.Module, c: lina.check.Checked, session_mode: bool =
         i += 1
         let pc = b.tape.len().to_i64()
         b.parents = Map.new()
+        b.lent_param_regs.clear()
+        b.move_arg_expr = .None
         b.coverage.fields.clear()
         b.locals = Vec.filled(c.locals.len(), .None)
         b.cells = c.globals.len().to_i64()
@@ -4030,8 +4152,8 @@ priv fn lower(m: lina.syntax.Module, c: lina.check.Checked, session_mode: bool =
                 if param.inout || lina.check.is_callback_param(c, param.slot) { local_rows = false }
                 let slot = reserve(mut b)?
                 b.locals[param.slot] = .Some(slot)
-                if !param.inout && c.locals[param.slot].mutated {
-                    put(mut b, .Copy, slot.start, slot.start)
+                if !param.inout && !c.locals[param.slot].mutated {
+                    b.lent_param_regs.push(slot.start)
                 }
             }
             for clause in c.fn_wheres[fi] {
@@ -4124,7 +4246,8 @@ priv fn lower(m: lina.syntax.Module, c: lina.check.Checked, session_mode: bool =
             }
             expression(mut b, m, c, lina.syntax.ExprId { raw: info.body })?
         }
-        put(mut b, .Return, 0, result.start)
+        let can_move_ret = result.start >= c.globals.len().to_i64() && !b.lent_param_regs.contains(result.start)
+        put(mut b, .Return, 0, result.start, 0, can_move_ret)
         b.cur_span = prev_span
         let frame_locals: Vec<(str, i64)> = []
         let g_count = c.globals.len().to_i64()
