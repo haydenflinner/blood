@@ -244,8 +244,8 @@ priv fn new_kit_registry() -> bool {
                     break
                 }
                 let stub = KitRegistry {}
-                let _ = std.hot.try_box_put<KitRegistry>(h, move stub)
-                parked.push(h)
+                // A handle that refuses the stub is closed already, so there is nothing to park.
+                if std.hot.try_box_put<KitRegistry>(h, move stub).is_none() { parked.push(h) }
                 pending = .Some(move taken)
             }
             .Err(_) => break
@@ -898,6 +898,13 @@ priv fn vm_compile_impl(src: [u8], runtime_tag: u32, mut diag_out: [u8]) -> u64 
     }
 }
 
+/// Gives a leased session back to its slot. False when the slot does not take it, because the
+/// handle was closed or replaced while the session ran: the session is then gone, and the
+/// export answers its code for a bad handle, not success.
+priv fn put_session(vm_id: u64, move boxed: SessionBox) -> bool {
+    std.hot.try_box_put<SessionBox>(vm_id, move boxed).is_none()
+}
+
 /// Sets the remaining instruction budget on `vm_id`. Returns `0` on success, `-1` on bad handle.
 @export("lina_vm_set_budget")
 pub fn vm_set_budget(vm_id: u64, ops: u64) -> i32 {
@@ -905,8 +912,7 @@ pub fn vm_set_budget(vm_id: u64, ops: u64) -> i32 {
     if !sbox.slots.is_empty() {
         sbox.slots[0].machine.fuel = budget_limit(ops)
     }
-    let _ = std.hot.try_box_put<SessionBox>(vm_id, move sbox)
-    0
+    if put_session(vm_id, move sbox) { 0 } else { -1 }
 }
 
 /// Seeds the guest's unscoped RNG with all 64 bits before any guest instruction.
@@ -923,8 +929,7 @@ pub fn vm_set_seed(vm_id: u64, seed: u64) -> i32 {
         sbox.slots[0].machine.system_random_state = .Some(seed.to_i64())
         0
     }
-    let _ = std.hot.try_box_put<SessionBox>(vm_id, move sbox)
-    result
+    if put_session(vm_id, move sbox) { result } else { -1 }
 }
 
 /// Resumes `vm_id` under `step_mode` (`0=Run`, `1=SingleOp`, `2=NextLine`, `3=StepOut`,
@@ -937,20 +942,27 @@ pub fn vm_resume(vm_id: u64, session_ctx: u64, step_mode: u32, mut out: [u8]) ->
         return -3
     }
     let .Some(sbox) = std.hot.try_box_take<SessionBox>(vm_id) else {
-        let _ = write_trunc_bytes(mut out, std.bytes.of_str("invalid VM session handle"))
+        let _ = write_trunc_bytes(mut out, std.bytes.of_str(BAD_SESSION))
         return -3
     }
-    if sbox.slots.is_empty() {
-        let _ = std.hot.try_box_put<SessionBox>(vm_id, move sbox)
-        return -3
-    }
-    let res = run_session_step(mut sbox.slots[0], session_ctx, step_mode)
-    let rc: i32 = if res.state == 0 {
+    let rc = if sbox.slots.is_empty() { -3 } else { resume_session(mut sbox.slots[0], session_ctx, step_mode, mut out) }
+    if put_session(vm_id, move sbox) { return rc }
+    let _ = write_trunc_bytes(mut out, std.bytes.of_str(BAD_SESSION))
+    -3
+}
+
+/// The text for a handle that names no idle session.
+priv const BAD_SESSION: str = "invalid VM session handle"
+
+/// Runs `s` under `step_mode` and gives the status of `lina_vm_resume`.
+priv fn resume_session(mut s: VmSession, session_ctx: u64, step_mode: u32, mut out: [u8]) -> i32 needs { Plugins, HostBridge } {
+    let res = run_session_step(mut s, session_ctx, step_mode)
+    if res.state == 0 {
         0
     } else if res.state == 3 {
         // A previously yielded `lina_vm_call` finished during `lina_vm_resume`:
         // write the encoded TLV return value into `out` when space permits.
-        if (try call_result_tlv(mut sbox.slots[0])) is .Ok(tlv_bytes) {
+        if (try call_result_tlv(mut s)) is .Ok(tlv_bytes) {
             if tlv_bytes.len() <= out.len() {
                 let _ = std.slice.copy_bytes(mut out, tlv_bytes)
             }
@@ -961,13 +973,11 @@ pub fn vm_resume(vm_id: u64, session_ctx: u64, step_mode: u32, mut out: [u8]) ->
     } else if res.state == 2 {
         2
     } else {
-        let diag = fault_reason(res.fault, sbox.slots[0].last_fault)
-        sbox.slots[0].last_fault = diag.clone()
+        let diag = fault_reason(res.fault, s.last_fault)
+        s.last_fault = diag.clone()
         let _ = write_trunc_bytes(mut out, std.bytes.of_str(diag))
         res.fault.to_i32()
     }
-    let _ = std.hot.try_box_put<SessionBox>(vm_id, move sbox)
-    rc
 }
 
 /// Calls a named top-level function or `Type::method` (`fn_name`) with TLV-encoded `args_tlv`.
@@ -986,16 +996,13 @@ pub fn vm_call(
         return if n > 0 { -n } else { -1 }
     }
     let .Some(sbox) = std.hot.try_box_take<SessionBox>(vm_id) else {
-        let n = write_trunc_bytes(mut resp_out, std.bytes.of_str("invalid VM session handle"))
+        let n = write_trunc_bytes(mut resp_out, std.bytes.of_str(BAD_SESSION))
         return if n > 0 { -n } else { -1 }
     }
-    if sbox.slots.is_empty() {
-        let _ = std.hot.try_box_put<SessionBox>(vm_id, move sbox)
-        return -1
+    let answer = if sbox.slots.is_empty() { CallAnswer.Failed(BAD_SESSION) } else {
+        call_on_session(mut sbox.slots[0], session_ctx, name, args_tlv)
     }
-
-    let answer = call_on_session(mut sbox.slots[0], session_ctx, name, args_tlv)
-    let _ = std.hot.try_box_put<SessionBox>(vm_id, move sbox)
+    if !put_session(vm_id, move sbox) { answer = .Failed(BAD_SESSION) }
     let failure = match answer {
         .Yielded => return 0
         .Done(bytes) => {
@@ -1114,33 +1121,34 @@ priv fn call_on_session(
 @export("lina_vm_snapshot")
 pub fn vm_snapshot(vm_id: u64) -> u64 {
     let .Some(sbox) = std.hot.try_box_take<SessionBox>(vm_id) else { return 0u64 }
-    if sbox.slots.is_empty() {
-        let _ = std.hot.try_box_put<SessionBox>(vm_id, move sbox)
-        return 0u64
-    }
-    let image = sbox.slots[0].images + 1
-    sbox.slots[0].images = image
-    sbox.slots[0].image = image
-    let snap = VmSnapshot {
-        owner: vm_id
-        image
-        machine: machine_image(mut sbox.slots[0].machine)
-        yielded_site: sbox.slots[0].yielded_site
-        last_call_ret_ty: sbox.slots[0].last_call_ret_ty.clone()
-        breakpoints: sbox.slots[0].breakpoints.clone()
-        stdout: sbox.slots[0].stdout.clone()
-        stderr: sbox.slots[0].stderr.clone()
-        events: clone_events(sbox.slots[0].events)
-        checks: clone_verdicts(sbox.slots[0].checks)
-        failed: sbox.slots[0].failed.clone()
-        truncated: sbox.slots[0].truncated
-        last_fault: sbox.slots[0].last_fault.clone()
-        exit_code: sbox.slots[0].exit_code
-    }
-    let _ = std.hot.try_box_put<SessionBox>(vm_id, move sbox)
-    match std.hot.try_box_new_shared(SnapshotBox { slots: [move snap] }) {
+    let snap: Option<VmSnapshot> = if sbox.slots.is_empty() { .None } else { .Some(snapshot_of(mut sbox.slots[0], vm_id)) }
+    if !put_session(vm_id, move sbox) { return 0u64 }
+    let .Some(taken) = move snap else { return 0u64 }
+    match std.hot.try_box_new_shared(SnapshotBox { slots: [move taken] }) {
         .Ok(id) => id
         .Err(_) => 0u64
+    }
+}
+
+priv fn snapshot_of(mut s: VmSession, vm_id: u64) -> VmSnapshot {
+    let image = s.images + 1
+    s.images = image
+    s.image = image
+    VmSnapshot {
+        owner: vm_id
+        image
+        machine: machine_image(mut s.machine)
+        yielded_site: s.yielded_site
+        last_call_ret_ty: s.last_call_ret_ty.clone()
+        breakpoints: s.breakpoints.clone()
+        stdout: s.stdout.clone()
+        stderr: s.stderr.clone()
+        events: clone_events(s.events)
+        checks: clone_verdicts(s.checks)
+        failed: s.failed.clone()
+        truncated: s.truncated
+        last_fault: s.last_fault.clone()
+        exit_code: s.exit_code
     }
 }
 
@@ -1170,24 +1178,16 @@ priv fn restore_session(mut s: VmSession, vm_id: u64, snap: VmSnapshot) -> u64 {
 @export("lina_vm_restore")
 pub fn vm_restore(vm_id: u64, snap_id: u64) -> i32 {
     let .Some(snap_box) = std.hot.try_box_take<SnapshotBox>(snap_id) else { return -1 }
-    if snap_box.slots.is_empty() {
-        let _ = std.hot.try_box_put<SnapshotBox>(snap_id, move snap_box)
-        return -1
+    let restored = match std.hot.try_box_take<SessionBox>(vm_id) {
+        .None => false
+        .Some(sbox) => {
+            let usable = !snap_box.slots.is_empty() && !sbox.slots.is_empty()
+            if usable { let _ = restore_session(mut sbox.slots[0], vm_id, snap_box.slots[0]) }
+            put_session(vm_id, move sbox) && usable
+        }
     }
-    let .Some(sbox) = std.hot.try_box_take<SessionBox>(vm_id) else {
-        let _ = std.hot.try_box_put<SnapshotBox>(snap_id, move snap_box)
-        return -1
-    }
-    if sbox.slots.is_empty() {
-        let _ = std.hot.try_box_put<SessionBox>(vm_id, move sbox)
-        let _ = std.hot.try_box_put<SnapshotBox>(snap_id, move snap_box)
-        return -1
-    }
-    let snap = snap_box.slots[0]
-    let _ = restore_session(mut sbox.slots[0], vm_id, snap)
-    let _ = std.hot.try_box_put<SessionBox>(vm_id, move sbox)
-    let _ = std.hot.try_box_put<SnapshotBox>(snap_id, move snap_box)
-    0
+    let kept = std.hot.try_box_put<SnapshotBox>(snap_id, move snap_box).is_none()
+    if restored && kept { 0 } else { -1 }
 }
 
 /// Drops a snapshot created by `lina_vm_snapshot`.
@@ -1287,16 +1287,13 @@ priv fn pack_trace_buffer(mut m: Machine) -> Vec<u8> {
 
 priv fn vm_inspect_impl(vm_id: u64, query_kind: u32, arg: [u8], mut out: [u8]) -> i32 {
     let .Some(sbox) = std.hot.try_box_take<SessionBox>(vm_id) else { return -1 }
-    if sbox.slots.is_empty() {
-        let _ = std.hot.try_box_put<SessionBox>(vm_id, move sbox)
-        return -1
+    let rc: i32 = if sbox.slots.is_empty() { -1 } else {
+        match (try inspect_session(mut sbox.slots[0], query_kind, arg)) {
+            .Ok(bytes) => write_exact_or_zero(mut out, bytes)
+            .Err(InspectError { code }) => code
+        }
     }
-    let rc: i32 = match (try inspect_session(mut sbox.slots[0], query_kind, arg)) {
-        .Ok(bytes) => write_exact_or_zero(mut out, bytes)
-        .Err(InspectError { code }) => code
-    }
-    let _ = std.hot.try_box_put<SessionBox>(vm_id, move sbox)
-    rc
+    if put_session(vm_id, move sbox) { rc } else { -1 }
 }
 
 /// The status of a held-reply export for a handle that names no idle session.
@@ -1320,8 +1317,7 @@ priv fn vm_take_reply_impl(vm_id: u64, mut out: [u8]) -> i32 {
     let .Some(sbox) = std.hot.try_box_take<SessionBox>(vm_id) else { return -1 }
     let rc = if sbox.slots.is_empty() { -1 } else { write_exact_or_zero(mut out, sbox.slots[0].held) }
     if rc > 0 { sbox.slots[0].held = [] }
-    let _ = std.hot.try_box_put<SessionBox>(vm_id, move sbox)
-    rc
+    if put_session(vm_id, move sbox) { rc } else { -1 }
 }
 
 /// `lina_vm_call` for a reply of any size: the call runs once, and the session keeps its reply
@@ -1341,8 +1337,7 @@ pub fn vm_call_held(vm_id: u64, session_ctx: u64, fn_name: [u8], args_tlv: [u8])
             .Failed(text) => hold_reply(mut sbox.slots[0], std.bytes.of_str(if text.is_empty() { "error" } else { text }), false)
         }
     }
-    let _ = std.hot.try_box_put<SessionBox>(vm_id, move sbox)
-    rc
+    if put_session(vm_id, move sbox) { rc } else { NO_SESSION }
 }
 
 /// `lina_vm_inspect` for a reply of any size: the session keeps it for `lina_vm_take_reply`.
@@ -1357,8 +1352,7 @@ pub fn vm_inspect_held(vm_id: u64, query_kind: u32, arg: [u8]) -> i32 {
             .Err(InspectError { code }) => code
         }
     }
-    let _ = std.hot.try_box_put<SessionBox>(vm_id, move sbox)
-    rc
+    if put_session(vm_id, move sbox) { rc } else { -1 }
 }
 
 /// Inspects or configures a live `VmSession` (`query_kind` `0`..`11`).
