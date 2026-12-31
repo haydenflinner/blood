@@ -151,6 +151,14 @@ number, text, bool or null with a `Map` or `indexOf`, and compare lists and
 records by their parts one at a time. `<` and `.sorted()` on texts compare UTF-16
 units up to the first difference and use code points only there.
 
+## Errors and bugs
+
+`absolve` and `.catch(..)` handle failures and let bugs through, as in the VM. The
+output calls `__linaBug`, which rethrows a Lina fault, a `ReferenceError`, a
+`TypeError` and a stack overflow. A failed `fetch`, module load or `new URL` is a
+`TypeError` in JS too; its message tells it apart, and it is still handled. Code
+that runs a JS program from a user must catch that program's errors in JS.
+
 ## Limits
 
 Successful emission does not guarantee that imports resolve, strict

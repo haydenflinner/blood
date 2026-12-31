@@ -401,8 +401,10 @@ Language:
   accepts an arm for them, and in a function that cannot fail it must handle
   every error. The TypeScript generator refuses it and typed raises. The
   `std::fs` and `std::Path` kits raise `fs::IoError` (`NotFound`, `Denied`,
-  `Exists`, `NotDir`, `IsDir`, `NotEmpty`, `Busy`, `Invalid`, `Other`, each
-  with the `path` the call named and the host `message`), `Sqlite` raises
+  `Exists`, `NotDir`, `IsDir`, `NotEmpty`, `Busy`, `Invalid`, `StorageFull`,
+  `ReadOnly`, `TooManyOpen`, `TimedOut`, `Other`, each with the `path` the call
+  named, the host `code` when the system gave one and the host `message`;
+  `fs::read_opt` and `fs::read_bytes_opt` give `null` only for `NotFound`), `Sqlite` raises
   `sqlite::SqlError` (`Constraint`, `NotFound`, `Syntax { at }`, `Busy`,
   `Closed`, `ReadOnly`, `Io { path }`, `Invalid`, `Other`) and `std::http`
   raises `http::HttpError` (`Status { url, status, body }`, `Connect`, `Tls`,

@@ -4,7 +4,7 @@
 //   node lina/tsgen/fixtures_node_test.mjs TSGEN
 //
 // TSGEN is the emitter (`blood build lina.tsgen.main -o TSGEN`). The script emits each
-// fixture and then checks six things.
+// fixture and then checks seven things.
 //
 // 1. Every check of every fixture holds in Node. `fixtures/int_bits.lina`,
 //    `fixtures/lists.lina` and `fixtures/value_copies.lina` hold the same checks under
@@ -21,6 +21,7 @@
 //    plain JS operators, and against the same loop with the BigInt forms it once had.
 // 6. `std::diff` passes `lina/examples/diff_laws.lina`, names no BigInt, and its time does not
 //    grow with the square of the length.
+// 7. `absolve` lets a bug in the program through and absorbs a failure of the outside world.
 import { execFileSync, spawnSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -37,7 +38,7 @@ const expect = (ok, what) => { if (!ok) { failed++; console.error('FAIL ' + what
 try {
     // 1. Emit, and run the suites.
     const emitted = {};
-    for (const name of ['int_bits', 'int_bits_web', 'js_forms', 'lists', 'value_copies']) {
+    for (const name of ['int_bits', 'int_bits_web', 'js_forms', 'lists', 'value_copies', 'absolve_bugs']) {
         const source = join(here, 'fixtures', name + '.lina');
         execFileSync(tsgen, [source, join(out, name + '.mjs')], { stdio: 'inherit' });
         execFileSync(tsgen, ['--tests-only', source, join(out, name + '.test.mjs')], { stdio: 'inherit' });
@@ -102,6 +103,21 @@ try {
             expect(fault, `${op}(1, ${n}) is no fault`);
         }
     }
+
+    // 7. What `absolve` lets through.
+    const { absorbed } = await import(pathToFileURL(join(out, 'absolve_bugs.mjs')).href);
+    const passes = (work) => { try { absorbed(work); return false; } catch { return true; } };
+    const deep = () => deep() + '';
+    for (const work of [() => undefined.x, () => null.f(), () => (1)(), () => missingName, () => { const c = 1; c = 2; }, () => new (class { constructor() { this.x.y; } })(), deep]) {
+        expect(passes(work), 'absolve absorbs the bug in ' + work);
+    }
+    for (const work of [() => { throw new Error('disk'); }, () => JSON.parse('{'), () => new RegExp('('), () => (1).toFixed(900), () => decodeURIComponent('%'), () => new URL('no url'), () => { throw 'text'; }]) {
+        expect(!passes(work), 'absolve lets the failure through in ' + work);
+    }
+    for (const text of ['fetch failed', 'Failed to fetch', 'Load failed', 'NetworkError when attempting to fetch resource.']) {
+        expect(!passes(() => { throw new TypeError(text); }), 'absolve lets the failed fetch through: ' + text);
+    }
+    await fetch('http://127.0.0.1:9/').then(() => expect(false, 'port 9 answered'), (e) => expect(!passes(() => { throw e; }), 'absolve lets a real failed fetch through'));
 
     // 4. Lists and texts against the plain forms of the same operations.
     const lists = await import(pathToFileURL(join(out, 'lists.mjs')).href);

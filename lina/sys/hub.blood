@@ -51,6 +51,8 @@ pub struct Hub {
     priv pids: Vec<i64>
     priv exit_codes: Vec<Option<i64>>
     priv exit_signals: Vec<Option<str>>
+    /// The first read or wait failure of each child, which `process_child_wait` reports.
+    priv faults: Vec<Option<str>>
     /// Backlog of events for children not selected by an earlier `poll_events` call:
     /// `(kind, id, text, code, signal)` where `kind` is `0` Stdout, `1` Stderr, `2` Exited, `3` Signal.
     priv pending: Vec<(i64, i64, str, Option<i64>, Option<str>)>
@@ -77,6 +79,7 @@ pub fn Hub.new() -> Hub {
         pids: []
         exit_codes: []
         exit_signals: []
+        faults: []
         pending: []
         signal_watcher: .None
         watched_signals: []
@@ -110,7 +113,7 @@ priv fn dispose_hub_child(move entry: HubChild) needs { std.sys.Process } {
 /// (killed and reaped, matching Rust Lina's `ProcessHubInner::drop`); detached children are
 /// detached so they keep running.
 pub fn Hub.close(move hub: Hub) needs { std.sys.Process, std.sys.Signals, std.sys.Fs, std.sys.Net } {
-    let Hub { children, out_bufs: _, err_bufs: _, out_eof: _, err_eof: _, exited: _, pids: _, exit_codes: _, exit_signals: _, pending: _, signal_watcher, watched_signals: _, locks, tcp_conns, tcp_listeners, udps, mmaps, http_serves, uuid_v7_last: _ } = move hub
+    let Hub { children, out_bufs: _, err_bufs: _, out_eof: _, err_eof: _, exited: _, pids: _, exit_codes: _, exit_signals: _, faults: _, pending: _, signal_watcher, watched_signals: _, locks, tcp_conns, tcp_listeners, udps, mmaps, http_serves, uuid_v7_last: _ } = move hub
     Vec.drain_with(move http_serves) { move slot =>
         match move slot {
             .Some(entry) => wake_and_stop_serve(move entry)
@@ -266,6 +269,16 @@ pub fn net_tcp_listen(mut hub: Hub, port: Option<i64>, host: Option<str>) -> Res
     .Ok((id, local_port, "$bind_host:$local_port"))
 }
 
+/// Whether a listener can accept again after `kind`: one connection failed, or descriptors or
+/// memory ran short. A listener that is closed or not a listening socket never recovers.
+pub fn accept_may_recover(kind: std.sys.IoKind) -> bool {
+    match kind {
+        .Invalid => false
+        .Other { code } => code != std.os.EBADF && code != std.os.ENOTSOCK && code != std.os.ENOTSUP && code != std.os.ENOSYS
+        _ => true
+    }
+}
+
 /// Accepts one incoming TCP connection on `listener_id`, waiting up to `timeout_ms` (default 1000 ms).
 /// Returns `.Ok(.None)` when no connection arrived before the deadline.
 pub fn net_tcp_accept(mut hub: Hub, listener_id: i64, timeout_ms: Option<i64>) -> Result<Option<i64>, str> needs { std.sys.Net, std.sys.Clock } {
@@ -296,14 +309,17 @@ pub fn net_tcp_accept(mut hub: Hub, listener_id: i64, timeout_ms: Option<i64>) -
                 Vec.push_linear(mut hub.tcp_conns, .Some(move conn))
                 return .Ok(.Some(cid))
             }
-            .Err(std.sys.IoError { kind: .WouldBlock, .. }) => {
+            .Err(e) => {
+                if !accept_may_recover(e.kind) { return .Err("std::net::tcp_accept: $e") }
                 let now_ms = std.sys.Clock.wall().ns / 1_000_000i64
-                if now_ms >= deadline_ms { return .Ok(.None) }
+                if now_ms >= deadline_ms {
+                    if e.kind is .WouldBlock { return .Ok(.None) }
+                    return .Err("std::net::tcp_accept: $e")
+                }
                 let rem = deadline_ms - now_ms
                 let step = if rem < 5i64 { rem } else { 5i64 }
                 std.sys.Clock.sleep(std.time.millis(step))
             }
-            .Err(e) => return .Err("std::net::tcp_accept: $e")
         }
     }
 }
@@ -421,10 +437,10 @@ pub fn net_tcp_unlisten(mut hub: Hub, listener_id: i64) needs { std.sys.Net } {
     }
 }
 
-priv fn try_acquire_lock(mut hub: Hub, path: str, exclusive: bool) -> Result<Option<i64>, str> needs { std.sys.Fs } {
+priv fn try_acquire_lock(mut hub: Hub, path: str, exclusive: bool) -> Result<Option<i64>, HostError> needs { std.sys.Fs } {
     let fd = match (try std.sys.Fs.open(path, .ReadWriteCreate)) {
         .Ok(f) => f
-        .Err(e) => return .Err("open lock file `$path`: $e")
+        .Err(e) => return .Err(io_failure(e, path, "open lock file `$path`: $e"))
     }
     let mode: std.os.FlockMode = if exclusive { .ExclusiveNonBlocking } else { .SharedNonBlocking }
     match (try std.sys.Fs.lock(fd, mode)) {
@@ -439,35 +455,35 @@ priv fn try_acquire_lock(mut hub: Hub, path: str, exclusive: bool) -> Result<Opt
         }
         .Err(e) => {
             std.sys.Fs.close_quiet(move fd)
-            .Err("lock `$path`: $e")
+            .Err(io_failure(e, path, "lock `$path`: $e"))
         }
     }
 }
 
 /// Acquires a non-blocking exclusive advisory lock on `path`.
-/// Raises `"busy: ..."` if another holder already holds the lock.
-pub fn fs_lock_exclusive(mut hub: Hub, path: str) -> Result<i64, str> needs { std.sys.Fs } {
+/// Fails with `.Busy` if another holder already holds the lock.
+pub fn fs_lock_exclusive(mut hub: Hub, path: str) -> Result<i64, HostError> needs { std.sys.Fs } {
     match try_acquire_lock(mut hub, path, true) {
         .Ok(.Some(id)) => .Ok(id)
-        .Ok(.None) => .Err("busy: lock already held on `$path`")
+        .Ok(.None) => .Err(own_failure(.Busy, path, "busy: lock already held on `$path`"))
         .Err(e) => .Err(e.clone())
     }
 }
 
 /// Non-blocking exclusive advisory lock on `path`. Returns `.Some(id)`, `.None` when busy, or `.Err` on failure.
-pub fn fs_try_lock_exclusive(mut hub: Hub, path: str) -> Result<Option<i64>, str> needs { std.sys.Fs } {
+pub fn fs_try_lock_exclusive(mut hub: Hub, path: str) -> Result<Option<i64>, HostError> needs { std.sys.Fs } {
     try_acquire_lock(mut hub, path, true)
 }
 
 /// Non-blocking shared advisory lock on `path`. Returns `.Some(id)`, `.None` when busy, or `.Err` on failure.
-pub fn fs_try_lock_shared(mut hub: Hub, path: str) -> Result<Option<i64>, str> needs { std.sys.Fs } {
+pub fn fs_try_lock_shared(mut hub: Hub, path: str) -> Result<Option<i64>, HostError> needs { std.sys.Fs } {
     try_acquire_lock(mut hub, path, false)
 }
 
 /// Releases advisory file lock `id` and closes its descriptor.
-pub fn fs_unlock(mut hub: Hub, id: i64) -> Result<(), str> needs { std.sys.Fs } {
+pub fn fs_unlock(mut hub: Hub, id: i64) -> Result<(), HostError> needs { std.sys.Fs } {
     if id < 0i64 || id.to_u64() >= hub.locks.len_linear() {
-        return .Err("unknown file lock handle $id")
+        return .Err(own_failure(.Other, "", "unknown file lock handle $id"))
     }
     let idx = id.to_u64()
     let slot = std.mem.replace(mut hub.locks.items[idx], .None)
@@ -477,10 +493,10 @@ pub fn fs_unlock(mut hub: Hub, id: i64) -> Result<(), str> needs { std.sys.Fs } 
             std.sys.Fs.close_quiet(move fd)
             match unlocked {
                 .Ok(()) => .Ok(())
-                .Err(e) => .Err("unlock file lock $id: $e")
+                .Err(e) => .Err(io_failure(e, "", "unlock file lock $id: $e"))
             }
         }
-        .None => .Err("file lock handle $id is already closed")
+        .None => .Err(own_failure(.Other, "", "file lock handle $id is already closed"))
     }
 }
 
@@ -584,6 +600,7 @@ priv fn push_hub_child(mut hub: Hub, move child: std.sys.IoChild, detached: bool
     hub.pids.push(pid)
     hub.exit_codes.push(.None)
     hub.exit_signals.push(.None)
+    hub.faults.push(.None)
     id
 }
 
@@ -608,6 +625,16 @@ priv fn cache_hub_exit(mut hub: Hub, id: i64, code: Option<i64>, signal: Option<
     let idx = id.to_u64()
     hub.exit_codes[idx] = code
     hub.exit_signals[idx] = signal.clone()
+}
+
+/// Keeps the first failure of child `idx`: later ones usually follow from it.
+priv fn note_fault(mut hub: Hub, idx: u64, what: str, e: std.sys.IoError) {
+    if hub.faults[idx] is .None { hub.faults[idx] = .Some("$what: $e") }
+}
+
+/// Whether a zero-wait read only found nothing to read yet.
+priv fn is_not_ready(kind: std.sys.IoKind) -> bool {
+    kind is .TimedOut || kind is .WouldBlock || kind == .Other { code: std.os.EINTR }
 }
 
 priv fn parse_stdio_stream(mode: str, is_stderr: bool) -> Result<std.sys.Stream, str> {
@@ -655,7 +682,10 @@ pub fn process_spawn(
         .Ok(s) => s
         .Err(e) => return .Err(e)
     }
-    let command = build_command(cmd, args.view_of(), cwd, env)
+    let command = match build_command(cmd, args.view_of(), cwd, env) {
+        .Ok(c) => c
+        .Err(e) => return .Err("spawn `$cmd`: $e")
+    }
     let opts = std.sys.SpawnOptions {
         stdin: in_mode
         stdout: out_stream
@@ -737,7 +767,14 @@ priv fn poll_one_child(
                         hub.out_bufs[idx].push_bytes(chunk.view_of())
                         drain_complete_lines(0i64, id, mut hub.out_bufs[idx], mut out)
                     }
-                    .Err(_) => break
+                    .Err(e) if is_not_ready(e.kind) => break
+                    .Err(e) => {
+                        // The stream is broken: end it, so that the exit still gets reported.
+                        note_fault(mut hub, idx, "read stdout of child $id", e)
+                        hub.out_eof[idx] = true
+                        flush_remaining_line(0i64, id, mut hub.out_bufs[idx], mut out)
+                        break
+                    }
                 }
             }
         }
@@ -754,17 +791,31 @@ priv fn poll_one_child(
                         hub.err_bufs[idx].push_bytes(chunk.view_of())
                         drain_complete_lines(1i64, id, mut hub.err_bufs[idx], mut out)
                     }
-                    .Err(_) => break
+                    .Err(e) if is_not_ready(e.kind) => break
+                    .Err(e) => {
+                        // The stream is broken: end it, so that the exit still gets reported.
+                        note_fault(mut hub, idx, "read stderr of child $id", e)
+                        hub.err_eof[idx] = true
+                        flush_remaining_line(1i64, id, mut hub.err_bufs[idx], mut out)
+                        break
+                    }
                 }
             }
         }
+        let wait_failed = false
         if hub.exit_codes[idx] is .None && hub.exit_signals[idx] is .None {
-            let waited: Option<Option<std.sys.Exit>> = try child.try_wait()
-            if waited is .Some(.Some(st)) {
-                cache_hub_exit(mut hub, id, exit_code_opt(st), exit_signal_of(st))
+            match (try child.try_wait()) {
+                .Ok(.Some(st)) => cache_hub_exit(mut hub, id, exit_code_opt(st), exit_signal_of(st))
+                .Ok(.None) => {}
+                .Err(e) if is_not_ready(e.kind) => {}
+                .Err(e) => {
+                    // Nothing will ever report this child's status, so its exit has none.
+                    note_fault(mut hub, idx, "wait for child $id", e)
+                    wait_failed = true
+                }
             }
         }
-        let has_exit = hub.exit_codes[idx] is .Some(_) || hub.exit_signals[idx] is .Some(_)
+        let has_exit = wait_failed || hub.exit_codes[idx] is .Some(_) || hub.exit_signals[idx] is .Some(_)
         if has_exit && hub.out_eof[idx] && hub.err_eof[idx] {
             hub.exited[idx] = true
             out.push((2i64, id, "", hub.exit_codes[idx], hub.exit_signals[idx].clone()))
@@ -772,7 +823,7 @@ priv fn poll_one_child(
             return
         }
         put_hub_child(mut hub, id, HubChild { child, detached })
-    } else if !hub.exited[idx] && (hub.exit_codes[idx] is .Some(_) || hub.exit_signals[idx] is .Some(_)) {
+    } else if !hub.exited[idx] && (hub.exit_codes[idx] is .Some(_) || hub.exit_signals[idx] is .Some(_) || hub.faults[idx] is .Some(_)) {
         flush_remaining_line(0i64, id, mut hub.out_bufs[idx], mut out)
         flush_remaining_line(1i64, id, mut hub.err_bufs[idx], mut out)
         hub.exited[idx] = true
@@ -855,6 +906,7 @@ pub fn process_child_kill(mut hub: Hub, id: i64, sig: Option<str>) -> Result<(),
 }
 
 /// Returns `(code, signal)` if child `id` has exited, or `.None` while still running (or unknown).
+/// Both are `.None` when the OS cannot tell how it ended; `process_child_wait` gives the reason.
 pub fn process_child_try_wait(mut hub: Hub, id: i64) -> Option<(Option<i64>, Option<str>)> needs { std.sys.Process } {
     if id < 0i64 || id.to_u64() >= hub.children.len_linear() { return .None }
     let idx = id.to_u64()
@@ -872,16 +924,23 @@ pub fn process_child_try_wait(mut hub: Hub, id: i64) -> Option<(Option<i64>, Opt
             cache_hub_exit(mut hub, id, code, sig)
             .Some((code, sig))
         }
-        _ => .None
+        .Ok(.None) => .None
+        .Err(e) if is_not_ready(e.kind) => .None
+        .Err(e) => {
+            note_fault(mut hub, idx, "wait for child $id", e)
+            .Some((.None, .None))
+        }
     }
 }
 
-/// Blocks until child `id` exits and returns `(code, signal)`.
+/// Blocks until child `id` exits and returns `(code, signal)`. Fails when an earlier read of its
+/// output or an earlier wait failed, so lost output never looks like a clean exit.
 pub fn process_child_wait(mut hub: Hub, id: i64) -> Result<(Option<i64>, Option<str>), str> needs { std.sys.Process } {
     if id < 0i64 || id.to_u64() >= hub.children.len_linear() {
         return .Err("unknown child handle $id")
     }
     let idx = id.to_u64()
+    if hub.faults[idx] is .Some(fault) { return .Err(fault.clone()) }
     if hub.exit_codes[idx] is .Some(_) || hub.exit_signals[idx] is .Some(_) {
         return .Ok((hub.exit_codes[idx], hub.exit_signals[idx].clone()))
     }
@@ -896,7 +955,10 @@ pub fn process_child_wait(mut hub: Hub, id: i64) -> Result<(Option<i64>, Option<
             cache_hub_exit(mut hub, id, code, sig)
             .Ok((code, sig))
         }
-        .Err(e) => .Err("wait child $id: $e")
+        .Err(e) => {
+            note_fault(mut hub, idx, "wait for child $id", e)
+            .Err("wait child $id: $e")
+        }
     }
 }
 
@@ -1312,10 +1374,10 @@ priv fn rfind_subslice(hay: [u8], needle: [u8], end_excl: u64) -> Option<u64> {
 }
 
 /// Opens a read-only memory mapping of `path` on `hub` (`std.sys.Fs.mmap_ro_fd`).
-pub fn fs_mmap_open(mut hub: Hub, path: str) -> Result<i64, str> needs { std.sys.Fs } {
+pub fn fs_mmap_open(mut hub: Hub, path: str) -> Result<i64, HostError> needs { std.sys.Fs } {
     let fd = match (try std.sys.Fs.open(path, std.sys.OpenHow.Read)) {
         .Ok(f) => f
-        .Err(e) => return .Err("Mmap::open `$path`: $e")
+        .Err(e) => return .Err(io_failure(e, path, "Mmap::open `$path`: $e"))
     }
     let map_res = try std.sys.Fs.mmap_ro_fd(fd)
     std.sys.Fs.close_quiet(move fd)
@@ -1331,7 +1393,7 @@ pub fn fs_mmap_open(mut hub: Hub, path: str) -> Result<i64, str> needs { std.sys
             Vec.push_linear(mut hub.mmaps, .Some(move entry))
             .Ok(id)
         }
-        .Err(e) => .Err("Mmap::open `$path`: $e")
+        .Err(e) => .Err(io_failure(e, path, "Mmap::open `$path`: $e"))
     }
 }
 
@@ -1440,16 +1502,16 @@ pub fn fs_mmap_rfind_str(mut hub: Hub, id: i64, needle: str, end_exclusive: i64)
 }
 
 /// Returns up to `len` raw bytes (`0..=255`) starting at `start` from mapping `id`.
-pub fn fs_mmap_slice_bytes(mut hub: Hub, id: i64, start: i64, len: i64) -> Result<Vec<i64>, str> {
+pub fn fs_mmap_slice_bytes(mut hub: Hub, id: i64, start: i64, len: i64) -> Result<Vec<i64>, HostError> {
     if start < 0i64 || len < 0i64 {
-        return .Err("Mmap::slice_bytes: start ($start) and len ($len) must be non-negative")
+        return .Err(own_failure(.Invalid, "", "Mmap::slice_bytes: start ($start) and len ($len) must be non-negative"))
     }
     let req_len = len.to_u64()
     if req_len > MMAP_MAX_SLICE {
-        return .Err("Mmap::slice_bytes: requested length $req_len exceeds cap $MMAP_MAX_SLICE")
+        return .Err(own_failure(.Other, "", "Mmap::slice_bytes: requested length $req_len exceeds cap $MMAP_MAX_SLICE"))
     }
     if id < 0i64 || id.to_u64() >= hub.mmaps.len_linear() {
-        return .Err("Mmap::slice_bytes: mapping is closed")
+        return .Err(own_failure(.Other, "", "Mmap::slice_bytes: mapping is closed"))
     }
     let idx = id.to_u64()
     let slot = std.mem.replace(mut hub.mmaps.items[idx], .None)
@@ -1468,12 +1530,12 @@ pub fn fs_mmap_slice_bytes(mut hub: Hub, id: i64, start: i64, len: i64) -> Resul
             put_hub_mmap(mut hub.mmaps, idx, .Empty)
             .Ok([])
         }
-        .None => .Err("Mmap::slice_bytes: mapping is closed")
+        .None => .Err(own_failure(.Other, "", "Mmap::slice_bytes: mapping is closed"))
     }
 }
 
 /// Returns up to `len` bytes starting at `start` from mapping `id`, decoded with lossy UTF-8.
-pub fn fs_mmap_slice_utf8_lossy(mut hub: Hub, id: i64, start: i64, len: i64) -> Result<str, str> {
+pub fn fs_mmap_slice_utf8_lossy(mut hub: Hub, id: i64, start: i64, len: i64) -> Result<str, HostError> {
     let raw = match fs_mmap_slice_bytes(mut hub, id, start, len) {
         .Ok(v) => v
         .Err(e) => return .Err(e)
