@@ -19,7 +19,16 @@ priv fn str_list_has(xs: [str], needle: str) -> bool {
 }
 
 priv fn is_known_lint(name: str) -> bool {
-    name == "hungarian_unit" || name == "stringly_state" || name == "loop_call" || name == "unchanged_loop_item"
+    name is ("hungarian_unit" | "stringly_state" | "loop_call" | "unchanged_loop_item" | "silent_absolve" | "silent_catch")
+}
+
+/// The shortest reason that a `//# allow(name): reason` comment takes, in characters.
+priv const ALLOW_REASON_MIN: u64 = 10
+
+priv fn has_reason(allow: lina.syntax.LineAllow) -> bool {
+    let n: u64 = 0
+    for _ in allow.reason.chars() { n += 1 }
+    n >= ALLOW_REASON_MIN
 }
 
 /// Returns the `base` byte offset of the source file containing `at`, or `0` for single-file input.
@@ -33,7 +42,8 @@ priv fn file_base_of(sources: [SourceFileSpan], at: lina.syntax.Span) -> u32 {
 }
 
 /// True when `lint` is suppressed by a file-level `//# allow: code1 code2` directive
-/// from the same source file as `at` (matching `program.allow`).
+/// from the same source file as `at` (matching `program.allow`), or by a
+/// `//# allow(code): reason` comment that covers the line of `at`.
 priv fn lint_suppressed(m: lina.syntax.Module, sources: [SourceFileSpan], lint: str, at: lina.syntax.Span) -> bool {
     let target_file = file_base_of(sources, at)
     for fa in m.file_allows {
@@ -41,6 +51,9 @@ priv fn lint_suppressed(m: lina.syntax.Module, sources: [SourceFileSpan], lint: 
         if name == lint && file_base_of(sources, fsp) == target_file {
             return true
         }
+    }
+    for la in m.line_allows {
+        if la.name == lint && has_reason(la) && la.covers.start <= at.start && at.start < la.covers.end { return true }
     }
     false
 }
@@ -973,8 +986,70 @@ priv fn is_enum_parse_ret(c: Checker, ty: Ty) -> bool {
     }
 }
 
-/// Runs the four advice lints (`hungarian_unit`, `stringly_state`, `loop_call`, `unchanged_loop_item`) and
-/// checks `//# allow:` directives for unknown lint names.
+/// True when `id` is written as a constant: a literal, `undefined`, or a list, tuple, map, set
+/// or struct literal of constants.
+priv fn is_constant_lit(m: lina.syntax.Module, id: lina.syntax.ExprId) -> bool {
+    match m.expr(id).kind {
+        .Int(_) | .Float(_) | .Str(_) | .Bool(_) | .Null | .Regex(_) | .Atom(_) | .Quantity { .. } | .IntSuffix { .. } | .FloatSuffix { .. } => true
+        .Name(n) => n == "undefined"
+        .Unary { op, operand } => op != .Borrow && is_constant_lit(m, operand)
+        .FStr(parts) => parts.all({ p => p is .Text(_) })
+        .ListLit(xs) | .Tuple(xs) | .SetLit(xs) => xs.all({ x => is_constant_lit(m, x) })
+        .MapLit(entries) => entries.all({ e => !e.spread && (e.named || is_constant_lit(m, e.key)) && is_constant_lit(m, e.value) })
+        .StructLit { fields, base, .. } => base is .None && fields.all({ f => is_constant_lit(m, f.value) })
+        _ => false
+    }
+}
+
+/// True when the handler body `id` does nothing with the error: it is empty, or its only
+/// content is a constant.
+priv fn is_silent_body(m: lina.syntax.Module, id: lina.syntax.ExprId) -> bool {
+    match m.expr(id).kind {
+        .Block(bid) => {
+            let b = m.block(bid)
+            if b.stmts.is_empty() { return if b.tail is .Some(t) { is_silent_body(m, t) } else { true } }
+            if b.stmts.len() != 1 || b.tail is .Some(_) { return false }
+            match m.stmt(b.stmts[0]).kind {
+                .Return(value) => if value is .Some(v) { is_constant_lit(m, v) } else { true }
+                .Expr(e) => is_silent_body(m, e)
+                _ => false
+            }
+        }
+        .Return(value) => if value is .Some(v) { is_constant_lit(m, v) } else { true }
+        _ => is_constant_lit(m, id)
+    }
+}
+
+/// Warns on each `absolve` handler (`silent_absolve`) and each handler given to `.catch(..)`
+/// (`silent_catch`) that drops its error: the body is empty or a constant.
+priv fn advise_silent_handlers(mut c: Checker, m: lina.syntax.Module, sources: [SourceFileSpan]) {
+    // A macro or a pact law can copy an expression, and its copies share one span.
+    let seen: Set<u32> = Set.new()
+    for ex in m.exprs {
+        let (lint, handler) = match ex.kind {
+            .Absolve { handler, .. } => ("silent_absolve", handler)
+            .MethodCall { name, args, .. } => {
+                if name != "catch" || args.len() != 1 || args[0].spread { continue }
+                ("silent_catch", args[0].value)
+            }
+            _ => continue
+        }
+        let body = match m.expr(handler).kind {
+            .Lambda { body, .. } | .TypedLambda { body, .. } => body
+            // `.catch(on_error)` names its handler; only `absolve` takes a bare value.
+            _ => { if lint == "silent_catch" { continue }; handler }
+        }
+        if !is_silent_body(m, body) { continue }
+        let at = m.expr(handler).span
+        if lint_suppressed(m, sources, lint, at) || !seen.insert(at.start) { continue }
+        let form = if lint == "silent_absolve" { "`absolve`" } else { "`.catch`" }
+        warn_lint(mut c, at, lint, "this $form handler drops the error, so a failure looks like an ordinary value", .Some("use the error, let it propagate, or say why it is safe to drop: `//# allow($lint): <reason>`"))
+    }
+}
+
+/// Runs the advice lints (`hungarian_unit`, `stringly_state`, `loop_call`, `unchanged_loop_item`,
+/// `silent_absolve`, `silent_catch`) and checks the `//# allow` comments: each names a known
+/// lint, and the form for one line gives a reason.
 pub fn check_advice_lints(mut c: Checker, m: lina.syntax.Module, sources: [SourceFileSpan]) {
     advise_unchanged_loop_items(mut c, m, sources)
     for fa in m.file_allows {
@@ -983,6 +1058,14 @@ pub fn check_advice_lints(mut c: Checker, m: lina.syntax.Module, sources: [Sourc
             warn_lint(mut c, sp, "unknown_lint", "unknown lint `$nm`")
         }
     }
+    for la in m.line_allows {
+        if !is_known_lint(la.name) {
+            warn_lint(mut c, la.at, "unknown_lint", "unknown lint `${la.name}`")
+        } else if !has_reason(la) {
+            warn_lint(mut c, la.at, "allow_reason", "this comment allows nothing: it needs a reason of at least $ALLOW_REASON_MIN characters", .Some("write `//# allow(${la.name}): <reason>`"))
+        }
+    }
+    advise_silent_handlers(mut c, m, sources)
 
     // Precompute per-parameter scan flags (direct and transitive) and `@scans` markers.
     let n_fns = c.out.fns.len()

@@ -189,6 +189,39 @@ in Lina′ and gives the same result in a native build, the VM, WebAssembly and 
 `lina/examples/query_delta.lina` checks every clause against the same query on the whole
 input, and `lina/bench/zset_cards_time.lina` measures one edit in a 50,000-line file.
 
+## Text diffs and merges
+
+```lina
+use std::diff;
+
+print(diff::unified(old, new, "a/notes.txt", "b/notes.txt"))      // a patch with 3 lines around each change
+for e in diff::diff_lines(old, new) { print(f"{e.op} {e.a_start} {e.a_len}") }
+
+let m = diff::merge3(base, ours, theirs)
+let text = diff::merged_text(m) ?? diff::conflict_text(m)         // or read `m.parts`: `Text` and `Clash`
+```
+
+`merge3` merges by line as `git merge-file` does. Different changes that touch are a conflict,
+which holds the lines of all three texts. The kit is plain Lina′, so a native build, the VM,
+WebAssembly and `tsgen` output give the same edits. `lina/examples/diff_laws.lina` checks its
+laws, and `lina/bench/diff_lines.lina` times it on 5,000 and 20,000 lines.
+
+## Warnings
+
+`lina check` also warns about code that is correct but costly or unclear, and names the lint in
+brackets. `silent_absolve` marks an `absolve` handler whose body is empty or a constant, and
+`silent_catch` the same in `.catch(..)`: the error is lost and the failure looks like an
+ordinary value. Allow one line with a reason of at least 10 characters, or a whole file in its
+first comment:
+
+```lina
+let n = count(path) absolve |_| 0    //# allow(silent_absolve): a missing file counts as zero
+
+//# allow: silent_absolve loop_call
+```
+
+The comment covers its own line, or the next line of code when it stands alone.
+
 ## How fast is the result
 
 `blood run lina.tools.bench.main` builds the seven programs in `lina/bench/` and a hand-written Blood twin of each in release mode and prints time, ratio, allocations and binary size. Five of the seven are within 1.3x of the twin; the table names the two that are not and why.
