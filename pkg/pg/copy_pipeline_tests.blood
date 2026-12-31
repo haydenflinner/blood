@@ -360,7 +360,7 @@ test "pipeline batches behind one Sync and handles mid-pipeline error recovery" 
         }
         assert syncs == 1u64 && frames[frames.len() - 1u64].tag == 'S'
 
-        // Mid-pipeline error: op 0 succeeds, op 1 fails with 23505, op 2 is Aborted.
+        // Mid-pipeline error: op 0 is rolled back, op 1 fails with 23505, op 2 is Aborted.
         let r2: Vec<u8> = []
         srv_msg('1', empty, mut r2)
         srv_msg('2', empty, mut r2)
@@ -375,7 +375,7 @@ test "pipeline batches behind one Sync and handles mid-pipeline error recovery" 
         p2.add_exec("INSERT INTO t VALUES (2)", [])
         let res2: Vec<PipelineResult> = conn.run_pipeline(move p2)?
         assert res2.len() == 3u64
-        assert res2[0u64] == .Exec { rows_affected: 1i64 }
+        assert res2[0u64] == .RolledBack
         match res2[1u64] {
             .Error(srv) => assert srv.is_unique(),
             _ => assert false,
@@ -385,6 +385,32 @@ test "pipeline batches behind one Sync and handles mid-pipeline error recovery" 
         assert conn.cached_stmt_count() == 0u64
         assert !conn.is_closed()
         let _ = srv_read_all(sfd)?
+
+        // A COMMIT in the pipeline settles what ran before it; only the work after it is rolled back.
+        // Inside an explicit transaction (final status Failed) every result is kept.
+        for final_status in [0x49u8, 0x45u8] {
+            let r3: Vec<u8> = []
+            for tag in ["INSERT 0 1", "COMMIT", "INSERT 0 2"] {
+                srv_msg('1', empty, mut r3)
+                srv_msg('2', empty, mut r3)
+                srv_cmd_complete(tag, mut r3)
+            }
+            srv_err_or_notice('E', "23505", "dup key", mut r3)
+            srv_ready(final_status, mut r3)
+            srv_send(sfd, r3.view_of())
+            let p3: Pipeline = Pipeline.new()
+            for sql in ["INSERT INTO t VALUES (1)", "COMMIT", "INSERT INTO t VALUES (2), (3)", "INSERT INTO t VALUES (1)"] {
+                p3.add_exec(sql, [])
+            }
+            let res3: Vec<PipelineResult> = conn.run_pipeline(move p3)?
+            assert res3[0u64] == .Exec { rows_affected: 1i64 }
+            assert res3[1u64] == .Exec { rows_affected: 0i64 }
+            assert res3[2u64] == (if final_status == 'I' { .RolledBack } else { .Exec { rows_affected: 2i64 } })
+            assert res3[3u64] is .Error(_)
+            let _ = srv_read_all(sfd)?
+        }
+        assert later_error_effect("CREATE INDEX", "create index Concurrently i on t (v)") is .SparesAllSoFar
+        assert later_error_effect("CREATE INDEX", "CREATE INDEX i ON t (v)") is .Undoes
 
         // Encoding error (NUL byte) leaves connection open and sends nothing.
         let p_bad: Pipeline = Pipeline.new()
@@ -698,7 +724,7 @@ test "pipeline cache coherence across DISCARD PLANS, DEALLOCATE ALL, and same-ba
             p4.add_exec_stmt("SELECT x FROM t", [], 30u64, .Auto)
             p4.add_exec_stmt("SELECT x FROM t", [], 30u64, .Auto)
             let out4: Vec<PipelineResult> = conn.run_pipeline(move p4)?
-            assert out4[0u64] is .Exec { .. } && out4[1u64] is .Error(_)
+            assert out4[0u64] == .RolledBack && out4[1u64] is .Error(_)
             assert conn.cached_stmt_count() == 0u64
             let f4: Vec<ClientFrame> = parse_client_frames(srv_read_all(sfd)?.view_of())?
             // No stray Close before op 0 after DEALLOCATE ALL.

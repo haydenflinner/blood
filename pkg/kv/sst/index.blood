@@ -339,40 +339,32 @@ priv fn sst_verify_index_slice(idx: [u8], meta: TableMeta) fails { Error } {
 
 /// Builds a compact dense 8-byte-per-block fence-key prefix array (past the common prefix of all
 /// fence keys in the table) from a full-file slice for branchless lower-bound search.
-/// Returns empty buffers if the table is empty or any index row, fence, or prefix is invalid.
-priv fn build_index_from_slice(s: [u8], meta: TableMeta) -> (std.bytes.Bytes, Vec<u64>) {
-    if meta.block_count == 0 || s.len() != meta.file_len || s.len() < SST_FOOTER_LEN {
-        return (std.bytes.Bytes.new(), Vec.new<u64>())
-    }
+/// Returns empty buffers for an empty table, and fails `Corrupt` when an index row, fence, or prefix
+/// is invalid.
+priv fn build_index_from_slice(s: [u8], meta: TableMeta) -> (std.bytes.Bytes, Vec<u64>) fails { Error } {
+    if meta.block_count == 0 { return (std.bytes.Bytes.new(), Vec.new<u64>()) }
+    if s.len() != meta.file_len || s.len() < SST_FOOTER_LEN { fail Error.Corrupt }
     let footer_off: u64 = footer_off_of(s.len())
-    if meta.index_off > footer_off {
-        return (std.bytes.Bytes.new(), Vec.new<u64>())
-    }
-    build_index_from_region(s[meta.index_off..footer_off], meta)
+    if meta.index_off > footer_off { fail Error.Corrupt }
+    build_index_from_region(s[meta.index_off..footer_off], meta)?
 }
 
 /// Builds the compact fence-key prefix array from an `[index_off .. footer_off)` slice `idx`.
-/// Returns empty buffers if the table is empty or any index row, fence, or prefix is invalid.
-priv fn build_index_from_region(idx: [u8], meta: TableMeta) -> (std.bytes.Bytes, Vec<u64>) {
+/// Returns empty buffers for an empty table, and fails `Corrupt` when an index row, fence, or prefix
+/// is invalid.
+priv fn build_index_from_region(idx: [u8], meta: TableMeta) -> (std.bytes.Bytes, Vec<u64>) fails { Error } {
     let bc: u64 = meta.block_count.to_u64()
-    if bc == 0 || FANOUT_BYTES > idx.len() {
-        return (std.bytes.Bytes.new(), Vec.new<u64>())
-    }
+    if bc == 0 { return (std.bytes.Bytes.new(), Vec.new<u64>()) }
+    if FANOUT_BYTES > idx.len() { fail Error.Corrupt }
     let rows_bytes: u64 = bc * BLOCK_INDEX_ROW_LEN
     let idx_tail: [u8] = idx[FANOUT_BYTES..idx.len()]
     if rows_bytes > idx_tail.len {
-        return (std.bytes.Bytes.new(), Vec.new<u64>())
+        fail Error.Corrupt
     }
     let rows: [u8] = idx_tail[0u64..rows_bytes]
     let fences: [u8] = idx_tail[rows_bytes..idx_tail.len]
-    let (_p0, f0) = match (try checked_index_fence(rows, fences, meta.filter_off)) {
-        .Ok(value) => value
-        std.Result.Err { .. } => return (std.bytes.Bytes.new(), Vec.new<u64>())
-    }
-    let (_pl, fl) = match (try checked_index_fence(rows[rows_bytes - BLOCK_INDEX_ROW_LEN..rows_bytes], fences, meta.filter_off)) {
-        .Ok(value) => value
-        std.Result.Err { .. } => return (std.bytes.Bytes.new(), Vec.new<u64>())
-    }
+    let (_p0, f0) = checked_index_fence(rows, fences, meta.filter_off)?
+    let (_pl, fl) = checked_index_fence(rows[rows_bytes - BLOCK_INDEX_ROW_LEN..rows_bytes], fences, meta.filter_off)?
     let pfx_len: u64 = std.bytes.common_prefix_len(f0, fl)
     let common: [u8] = f0[0u64..pfx_len]
     let pfx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(pfx_len)
@@ -384,20 +376,17 @@ priv fn build_index_from_region(idx: [u8], meta: TableMeta) -> (std.bytes.Bytes,
     let prev_tail: [u8] = idx[0..0]
     let rem_rows: [u8] = rows
     while rem_rows.len >= BLOCK_INDEX_ROW_LEN {
-        let (row_p, fence) = match (try checked_index_fence(rem_rows, fences, meta.filter_off)) {
-            .Ok(value) => value
-            std.Result.Err { .. } => return (std.bytes.Bytes.new(), Vec.new<u64>())
-        }
-        if fence.len < pfx_len { return (std.bytes.Bytes.new(), Vec.new<u64>()) }
+        let (row_p, fence) = checked_index_fence(rem_rows, fences, meta.filter_off)?
+        if fence.len < pfx_len { fail Error.Corrupt }
         if pfx_len > 0u64 && !std.bytes.eq(fence[0u64..pfx_len], common) {
-            return (std.bytes.Bytes.new(), Vec.new<u64>())
+            fail Error.Corrupt
         }
         let tail: [u8] = fence[pfx_len..fence.len]
         let cp: u64 = if pfx_len == 0u64 { row_p } else { key_prefix_be_at(tail, 0u64, tail.len) }
         if has_prev {
-            if cp < prev_p { return (std.bytes.Bytes.new(), Vec.new<u64>()) }
+            if cp < prev_p { fail Error.Corrupt }
             if cp == prev_p && !fence_order_ok(std.bytes.cmp(prev_tail, tail), meta.has_split_key) {
-                return (std.bytes.Bytes.new(), Vec.new<u64>())
+                fail Error.Corrupt
             }
         }
         has_prev = true
@@ -492,21 +481,20 @@ priv fn idx_block_span(s: [u8], meta: TableMeta, idx_table: [u64], bc: u64, bi: 
 }
 
 /// Populates `t.idx_prefixes` and `t.idx_pfx` for a `Mapped`/`Mem` open table or a `Pread` table
-/// holding a retained `meta_bytes` tail.
-priv fn populate_table_index(mut t: OpenTable) {
+/// holding a retained `meta_bytes` tail. Fails `Corrupt` when the index is damaged, so
+/// that no table goes on without one.
+priv fn populate_table_index(mut t: OpenTable) fails { Error } {
     let (pfx, prefixes) = match t.backing.kind {
-        TableBackingKind.Mapped => build_index_from_slice(t.backing.map.view_of(), t.meta)
-        TableBackingKind.Mem => build_index_from_slice(t.backing.bytes.view_of(), t.meta)
+        TableBackingKind.Mapped => build_index_from_slice(t.backing.map.view_of(), t.meta)?
+        TableBackingKind.Mem => build_index_from_slice(t.backing.bytes.view_of(), t.meta)?
         .Pread => {
             let ms: [u8] = t.meta_bytes.view_of()
             let bc: u64 = t.meta.block_count.to_u64()
             if bc == 0 || ms.len() == 0 {
                 (std.bytes.Bytes.new(), Vec.new<u64>())
             } else {
-                match (try checked_index_layout_in(ms.len(), t.meta, bc, .Meta)) {
-                    .Ok((idx_off, _rb, _fb, end_off)) => build_index_from_region(ms[idx_off..end_off], t.meta)
-                    .Err(_) => (std.bytes.Bytes.new(), Vec.new<u64>())
-                }
+                let (idx_off, _rb, _fb, end_off) = checked_index_layout_in(ms.len(), t.meta, bc, .Meta)?
+                build_index_from_region(ms[idx_off..end_off], t.meta)?
             }
         }
     }

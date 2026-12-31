@@ -258,7 +258,7 @@ priv fn lock_manifest(dir: str, opts: Config) -> LockedManifest needs { std.sys.
     } catch { std.sys.IoError { .. } => false }
     let parent_synced: bool = false
     if !dir_exists {
-        parent_synced = try { kv_make_dir_all_durable(dir)? } catch { std.sys.IoError { .. } => fail Error.Io }
+        parent_synced = try { kv_make_dir_all_durable(dir)? } catch { std.sys.IoError { kind, .. } => fail Error.Io { kind } }
     }
     let lock_fd: std.os.Fd = lock_dir_acquire(dir)?
     let manifest = try {
@@ -361,8 +361,12 @@ priv fn KvDb.open_locked(
                 last_auto_compact_fault: Option<Error>.None,
                 current_ambiguous: false,
             }
-            db.reindex_tables()
+            let indexed: std.Result<(), Error> = try db.reindex_tables()
             db.reindex_blobs()
+            if indexed is .Err(error) {
+                let _ = (try close_parts(move db)).ok()
+                fail error
+            }
             db
         }
         .Err(error) => {
@@ -377,14 +381,9 @@ pub fn KvDb.open(dir: str) -> KvDb needs { std.sys.Fs } fails { Error } {
     KvDb.open_with(dir, Config {})?
 }
 
-/// Appends clear verified-block flags for the table at `slot` and populates its in-memory
-/// table index.
-priv fn KvDb.index_table_at(mut db: KvDb, slot: u64) {
-    let bc: u32 = db.tables[slot].meta.block_count
-    db.tables[slot].bit_off = bitset_append(mut db.verified, bc)
-    if !idx_has_prefixes(db.tables[slot].idx_prefixes.view_of(), bc.to_u64()) {
-        populate_table_index(mut db.tables[slot])
-    }
+/// Appends clear verified-block flags for the table at `slot`.
+priv fn KvDb.track_table_at(mut db: KvDb, slot: u64) {
+    db.tables[slot].bit_off = bitset_append(mut db.verified, db.tables[slot].meta.block_count)
 }
 
 /// Rebuilds the level fence index (`lvl_slots`, `lvl_off`, `lvl_max`, `lvl_ver`, `lvl_ready`)
@@ -425,24 +424,30 @@ priv fn KvDb.refresh_level_index(mut db: KvDb) {
 /// KV_INDEX_MIN`, staying empty below the threshold for linear scan) and the flat verified-block
 /// bitset from `tables`, in table order. Every flag starts clear, so each block is checksummed
 /// again on its next read: call this whenever the open table set changes shape (open, compaction,
-/// blob GC). Also refreshes the level fence index.
-priv fn KvDb.reindex_tables(mut db: KvDb) {
+/// blob GC). Also refreshes the level fence index. Fails `Corrupt` when a table's block index is
+/// damaged, but only after every other table is indexed, so the handle stays usable for them.
+priv fn KvDb.reindex_tables(mut db: KvDb) fails { Error } {
     db.verified = Vec.new<u64>()
+    let fault: Option<Error> = .None
     let i: u64 = 0u64
     while i < db.tables.len_linear() {
-        db.index_table_at(i)
+        db.track_table_at(i)
+        if !idx_has_prefixes(db.tables[i].idx_prefixes.view_of(), db.tables[i].meta.block_count.to_u64()) {
+            if (try populate_table_index(mut db.tables[i])) is .Err(error) { fault = .Some(error) }
+        }
         i = i + 1u64
     }
     db.slots = build_table_slot_index(db.tables.view_linear())
     db.refresh_level_index()
+    if fault is .Some(error) { fail error }
 }
 
-/// Indexes the one table just appended to `db.tables`, keeping every existing verified bit: a
+/// Indexes the one table just appended to `db.tables` (its block index is built already), keeping every existing verified bit: a
 /// flush leaves older tables' mappings (and so their confirmation) untouched.
 priv fn KvDb.index_last_table(mut db: KvDb) {
     let n: u64 = db.tables.len_linear()
     let slot: u64 = n - 1u64
-    db.index_table_at(slot)
+    db.track_table_at(slot)
     if n < KV_INDEX_MIN { return }
     if db.slots.is_empty() {
         db.slots = build_table_slot_index(db.tables.view_linear())
@@ -514,7 +519,7 @@ priv fn map_one_table(
             (OpenTable { id, backing: move nb, meta: new_meta, shape, bit_off }, .None)
         }
         .Err(err) => {
-            let keep: bool = (on_io is .KeepPread) && err == .Io
+            let keep: bool = (on_io is .KeepPread) && (err is .Io)
             (move t, if keep { .None } else { .Some(err) })
         }
     }
@@ -570,7 +575,7 @@ priv fn map_open_blobs(
                 blobs.push_linear(OpenBlob { id: bid, backing: move nb, seal })
             }
             .Err(err) => {
-                if !((on_io is .KeepPread) && err == .Io) { fault = .Some(err) }
+                if !((on_io is .KeepPread) && (err is .Io)) { fault = .Some(err) }
                 blobs.push_linear(move b)
             }
         }
@@ -586,10 +591,11 @@ priv fn map_open_blobs(
 pub fn KvDb.remap_tables(mut db: KvDb) needs { std.sys.Fs } fails { Error } {
     let verify: VerifyMode = db.opts.verify_on_open
     let t_err: Option<Error> = try { map_open_tables(mut db.tables, verify, .Fail)?; .None } catch { e => .Some(e) }
-    db.reindex_tables()
+    let indexed: std.Result<(), Error> = try db.reindex_tables()
     // A cached block was decoded from the old backing; every read after a remap comes from the map.
     block_cache_clear(mut db.cache)
     if t_err is .Some(err) { fail err }
+    if indexed is .Err(err) { fail err }
     let b_err: Option<Error> = try { map_open_blobs(mut db.blobs, db.manifest.blobs.view_of(), verify, .Fail)?; .None } catch { e => .Some(e) }
     db.reindex_blobs()
     if b_err is .Some(err) { fail err }
@@ -655,7 +661,7 @@ pub fn KvDb.close(move db: KvDb) needs { std.sys.Fs } fails { Error } {
                 .Err(error) => Option<Error>.Some { value: error }
             }
         } else {
-            Option<Error>.Some { value: Error.Io }
+            Option<Error>.Some { value: Error.Io { kind: .Invalid } }
         }
     } else if db.wal.needs_stable_sync()
         || db.wal.has_unsynced_ack()
@@ -688,7 +694,7 @@ priv fn close_parts(move db: KvDb) needs { std.sys.Fs } fails { Error } {
             let lock_closed: std.Result<(), Error> = try {
                 std.sys.Fs.close(move lock_fd)?
                 std.Result.Ok { value: () }
-            } catch { std.sys.IoError { .. } => std.Result.Err { error: Error.Io } }
+            } catch { std.sys.IoError { kind, .. } => std.Result.Err { error: Error.Io { kind } } }
             if wal_closed is .Err(error) { fail error }
             if lock_closed is .Err(error) { fail error }
         }
@@ -868,6 +874,11 @@ priv fn flush_abort_uncommitted(dir: str, move ot: OpenTable, move new_blobs: Ve
     close_and_remove_blobs(dir, move new_blobs)
 }
 
+priv fn KvDb.note_auto_compact_fault(mut db: KvDb, fault: Error) {
+    db.auto_compact_faults = sat_add_u64(db.auto_compact_faults, 1u64)
+    db.last_auto_compact_fault = .Some(fault)
+}
+
 /// Runs opportunistic post-flush compaction steps without poisoning `db.wal` or failing an
 /// already-committed flush if a step hits an I/O or source-verification fault. Faults are recorded
 /// in `Stats.auto_compact_faults` and `Stats.last_auto_compact_fault`.
@@ -882,12 +893,14 @@ priv fn KvDb.run_auto_compact(mut db: KvDb) needs { std.sys.Fs } {
             .Ok(ran) => {
                 if !ran { break }
                 db.current_ambiguous = false
-                db.reindex_tables()
+                if (try db.reindex_tables()) is .Err(error) {
+                    db.note_auto_compact_fault(error)
+                    break
+                }
             }
             .Err(error) => {
                 if dirty { db.current_ambiguous = true }
-                db.auto_compact_faults = sat_add_u64(db.auto_compact_faults, 1u64)
-                db.last_auto_compact_fault = Option<Error>.Some { value: error }
+                db.note_auto_compact_fault(error)
                 break
             }
         }
@@ -954,6 +967,13 @@ priv fn KvDb.flush_inner(mut db: KvDb, prefer_level: u8, run_auto: bool, allow_p
             fail error
         }
     }
+    // Before the commit, so that a damaged index drops the new table instead of publishing it.
+    if (try populate_table_index(mut ot)) is .Err(error) {
+        let _ = (try new_wal.close()).ok()
+        fs_remove_quiet(new_wal_path)
+        flush_abort_uncommitted(db.dir, move ot, move new_blobs)
+        fail error
+    }
     next_st.levels[level.to_u64()].push(move fm)
     next_st.flushed_seq = next_st.next_seq - 1u64
     next_st.wal_id = new_wal_id
@@ -1013,7 +1033,7 @@ priv fn db_run_compact_step(mut db: KvDb, snap: u64) -> bool needs { std.sys.Fs 
     }
     if ran {
         db.current_ambiguous = false
-        db.reindex_tables()
+        db.reindex_tables()?
     }
     ran
 }
@@ -1031,7 +1051,7 @@ priv fn db_run_compact_all(mut db: KvDb, target_level: u8, snap: u64) needs { st
         }
     }
     if db.manifest.version_id != prev_ver { db.current_ambiguous = false }
-    db.reindex_tables()
+    db.reindex_tables()?
 }
 
 priv fn db_run_blob_gc(mut db: KvDb, min_dead_pct: u64) -> u64 needs { std.sys.Fs } fails { Error } {
@@ -1049,8 +1069,9 @@ priv fn db_run_blob_gc(mut db: KvDb, min_dead_pct: u64) -> u64 needs { std.sys.F
     }
     if db.manifest.version_id != prev_ver {
         db.current_ambiguous = false
-        db.reindex_tables()
+        let indexed: std.Result<(), Error> = try db.reindex_tables()
         db.reindex_blobs()
+        if indexed is .Err(error) { fail error }
     }
     reclaimed
 }

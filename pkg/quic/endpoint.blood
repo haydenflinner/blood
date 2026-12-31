@@ -553,6 +553,15 @@ pub enum ServerEvent {
     PeerClosed { conn_id: u64, is_application: bool, code: u64 },
 }
 
+/// A failure on the server's side of one connection, from `Server.last_failure`.
+@derive(Eq, Show)
+pub struct PeerFailure {
+    /// `.None` when the connection was refused before it had an id.
+    pub conn_id: Option<u64>,
+    pub peer_addr: std.sys.SocketAddr,
+    pub error: Error,
+}
+
 priv linear struct ServerPeer {
     id: u64,
     remote: std.sys.SocketAddr,
@@ -585,6 +594,8 @@ pub linear struct Server {
     priv peers: Vec<ServerPeer>,
     priv cid_to_slot: Map<ConnectionId, u64>,
     priv id_to_slot: Map<u64, u64>,
+    priv failures: u64,
+    priv last_failure: Option<PeerFailure>,
     priv events: Vec<ServerEvent>,
     priv event_head: u64,
     priv tx_buf: std.bytes.Bytes,
@@ -647,6 +658,8 @@ pub fn Server.bind(
         peers: [],
         cid_to_slot: Map.new(),
         id_to_slot: Map.new(),
+        failures: 0u64,
+        last_failure: .None,
         events: [],
         event_head: 0u64,
         tx_buf: std.bytes.Bytes.zeroed(tx_cap),
@@ -662,6 +675,19 @@ pub fn Server.bind(
 
 /// Returns the bound local UDP address (with assigned ephemeral port when bound to port `0`).
 pub fn Server.local_addr(s: Server) -> std.sys.SocketAddr { s.local }
+
+/// Number of connections that failed on the server's side since `Server.bind`: refused at the first
+/// packet, or dropped on an error. A close that the peer asked for is not a failure.
+pub fn Server.failure_count(s: Server) -> u64 { s.failures }
+
+/// The latest failure counted by `Server.failure_count`. `ServerEvent.PeerClosed` has room for a
+/// code only; this keeps the reason.
+pub fn Server.last_failure(s: Server) -> Option<PeerFailure> { s.last_failure.clone() }
+
+priv fn Server.note_failure(mut s: Server, conn_id: Option<u64>, peer_addr: std.sys.SocketAddr, error: Error) {
+    s.failures = s.failures.saturating_add(1u64)
+    s.last_failure = .Some(PeerFailure { conn_id, peer_addr, error: error.clone() })
+}
 
 priv fn compact_events(mut events: Vec<ServerEvent>, mut event_head: u64) {
     if event_head == 0u64 { return }
@@ -862,7 +888,16 @@ priv fn Server.flush_slot(mut s: Server, slot: u64, now: u64) needs { Native, st
     s.peers[slot].tx_dirty = hit_backpressure
 }
 
-priv fn Server.remove_slot(mut s: Server, slot: u64, emit_closed: bool) needs { Native } {
+/// Drops the connection in `slot` because of `error`, and records it unless it only says that the
+/// connection was already closing.
+priv fn Server.drop_failed_slot(mut s: Server, slot: u64, error: Error) needs { Native } {
+    let failed: bool = !(error is .Closed { .. }) && !(error is .Draining)
+    if failed { s.note_failure(.Some(s.peers[slot].id), s.peers[slot].remote, error) }
+    s.remove_slot(slot, true, if failed { ERR_INTERNAL_ERROR } else { ERR_NO_ERROR })
+}
+
+/// `close_code` goes into `PeerClosed` when the connection holds no close information of its own.
+priv fn Server.remove_slot(mut s: Server, slot: u64, emit_closed: bool, close_code: u64) needs { Native } {
     let last_idx = s.peers.len() - 1u64
     let popped = try s.peers.pop()
     let .Ok(tail) = move popped else { return }
@@ -881,7 +916,7 @@ priv fn Server.remove_slot(mut s: Server, slot: u64, emit_closed: bool) needs { 
     if emit_closed && !emitted_closed {
         match conn.close_info() {
             .Some(info) => s.push_event(.PeerClosed { conn_id: id, is_application: info.is_application, code: info.code }),
-            .None => s.push_event(.PeerClosed { conn_id: id, is_application: false, code: ERR_NO_ERROR }),
+            .None => s.push_event(.PeerClosed { conn_id: id, is_application: false, code: close_code }),
         }
     }
     let _ = s.id_to_slot.remove(id)
@@ -919,7 +954,7 @@ pub fn Server.flush_all(mut s: Server) needs { Native, std.sys.Net, std.sys.Cloc
             .Ok(()) => i += 1,
             .Err(e) => {
                 if e is .IoError { .. } { fail e }
-                s.remove_slot(i, true)
+                s.drop_failed_slot(i, e)
             }
         }
     }
@@ -964,7 +999,7 @@ priv fn server_ingest_packet(
                 if !(e is .Closed { .. }) && !(e is .Draining) {
                     let _ = flush_slot_best_effort(mut s, slot, rx_now)
                 }
-                s.remove_slot(slot, true)
+                s.drop_failed_slot(slot, e)
                 has_cached = false
             }
         }
@@ -991,7 +1026,7 @@ priv fn server_ingest_packet(
         if s.peers.len() >= s.max_connections { return }
         let conn_res = try Connection.server_with_tls(s.tls, pkt, s.transport, s.local, from, rx_now)
         match move conn_res {
-            .Err(_) => ()
+            .Err(e) => s.note_failure(.None, from, e)
             .Ok(conn) => {
                 let cid = s.next_conn_id
                 s.next_conn_id += 1
@@ -1139,8 +1174,8 @@ pub fn Server.drive_once(
                 .Ok(())
             } catch { e => .Err(e) }
             s.drain_peer_events(i)
-            if exp_res is .Err(_) {
-                s.remove_slot(i, true)
+            if exp_res is .Err(e) {
+                s.drop_failed_slot(i, e)
             } else {
                 if conn_active_remote_addr(s.peers[i].conn) is .Some(active) {
                     s.peers[i].remote = active
@@ -1284,7 +1319,7 @@ pub fn Server.close_conn(
         .Ok(())
     } catch { e => .Err(e) }
     match close_res { .Ok(()) => (), .Err(_) => () }
-    s.remove_slot(slot, false)
+    s.remove_slot(slot, false, ERR_NO_ERROR)
 }
 
 /// Gracefully closes all active connections and releases the server UDP socket, poller, and TLS context.

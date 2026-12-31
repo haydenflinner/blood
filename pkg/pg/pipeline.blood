@@ -23,6 +23,8 @@ pub enum PipelineResult {
     Exec { rows_affected: i64 },
     Query(QueryResult),
     Error(ServerError),
+    /// The operation ran, but a later one failed and the server rolled its effects back.
+    RolledBack,
     Aborted,
 }
 
@@ -321,8 +323,38 @@ priv fn apply_op_cache_error(
     }
 }
 
+priv fn names_concurrently(sql: str) -> bool {
+    for word in std.text.split_whitespace(sql) {
+        if std.text.eq_ignore_ascii_case(word, "concurrently") { return true }
+    }
+    false
+}
+
+/// What a later error in the same implicit transaction does to an operation that succeeded.
+@derive(Copy)
+priv enum LaterError {
+    Undoes,
+    /// Prepared statements belong to the session, so their changes stay.
+    Spares,
+    /// The operation ended a transaction or can commit at once (`CALL` and `DO` may do so in their
+    /// body), so nobody can say that it or anything before it is rolled back.
+    SparesAllSoFar,
+}
+
+priv fn later_error_effect(tag: str, sql: str) -> LaterError {
+    match tag {
+        "PREPARE" | "DEALLOCATE" | "DEALLOCATE ALL" | "DISCARD PLANS" => .Spares,
+        "COMMIT" | "ROLLBACK" | "PREPARE TRANSACTION" | "COMMIT PREPARED" | "ROLLBACK PREPARED" => .SparesAllSoFar,
+        "VACUUM" | "REINDEX" | "CLUSTER" | "DISCARD ALL" | "ALTER SYSTEM" | "ALTER DATABASE" => .SparesAllSoFar,
+        "CREATE DATABASE" | "DROP DATABASE" | "CREATE TABLESPACE" | "DROP TABLESPACE" => .SparesAllSoFar,
+        "CREATE SUBSCRIPTION" | "ALTER SUBSCRIPTION" | "DROP SUBSCRIPTION" => .SparesAllSoFar,
+        "CALL" | "DO" => .SparesAllSoFar,
+        _ => if names_concurrently(sql) { .SparesAllSoFar } else { .Undoes },
+    }
+}
+
 priv enum OpStepRead {
-    Ok(PipelineResult),
+    Ok { result: PipelineResult, later_error: LaterError },
     Failed(ServerError),
 }
 
@@ -423,10 +455,11 @@ priv fn read_single_pipeline_op(
         }
     }
     apply_op_cache_success(mut c, op, plan, parse_ok, parsed_gen, saw_desc, fields.view_of(), clear_gen, op_parsed_gen.view_of())
+    let later_error: LaterError = later_error_effect(command_tag, op.sql)
     if op.want_rows {
-        .Ok(.Query(QueryResult { fields, rows, rows_affected, command_tag }))
+        .Ok { result: .Query(QueryResult { fields, rows, rows_affected, command_tag }), later_error }
     } else {
-        .Ok(.Exec { rows_affected })
+        .Ok { result: .Exec { rows_affected }, later_error }
     }
 }
 
@@ -437,6 +470,10 @@ priv fn read_single_pipeline_op(
 /// Drains any pending deferred `Close` frames first (unless currently in a failed transaction).
 /// If an operation fails with `ErrorResponse` and the server returns `ReadyForQuery`, that slot
 /// receives `PipelineResult.Error(srv)` and every subsequent slot receives `PipelineResult.Aborted`.
+/// Outside an explicit transaction the server also rolls back the operations before the failed one,
+/// and those slots receive `PipelineResult.RolledBack`. Operations up to the last one that ended a
+/// transaction or commits at once (`COMMIT`, `VACUUM`, `CREATE DATABASE`) keep their results, as do changes to
+/// prepared statements, and so do all of them inside an explicit transaction, whose own end decides.
 /// A `FATAL` followed by EOF (during pending closes, an op, or `Sync`) or a deferred `ErrorResponse`
 /// at `Sync` fails `run_pipeline` with `Error.Server(srv)`.
 pub fn Conn.run_pipeline(mut c: Conn, move p: Pipeline) -> Vec<PipelineResult> needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { Error } {
@@ -498,13 +535,21 @@ pub fn Conn.run_pipeline(mut c: Conn, move p: Pipeline) -> Vec<PipelineResult> n
     let clear_gen: u64 = 0u64
     let aborted: bool = false
     let aborted_err: Option<ServerError> = .None
+    let undone: Vec<u64> = []
     for i in 0u64..n_ops {
         if aborted {
             results.push(.Aborted)
             continue
         }
         match read_single_pipeline_op(mut c, i, ops[i], plans[i], mut clear_gen, mut op_parsed_gen)? {
-            .Ok(res) => results.push(move res),
+            .Ok { result, later_error } => {
+                results.push(move result)
+                match later_error {
+                    .Undoes => undone.push(i),
+                    .Spares => (),
+                    .SparesAllSoFar => undone.clear(),
+                }
+            }
             .Failed(srv) => {
                 aborted_err = .Some(srv.clone())
                 results.push(.Error(move srv))
@@ -514,6 +559,10 @@ pub fn Conn.run_pipeline(mut c: Conn, move p: Pipeline) -> Vec<PipelineResult> n
     }
     if aborted {
         drain_pipeline_to_ready(mut c, move aborted_err)?
+        // `Idle` after the error means that no explicit transaction is left open to decide.
+        if c.tx_status() is .Idle {
+            for i in undone { results[i] = .RolledBack }
+        }
     } else {
         match conn_read_non_async(mut c)? {
             .ReadyForQuery { status } => conn_set_tx_status(mut c, status),

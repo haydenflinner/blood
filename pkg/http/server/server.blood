@@ -83,6 +83,7 @@ priv struct ServerControl {
     priv state: std.sync.Atomic<u8>,
     priv generation: std.sync.Atomic<u64>,
     priv applied_gen: std.sync.Atomic<u64>,
+    priv reload_error: std.sync.Mutex<Option<ReloadError>>,
     priv waker: std.sync.Mutex<OffloadWake>,
     priv finished: std.sync.WaitFlag,
 }
@@ -93,13 +94,15 @@ priv fn server_control_new(move bound: BoundAddr) -> ServerControl {
         state: std.sync.Atomic.new<u8>(0u8),
         generation: std.sync.Atomic.new<u64>(0u64),
         applied_gen: std.sync.Atomic.new<u64>(0u64),
+        reload_error: std.sync.Mutex.new<Option<ReloadError>>(.None),
         waker: std.sync.Mutex.new<OffloadWake>(OffloadWake.none()),
         finished: std.sync.WaitFlag.new(),
     }
 }
 
 priv fn server_control_drop(move c: ServerControl) {
-    let ServerControl { bound: _, state: _, generation: _, applied_gen: _, waker, finished } = move c
+    let ServerControl { bound: _, state: _, generation: _, applied_gen: _, reload_error, waker, finished } = move c
+    let _ = std.sync.Mutex.into_inner<Option<ReloadError>>(move reload_error)
     std.sync.Mutex.into_inner<OffloadWake>(move waker).release()
     finished.close()
 }
@@ -113,6 +116,14 @@ priv fn server_state_transition(state: std.sync.Atomic<u8>, set_bits: u8) {
         if won { break }
         cur = prev
     }
+}
+
+/// Why a reload was refused, from [[ServerHandle.reload_error]].
+@derive(Eq, Show)
+pub struct ReloadError {
+    /// The [[ServerHandle.generation]] that the server tried to apply.
+    pub generation: u64,
+    pub conflict: RouteConflict,
 }
 
 /// Shareable, `Portable` control handle for a [[BoundServer]].
@@ -210,14 +221,29 @@ pub fn ServerHandle.generation(h: ServerHandle) -> u64 {
 }
 
 /// Returns the latest reload generation whose [[compile_exchange]] succeeded (starts at `0`).
-/// Compare against [[ServerHandle.generation]] to detect a rejected reload ([[RouteConflict]]).
+/// [[ServerHandle.reload_error]] says why a later generation was refused.
 pub fn ServerHandle.applied_generation(h: ServerHandle) -> u64 {
     std.sync.Shared.with<ServerControl, u64>(h.inner, |c: ServerControl| -> u64 {
         c.applied_gen.load(std.sync.Ordering.Acquire)
     })
 }
 
+/// Returns why the latest reload was refused, or `.None` when it was applied (or none was tried).
+/// The server goes on with the routes it had.
+pub fn ServerHandle.reload_error(h: ServerHandle) -> Option<ReloadError> {
+    std.sync.Shared.with<ServerControl, Option<ReloadError>>(h.inner) { c =>
+        std.sync.Mutex.with<Option<ReloadError>, Option<ReloadError>>(c.reload_error) { mut slot => slot.clone() }
+    }
+}
+
+priv fn server_handle_set_reload_error(h: ServerHandle, error: Option<ReloadError>) {
+    std.sync.Shared.with<ServerControl, ()>(h.inner) { c =>
+        std.sync.Mutex.with<Option<ReloadError>, ()>(c.reload_error) { mut slot => slot = error.clone() }
+    }
+}
+
 priv fn server_handle_set_applied(h: ServerHandle, gen: u64) {
+    server_handle_set_reload_error(h, .None)
     std.sync.Shared.with<ServerControl, ()>(h.inner, |c: ServerControl| {
         c.applied_gen.store(gen, std.sync.Ordering.Release)
     })
@@ -242,7 +268,8 @@ priv fn server_handle_bump_generation(h: ServerHandle) -> u64 {
 
 /// Atomically increments the reload generation, wakes the running reactor, and returns the new
 /// generation number. On the next turn, the server re-runs [[compile_exchange]] and swaps the
-/// active [[Router]] if compilation succeeds (retaining the previous router on [[RouteConflict]]).
+/// active [[Router]] if compilation succeeds. On a [[RouteConflict]] it keeps the previous router
+/// and [[ServerHandle.reload_error]] says why.
 pub fn ServerHandle.reload(h: ServerHandle) -> u64 {
     let next: u64 = server_handle_bump_generation(h)
     h.wake()
@@ -548,9 +575,12 @@ priv fn server_maybe_reload(handle: ServerHandle, mut seen_gen: u64, mut router:
         return
     }
     seen_gen = cur_gen
-    if (try compile_exchange()) is .Ok(next_router) {
-        router = move next_router
-        server_handle_set_applied(handle, cur_gen)
+    match move (try compile_exchange()) {
+        .Ok(next_router) => {
+            router = move next_router
+            server_handle_set_applied(handle, cur_gen)
+        },
+        .Err(conflict) => server_handle_set_reload_error(handle, .Some(ReloadError { generation: cur_gen, conflict })),
     }
 }
 
