@@ -73,6 +73,41 @@ priv fn format_cycle(stack: [Frame], target_path: str) -> str {
     "cyclic `use`: ${std.text.join(parts, " -> ")}"
 }
 
+priv struct ParsedFile {
+    raw: str
+    is_std: bool
+    /// The text that was parsed: `raw` after Memex or tensor lowering.
+    text: str
+    module: lina.syntax.Module
+}
+
+/// Included files that parsed, by path. An entry is used only while the file still has the text
+/// it was parsed from, so a cache may outlive the loader that filled it.
+@derive(std.Default)
+pub struct ParseCache {
+    priv files: Map<str, ParsedFile>
+}
+
+/// A cache with no files.
+pub fn ParseCache.new() -> ParseCache { ParseCache { files: Map.new() } }
+
+/// The text of include `path` as it is parsed, and its module, from `cache` when `raw` is unchanged.
+priv fn parse_include(mut cache: ParseCache, path: str, raw: str, is_std: bool) -> (str, Result<lina.syntax.Module, lina.syntax.Error>) {
+    if cache.files.get_view(path) is .Some(hit) && hit.is_std == is_std && hit.raw == raw {
+        return (hit.text.clone(), .Ok(hit.module.clone()))
+    }
+    let text = if path.ends_with(".memex") { memex_code(raw) } else if is_std { with_tensor_sub(path, raw) } else { raw.clone() }
+    let parsed = if is_std { try lina.syntax.parse_lib(text) } else { try lina.syntax.parse(text) }
+    match parsed {
+        .Ok(m) => {
+            if is_std { mark_std_fns(mut m) }
+            cache.files.insert(path.clone(), ParsedFile { raw: raw.clone(), is_std, text: text.clone(), module: m.clone() })
+            (text, .Ok(m))
+        }
+        .Err(e) => (text, .Err(e))
+    }
+}
+
 /// Pull-based, I/O-free multi-file program loader.
 /// Drive it with:
 /// ```blood
@@ -110,8 +145,8 @@ pub struct Loader {
     std_index_next: u64 = 0
     /// Cached raw file contents (`path -> Option<text>`) so each path is read at most once.
     raw_cache: Map<str, Option<str>> = Map.new()
-    /// Cached parsed modules (`path -> (effective_text, module)`) so each file is parsed once.
-    parse_cache: Map<str, (str, lina.syntax.Module)> = Map.new()
+    /// Parsed includes. Move one loader's cache into the next to skip parsing unchanged files.
+    pub parses: ParseCache = ParseCache.new()
     /// Files that failed to parse (avoid re-parsing or re-reporting on diamond edges).
     parse_failed: Set<str> = Set.new()
     diags: Vec<Diag> = []
@@ -218,7 +253,6 @@ pub fn Loader.new_with_dirs(
             for req in reqs {
                 if req.kind is .File { loader.has_quoted_use = true }
             }
-            loader.parse_cache.insert(norm_root.clone(), (effective.clone(), m.clone()))
             loader.stack.push(Frame {
                 path: norm_root
                 text: effective
@@ -244,21 +278,8 @@ priv fn mark_std_fns(mut m: lina.syntax.Module) {
 }
 
 priv fn index_std_kit(mut loader: Loader, kit: str, kit_path: str, raw_text: str) {
-    let module_opt: Option<lina.syntax.Module> = match loader.parse_cache.get_cloned(kit_path) {
-        .Some((_, m)) => .Some(m)
-        .None => {
-            let effective = with_tensor_sub(kit_path, raw_text)
-            match (try lina.syntax.parse_lib(effective)) {
-                .Ok(m) => {
-                    mark_std_fns(mut m)
-                    loader.parse_cache.insert(kit_path.clone(), (move effective, m.clone()))
-                    .Some(m)
-                }
-                .Err(_) => .None
-            }
-        }
-    }
-    let .Some(m) = module_opt else { return }
+    let (_, parsed) = parse_include(mut loader.parses, kit_path, raw_text, true)
+    let .Ok(m) = parsed else { return }
     for item in m.items {
         let sym: Option<str> = match item {
             .Struct(def) => .Some(def.name.clone())
@@ -296,9 +317,33 @@ priv fn push_loaded_file(mut loader: Loader, path: str, raw_text: str, alias: Op
         loader.all_uses_loaded = false
         return
     }
-    let cached = loader.parse_cache.get_cloned(path)
-    match cached {
-        .Some((effective, m)) => {
+    let (effective, parsed) = parse_include(mut loader.parses, path, raw_text, is_std)
+    match parsed {
+        .Err(e) => {
+            let diag = Diag {
+                file: path.clone()
+                text: effective.clone()
+                at: e.at
+                message: e.message
+            }
+            let scan_reqs = scan_use_requests(effective)
+            if !is_std && scan_reqs.len() > 0 {
+                loader.stack.push(Frame {
+                    path: path.clone()
+                    text: effective
+                    module: lina.syntax.Module {}
+                    alias: alias.clone()
+                    is_root: false
+                    reqs: scan_reqs
+                    deferred_err: .Some(diag)
+                })
+            } else {
+                loader.diags.push(diag)
+                let _ = loader.parse_failed.insert(path.clone())
+                loader.all_uses_loaded = false
+            }
+        }
+        .Ok(m) => {
             let reqs = module_use_requests(m)
             loader.stack.push(Frame {
                 path: path.clone()
@@ -308,55 +353,6 @@ priv fn push_loaded_file(mut loader: Loader, path: str, raw_text: str, alias: Op
                 is_root: false
                 reqs
             })
-        }
-        .None => {
-            let effective = if path.ends_with(".memex") { memex_code(raw_text) } else if is_std { with_tensor_sub(path, raw_text) } else { raw_text.clone() }
-            let parsed = if is_std {
-                try lina.syntax.parse_lib(effective)
-            } else {
-                try lina.syntax.parse(effective)
-            }
-            match parsed {
-                .Err(e) => {
-                    let diag = Diag {
-                        file: path.clone()
-                        text: effective.clone()
-                        at: e.at
-                        message: e.message
-                    }
-                    let scan_reqs = scan_use_requests(effective)
-                    if !is_std && scan_reqs.len() > 0 {
-                        loader.stack.push(Frame {
-                            path: path.clone()
-                            text: effective
-                            module: lina.syntax.Module {}
-                            alias: alias.clone()
-                            is_root: false
-                            reqs: scan_reqs
-                            deferred_err: .Some(diag)
-                        })
-                    } else {
-                        loader.diags.push(diag)
-                        let _ = loader.parse_failed.insert(path.clone())
-                        loader.all_uses_loaded = false
-                    }
-                }
-                .Ok(m) => {
-                    if is_std {
-                        mark_std_fns(mut m)
-                    }
-                    let reqs = module_use_requests(m)
-                    loader.parse_cache.insert(path.clone(), (effective.clone(), m.clone()))
-                    loader.stack.push(Frame {
-                        path: path.clone()
-                        text: effective
-                        module: m
-                        alias: alias.clone()
-                        is_root: false
-                        reqs
-                    })
-                }
-            }
         }
     }
 }

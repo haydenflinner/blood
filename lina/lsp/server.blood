@@ -1,8 +1,18 @@
 namespace lina.lsp
 
+/// An opened or edited document whose newest text has not been checked yet.
+priv struct PendingDoc {
+    uri: str
+    text: str
+    version: i64
+}
+
 /// Stateful JSON-RPC handler implementing the Lina′ Language Server Protocol.
 pub struct Handler {
     pub docs: Map<str, DocState>
+    /// Documents to check before the next request is answered, at most one entry per URI: a newer
+    /// edit replaces an older one, so the versions typed through are never checked.
+    priv pending: Vec<PendingDoc>
     pub outbox: Vec<str>
     pub initialized: bool
     pub shutdown: bool
@@ -14,6 +24,7 @@ pub struct Handler {
 pub fn Handler.new() -> Handler {
     Handler {
         docs: Map.new()
+        pending: []
         outbox: []
         initialized: false
         shutdown: false
@@ -35,6 +46,25 @@ priv fn queue_publish_diagnostics(mut h: Handler, move uri: str, version: Option
             h.outbox.push(s)
         }
     }
+}
+
+priv fn add_pending(mut h: Handler, move uri: str, move text: str, version: i64) {
+    for p in mut h.pending {
+        if p.uri == uri {
+            p.text = move text
+            p.version = version
+            return
+        }
+    }
+    h.pending.push(PendingDoc { uri, text, version })
+}
+
+/// Stores a checked version of `uri` and queues its diagnostics.
+priv fn store_doc(mut h: Handler, move uri: str, move state: DocState, move diags: Vec<Diagnostic>) {
+    keep_last_good(mut state, h.docs.remove(uri))
+    let version = state.version
+    h.docs.insert(uri.clone(), move state)
+    queue_publish_diagnostics(mut h, move uri, .Some(version), move diags)
 }
 
 priv fn initialize_result() -> InitializeResult {
@@ -148,11 +178,8 @@ impl jsonrpc.Handler for Handler {
         if req.method_eq("textDocument/didOpen") {
             let parsed = try req.decode_params<DidOpenTextDocumentParams>()
             let .Ok(params) = parsed else { return }
-            let uri = params.text_document.uri
-            let version = params.text_document.version
-            let (state, diags) = analyze_doc(params.text_document.text, version)
-            h.docs.insert(uri.clone(), move state)
-            queue_publish_diagnostics(mut h, move uri, .Some(version), move diags)
+            let TextDocumentItem { uri, version, text, .. } = params.text_document
+            add_pending(mut h, move uri, move text, version)
             return
         }
         if req.method_eq("textDocument/didChange") {
@@ -161,17 +188,7 @@ impl jsonrpc.Handler for Handler {
             if params.content_changes.len() == 0 { return }
             let last_idx = params.content_changes.len() - 1
             let text = params.content_changes[last_idx].text.clone()
-            let uri = params.text_document.uri
-            let version = params.text_document.version
-            let (state, diags) = analyze_doc(text, version)
-            if state.module is .None {
-                if h.docs.get_view(uri) is .Some(prev) {
-                    state.last_module = prev.last_module.clone()
-                    state.last_checked = prev.last_checked.clone()
-                }
-            }
-            h.docs.insert(uri.clone(), move state)
-            queue_publish_diagnostics(mut h, move uri, .Some(version), move diags)
+            add_pending(mut h, params.text_document.uri, move text, params.text_document.version)
             return
         }
         if req.method_eq("textDocument/didClose") {
@@ -179,17 +196,31 @@ impl jsonrpc.Handler for Handler {
             let .Ok(params) = parsed else { return }
             let uri = params.text_document.uri
             let _ = h.docs.remove(uri)
+            h.pending = std.mem.take(mut h.pending).filter({ p => p.uri != uri })
             queue_publish_diagnostics(mut h, move uri, .None, [])
             return
         }
     }
 }
 
+/// True when `body` has a `"params"` key, at any depth, whose value is `null`. The quotes of a key
+/// are escaped inside a JSON string, so document text never matches.
+priv fn names_null_params(body: str) -> bool {
+    let at: u64 = 0
+    while body.find_sub_in(at, body.len(), "\"params\"") is .Some(found) {
+        at = found + 8
+        let i = at
+        while i < body.len() && " \t\r\n:".contains(body[i..i + 1]) { i += 1 }
+        if body.find_sub_in(i, std.num.min(i + 4, body.len()), "null") is .Some(_) { return true }
+    }
+    false
+}
+
 /// `body` without a top-level `"params": null`. Several editors send that for requests that take
 /// no parameters (`shutdown`), and `pkg/jsonrpc` holds to the letter of JSON-RPC 2.0, where
 /// `params` is an array or an object when present. Any other body is returned as it came.
 pub fn without_null_params(body: str) -> str {
-    if !body.contains("null") { return body.clone() }
+    if !names_null_params(body) { return body.clone() }
     let parsed = try std.json.Value.parse(body)
     let .Ok(v) = parsed else { return body.clone() }
     let null_params = match v.get_view("params") {
@@ -204,9 +235,9 @@ pub fn without_null_params(body: str) -> str {
     out
 }
 
-/// Processes one JSON-RPC message body through `srv`, returning every outgoing JSON body
-/// (the response if any, followed by queued notifications such as `publishDiagnostics`).
-pub fn handle_message(move srv: jsonrpc.Server<Handler>, body: str) -> (jsonrpc.Server<Handler>, Vec<str>) {
+/// Processes one JSON-RPC message body through `srv`, returning the server and the response, if
+/// any. Notifications to send and documents to check stay queued in its handler.
+priv fn receive(move srv: jsonrpc.Server<Handler>, body: str) -> (jsonrpc.Server<Handler>, Vec<str>) {
     let msgs: Vec<str> = []
     let resp_buf = std.bytes.Bytes.new()
     let has_resp = srv.handle_into(without_null_params(body), mut resp_buf)
@@ -216,7 +247,19 @@ pub fn handle_message(move srv: jsonrpc.Server<Handler>, body: str) -> (jsonrpc.
             msgs.push(s)
         }
     }
-    let h = srv.into_handler()
+    (move srv, msgs)
+}
+
+/// Processes one JSON-RPC message body through `srv`, returning every outgoing JSON body
+/// (the response if any, followed by queued notifications such as `publishDiagnostics`).
+/// An opened or changed document is checked at once, without its includes.
+pub fn handle_message(move srv: jsonrpc.Server<Handler>, body: str) -> (jsonrpc.Server<Handler>, Vec<str>) {
+    let (next, msgs) = receive(move srv, body)
+    let h = next.into_handler()
+    for p in std.mem.take(mut h.pending) {
+        let (state, diags) = analyze_doc(p.text, p.version)
+        store_doc(mut h, p.uri.clone(), move state, move diags)
+    }
     let outbox = std.mem.take(mut h.outbox)
     for m in move outbox {
         msgs.push(move m)
@@ -265,25 +308,27 @@ pub fn uri_to_path(uri: str) -> Option<str> {
     }
 }
 
-/// Checks an open document together with its `use "..."` and `use std::<mod>` kit includes
-/// read from open buffers first and then from disk.
+priv fn include_diagnostic(file: str, text: str, lines: LineIndex, at: u32, severity: u32, message: str) -> Diagnostic {
+    let (line, col) = lines.line_col(text, at.to_u64())
+    let top = Position { line: 0, character: 0 }
+    diagnostic(Range { start: top, end: top }, severity, "$file:$line:$col: $message")
+}
+
+/// Checks an open document together with its `use "..."` and `use std::<mod>` kit includes,
+/// read from the open buffers first and then from disk. `parses` keeps the parsed includes for
+/// the next call. The whole program is checked again each time.
 pub fn analyze_doc_with_includes(
     uri: str,
     text: str,
     version: i64,
-    open_docs: Map<str, DocState>,
+    open_texts: Map<str, str>,
     std_dir: Option<str>,
+    mut parses: lina.load.ParseCache,
 ) -> (DocState, Vec<Diagnostic>) needs { std.sys.Fs } {
     let .Some(path) = uri_to_path(uri) else {
         return analyze_doc(text, version)
     }
     let norm_root = lina.load.normalize_path(path)
-    let open_by_path: Map<str, str> = Map.new()
-    open_docs.for_each { k, st =>
-        if uri_to_path(k) is .Some(p) {
-            open_by_path.insert(lina.load.normalize_path(p), st.text.clone())
-        }
-    }
     let std_kits: Vec<str> = []
     if std_dir is .Some(dir) {
         if (try std.sys.Fs.list(dir)) is .Ok(entries) {
@@ -296,8 +341,9 @@ pub fn analyze_doc_with_includes(
         }
     }
     let loader = lina.load.Loader.new_with_std_kits(path, text, std_dir, std_kits)
+    loader.parses = std.mem.take(mut parses)
     while loader.next_request() is .Some(req_path) {
-        let found: Option<str> = if open_by_path.get_cloned(req_path) is .Some(buf) {
+        let found: Option<str> = if open_texts.get_cloned(req_path) is .Some(buf) {
             .Some(buf)
         } else if (try std.sys.Fs.exists(req_path)) is .Ok(true) {
             try std.sys.Fs.read_text(req_path)
@@ -307,186 +353,164 @@ pub fn analyze_doc_with_includes(
         loader.supply(req_path, found)
     }
     let prog = loader.finish()
+    parses = std.mem.take(mut loader.parses)
+    let lines = LineIndex.new(text)
     let diags: Vec<Diagnostic> = []
     for ld in prog.diags {
         if ld.file == norm_root {
-            diags.push(Diagnostic {
-                range: span_to_range(text, ld.at)
-                severity: DIAG_ERROR
-                source: DIAG_SOURCE_LINA
-                message: ld.message.clone()
-            })
+            diags.push(diagnostic(lines.range_of(text, ld.at), DIAG_ERROR, ld.message.clone()))
         } else {
-            let (ln, col) = lina.load.line_col_of(ld.text, ld.at.start)
-            diags.push(Diagnostic {
-                range: Range { start: Position { line: 0, character: 0 }, end: Position { line: 0, character: 0 } }
-                severity: DIAG_ERROR
-                source: DIAG_SOURCE_LINA
-                message: "${ld.file}:$ln:$col: ${ld.message}"
-            })
+            diags.push(include_diagnostic(ld.file, ld.text, LineIndex.new(ld.text), ld.at.start, DIAG_ERROR, ld.message))
         }
     }
     if prog.module.items.len() == 0 && prog.diags.len() > 0 {
         return (DocState {
             text: text.clone()
             version
+            lines
             module: .None
             checked: .None
             parse_err: .None
         }, diags)
     }
     let checked = lina.check.check(prog.module)
+    let include_lines: Map<u64, LineIndex> = Map.new()
     for d in checked.diags {
-        let loc = prog.source_map.locate(d.at)
-        let msg = d.message.clone()
-        if d.help is .Some(h) && h.len() > 0 {
-            msg.push("\nhelp: ")
-            msg.push(h)
-        }
-        if loc.file == norm_root {
-            diags.push(Diagnostic {
-                range: span_to_range(text, loc.span)
-                severity: DIAG_ERROR
-                source: DIAG_SOURCE_LINA
-                message: msg
-            })
-        } else {
-            let (ln, col) = lina.load.line_col_of(loc.text, loc.span.start)
-            diags.push(Diagnostic {
-                range: Range { start: Position { line: 0, character: 0 }, end: Position { line: 0, character: 0 } }
-                severity: DIAG_ERROR
-                source: DIAG_SOURCE_LINA
-                message: "${loc.file}:$ln:$col: $msg"
-            })
-        }
+        diags.push(place_diagnostic(d, DIAG_ERROR, prog.source_map, norm_root, text, lines, mut include_lines))
     }
     for w in checked.warnings {
-        let loc = prog.source_map.locate(w.at)
-        let code = w.lint ?? "lint"
-        let msg = "warning[$code]: ${w.message}"
-        if w.help is .Some(h) && h.len() > 0 {
-            msg.push("\nhelp: ")
-            msg.push(h)
-        }
-        if loc.file == norm_root {
-            diags.push(Diagnostic {
-                range: span_to_range(text, loc.span)
-                severity: DIAG_WARNING
-                source: DIAG_SOURCE_LINA
-                message: msg
-            })
-        } else {
-            let (ln, col) = lina.load.line_col_of(loc.text, loc.span.start)
-            diags.push(Diagnostic {
-                range: Range { start: Position { line: 0, character: 0 }, end: Position { line: 0, character: 0 } }
-                severity: DIAG_WARNING
-                source: DIAG_SOURCE_LINA
-                message: "${loc.file}:$ln:$col: $msg"
-            })
-        }
+        diags.push(place_diagnostic(w, DIAG_WARNING, prog.source_map, norm_root, text, lines, mut include_lines))
     }
     (DocState {
         text: text.clone()
         version
-        module: .Some(prog.module.clone())
-        checked: .Some(checked.clone())
+        lines
+        module: .Some(prog.module)
+        checked: .Some(checked)
         parse_err: .None
-        last_module: .Some(prog.module)
-        last_checked: .Some(checked)
     }, diags)
 }
 
-/// Runs the Lina′ LSP server over stdin/stdout until `exit` or EOF.
-pub fn run_stdio() -> u8 needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
-    run_stdio_with_std(.None)?
+/// The diagnostic for `d` in the opened document `root`. `include_lines` keeps the line starts of
+/// the included files that had one, by index in `sm`.
+priv fn place_diagnostic(
+    d: lina.check.Diag,
+    severity: u32,
+    sm: lina.load.SourceMap,
+    root: str,
+    text: str,
+    lines: LineIndex,
+    mut include_lines: Map<u64, LineIndex>,
+) -> Diagnostic {
+    let msg = message_of(d, severity == DIAG_WARNING)
+    let .Some((idx, span)) = sm.local_span(d.at) else {
+        return include_diagnostic("", "", LineIndex.new(""), 0u32, severity, msg)
+    }
+    let f = sm.files[idx]
+    if f.path == root { return diagnostic(lines.range_of(text, span), severity, msg) }
+    if !include_lines.contains(idx) { include_lines.insert(idx, LineIndex.new(f.text)) }
+    let .Some(ix) = include_lines.get_view(idx) else { return diagnostic(lines.range_of(text, span), severity, msg) }
+    include_diagnostic(f.path, f.text, ix, span.start, severity, msg)
 }
 
-/// Runs the Lina′ LSP server over stdin/stdout, resolving `use std::<mod>` kits from `std_dir`.
-pub fn run_stdio_with_std(std_dir: Option<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+/// What the stdio loop keeps between messages besides the handler.
+priv struct Workspace {
+    std_dir: Option<str>
+    parses: lina.load.ParseCache
+}
+
+/// Checks every pending document with its includes and queues its diagnostics. All pending texts
+/// are visible to each other's includes.
+priv fn check_pending(mut h: Handler, mut ws: Workspace) needs { std.sys.Fs } {
+    if h.pending.is_empty() { return }
+    let pending = std.mem.take(mut h.pending)
+    let open_texts: Map<str, str> = Map.new()
+    h.docs.for_each { uri, doc =>
+        if uri_to_path(uri) is .Some(p) { open_texts.insert(lina.load.normalize_path(p), doc.text.clone()) }
+    }
+    for p in pending {
+        if uri_to_path(p.uri) is .Some(path) { open_texts.insert(lina.load.normalize_path(path), p.text.clone()) }
+    }
+    for p in pending {
+        let (state, diags) = analyze_doc_with_includes(p.uri, p.text, p.version, open_texts, ws.std_dir, mut ws.parses)
+        store_doc(mut h, p.uri.clone(), move state, move diags)
+    }
+}
+
+/// True for the messages that do not read a checked document, so an edit may stay pending past
+/// them. A quoted method name cannot occur inside a JSON string, where the quotes are escaped.
+priv fn leaves_edits_pending(body: str) -> bool {
+    for method in ["didChange", "didOpen", "didClose"] {
+        if body.contains("\"textDocument/$method\"") { return true }
+    }
+    body.contains("\"$/cancelRequest\"")
+}
+
+/// One queue that watches standard input, or none when it cannot be watched.
+priv fn watch_stdin() -> Vec<std.sys.Poller> needs { std.sys.Poll } fails { std.sys.IoError } {
+    let opened = try std.sys.Poll.open()
+    let .Ok(poller) = opened else { return [] }
+    let added = try std.sys.Poll.register(mut poller, 0i32, std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))
+    if added is .Ok(_) { return [poller] }
+    std.sys.Poll.close(mut poller)?
+    []
+}
+
+/// How long an edit waits for a newer one before it is checked. An editor sends queued edits
+/// back to back, with less time than this between two messages.
+priv const EDIT_SETTLE_NS: u64 = 5_000_000u64
+
+/// True when standard input has bytes to read or has ended, now or within `EDIT_SETTLE_NS`.
+/// False when that is unknown.
+priv fn input_waiting(mut stdin: Vec<std.sys.Poller>) -> bool needs { std.sys.Poll } {
+    let events: Vec<std.sys.PollEvent> = []
+    for poller in mut stdin {
+        let ready = try std.sys.Poll.wait(mut poller, mut events, .Some(EDIT_SETTLE_NS))
+        if ready is .Ok(n) && n > 0 { return true }
+    }
+    false
+}
+
+priv fn send_all(mut h: Handler) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    for m in std.mem.take(mut h.outbox) { write_stdio_frame(m)? }
+}
+
+/// Runs the Lina′ LSP server over stdin/stdout until `exit` or EOF, resolving `use std::<mod>`
+/// kits from `std_dir`. Edits are checked, with their includes, when a request needs the result
+/// or no more input is waiting, so a burst of edits costs one check.
+pub fn run_stdio(std_dir: Option<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Poll } fails { std.sys.IoError } {
+    let stdin = watch_stdin()?
+    let code = try serve_stdio(std_dir, mut stdin)
+    for poller in mut stdin { std.sys.Poll.close(mut poller)? }
+    code?
+}
+
+priv fn serve_stdio(std_dir: Option<str>, mut stdin: Vec<std.sys.Poller>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Poll } fails { std.sys.IoError } {
     let reader = FrameReader.new()
-    let srv = jsonrpc.Server.new<Handler>(Handler.new())
+    let h = Handler.new()
+    let ws = Workspace { std_dir: std_dir.clone(), parses: lina.load.ParseCache.new() }
     loop {
+        if !h.pending.is_empty() && reader.buf.len() == 0 && !input_waiting(mut stdin) {
+            check_pending(mut h, mut ws)
+            send_all(mut h)?
+        }
         let next = read_stdio_frame(mut reader) catch {
             FrameError { .. } => return 1u8
             _ => ?
         }
-        match next {
-            .Some(body) => {
-                let (next_srv, responses) = handle_message(move srv, body)
-                srv = move next_srv
-                let refreshed = refresh_doc_with_includes(move srv, body, std_dir)
-                srv = move refreshed.0
-                let out_msgs = if refreshed.1.len() > 0 { refreshed.1 } else { responses }
-                for r in out_msgs {
-                    write_stdio_frame(r)?
-                }
-                if srv.handler().exit_requested {
-                    return srv.handler().exit_code
-                }
-            }
-            .None => return srv.handler().exit_code
+        let .Some(body) = next else {
+            check_pending(mut h, mut ws)
+            send_all(mut h)?
+            return h.exit_code
         }
-    }
-}
-
-priv fn encode_publish_diagnostics(uri: str, version: i64, move diagnostics: Vec<Diagnostic>) -> Option<str> {
-    let params = PublishDiagnosticsParams { uri: uri.clone(), version: .Some(version), diagnostics }
-    let buf = std.bytes.Bytes.new()
-    let ok = try {
-        jsonrpc.encode_notification_typed_into<PublishDiagnosticsParams>("textDocument/publishDiagnostics", params, mut buf)?
-        true
-    }
-    if ok is .Ok(true) {
-        let converted = try buf.to_str()
-        if converted is .Ok(s) {
-            return .Some(s)
+        if !leaves_edits_pending(body) {
+            check_pending(mut h, mut ws)
+            send_all(mut h)?
         }
+        let (srv, responses) = receive(jsonrpc.Server.new<Handler>(move h), body)
+        h = srv.into_handler()
+        for r in responses { write_stdio_frame(r)? }
+        send_all(mut h)?
+        if h.exit_requested { return h.exit_code }
     }
-    .None
-}
-
-/// Re-checks `textDocument/didOpen` and `textDocument/didChange` with disk includes so
-/// `lina lsp` resolves `use "..."` and `use std::<mod>` without giving `jsonrpc.Handler` host I/O.
-priv fn refresh_doc_with_includes(
-    move srv: jsonrpc.Server<Handler>,
-    body: str,
-    std_dir: Option<str>,
-) -> (jsonrpc.Server<Handler>, Vec<str>) needs { std.sys.Fs } {
-    let parsed = try std.json.Value.parse(body)
-    let .Ok(v) = parsed else { return (move srv, []) }
-    let method = match v.get_view("method") {
-        .Some(m) => if m.as_str() is .Some(s) { s.clone() } else { "" }
-        .None => ""
-    }
-    if method != "textDocument/didOpen" && method != "textDocument/didChange" {
-        return (move srv, [])
-    }
-    let .Some(params) = v.get_view("params") else { return (move srv, []) }
-    let .Some(td) = params.get_view("textDocument") else { return (move srv, []) }
-    let uri = match td.get_view("uri") {
-        .Some(u) => if u.as_str() is .Some(s) { s.clone() } else { return (move srv, []) }
-        .None => return (move srv, [])
-    }
-    let version: i64 = match td.get_view("version") {
-        .Some(vn) => if vn.as_i64() is .Some(n) { n } else { 0i64 }
-        .None => 0i64
-    }
-    let h = srv.into_handler()
-    let text = match h.docs.get_view(uri) {
-        .Some(d) => d.text.clone()
-        .None => return (jsonrpc.Server.new<Handler>(move h), [])
-    }
-    let (state, diags) = analyze_doc_with_includes(uri, text, version, h.docs, std_dir)
-    if state.module is .None {
-        if h.docs.get_view(uri) is .Some(prev) {
-            state.last_module = prev.last_module.clone()
-            state.last_checked = prev.last_checked.clone()
-        }
-    }
-    h.docs.insert(uri.clone(), move state)
-    let out: Vec<str> = []
-    if encode_publish_diagnostics(uri, version, move diags) is .Some(msg) {
-        out.push(msg)
-    }
-    (jsonrpc.Server.new<Handler>(move h), out)
 }
