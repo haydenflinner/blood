@@ -1,0 +1,217 @@
+// Runs the emitted code of the fixtures in Node: the checks of each, and for the bit operators
+// of `int` also that the code has no BigInt and is fast.
+//
+//   node lina/tsgen/fixtures_node_test.mjs TSGEN
+//
+// TSGEN is the emitter (`blood build lina.tsgen.main -o TSGEN`). The script emits each
+// fixture and then checks five things.
+//
+// 1. Every check of every fixture holds in Node. `fixtures/int_bits.lina`,
+//    `fixtures/lists.lina` and `fixtures/value_copies.lina` hold the same checks under
+//    `lina test`. `fixtures/js_forms.lina` and `fixtures/int_bits_web.lina` use names only the
+//    emitter knows, and run here only.
+// 2. The emitted code of the two `int_bits` fixtures has no BigInt: not the name, and no
+//    `123n` literal.
+// 3. Each helper gives the answer of 64-bit two's complement, also for values of 33 to 64
+//    bits. The reference here is written with BigInt on purpose.
+// 4. Appends, `-`, `unique` and the order of texts give the answers of the plain forms, and
+//    their time grows with the length of the list, not with its square.
+// 5. The SHA-256 of the web fixture is not slow. The measure is a ratio in one process, so a
+//    loaded machine does not fail it: the emitted code against the same loop written with
+//    plain JS operators, and against the same loop with the BigInt forms it once had.
+import { execFileSync, spawnSync } from 'node:child_process';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+
+const tsgen = process.argv[2];
+if (!tsgen) { console.error('usage: node fixtures_node_test.mjs TSGEN'); process.exit(2); }
+const here = dirname(fileURLToPath(import.meta.url));
+const out = mkdtempSync(join(tmpdir(), 'lina-int-bits-'));
+let failed = 0;
+const expect = (ok, what) => { if (!ok) { failed++; console.error('FAIL ' + what); } };
+
+try {
+    // 1. Emit, and run the suites.
+    const emitted = {};
+    for (const name of ['int_bits', 'int_bits_web', 'js_forms', 'lists', 'value_copies']) {
+        const source = join(here, 'fixtures', name + '.lina');
+        execFileSync(tsgen, [source, join(out, name + '.mjs')], { stdio: 'inherit' });
+        execFileSync(tsgen, ['--tests-only', source, join(out, name + '.test.mjs')], { stdio: 'inherit' });
+        const run = spawnSync(process.execPath, ['--test', join(out, name + '.test.mjs')], { encoding: 'utf8' });
+        expect(run.status === 0, name + ': the emitted suite fails in Node\n' + run.stdout + run.stderr);
+        emitted[name] = readFileSync(join(out, name + '.mjs'), 'utf8');
+        if (!name.startsWith('int_bits')) continue;
+        // 2. No BigInt in the module or its suite.
+        for (const file of [name + '.mjs', name + '.test.mjs']) {
+            const text = readFileSync(join(out, file), 'utf8');
+            expect(!text.includes('BigInt'), file + ' names BigInt');
+            expect(!/\b[0-9]+n\b/.test(text), file + ' has a BigInt literal');
+        }
+    }
+    // The web fixture proves every size, so its hash loop calls no helper that looks at values.
+    for (const helper of ['__linaAnd(', '__linaOr(', '__linaXor(', '__linaShl(', '__linaShr(', '__linaWide(']) {
+        expect(!emitted.int_bits_web.includes(helper), 'int_bits_web.mjs calls ' + helper + '..)');
+    }
+
+    // 3. The helpers against 64-bit two's complement.
+    const lib = await import(pathToFileURL(join(out, 'int_bits.mjs')).href);
+    const wrap = (v) => Number(BigInt.asIntN(64, v));
+    const big = (v) => BigInt(Math.trunc(v));
+    const reference = {
+        band: (a, b) => wrap(big(a) & big(b)),
+        bor: (a, b) => wrap(big(a) | big(b)),
+        bxor: (a, b) => wrap(big(a) ^ big(b)),
+        shl: (a, n) => wrap(big(a) << big(n)),
+        shr: (a, n) => wrap(big(a) >> big(n)),
+    };
+    const edges = [0, 1, 2, 255, 256, 65535, 2 ** 31 - 1, 2 ** 31, 2 ** 31 + 1, 2 ** 32 - 1, 2 ** 32, 2 ** 32 + 1,
+        2 ** 33 + 5, 2 ** 40, 2 ** 40 + 12345, 2 ** 52 + 1, 2 ** 53 - 1, 2 ** 53, 2 ** 62, 0x5a5a5a5a, 0xdeadbeef];
+    const values = [...edges, ...edges.map((v) => -v), -(2 ** 31) - 1, -(2 ** 32) + 1, -(2 ** 63)];
+    let seed = 12345;
+    const next = () => (seed = (Math.imul(seed, 1103515245) + 12345) >>> 0);
+    for (let i = 0; i < 200; i++) {
+        values.push(next(), next() | 0, next() * 2 ** 20 + next(), -(next() * 2 ** 20 + next()), (next() - 2 ** 31) * 2 ** 32 + next());
+    }
+    let compared = 0;
+    for (const a of values) {
+        for (const b of values) {
+            for (const op of ['band', 'bor', 'bxor']) {
+                compared++;
+                if (lib[op](a, b) !== reference[op](a, b)) expect(false, `${op}(${a}, ${b}) is ${lib[op](a, b)}, not ${reference[op](a, b)}`);
+                if (failed > 20) throw new Error('too many failures');
+            }
+        }
+        for (let n = 0; n < 64; n++) {
+            for (const op of ['shl', 'shr']) {
+                compared++;
+                if (lib[op](a, n) !== reference[op](a, n)) expect(false, `${op}(${a}, ${n}) is ${lib[op](a, n)}, not ${reference[op](a, n)}`);
+                if (failed > 20) throw new Error('too many failures');
+            }
+        }
+        compared++;
+        if (lib.bnot(a) !== wrap(~big(a))) expect(false, `bnot(${a}) is ${lib.bnot(a)}`);
+    }
+    for (const n of [-1, 64, 65, NaN]) {
+        for (const op of ['shl', 'shr']) {
+            let fault = false;
+            try { lib[op](1, n); } catch (e) { fault = e[Symbol.for('lina.fault')] === true; }
+            expect(fault, `${op}(1, ${n}) is no fault`);
+        }
+    }
+
+    // 4. Lists and texts against the plain forms of the same operations.
+    const lists = await import(pathToFileURL(join(out, 'lists.mjs')).href);
+    const points = (s) => Array.from(s, (c) => c.codePointAt(0));
+    const before = (a, b) => {
+        const x = points(a), y = points(b);
+        for (let i = 0; i < Math.min(x.length, y.length); i++) if (x[i] !== y[i]) return x[i] < y[i];
+        return x.length < y.length;
+    };
+    // Whole and half pairs, and units on both sides of them.
+    const units = ['', 'a', 'b', '\u00e9', '\ud7ff', '\ud800', '\ud801', '\udc00', '\udfff', '\ue000', '\uffff', '\u{10000}', '\u{1f600}'];
+    const texts = units.flatMap((a) => units.flatMap((b) => units.map((c) => a + b + c)));
+    for (let i = 0; i < 300000; i++) {
+        const a = texts[next() % texts.length], b = texts[next() % texts.length];
+        compared++;
+        if (lists.less(a, b) !== before(a, b)) { expect(false, `less(${JSON.stringify(a)}, ${JSON.stringify(b)})`); break; }
+    }
+    for (let i = 0; i < 2000; i++) {
+        // Plain values, objects and NaN in one list: NaN equals nothing.
+        const pick = () => [1, 2, 0, -0, NaN, null, 'a', 'b', true, [1], [1, 2], { a: 1 }, { a: 2 }][next() % 13];
+        const a = Array.from({ length: next() % 12 }, pick), b = Array.from({ length: next() % 6 }, pick);
+        const same = (x, y) => x === y || (x !== null && y !== null && typeof x === 'object' && typeof y === 'object' && JSON.stringify(x) === JSON.stringify(y));
+        const left = a.slice();
+        for (const y of b) { const at = left.findIndex((x) => same(x, y)); if (at >= 0) left.splice(at, 1); }
+        const firsts = [];
+        for (const x of a) if (!firsts.some((y) => same(x, y))) firsts.push(x);
+        const equal = (x, y) => x.length === y.length && x.every((v, k) => Object.is(v, y[k]));
+        compared++;
+        if (!equal(lists.minus(a, b), left) || !equal(lists.unique(a), firsts)) { expect(false, 'minus or unique of ' + JSON.stringify([a, b])); break; }
+    }
+    // Ten times the items takes about ten times as long. A copy or a scan for each item takes a
+    // hundred times, so the line is at 40.
+    const time = (run) => { let best = Infinity; for (let i = 0; i < 5; i++) { const t0 = performance.now(); run(); best = Math.min(best, performance.now() - t0); } return best; };
+    const many = Array.from({ length: 40000 }, (_, i) => 'k' + i), few = many.slice(0, 4000);
+    for (const [name, run] of [['grown', (xs) => lists.grown(xs.length)], ['unique', (xs) => lists.unique(xs)], ['minus', (xs) => lists.minus(xs, xs)]]) {
+        run(few);
+        const small = time(() => run(few)), large = time(() => run(many));
+        console.log(`${name}: ${few.length} items ${small.toFixed(2)} ms, ${many.length} items ${large.toFixed(2)} ms`);
+        expect(large <= Math.max(small, 0.05) * 40, `${name} is not linear: ${small} ms, then ${large} ms for ten times the items`);
+    }
+
+    // The length of a typed array takes the same time for any length.
+    const forms = await import(pathToFileURL(join(out, 'js_forms.mjs')).href);
+    const floats = new Float32Array(1 << 20);
+    expect(time(() => forms.sizeOf(floats)) < 5, 'the length of a Float32Array is counted item by item');
+
+    // 5. Speed of the web SHA-256, as ratios.
+    const web = await import(pathToFileURL(join(out, 'int_bits_web.mjs')).href);
+    const ROUND = [1116352408, 1899447441, 3049323471, 3921009573, 961987163, 1508970993, 2453635748, 2870763221, 3624381080, 310598401, 607225278, 1426881987, 1925078388, 2162078206, 2614888103, 3248222580, 3835390401, 4022224774, 264347078, 604807628, 770255983, 1249150122, 1555081692, 1996064986, 2554220882, 2821834349, 2952996808, 3210313671, 3336571891, 3584528711, 113926993, 338241895, 666307205, 773529912, 1294757372, 1396182291, 1695183700, 1986661051, 2177026350, 2456956037, 2730485921, 2820302411, 3259730800, 3345764771, 3516065817, 3600352804, 4094571909, 275423344, 430227734, 506948616, 659060556, 883997877, 958139571, 1322822218, 1537002063, 1747873779, 1955562222, 2024104815, 2227730452, 2361852424, 2428436474, 2756734187, 3204031479, 3329325298];
+    // The same loop over `and`, `or` and `xor` given as functions: plain JS operators, or the
+    // BigInt forms. Each use is compiled apart with `new Function`, under its own first line:
+    // the same text twice would share one compiled function, and each would slow the other.
+    const loop = `return (data) => {
+        const size = data.byteLength, tail = (size + 9) % 64, padded = size + 9 + (tail === 0 ? 0 : 64 - tail);
+        const block = new Uint8Array(padded);
+        block.set(data);
+        block[size] = 128;
+        new DataView(block.buffer).setUint32(padded - 8, Math.floor(size / 536870912));
+        new DataView(block.buffer).setUint32(padded - 4, (size * 8) >>> 0);
+        const state = Uint32Array.from([1779033703, 3144134277, 1013904242, 2773480762, 1359893119, 2600822924, 528734635, 1541459225]);
+        const w = new Uint32Array(64);
+        const rotr = (x, n) => or(x >>> n, x << (32 - n));
+        for (let at = 0; at < padded; at += 64) {
+            for (let i = 0; i < 16; i++) {
+                const o = at + 4 * i;
+                w[i] = or(or(or(block[o] << 24, block[o + 1] << 16), block[o + 2] << 8), block[o + 3]);
+            }
+            for (let i = 16; i < 64; i++) {
+                const p = w[i - 15], q = w[i - 2];
+                w[i] = w[i - 16] + xor(xor(rotr(p, 7), rotr(p, 18)), p >>> 3) + w[i - 7] + xor(xor(rotr(q, 17), rotr(q, 19)), q >>> 10);
+            }
+            let a = state[0], b = state[1], c = state[2], d = state[3], e = state[4], f = state[5], g = state[6], k = state[7];
+            for (let i = 0; i < 64; i++) {
+                const t1 = (k + xor(xor(rotr(e, 6), rotr(e, 11)), rotr(e, 25)) + xor(and(e, f), and(xor(e, 4294967295), g)) + ROUND[i] + w[i]) >>> 0;
+                const t2 = (xor(xor(rotr(a, 2), rotr(a, 13)), rotr(a, 22)) + xor(xor(and(a, b), and(a, c)), and(b, c))) >>> 0;
+                k = g; g = f; f = e; e = (d + t1) >>> 0; d = c; c = b; b = a; a = (t1 + t2) >>> 0;
+            }
+            state[0] += a; state[1] += b; state[2] += c; state[3] += d; state[4] += e; state[5] += f; state[6] += g; state[7] += k;
+        }
+        return state;
+    };`;
+    const sha = (label, and, or, xor) => new Function('and', 'or', 'xor', 'ROUND', '// ' + label + '\n' + loop)(and, or, xor, ROUND);
+    const plain = sha('plain', (a, b) => a & b, (a, b) => a | b, (a, b) => a ^ b);
+    const withBigInt = sha('BigInt', reference.band, reference.bor, reference.bxor);
+    const input = new Uint8Array(1 << 20);
+    for (let i = 0; i < input.length; i++) input[i] = (i * 31 + (i >>> 8)) & 255;
+    const words = (state) => Array.from(state).join(',');
+    const want = words(plain(input));
+    expect(words(web.webSha256(input)) === want, 'the emitted SHA-256 of 1 MiB differs from the plain JS one');
+    expect(words(withBigInt(input.subarray(0, 4096))) === words(plain(input.subarray(0, 4096))), 'the BigInt reference is wrong');
+    // The best of a few runs, in MiB/s.
+    const rate = (hash, data) => {
+        let best = Infinity;
+        for (let i = 0; i < 5; i++) {
+            const t0 = performance.now();
+            hash(data);
+            best = Math.min(best, performance.now() - t0);
+        }
+        return data.length / 1048576 / (best / 1000);
+    };
+    web.webSha256(input); plain(input); withBigInt(input.subarray(0, 65536));
+    const emittedRate = rate(web.webSha256, input);
+    const plainRate = rate(plain, input);
+    const bigRate = rate(withBigInt, input.subarray(0, 262144));
+    console.log(`SHA-256 in Node: emitted ${emittedRate.toFixed(1)} MiB/s, plain JS operators ${plainRate.toFixed(1)} MiB/s, BigInt forms ${bigRate.toFixed(2)} MiB/s`);
+    // Today the emitted code runs at about a quarter of plain JS and about 30 times the BigInt
+    // forms. A return to BigInt, or to a helper call for each operator, falls under both lines.
+    expect(emittedRate * 16 >= plainRate, 'the emitted SHA-256 is under 1/16 of plain JS operators');
+    expect(emittedRate >= bigRate * 5, 'the emitted SHA-256 is under 5 times the BigInt forms');
+    console.log(`${compared} helper answers compared`);
+} finally {
+    rmSync(out, { recursive: true, force: true });
+}
+if (failed) { console.error(`${failed} failure(s)`); process.exit(1); }
+console.log('ok: fixtures in Node');

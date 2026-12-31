@@ -1,0 +1,169 @@
+namespace lina.tsgen
+
+// `xs += [x]` makes a new list, so a value that shares the old one never sees the item. For a
+// loop of N appends that is N copies. This pass finds the lists that nothing else can hold at
+// any append, and the emitter writes `xs.push(x)` there.
+//
+// The rule: a `let` of a function starts as a list literal, each `name = value` gives it another
+// one, and no append can run after the list went somewhere else. A read of its length or of an
+// item is no such place, and neither is a loop over it that has no append inside. A `return`
+// leaves the function, so no append follows it. A list that a closure names, or that is a field,
+// a parameter or a top-level name, keeps the copy.
+
+/// The targets, by `ExprId.raw`, of the `name += value` statements that can append in place.
+priv fn find_appends(m: Source) -> Set<u32> {
+    let out: Set<u32> = Set.new()
+    // A Svelte template reads the bindings of its script, and an assignment is what it notices.
+    if m.svelte { return out }
+    let sites: Vec<(u32, u32)> = []
+    for st in m.tree.stmts {
+        if st.kind is .Assign { target, op: .Some(.Add), .. } && m.tree.expr(target).kind is .Name(_) {
+            sites.push((target.raw, st.span.end))
+        }
+    }
+    if sites.is_empty() { return out }
+    let names = lina.check.name_bindings(m.tree)
+    let appends: Map<u32, Vec<(u32, u32)>> = Map.new()
+    for (target, end) in sites {
+        let .Some(b) = names.uses.lookup(target) else { continue }
+        let found: Vec<(u32, u32)> = if appends.lookup(b) is .Some(old) { old.clone() } else { [] }
+        found.push((target, end))
+        appends.insert(b, found)
+    }
+    let facts = append_facts(m, names)
+    for (b, found) in appends.entries() {
+        if !starts_new(m, names.defs[b]) || !stays_unshared(m, facts, names, b, found) { continue }
+        for (target, _) in found { let _ = out.insert(target) }
+    }
+    out
+}
+
+/// What the pass asks about each name in the module.
+priv struct AppendFacts {
+    /// Names whose place in the syntax lets nobody keep the list, by `ExprId.raw`, with the
+    /// bytes that the use takes: a loop over the list reads it until the loop ends.
+    priv reads: Map<u32, lina.syntax.Span> = Map.new()
+    /// Names that `name = [..]` writes.
+    priv renewed: Set<u32> = Set.new()
+    /// Names that are what a `return` returns.
+    priv returned: Set<u32> = Set.new()
+    /// The expressions that name each binding.
+    priv uses: Map<u32, Vec<u32>> = Map.new()
+    priv loops: Vec<lina.syntax.Span> = []
+    priv closures: Vec<lina.syntax.Span> = []
+}
+
+priv fn append_facts(m: Source, names: lina.check.NameBindings) -> AppendFacts {
+    let out = AppendFacts {}
+    for (id, b) in names.uses.entries() {
+        let found: Vec<u32> = if out.uses.lookup(b) is .Some(old) { old.clone() } else { [] }
+        found.push(id)
+        out.uses.insert(b, found)
+    }
+    // `js_finally(|| .., || ..)` runs code after a `return`.
+    let finally = m.tree.exprs.any { e => e.kind is .Name(n) && n == "js_finally" }
+    for e in m.tree.exprs {
+        match e.kind {
+            .MethodCall { recv, name, args } => {
+                if keeps_no_list(m, name, args) { out.reads.insert(recv.raw, e.span) }
+            }
+            .Index { base, .. } => out.reads.insert(base.raw, e.span)
+            .Return(.Some(x)) if !finally => { let _ = out.returned.insert(x.raw) }
+            .Lambda { .. } | .TypedLambda { .. } => out.closures.push(e.span)
+            .For { .. } | .While { .. } | .WhileLet { .. } | .Loop(_) => out.loops.push(e.span)
+            _ => ()
+        }
+    }
+    for st in m.tree.stmts {
+        match st.kind {
+            .Assign { target, op: .None, value } if is_new_list(m, value) => { let _ = out.renewed.insert(target.raw) }
+            .Return(.Some(x)) if !finally => { let _ = out.returned.insert(x.raw) }
+            .For { iter, inout: false, .. } => {
+                out.reads.insert(iter.raw, st.span)
+                out.loops.push(st.span)
+            }
+            .For { .. } | .ForCollect { .. } | .While { .. } | .WhileLet { .. } | .Loop(_) => out.loops.push(st.span)
+            _ => ()
+        }
+    }
+    out
+}
+
+/// A list literal, with or without spread lists in it: `[a, b]`, `[...xs, a]`.
+priv fn is_new_list(m: Source, id: lina.syntax.ExprId) -> bool {
+    let e = m.tree.expr(id)
+    match e.kind {
+        .ListLit(_) => true
+        .MethodCall { name, .. } => name == "concat" && m.text[e.span.start..e.span.end].starts_with("[...")
+        _ => false
+    }
+}
+
+/// Whether a binding is a `let` of a function whose value is a list literal.
+priv fn starts_new(m: Source, def: lina.check.NameBinding) -> bool {
+    let inside = for item in m.tree.items {
+        if item is .Fn(f) && f.span.start <= def.at.start && def.at.end <= f.span.end { break true }
+    } else { false }
+    if !inside { return false }
+    for st in m.tree.stmts {
+        if st.span.start != def.at.start { continue }
+        if st.kind is .Let { name, value, unwrap: false, otherwise: .None, .. } && name == def.name { return is_new_list(m, value) }
+    }
+    false
+}
+
+/// Whether a method of a list gives an answer that holds no part of the list's own storage. A
+/// closure of one or two parameters gets the item and its index, and not the list.
+priv fn keeps_no_list(m: Source, name: str, args: [lina.syntax.Arg]) -> bool {
+    match name {
+        "len" | "is_empty" | "get" | "contains" | "index_of" | "join" | "slice" | "concat" | "push" | "pop" | "first" | "last" => true
+        "map" | "filter" | "any" | "all" if args.len() == 1 => match m.tree.expr(args[0].value).kind {
+            .Lambda { params, .. } => params.len() <= 2
+            .TypedLambda { params, .. } => params.len() <= 2
+            _ => false
+        }
+        _ => false
+    }
+}
+
+/// Whether no append of binding `b` can run after some other use of the list keeps it.
+priv fn stays_unshared(m: Source, facts: AppendFacts, names: lina.check.NameBindings, b: u32, appends: [(u32, u32)]) -> bool {
+    let declared = names.defs[b].at.start
+    let .Some(uses) = facts.uses.lookup(b) else { return false }
+    for id in uses {
+        let at = m.tree.exprs[id].span
+        // A closure can run at any time after it is made.
+        for c in facts.closures {
+            if c.start > declared && c.start <= at.start && at.end <= c.end { return false }
+        }
+        if facts.renewed.contains(id) || facts.returned.contains(id) { continue }
+        if (appends.any { a => a.0 == id }) { continue }
+        if facts.reads.lookup(id) is .Some(span) {
+            // `for x in xs { xs += [x] }` reads the list that the append would change.
+            if (appends.any { a => span.start <= m.tree.exprs[a.0].span.start && a.1 <= span.end }) { return false }
+            continue
+        }
+        for a in appends {
+            if a.1 > at.end { return false }
+            for l in facts.loops {
+                if l.start > declared && l.start <= at.start && at.end <= l.end && l.start <= a.1 && a.1 <= l.end { return false }
+            }
+        }
+    }
+    // Any other `name = value` can give it a list that has an owner.
+    for st in m.tree.stmts {
+        if st.kind is .Assign { target, op, .. } && names.uses.lookup(target.raw) == .Some(b) {
+            if op is .None && !facts.renewed.contains(target.raw) { return false }
+        }
+    }
+    true
+}
+
+/// The JS that appends `rhs`, the text of `list_operand`, to the list `lhs` in place. `literal`
+/// is the text of the value when it is a list literal.
+priv fn append_in_place(lhs: str, rhs: str, literal: Option<str>) -> str {
+    if !rhs.starts_with("...") { return "$lhs.push($rhs);" }
+    if literal is .Some(list) { return "$lhs.push(${list[1..list.len() - 1]});" }
+    // A long list as arguments of one call passes the limit of the JS stack.
+    "for (const __item of ${rhs[3..rhs.len()]}) $lhs.push(__item);"
+}

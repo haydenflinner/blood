@@ -1,0 +1,443 @@
+namespace lina.tsgen
+
+// Lina's bit operators work on a 64-bit `int`, and a JS bit operator on 32 bits. This pass finds
+// the operands that the syntax proves small, so that the emitter can write the JS operator and
+// still give the 64-bit answer. An operand with no proof goes to a helper of
+// `int_bits_runtime`, which looks at the values when the program runs.
+//
+// A proof comes from a literal, a mask, `ushr`, an item of a typed array, and a `let` binding
+// whose every value has one. The pass reads syntax and annotations only.
+
+/// The values an expression can hold when the program runs. Each case holds the ones above it.
+@derive(Copy)
+priv enum Width {
+    /// No value seen yet: where the search over the bindings starts.
+    Unset
+    /// A whole number from 0 to 2^bits - 1, with `bits` at most 53.
+    Unsigned(u64)
+    /// A JS int32: a whole number from -2^31 to 2^31 - 1.
+    Signed
+    /// A whole number from -2^32 to 2^32 - 1: the high 32 bits of its 64 are all the sign.
+    Narrow
+    /// Some JS number.
+    Number
+    /// Anything.
+    Any
+}
+
+/// What `find_widths` proves about the local names of a module.
+priv struct Widths {
+    priv names: lina.check.NameBindings = lina.check.NameBindings {}
+    /// False when the pass did not run: no name has a proof then.
+    priv known: bool = false
+    priv bindings: Vec<Width> = []
+    /// What an item of a binding holds, for a binding that is a typed array.
+    priv items: Map<u32, Width> = Map.new()
+    /// Bindings that an assignment gives a new value.
+    priv rebound: Set<u32> = Set.new()
+}
+
+/// A bit operation and what the syntax proves about its answer.
+priv struct NarrowBits {
+    priv width: Width
+    /// The JS that needs no look at the values, or `None` for a helper of `int_bits_runtime`.
+    priv code: Option<str>
+}
+
+/// One value that a binding gets: a `let`, `name = value` or `name op= value`.
+@derive(Copy)
+priv struct WidthDef {
+    priv binding: u32
+    priv op: Option<lina.syntax.BinOp>
+    priv value: lina.syntax.ExprId
+}
+
+priv fn find_widths(m: Source) -> Widths {
+    let out = Widths {}
+    if !has_bit_ops(m) { return out }
+    out.names = lina.check.name_bindings(m.tree)
+    out.known = true
+    let count = out.names.defs.len()
+    for _ in 0..count { out.bindings.push(.Any) }
+    // A Svelte template can write to a binding with no assignment in the script.
+    if m.svelte { return out }
+    let defs: Vec<WidthDef> = []
+    for item in m.tree.items {
+        let .Fn(f) = item else { continue }
+        for p in f.params {
+            let .Some(b) = width_binding(out, p.span.start, p.name) else { continue }
+            if p.rest || p.optional || p.default.is_some() { continue }
+            let .Some(t) = p.ty else { continue }
+            let kind = module_shape(m.tree, t)
+            if kind == "int" || kind == "float" { out.bindings[b] = .Number }
+            if typed_array_items(kind) is .Some(w) { out.items.insert(b, w) }
+        }
+    }
+    for st in m.tree.stmts {
+        match st.kind {
+            .Let { name, ty, value, unwrap: false, otherwise: .None } => {
+                let .Some(b) = width_binding(out, st.span.start, name) else { continue }
+                out.bindings[b] = .Unset
+                defs.push(WidthDef { binding: b, op: .None, value })
+                if array_items(m, out, ty, value) is .Some(w) { out.items.insert(b, w) }
+            }
+            // `for i in a..b` counts in whole numbers.
+            .For { binders, iter, inout: false, .. } | .ForCollect { binders, iter, .. } => {
+                let range = m.tree.expr(iter)
+                if binders.len() == 1 && range.kind is .Range { .. } && width_binding(out, st.span.start, binders[0]) is .Some(b) {
+                    out.bindings[b] = .Number
+                }
+            }
+            _ => ()
+        }
+    }
+    for st in m.tree.stmts {
+        if st.kind is .Assign { target, op, value } { note_assign(m, mut out, mut defs, target, op, value) }
+    }
+    let rounds: u64 = 0
+    loop {
+        let changed = false
+        for d in defs {
+            let value = width_of(m, out, d.value)
+            let got = if d.op is .Some(op) { op_width(m, op, out.bindings[d.binding], value, d.value) } else { value }
+            let next = join_width(out.bindings[d.binding], got)
+            if !same_width(next, out.bindings[d.binding]) {
+                out.bindings[d.binding] = next
+                changed = true
+            }
+        }
+        if !changed { break }
+        rounds += 1
+        // Each round widens a binding, and a width has under 60 steps: this is a guard only.
+        if rounds > 200 {
+            for d in defs { out.bindings[d.binding] = .Any }
+            break
+        }
+    }
+    for i in 0..count {
+        if out.bindings[i] is .Unset { out.bindings[i] = .Any }
+    }
+    out
+}
+
+priv fn has_bit_ops(m: Source) -> bool {
+    for e in m.tree.exprs {
+        match e.kind {
+            .Binary { op, .. } if bit_op(op) => return true
+            .Unary { op: .BitNot, .. } => return true
+            _ => ()
+        }
+    }
+    false
+}
+
+priv fn width_binding(w: Widths, at: u32, name: str) -> Option<u32> {
+    for i in 0..w.names.defs.len() {
+        if w.names.defs[i].at.start == at && w.names.defs[i].name == name { return .Some(i.to_u32()) }
+    }
+    .None
+}
+
+/// Records what `target = value` or `target op= value` does to the bindings it names.
+priv fn note_assign(m: Source, mut out: Widths, mut defs: Vec<WidthDef>, target: lina.syntax.ExprId, op: Option<lina.syntax.BinOp>, value: lina.syntax.ExprId) {
+    let e = m.tree.expr(target)
+    match e.kind {
+        .Name(_) => {
+            let .Some(b) = out.names.uses.lookup(target.raw) else { return }
+            let _ = out.rebound.insert(b)
+            defs.push(WidthDef { binding: b, op, value })
+        }
+        .Tuple(parts) => {
+            for p in parts {
+                let part = m.tree.expr(p)
+                if part.kind is .Name(_) && out.names.uses.lookup(p.raw) is .Some(b) {
+                    let _ = out.rebound.insert(b)
+                    out.bindings[b] = .Any
+                }
+            }
+        }
+        _ => ()
+    }
+}
+
+/// What an item of a typed array holds, by the name of its type or of the function that
+/// makes one.
+priv fn typed_array_items(kind: str) -> Option<Width> {
+    match kind {
+        "Bytes" | "U8Array" | "bytes_new" | "u8_array" => .Some(.Unsigned(8))
+        "U16Array" | "u16_array" => .Some(.Unsigned(16))
+        "U32Array" | "u32_array" => .Some(.Unsigned(32))
+        "I32Array" | "i32_array" => .Some(.Signed)
+        _ => .None
+    }
+}
+
+/// What an item of a binding holds, when its annotation or its value says it is a typed array.
+priv fn array_items(m: Source, w: Widths, ty: Option<lina.syntax.TypeId>, value: lina.syntax.ExprId) -> Option<Width> {
+    if ty is .Some(t) && typed_array_items(module_shape(m.tree, t)) is .Some(found) { return .Some(found) }
+    let e = m.tree.expr(value)
+    let .Call { callee, .. } = e.kind else { return .None }
+    let .Some(n) = builtin_callee(m, w, callee) else { return .None }
+    if n == "Bytes" || n == "U8Array" || n == "U16Array" || n == "U32Array" || n == "I32Array" { return .None }
+    typed_array_items(n)
+}
+
+/// The name a call names, when no local binding or function of the module has that name.
+priv fn builtin_callee(m: Source, w: Widths, callee: lina.syntax.ExprId) -> Option<str> {
+    let e = m.tree.expr(callee)
+    let .Name(n) = e.kind else { return .None }
+    if w.names.uses.contains(callee.raw) { return .None }
+    for item in m.tree.items {
+        if item is .Fn(f) && f.name == n { return .None }
+    }
+    .Some(n.clone())
+}
+
+priv fn same_width(a: Width, b: Width) -> bool {
+    match a {
+        .Unset => b is .Unset
+        .Unsigned(x) => if b is .Unsigned(y) { x == y } else { false }
+        .Signed => b is .Signed
+        .Narrow => b is .Narrow
+        .Number => b is .Number
+        .Any => b is .Any
+    }
+}
+
+/// The smallest width that holds both.
+priv fn join_width(a: Width, b: Width) -> Width {
+    if a is .Unset { return b }
+    if b is .Unset { return a }
+    if a is .Any || b is .Any { return .Any }
+    if a is .Number || b is .Number { return .Number }
+    if a is .Unsigned(x) && b is .Unsigned(y) { return .Unsigned(std.num.max(x, y)) }
+    if is_int32(a) && is_int32(b) { return .Signed }
+    if is_narrow(a) && is_narrow(b) { return .Narrow }
+    .Number
+}
+
+priv fn is_int32(w: Width) -> bool {
+    match w {
+        .Signed => true
+        .Unsigned(k) => k <= 31
+        _ => false
+    }
+}
+
+priv fn is_narrow(w: Width) -> bool {
+    match w {
+        .Signed | .Narrow => true
+        .Unsigned(k) => k <= 32
+        _ => false
+    }
+}
+
+priv fn is_number(w: Width) -> bool {
+    !(w is .Any || w is .Unset)
+}
+
+priv fn literal_width(v: i64) -> Width {
+    if v >= 0 {
+        let bits: u64 = 0
+        let rest = v
+        while rest > 0 {
+            rest = rest / 2
+            bits += 1
+        }
+        return if bits <= 53 { .Unsigned(bits) } else { .Number }
+    }
+    if v >= -2147483648 { .Signed } else if v >= -4294967296 { .Narrow } else { .Number }
+}
+
+priv fn literal_count(m: Source, id: lina.syntax.ExprId) -> Option<i64> {
+    let e = m.tree.expr(id)
+    if e.kind is .Int(c) { .Some(c) } else { .None }
+}
+
+/// What the syntax proves about the value of `id`.
+priv fn width_of(m: Source, w: Widths, id: lina.syntax.ExprId, depth: u64 = 0) -> Width {
+    if depth > 200 { return .Any }
+    let e = m.tree.expr(id)
+    match e.kind {
+        .Int(v) => literal_width(v)
+        .Float(_) => .Number
+        .Name(n) => {
+            if !w.known { return .Any }
+            if w.names.uses.lookup(id.raw) is .Some(b) { return w.bindings[b] }
+            for item in m.tree.items {
+                if item is .Const(c) && c.name == n && c.owner is .None && !marked(c.attrs, "mutable") {
+                    let value = m.tree.expr(c.value)
+                    return if value.kind is .Int(v) { literal_width(v) } else { .Any }
+                }
+            }
+            .Any
+        }
+        .Block(b) => {
+            let block = m.tree.block(b)
+            if block.stmts.is_empty() && block.tail is .Some(x) { width_of(m, w, x, depth + 1) } else { .Any }
+        }
+        .Unary { op: .Neg, operand } => {
+            let inner = m.tree.expr(operand)
+            // `-0` is a JS number that no whole-number rule covers.
+            if inner.kind is .Int(v) { return if v == 0 { .Number } else { literal_width(0 - v) } }
+            let got = width_of(m, w, operand, depth + 1)
+            if got is .Unset { .Unset } else if is_number(got) { .Number } else { .Any }
+        }
+        .Unary { op: .BitNot, operand } => not_bits(width_of(m, w, operand, depth + 1), "").width
+        .Binary { op, lhs, rhs } => {
+            if interval_type(m, lhs) || interval_type(m, rhs) || (is_decimal_expr(m, lhs) && is_decimal_expr(m, rhs)) { return .Any }
+            if bit_op(op) {
+                let left = shape(m, lhs)
+                let right = shape(m, rhs)
+                // For a `float` operand the emitter writes the JS operator, which gives an int32.
+                if left == "float" || right == "float" { return .Signed }
+                if left == "bigint" || right == "bigint" { return .Any }
+            }
+            op_width(m, op, width_of(m, w, lhs, depth + 1), width_of(m, w, rhs, depth + 1), rhs)
+        }
+        .Call { callee, args } => {
+            let .Some(n) = builtin_callee(m, w, callee) else { return .Any }
+            match n {
+                // `>>>` gives a uint32 whatever it is given.
+                "ushr" if args.len() == 2 => {
+                    if literal_count(m, args[1].value) is .Some(c) && c >= 0 && c <= 31 { .Unsigned((32 - c).to_u64()) } else { .Unsigned(32) }
+                }
+                "js_at" if args.len() == 2 => item_width(m, w, args[0].value, width_of(m, w, args[1].value, depth + 1))
+                _ => .Any
+            }
+        }
+        .Index { base, index } => item_width(m, w, base, width_of(m, w, index, depth + 1))
+        _ => .Any
+    }
+}
+
+/// What `lhs op rhs` holds for operands of these widths. `rhs` is the right operand, whose
+/// literal value a shift needs.
+priv fn op_width(m: Source, op: lina.syntax.BinOp, l: Width, r: Width, rhs: lina.syntax.ExprId) -> Width {
+    if bit_op(op) { return narrow_bit(op, l, r, literal_count(m, rhs), "", "").width }
+    if l is .Unset || r is .Unset { return .Unset }
+    // Two numbers add, subtract and multiply to a number. With a text or a list on one side
+    // the answer is something else.
+    if (op is .Add || op is .Sub || op is .Mul) && is_number(l) && is_number(r) { .Number } else { .Any }
+}
+
+/// What `base[index]` holds: the item of a typed array when `index` is a number. A text index
+/// reads a property instead, such as `length`.
+priv fn item_width(m: Source, w: Widths, base: lina.syntax.ExprId, index: Width) -> Width {
+    if index is .Unset { return .Unset }
+    if !w.known || !is_number(index) { return .Any }
+    let e = m.tree.expr(base)
+    let .Name(n) = e.kind else { return .Any }
+    if w.names.uses.lookup(base.raw) is .Some(b) {
+        if w.rebound.contains(b) { return .Any }
+        return w.items.lookup(b) ?? .Any
+    }
+    for item in m.tree.items {
+        if item is .Const(c) && c.name == n && c.owner is .None && !marked(c.attrs, "mutable") {
+            return array_items(m, w, c.ty, c.value) ?? .Any
+        }
+    }
+    .Any
+}
+
+/// A bit operation of Lina's 64-bit `int` on operands of these widths. `count` is the right
+/// operand of a shift when it is a literal. `left` and `right` are the JS of the operands.
+priv fn narrow_bit(op: lina.syntax.BinOp, l: Width, r: Width, count: Option<i64>, left: str, right: str) -> NarrowBits {
+    if l is .Unset || r is .Unset { return NarrowBits { width: .Unset, code: .None } }
+    match op {
+        .BitAnd => and_bits(l, r, left, right)
+        .BitOr => or_bits("|", l, r, left, right)
+        .BitXor => or_bits("^", l, r, left, right)
+        .Shl => shl_bits(l, count, left)
+        .Shr => shr_bits(l, count, left)
+        _ => NarrowBits { width: .Any, code: .None }
+    }
+}
+
+priv fn and_bits(l: Width, r: Width, left: str, right: str) -> NarrowBits {
+    let lu: Option<u64> = if l is .Unsigned(k) { .Some(k) } else { .None }
+    let ru: Option<u64> = if r is .Unsigned(k) { .Some(k) } else { .None }
+    if lu.is_some() || ru.is_some() {
+        // An operand from 0 to 2^k - 1 bounds the answer whatever the other one holds, and
+        // the JS operator reads the low 32 bits of both.
+        let k = std.num.min(lu ?? 64, ru ?? 64)
+        if k <= 31 { return NarrowBits { width: .Unsigned(k), code: .Some("($left & $right)") } }
+        if k == 32 { return NarrowBits { width: .Unsigned(k), code: .Some("(($left & $right) >>> 0)") } }
+        return NarrowBits { width: .Unsigned(k), code: .None }
+    }
+    if is_int32(l) && is_int32(r) { return NarrowBits { width: .Signed, code: .Some("($left & $right)") } }
+    if is_narrow(l) && is_narrow(r) { return NarrowBits { width: .Narrow, code: .Some("__linaNarrowAnd($left, $right)") } }
+    NarrowBits { width: .Number, code: .None }
+}
+
+/// `|` and `^`, which treat the sign in the same way.
+priv fn or_bits(sign: str, l: Width, r: Width, left: str, right: str) -> NarrowBits {
+    if l is .Unsigned(a) && r is .Unsigned(b) {
+        let k = std.num.max(a, b)
+        if k <= 31 { return NarrowBits { width: .Unsigned(k), code: .Some("($left $sign $right)") } }
+        if k == 32 { return NarrowBits { width: .Unsigned(k), code: .Some("(($left $sign $right) >>> 0)") } }
+        return NarrowBits { width: .Unsigned(k), code: .None }
+    }
+    if is_int32(l) && is_int32(r) { return NarrowBits { width: .Signed, code: .Some("($left $sign $right)") } }
+    if is_narrow(l) && is_narrow(r) {
+        let name = if sign == "^" { "__linaNarrowXor" } else if l is .Narrow || r is .Narrow { "__linaNarrowOr" } else { "__linaOr32" }
+        return NarrowBits { width: .Narrow, code: .Some("$name($left, $right)") }
+    }
+    NarrowBits { width: .Number, code: .None }
+}
+
+/// `~x`, which is `-1 - x` for every whole number.
+priv fn not_bits(of: Width, code: str) -> NarrowBits {
+    if of is .Unset { return NarrowBits { width: .Unset, code: .None } }
+    if is_int32(of) { return NarrowBits { width: .Signed, code: .Some("(~$code)") } }
+    // The difference is exact for a whole number under 2^52 in size.
+    let small = match of {
+        .Unsigned(k) => k <= 52
+        .Narrow => true
+        _ => false
+    }
+    if small { return NarrowBits { width: if is_narrow(of) { .Narrow } else { .Number }, code: .Some("(-1 - $code)") } }
+    NarrowBits { width: .Number, code: .None }
+}
+
+priv fn power_of_two(by: u64) -> i64 {
+    let out: i64 = 1
+    for _ in 0..by { out = out * 2 }
+    out
+}
+
+priv fn shl_bits(l: Width, count: Option<i64>, left: str) -> NarrowBits {
+    let helper = NarrowBits { width: .Number, code: .None }
+    // A count the program computes, or one outside 0..63, is for the helper to check.
+    let .Some(c) = count else { return helper }
+    if c < 0 || c > 63 { return helper }
+    let by = c.to_u64()
+    if l is .Unsigned(k) {
+        let bits = k + by
+        if bits <= 31 { return NarrowBits { width: .Unsigned(bits), code: .Some("($left << $c)") } }
+        if bits == 32 && by <= 31 { return NarrowBits { width: .Unsigned(bits), code: .Some("(($left << $c) >>> 0)") } }
+        // Past 32 bits a product by a power of two is exact up to 2^53.
+        if bits <= 53 { return NarrowBits { width: .Unsigned(bits), code: .Some("($left * ${power_of_two(by)})") } }
+        return helper
+    }
+    if is_narrow(l) && by <= 20 {
+        return NarrowBits { width: if by == 0 { l } else { .Number }, code: .Some("($left * ${power_of_two(by)})") }
+    }
+    helper
+}
+
+priv fn shr_bits(l: Width, count: Option<i64>, left: str) -> NarrowBits {
+    // A right shift never leaves the range of its left operand.
+    let kept: Width = match l {
+        .Unsigned(_) | .Signed | .Narrow => l
+        _ => .Number
+    }
+    let .Some(c) = count else { return NarrowBits { width: kept, code: .None } }
+    if c < 0 || c > 31 { return NarrowBits { width: kept, code: .None } }
+    let by = c.to_u64()
+    if l is .Unsigned(k) && k <= 32 {
+        return NarrowBits { width: .Unsigned(if k > by { k - by } else { 0 }), code: .Some("($left >>> $c)") }
+    }
+    if l is .Signed { return NarrowBits { width: .Signed, code: .Some("($left >> $c)") } }
+    NarrowBits { width: kept, code: .None }
+}

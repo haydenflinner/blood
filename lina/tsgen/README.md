@@ -26,8 +26,7 @@ Use ES modules for generated suites. Checks before a later assignment,
 `for x in &xs` loop or call with a borrowed argument use top-level `await`
 so they observe the value at that point. Mutable loops evaluate the
 list once and store each item back by index, including on early exits.
-Format specifications use the parser in `lina.rt`. Generated helpers use
-BigInt for exact rounding and radix conversion. Target ES2022 or newer.
+Format specifications use the parser in `lina.rt`. Target ES2022 or newer.
 For `use std::parse::Value`, keep the `std` directory beside the binary
 or set `LINA_HOME` to its parent.
 
@@ -83,6 +82,61 @@ Only a module that Lina can also run gets copies. These keep JS sharing:
 - Svelte components and stores
 - a value whose type the annotations and literals do not show
 - a variable that a closure captures
+
+## Whole numbers and BigInt
+
+A Lina `int` is a JS number in the output. Its bit operators (`&`, `|`,
+`xor`, `<<`, `>>`, `~`) have 64 bits in Lina and 32 in JS, so the emitter
+writes the JS operator only where it gives the 64-bit answer:
+
+- where the syntax proves both operands small: a literal, a mask such as
+  `x & 255`, a `ushr`, an item of a typed array (`Bytes`, `U8Array`,
+  `U16Array`, `U32Array`, `I32Array`), and a `let` variable whose every
+  value is one of these. `widths.blood` holds the rules.
+- elsewhere a helper (`__linaAnd`, `__linaOr`, `__linaXor`, `__linaShl`,
+  `__linaShr`) looks at the values when the program runs. It uses the JS
+  operator when both fit in 32 bits, and two 32-bit words otherwise.
+
+To keep a hash loop on JS operators, mask each value that enters it
+(`let e = h[4] & 4294967295`) or read it from a typed array. An operand
+with `float` shape gets the JS operator and its 32-bit answer, as before.
+
+The answer of an operation is still a JS number: past 2^53 it rounds, as
+every `int` does in the output. Mask before a shift that would pass it.
+
+No bit operator, byte read or write, bit-syntax segment or radix format
+(`{n:x}`) uses a JS BigInt. A BigInt remains in three places, none of
+them on a path of 53 bits or fewer:
+
+- decimals, whose coefficients have no size limit
+- `{x:.3f}` and `{x:.1%}`, which write the exact digits of a float (its
+  53-bit significand times a power of ten or two)
+- a value the program itself makes with `js_bigint` or `BigInt`, for a
+  host API that takes one
+
+`node lina/tsgen/fixtures_node_test.mjs TSGEN` emits the files of
+`fixtures/` and runs their checks in Node. For `fixtures/int_bits.lina`,
+which also passes `lina test` and the VM, it compares each helper with
+64-bit two's complement, and it fails when the emitted SHA-256 names
+BigInt or falls under 1/16 of the speed of plain JS operators.
+`fixtures/lists.lina` covers the lists of the next section, and
+`fixtures/js_forms.lina` holds forms that JS reads differently from
+Lina: a list that spreads bytes, `eq` on an object from JS, and a
+top-level statement that needs a helper.
+
+## Lists and texts
+
+`xs += [x]` makes a new list, so that a value sharing the old one never
+shows the item. The emitter writes `xs.push(x)` where nothing else can hold
+the list: a `let` of a function that starts as a list literal and is not
+stored, passed, returned or named in a closure before the last append.
+`appends.blood` holds the rule. A field or a top-level list is copied at each
+append; in a long loop, build a local list and store it once.
+
+`-`, `.unique()`, `.key()`, `.index_of(..)` and `.membership(..)` find a
+number, text, bool or null with a `Map` or `indexOf`, and compare lists and
+records by their parts one at a time. `<` and `.sorted()` on texts compare UTF-16
+units up to the first difference and use code points only there.
 
 ## Limits
 
