@@ -22,7 +22,7 @@
 // 6. `std::diff` passes `lina/examples/diff_laws.lina`, names no BigInt, and its time does not
 //    grow with the square of the length.
 // 7. `absolve` lets a bug in the program through and absorbs a failure of the outside world.
-// 8. The kits in Lina and the division of `std::Decimal` pass their laws in `lina/examples`. The
+// 8. The kits in Lina, the division of `std::Decimal` and generic sets pass their laws in `lina/examples`. The
 //    kits name no BigInt, their time does not grow with the square of the length, `std::html` knows
 //    every entity of `pkg/html`, and the JavaScript helpers for inflate and PNG agree with zlib.
 // 9. Loading a module puts its `@ts(browser)` functions in `globalThis.__memexBrowserRpc`, beside
@@ -291,7 +291,7 @@ try {
     expect(merge < 500, `a merge of 5000 lines takes ${merge} ms`);
 
     // 8. The text kits and the division of decimals.
-    const kits = { csv: 'csv', html: 'html', url: 'url', xml: 'xml', cron: 'cron', sse: 'sse', fuzzy: 'fuzzy', inflate: 'archive', image: 'image', decimal_div: '' };
+    const kits = { csv: 'csv', html: 'html', url: 'url', xml: 'xml', cron: 'cron', sse: 'sse', fuzzy: 'fuzzy', inflate: 'archive', image: 'image', decimal_div: '', generic_set: '' };
     for (const [name, kit] of Object.entries(kits)) {
         const source = join(here, '..', 'examples', name + '_laws.lina');
         execFileSync(tsgen, [source, join(out, name + '_laws.mjs')], { stdio: 'inherit' });
