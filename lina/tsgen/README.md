@@ -90,7 +90,8 @@ tuple or a type parameter the file gets a `__LinaMap`, a `Map` that finds a key 
 contents. A type parameter hides a unit of the same name, such as `K` or `V`.
 
 `std::zset`, which `query delta` uses, is written to `.lina-std/zset.gen.ts` beside the
-output, as `std::tlv` is. A closure and its copies share one state in JS, so make one view
+output, as `std::tlv` is. The header of a `.lina-std` file names the kit, not the folder
+of the dist, so a newer dist replaces the file. A file without that header is refused. A closure and its copies share one state in JS, so make one view
 for each table instead of copying a view. `==` between two structs compares identity here
 unless one side has a type parameter as its type; put the rows in a Z-set to compare them.
 
