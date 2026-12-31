@@ -802,3 +802,86 @@ test "a session that its handle does not take back is reported, not dropped in s
         assert vm_set_budget(vm_id, 10u64) == -1
     }
 }
+
+/// How many registers and rows the session `vm_id` holds after a snapshot drops what is unreachable.
+priv fn held_cells(vm_id: u64) -> (u64, u64) {
+    let .Some(session) = std.hot.try_box_take<SessionBox>(vm_id) else { assert false; return (0, 0) }
+    let image = snapshot_of(mut session.slots[0], vm_id).machine
+    assert put_session(vm_id, move session)
+    (image.regs.len(), image.heap.len())
+}
+
+priv fn call_turn(vm_id: u64, name: str, n: i64) -> Option<vm.tlv.TlvValue> needs { Plugins, HostBridge } {
+    let args = tlv_encode_args([.I64(n)]) catch { _ => return .None }
+    let out = Vec.filled<u8>(4096u64, 0u8)
+    let size = vm_call(vm_id, TEST_HOST_CTX, std.bytes.of_str(name), args, mut out)
+    if size <= 0 { return .None }
+    (try tlv_decode(out[0..size.to_u64()])).ok()
+}
+
+test "a session holds as much after a thousand calls as after one" {
+    provide { Plugins, HostBridge } {
+        let src = """
+            fn yield_frame() -> () @host(900, 1) { () }
+            fn parts(n: int) -> [str] { let out: [str] = []; for i in 0..n { out.push(i.to_str()) } out }
+            fn deep(n: int) -> [str] { if n == 0 { parts(50) } else { deep(n - 1) } }
+            let boot = deep(30).len()
+            let names = ["a", "b"]
+            fn turn(n: int) -> str {
+                let all = parts(12)
+                all.join(" ") + " " + int::random(1000000007).to_str()
+            }
+            fn broken(n: int) -> int { let all = parts(20); let empty: [int] = []; empty[n + all.len()] }
+            fn waits(n: int) -> int { let all = parts(9); yield_frame(); n + all.len() }
+            fn waits_and_breaks(n: int) -> int { yield_frame(); let empty: [int] = []; empty[n] }
+            fn count(n: int) -> int { n + names.len() }
+            """
+        let vm_id = session_of(src)
+        defer vm_free(vm_id)
+        let same_draws = session_of(src)
+        defer vm_free(same_draws)
+        let out = Vec.filled<u8>(256u64, 0u8)
+        for id in [vm_id, same_draws] {
+            assert vm_set_seed(id, 7u64) == 0
+            assert vm_resume(id, TEST_HOST_CTX, STEP_RUN, mut out) == 0
+        }
+        assert call_turn(vm_id, "turn", 0) == call_turn(same_draws, "turn", 0)
+        let first = held_cells(vm_id)
+        let draws: Set<str> = Set.new()
+        for i in 1i64..=1000i64 {
+            let snap = vm_snapshot(vm_id)
+            let got = call_turn(vm_id, "turn", i)
+            // Snapshots change no answer, and each call draws the next random number.
+            assert got == call_turn(same_draws, "turn", i)
+            let .Some(.Utf8(text)) = got else { assert false; return }
+            let _ = draws.insert(text)
+            vm_snap_drop(snap)
+        }
+        assert draws.len() == 1000
+        assert held_cells(vm_id) == first
+        assert held_cells(same_draws) == first
+
+        // A call that fails, one that waits for the host, and one that fails after it waited give
+        // their registers back too, and the session takes the next call.
+        for i in 0i64..20i64 {
+            assert call_turn(vm_id, "broken", i) is .None
+            assert call_turn(vm_id, "count", i) is .Some(.I64(_))
+        }
+        let args = tlv_encode_args([.I64(1)])?
+        for _ in 0..20 {
+            assert vm_call(vm_id, TEST_HOST_CTX, std.bytes.of_str("waits"), args, mut out) == 0
+            assert vm_resume(vm_id, TEST_HOST_CTX, STEP_RUN, mut out) == 0
+            assert vm_call(vm_id, TEST_HOST_CTX, std.bytes.of_str("waits_and_breaks"), args, mut out) == 0
+            assert vm_resume(vm_id, TEST_HOST_CTX, STEP_RUN, mut out) < 0
+            assert call_turn(vm_id, "count", 3) is .Some(.I64(5))
+        }
+        let (regs, rows) = held_cells(vm_id)
+        assert regs == first.0 && rows <= first.1
+
+        // A page that failed while it started takes no call.
+        let failed = session_of("let empty: [int] = []\nlet x = empty[3]\nfn count(n: int) -> int { n }\n")
+        defer vm_free(failed)
+        assert vm_resume(failed, TEST_HOST_CTX, STEP_RUN, mut out) < 0
+        for _ in 0..2 { assert call_turn(failed, "count", 1) is .None }
+    }
+}

@@ -352,6 +352,13 @@ unless a check or a sweep dropped some. A restore of another snapshot, or in
 another session, copies every row. Registers, frames and captured output are
 copied each time.
 
+A function call from the host (`lina_vm_call`) gives its registers back when it
+returns or fails, so a session holds as much after many calls as after one.
+Registers are the roots of the sweep: a kept one would hold the rows of its
+call. A snapshot before each call therefore costs the live state of the page and
+what the last call left, however many calls came before. A call that fails keeps
+its writes to globals; restore a snapshot to undo them.
+
 ### Replies of any size
 
 `lina_vm_call`, `lina_vm_inspect` and `lina_vm_export_state_json` write into a
