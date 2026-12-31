@@ -155,8 +155,9 @@ units up to the first difference and use code points only there.
 
 `absolve` and `.catch(..)` handle failures and let bugs through, as in the VM. The
 output calls `__linaBug`, which rethrows a Lina fault, a `ReferenceError`, a
-`TypeError` and a stack overflow. A failed `fetch`, module load or `new URL` is a
-`TypeError` in JS too; its message tells it apart, and it is still handled. Code
+`TypeError` and a stack overflow. A failed `fetch`, module load or `new URL`, and
+bytes that a fatal `TextDecoder` refuses, are a `TypeError` in JS too; the message
+tells them apart, and they are still handled. Code
 that runs a JS program from a user must catch that program's errors in JS.
 
 ## Limits

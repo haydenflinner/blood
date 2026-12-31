@@ -108,11 +108,38 @@ try {
     const { absorbed } = await import(pathToFileURL(join(out, 'absolve_bugs.mjs')).href);
     const passes = (work) => { try { absorbed(work); return false; } catch { return true; } };
     const deep = () => deep() + '';
-    for (const work of [() => undefined.x, () => null.f(), () => (1)(), () => missingName, () => { const c = 1; c = 2; }, () => new (class { constructor() { this.x.y; } })(), deep]) {
+    for (const work of [() => undefined.x, () => null.f(), () => (1)(), () => missingName, () => { const c = 1; c = 2; }, () => new (class { constructor() { this.x.y; } })(), () => new TextDecoder().decode(5), () => { throw new ReferenceError('decode'); }, deep]) {
         expect(passes(work), 'absolve absorbs the bug in ' + work);
     }
     for (const work of [() => { throw new Error('disk'); }, () => JSON.parse('{'), () => new RegExp('('), () => (1).toFixed(900), () => decodeURIComponent('%'), () => new URL('no url'), () => { throw 'text'; }]) {
         expect(!passes(work), 'absolve lets the failure through in ' + work);
+    }
+    // Bytes that are not text are bad data: `fatal` refuses them with a TypeError.
+    const fatal = (label, bytes) => () => new TextDecoder(label, { fatal: true }).decode(new Uint8Array(bytes));
+    const cut = () => { const d = new TextDecoder('utf-8', { fatal: true }); d.decode(new Uint8Array([0xe2]), { stream: true }); d.decode(); };
+    for (const work of [fatal('utf-8', [0xff, 0xfe]), fatal('utf-16le', [0x00, 0xd8]), cut]) {
+        expect(!passes(work), 'absolve lets the bad text through in ' + work);
+    }
+    // What the browsers throw, copied from Chrome, Firefox and Safari (WebKit), with the stack's first line.
+    const thrown = (message, stack) => () => { const e = new TypeError(message); e.stack = stack; throw e; };
+    for (const work of [
+        thrown("Failed to execute 'decode' on 'TextDecoder': The encoded data was not valid.", 'TypeError'),
+        thrown('TextDecoder.decode: Decoding failed.', '@http://localhost/:11:43'),
+        thrown('Type error', 'decode@[native code]\nglobal code@http://localhost/:11:49'),
+        thrown("Failed to construct 'URL': Invalid URL", 'TypeError'),
+        thrown('URL constructor: x is not a valid URL.', '@http://localhost/:11:43'),
+        thrown('"x" cannot be parsed as a URL.', 'URL@[native code]'),
+    ]) {
+        expect(!passes(work), 'absolve lets the browser failure through in ' + work);
+    }
+    for (const work of [
+        thrown("Failed to execute 'decode' on 'TextDecoder': parameter 1 is not of type 'ArrayBuffer'.", 'TypeError'),
+        thrown('TextDecoder.decode: Argument 1 could not be converted to any of: ArrayBufferView, ArrayBuffer.', '@http://localhost/:11:43'),
+        thrown("null is not an object (evaluating 'null.x')", 'decode@http://localhost/:3:1'),
+        thrown('Type error', 'draw@http://localhost/:3:1'),
+        thrown('can\'t access property "x" of null', '@http://localhost/:11:43'),
+    ]) {
+        expect(passes(work), 'absolve absorbs the browser bug in ' + work);
     }
     for (const text of ['fetch failed', 'Failed to fetch', 'Load failed', 'NetworkError when attempting to fetch resource.']) {
         expect(!passes(() => { throw new TypeError(text); }), 'absolve lets the failed fetch through: ' + text);
