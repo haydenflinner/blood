@@ -3417,6 +3417,255 @@ priv fn Parser.parse_query(mut p: Parser, start: Span, weighted: bool) -> ExprId
     frame
 }
 
+priv fn Parser.delta_parse(mut p: Parser, no_struct: bool = false) -> DeltaExpr fails { Error } {
+    let first = p.m.exprs.len()
+    let stmts = p.m.stmts.len()
+    let saved = p.query_column_mode
+    p.query_column_mode = true
+    let id = p.parse_expr(no_struct)?
+    p.query_column_mode = saved
+    DeltaExpr { id, first, stmts }
+}
+
+/// Parses one expression over `row`.
+priv fn Parser.delta_value(mut p: Parser, row: DeltaRow, no_struct: bool = false) -> ExprId fails { Error } {
+    let e = p.delta_parse(no_struct)?
+    delta_read(mut p.m, e, p.expr_span(e.id), row)?
+    e.id
+}
+
+/// `column, name = expr, ..`: the names and their values over `row`. A lone expression needs
+/// no name.
+priv fn Parser.delta_columns(mut p: Parser, row: DeltaRow, no_struct: bool = false) -> (Vec<str>, Vec<ExprId>) fails { Error } {
+    let names: Vec<str> = []
+    let values: Vec<ExprId> = []
+    while true {
+        let at = p.peek().span
+        let name = ""
+        if p.at(.Ident) && p.peek_at(1).kind == .Eq {
+            name = p.query_header()?
+            let _ = p.bump()
+        }
+        let e = p.delta_parse(no_struct)?
+        if name.is_empty() && p.m.expr(e.id).kind is .Name(column) { name = column.clone() }
+        delta_read(mut p.m, e, p.expr_span(e.id), row)?
+        values.push(e.id)
+        let more = p.eat(.Comma)
+        if name.is_empty() && (more || values.len() > 1) {
+            fail Error { at, message: "name this column: `name = expr`" }
+        }
+        if names.contains(name) { fail Error { at, message: "two columns are named `$name`" } }
+        names.push(name)
+        if !more { break }
+    }
+    (names, values)
+}
+
+/// `join input (left == right)`: pairs of rows. The left columns keep their names and the
+/// right row is read through the name of its input.
+priv fn Parser.delta_join(mut p: Parser, view: ExprId, row: DeltaRow, inputs: [(str, TypeId)], at: Span) -> (ExprId, DeltaRow) fails { Error } {
+    let name_at = p.peek().span
+    let name = p.query_header()?
+    let index = for i in 0..inputs.len() { if inputs[i].0 == name { break i } } else {
+        fail Error { at: name_at, message: "`$name` is not an input of this query; declare it at the start: `query delta .., $name: Row {{ .. }}`" }
+    }
+    let _ = p.expect(.LParen, "`(left == right)` after the input to join")?
+    let e = p.delta_parse()?
+    let _ = p.expect(.RParen, "`)` to close join keys")?
+    let left: Vec<ExprId> = []
+    let right: Vec<ExprId> = []
+    delta_keys(mut p.m, e.id, mut left, mut right)?
+    let other = DeltaRow { open: .Some([]) }
+    for i in 0..left.len() {
+        let shared = p.m.expr(left[i]).kind.clone()
+        delta_read(mut p.m, e, p.expr_span(left[i]), row)?
+        if left[i].raw == right[i].raw {
+            let .Name(column) = shared else { continue }
+            let base = delta_name(mut p.m, DELTA_ROW.clone(), at)
+            right[i] = query_expr(mut p.m, .Field { base, name: column }, at)
+        } else { delta_read(mut p.m, e, p.expr_span(right[i]), other)? }
+    }
+    let from = delta_source(mut p.m, inputs, index, at)
+    let left_key = delta_tuple(mut p.m, left, at)
+    let right_key = delta_tuple(mut p.m, right, at)
+    let ka = delta_closure(mut p.m, [DELTA_ROW], left_key, at)
+    let kb = delta_closure(mut p.m, [DELTA_ROW], right_key, at)
+    let sides: Vec<ExprId> = [delta_name(mut p.m, "left_", at), delta_name(mut p.m, "right_", at)]
+    let pair = delta_tuple(mut p.m, sides, at)
+    let both = delta_closure(mut p.m, ["left_", "right_"], pair, at)
+    let made = delta_inside(row, 0)
+    made.names.push((name, [1]))
+    made.derived = true
+    (delta_kit(mut p.m, "then_join", [view, from, ka, kb, both], at), made)
+}
+
+priv fn Parser.delta_aggregates(mut p: Parser, row: DeltaRow) -> Vec<DeltaAggregate> fails { Error } {
+    let _ = p.expect(.LBrace, "`{` to open query aggregates")?
+    let out: Vec<DeltaAggregate> = []
+    while !p.at(.RBrace) {
+        let name = p.query_header()?
+        let _ = p.expect(.Eq, "`=` after the aggregate column name")?
+        let e = p.delta_parse()?
+        let span = p.expr_span(e.id)
+        let .Call { callee, args } = p.m.expr(e.id).kind.clone() else {
+            fail Error { at: span, message: "expected `count()`, `sum(x)`, `min(x)` or `max(x)`" }
+        }
+        let op = if p.m.expr(callee).kind is .Name(word) { word.clone() } else { "" }
+        if op == "mean" || op == "average" {
+            fail Error { at: span, message: "a delta query has no `$op`: a row cannot hold a float, so keep `sum(x)` and `count()` and divide them where you show the row" }
+        }
+        let known = op == "sum" || op == "min" || op == "max"
+        if !(op == "count" && args.is_empty()) && !(known && args.len() == 1) {
+            fail Error { at: span, message: "expected `count()`, `sum(x)`, `min(x)` or `max(x)`; derive a value from aggregates in the next clause" }
+        }
+        delta_read(mut p.m, e, span, row)?
+        out.push(DeltaAggregate { name, op, value: if args.is_empty() { .None } else { .Some(args[0].value) }, span })
+        let _ = p.eat(.Comma)
+    }
+    let _ = p.bump()
+    out
+}
+
+/// Groups by `keys` (the whole collection when there are none). Counts and sums change by the
+/// change alone; `min` and `max` look at the rows of each touched group again.
+priv fn Parser.delta_group(mut p: Parser, view: ExprId, row: DeltaRow, names: [str], keys: [ExprId], at: Span) -> (ExprId, DeltaRow) fails { Error } {
+    let wanted = p.delta_aggregates(row)?
+    if wanted.is_empty() { fail Error { at, message: "an aggregate needs at least one column" } }
+    let columns: Vec<str> = names.to_vec()
+    let outputs: Vec<ExprId> = []
+    for i in 0..names.len() {
+        if names[i].is_empty() { fail Error { at, message: "name this group key: `group name = expr {{ .. }}`" } }
+        outputs.push(delta_slots(mut p.m, "key_", delta_slot(i, names.len()), at))
+    }
+    let key_value = if keys.is_empty() { query_expr(mut p.m, .Bool(true), at) } else { delta_tuple(mut p.m, keys, at) }
+    let key = delta_closure(mut p.m, [DELTA_ROW], key_value, at)
+    let ranked = wanted.any { a => a.op == "min" || a.op == "max" }
+    // The summand of each running sum: a count adds up ones.
+    let lifts: Vec<ExprId> = []
+    for a in wanted {
+        if columns.contains(a.name) { fail Error { at: a.span, message: "two columns are named `${a.name}`" } }
+        columns.push(a.name.clone())
+        if ranked {
+            if a.op == "sum" {
+                fail Error { at: a.span, message: "`sum` keeps a running total while `min` and `max` read their group again: put them in two delta queries" }
+            }
+            continue
+        }
+        lifts.push(a.value ?? query_expr(mut p.m, .Int(1), at))
+    }
+    let row_out = delta_shape(columns)
+    if ranked {
+        for a in wanted {
+            let items = delta_name(mut p.m, "items_", at)
+            if a.value is .Some(x) {
+                let of = delta_closure(mut p.m, [DELTA_ROW], x, a.span)
+                outputs.push(delta_kit(mut p.m, if a.op == "min" { "least" } else { "greatest" }, [items, of], a.span))
+            } else { outputs.push(delta_kit(mut p.m, "amount", [items], a.span)) }
+        }
+        let made = delta_tuple(mut p.m, outputs, at)
+        let make = delta_closure(mut p.m, ["key_", "items_"], made, at)
+        return (delta_kit(mut p.m, "then_reduce", [view, key, make], at), row_out)
+    }
+    let combined: Vec<ExprId> = []
+    for op in [BinOp.Add, BinOp.Sub] {
+        let parts: Vec<ExprId> = []
+        for i in 0..lifts.len() {
+            let path = delta_slot(i, lifts.len())
+            let lhs = delta_slots(mut p.m, "a_", path, at)
+            let rhs = delta_slots(mut p.m, "b_", path, at)
+            parts.push(query_expr(mut p.m, .Binary { op, lhs, rhs }, at))
+        }
+        let whole = delta_tuple(mut p.m, parts, at)
+        combined.push(delta_closure(mut p.m, ["a_", "b_"], whole, at))
+    }
+    for i in 0..wanted.len() {
+        outputs.push(delta_slots(mut p.m, "sums_", delta_slot(i, lifts.len()), wanted[i].span))
+    }
+    let lifted = delta_tuple(mut p.m, lifts, at)
+    let lift = delta_closure(mut p.m, [DELTA_ROW], lifted, at)
+    let made = delta_tuple(mut p.m, outputs, at)
+    let make = delta_closure(mut p.m, ["key_", "sums_"], made, at)
+    (delta_kit(mut p.m, "then_sums", [view, key, lift, combined[0], combined[1], make], at), row_out)
+}
+
+/// The rest of `query delta name: Row, .. { clauses }` from the first input on.
+priv fn Parser.parse_delta(mut p: Parser, start: Span) -> ExprId fails { Error } {
+    let inputs: Vec<(str, TypeId)> = []
+    while true {
+        let at = p.peek().span
+        let name = p.query_header()?
+        for (seen, _) in inputs { if seen == name { fail Error { at, message: "two inputs are named `$name`" } } }
+        let _ = p.expect(.Colon, "`:` and the row type of this input")?
+        inputs.push((name, p.parse_type()?))
+        if !p.eat(.Comma) { break }
+    }
+    let _ = p.expect(.LBrace, "`{` to open a delta query")?
+    let view = delta_source(mut p.m, inputs, 0, start)
+    let row = DeltaRow { open: .Some([]) }
+    while !p.at(.RBrace) {
+        if p.eat(.Semi) { continue }
+        let at = p.peek().span
+        let verb = p.query_header()?
+        match verb {
+            "filter" => {
+                let keep = p.delta_value(row)?
+                let body = delta_closure(mut p.m, [DELTA_ROW], keep, at)
+                view = delta_kit(mut p.m, "then_filter", [view, body], at)
+            }
+            "derive" => {
+                let braced = p.eat(.LBrace)
+                let (names, values) = p.delta_columns(row)?
+                if braced { let _ = p.expect(.RBrace, "`}` to close query derives")? }
+                if names[0].is_empty() { fail Error { at, message: "name this column: `derive name = expr`" } }
+                let kept_row: Vec<ExprId> = [delta_name(mut p.m, DELTA_ROW.clone(), at)]
+                kept_row.append_cloned(values)
+                view = delta_map(mut p.m, view, kept_row, at)
+                let made = delta_inside(row, 0)
+                let kept: Vec<(str, Vec<u32>)> = []
+                for i in 0..names.len() { kept.push((names[i].clone(), [i.to_u32() + 1])) }
+                for (name, path) in made.names { if !names.contains(name) { kept.push((name.clone(), path.clone())) } }
+                row = DeltaRow { open: made.open.clone(), names: kept, derived: true }
+            }
+            "select" => {
+                let (names, values) = p.delta_columns(row)?
+                view = delta_map(mut p.m, view, values, at)
+                // One unnamed value is a whole row, such as `select Note {{ id, text }}`.
+                row = if names[0].is_empty() { DeltaRow { open: .Some([]) } } else { delta_shape(names) }
+            }
+            "distinct" => view = delta_kit(mut p.m, "then_distinct", [view], at)
+            "join" => {
+                let (joined, made) = p.delta_join(view, row, inputs, at)?
+                view = joined
+                row = made
+            }
+            "group" => {
+                let (names, keys) = p.delta_columns(row, true)?
+                let _ = p.expect(.LBrace, "`{` to open a query group")?
+                if !p.at_word("aggregate") { fail Error { at: p.peek().span, message: "a query group needs an aggregate block" } }
+                let _ = p.bump()
+                let (grouped, made) = p.delta_group(view, row, names, keys, at)?
+                view = grouped
+                row = made
+                let _ = p.expect(.RBrace, "`}` to close the query group")?
+            }
+            "aggregate" => {
+                let (grouped, made) = p.delta_group(view, row, [], [], at)?
+                view = grouped
+                row = made
+            }
+            "sort" | "take" => fail Error { at, message: "a change has no order, so a delta query cannot `$verb`: sort the rows you keep from its steps" }
+            "rename" => fail Error { at, message: "rename a column of a delta query with `select new = old`" }
+            _ => fail Error { at, message: "`$verb` is not a clause of a delta query: use filter, derive, select, distinct, join, group or aggregate" }
+        }
+    }
+    let end = p.bump().span
+    if row.derived {
+        fail Error { at: end, message: "end this delta query with `select`: `derive` and `join` leave the new columns beside the row they came from" }
+    }
+    p.widen_expr(view, start.join(end))
+    view
+}
+
 priv fn Parser.parse_unary(mut p: Parser, no_struct: bool) -> ExprId fails { Error } {
     let t = p.peek()
     if t.kind == .Ident && p.text(t) == "move" && !p.peek_at(1).newline_before && is_move_operand(p.peek_at(1).kind) {
@@ -5137,6 +5386,12 @@ priv fn Parser.parse_primary(mut p: Parser, no_struct: bool) -> ExprId fails { E
         let _ = p.bump()
         let _ = p.bump()
         return p.parse_query(t.span, true)?
+    }
+    if !no_struct && p.at_word("query") && p.peek_at(1).kind == .Ident && p.text(p.peek_at(1)) == "delta"
+        && p.peek_at(2).kind == .Ident && p.peek_at(3).kind == .Colon {
+        let _ = p.bump()
+        let _ = p.bump()
+        return p.parse_delta(t.span)?
     }
     match t.kind {
         .Dollar if p.query_column_mode => {

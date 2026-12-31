@@ -135,6 +135,60 @@ lina build lina/examples/columns.lina --emit staticlib -o libcolumns.a
 lina build lina/examples/columns.lina --target wasm32-unknown-unknown --emit cdylib -o columns.wasm   # about 4 KB
 ```
 
+## Queries that follow an edit
+
+`query delta` makes a query that keeps its own result up to date. Push the change of the
+input and get back the change of the result. One edited line of a 50,000-line file costs one
+line, not 50,000:
+
+```lina
+use std::zset;
+
+struct Line { id: int, text: str }
+struct Card { id: int, kind: str, text: str }
+
+fn cards() -> zset::View<zset::ZSet<Line>, Card> {
+    query delta lines: Line {
+        filter !text.is_empty()
+        derive kind = kind_of(text)
+        select Card { id, kind, text }
+    }
+}
+
+let lines: zset::Table<int, Line> = zset::table()      // the current rows, by id
+let shown: {int: Card} = {:}
+let view = cards()
+
+let change = view.step(zset::edit(&lines, 7, Line { id: 7, text: "// né" }))
+zset::patch(&shown, change, |c| c.id)
+```
+
+A change is a `ZSet`: rows with integer weights, where 1 adds a row and -1 takes one away.
+An edit is the old row at -1 and the new row at 1.
+
+| Clause | Result |
+|---|---|
+| `query delta a: Row, b: Other { .. }` | a `View` of `ZSet<Row>`, or of a tuple with one `ZSet` for each input |
+| `filter cond` | the rows for which `cond` holds |
+| `derive x = expr`, `derive { x = .., y = .. }` | more columns for the clauses after it |
+| `select a, b = expr` | a tuple of the columns; one column gives the bare value |
+| `select Row { a, b = expr }` | a struct |
+| `join b (key == other_key && ..)` | pairs with equal keys; a column of the right side is `b.name` |
+| `distinct` | each row once |
+| `group key { aggregate { n = count(), t = sum(x) } }` | a tuple of the key and its aggregates; `min` and `max` too |
+| `aggregate { t = sum(x) }` | one row for the whole collection |
+
+A bare name is a column of the row, and `$name` is a variable outside the query, as in
+`query { }`. A query that ends in `derive` or `join` needs a `select`. Rows are looked up by
+their contents, so they cannot hold floats, and there is no `mean`: keep `sum` and `count`.
+`sort` and `take` have no meaning for a change; sort the rows you keep.
+
+The clauses are functions of `std::zset`, which also has the plain operators (`add`, `neg`,
+`map`, `join`, `group_reduce`, `integrate`, `differentiate` ..) for other views. It is written
+in Lina′ and gives the same result in a native build, the VM, WebAssembly and `tsgen` output.
+`lina/examples/query_delta.lina` checks every clause against the same query on the whole
+input, and `lina/bench/zset_cards_time.lina` measures one edit in a 50,000-line file.
+
 ## How fast is the result
 
 `blood run lina.tools.bench.main` builds the seven programs in `lina/bench/` and a hand-written Blood twin of each in release mode and prints time, ratio, allocations and binary size. Five of the seven are within 1.3x of the twin; the table names the two that are not and why.

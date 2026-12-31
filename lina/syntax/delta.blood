@@ -1,0 +1,195 @@
+namespace lina.syntax
+
+// `query delta name: Row { clauses }` is a `std::zset::View`: each clause becomes one
+// `std::zset::then_*` call whose closures take the row. The parser has no types, so a bare
+// name reads the row by position: `DeltaRow` tracks which tuple slots hold which column, and
+// a name it does not track is a field of the struct row.
+
+priv const DELTA_ROW: str = "row_"
+
+/// How a bare name reads the current row.
+priv struct DeltaRow {
+    /// The slots that lead to the struct whose fields answer any other name.
+    priv open: Option<Vec<u32>>
+    priv names: Vec<(str, Vec<u32>)> = []
+    /// Derived columns sit beside the row until a clause gives the row a shape of its own.
+    priv derived: bool = false
+}
+
+/// The path of column `i`: empty when it is the only one, so the row is the value itself.
+priv fn delta_slot(i: u64, count: u64) -> Vec<u32> {
+    let out: Vec<u32> = []
+    if count > 1 { out.push(i.to_u32()) }
+    out
+}
+
+/// The same row once it is the slot `at` of a tuple.
+priv fn delta_inside(row: DeltaRow, at: u32) -> DeltaRow {
+    let out = DeltaRow { open: .None }
+    if row.open is .Some(path) {
+        let moved: Vec<u32> = [at]
+        moved.append_cloned(path)
+        out.open = .Some(moved)
+    }
+    for (name, path) in row.names {
+        let moved: Vec<u32> = [at]
+        moved.append_cloned(path)
+        out.names.push((name.clone(), moved))
+    }
+    out
+}
+
+/// The row of a tuple with these columns, or the bare value when there is one.
+priv fn delta_shape(names: [str]) -> DeltaRow {
+    let out = DeltaRow { open: .None }
+    for i in 0..names.len() { out.names.push((names[i].clone(), delta_slot(i, names.len()))) }
+    out
+}
+
+priv fn delta_kit(mut m: Module, move name: str, values: [ExprId], at: Span) -> ExprId {
+    query_call(mut m, "std::zset", name, values, at)
+}
+
+priv fn delta_closure(mut m: Module, params: [str], body: ExprId, at: Span) -> ExprId {
+    query_expr(mut m, .Lambda { params: params.to_vec(), body, is_async: false }, at)
+}
+
+priv fn delta_name(mut m: Module, move name: str, at: Span) -> ExprId { query_expr(mut m, .Name(name), at) }
+
+/// `name.0.1`: the slots `path` of the variable `name`.
+priv fn delta_slots(mut m: Module, move name: str, path: [u32], at: Span) -> ExprId {
+    let value = delta_name(mut m, name, at)
+    for slot in path { value = query_expr(mut m, .Field { base: value, name: "$slot" }, at) }
+    value
+}
+
+/// `values` as one value: itself when there is one, otherwise a tuple.
+priv fn delta_tuple(mut m: Module, values: [ExprId], at: Span) -> ExprId {
+    if values.len() == 1 { values[0] } else { query_expr(mut m, .Tuple(values.to_vec()), at) }
+}
+
+/// The names that the expressions and statements parsed since `first` and `stmts` bind.
+priv fn delta_bound(m: Module, first: u64, stmts: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in first..m.exprs.len() {
+        match m.exprs[i].kind {
+            .Lambda { params, .. } => { for p in params { out.push(p.clone()) } }
+            .TypedLambda { params, .. } => { for p in params { out.push(p.name.clone()) } }
+            .For { binders, .. } => { for b in binders { out.push(b.clone()) } }
+            .Match { arms, .. } => { for arm in arms { pat_names(arm.pat, mut out) } }
+            .IfLet { pat, .. } | .WhileLet { pat, .. } => pat_names(pat, mut out)
+            .Catch { binder: .Some(name), .. } => out.push(name.clone())
+            .With { bindings, .. } => { for b in bindings { out.push(b.name.clone()) } }
+            _ => {}
+        }
+    }
+    for i in stmts..m.stmts.len() {
+        match m.stmts[i].kind {
+            .Let { name, .. } => out.push(name.clone())
+            .LetPat { pat, .. } | .WhileLet { pat, .. } => pat_names(pat, mut out)
+            .For { binders, .. } | .ForCollect { binders, .. } => { for b in binders { out.push(b.clone()) } }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// A column expression that was just parsed: its root, and where its nodes start.
+@derive(Copy)
+priv struct DeltaExpr { priv id: ExprId, priv first: u64, priv stmts: u64 }
+
+/// Turns the bare names of `e` inside `within` into reads of `row`. Function names, names the
+/// expression binds itself, capitalized names and `$expr` splices stay as they are.
+priv fn delta_read(mut m: Module, e: DeltaExpr, within: Span, row: DeltaRow) fails { Error } {
+    let last = m.exprs.len()
+    let kept: Set<u32> = Set.new()
+    let splices: Vec<(u64, ExprId)> = []
+    for i in e.first..last {
+        let callee: ExprId = match m.exprs[i].kind {
+            .Call { callee, .. } | .GenericCall { callee, .. } | .OptionalCall { callee, .. } => callee
+            _ => continue
+        }
+        let _ = kept.insert(callee.raw)
+        if m.expr(callee).kind is .Name("__lina_query_splice") && m.exprs[i].kind is .Call { args, .. } {
+            splices.push((i, args[0].value))
+        }
+    }
+    let bound = delta_bound(m, e.first, e.stmts)
+    for i in e.first..last {
+        let at = m.exprs[i].span
+        if at.start < within.start || at.end > within.end || kept.contains(i.to_u32()) { continue }
+        let .Name(found) = m.exprs[i].kind else { continue }
+        let name = found.clone()
+        if name.is_empty() || std.text.is_ascii_upper(name.byte(0)) || bound.contains(name) { continue }
+        let spliced = for (_, value) in splices {
+            if at.start >= m.expr(value).span.start && at.end <= m.expr(value).span.end { break true }
+        } else { false }
+        if spliced { continue }
+        let slots: Option<Vec<u32>> = for (column, path) in row.names {
+            if column == name { break .Some(path.clone()) }
+        } else { .None }
+        if slots is .Some(path) {
+            m.exprs[i].kind = m.expr(delta_slots(mut m, DELTA_ROW.clone(), path, at)).kind.clone()
+        } else if row.open is .Some(path) {
+            let base = delta_slots(mut m, DELTA_ROW.clone(), path, at)
+            m.exprs[i].kind = .Field { base, name }
+        } else {
+            let known: Vec<str> = []
+            for (column, _) in row.names { known.push("`$column`") }
+            fail Error { at, message: "the rows here have no column `$name`, only ${std.text.join(known, ", ")}; write `$$$name` for a variable outside the query" }
+        }
+    }
+    for (i, value) in splices {
+        if m.exprs[i].span.start >= within.start && m.exprs[i].span.end <= within.end {
+            m.exprs[i].kind = m.expr(value).kind.clone()
+        }
+    }
+}
+
+/// `then_map` to a tuple of `values`.
+priv fn delta_map(mut m: Module, view: ExprId, values: [ExprId], at: Span) -> ExprId {
+    let made = delta_tuple(mut m, values, at)
+    let body = delta_closure(mut m, [DELTA_ROW], made, at)
+    delta_kit(mut m, "then_map", [view, body], at)
+}
+
+/// The view of input `index`: its own argument when there is one input, else a tuple slot.
+priv fn delta_source(mut m: Module, inputs: [(str, TypeId)], index: u64, at: Span) -> ExprId {
+    let types: Vec<TypeId> = []
+    for (_, row) in inputs {
+        types.push(TypeId { raw: m.types.len().to_u32() })
+        m.types.push(TypeExpr { kind: .Generic { owner: .Some("std::zset"), name: "ZSet", args: [row] }, span: at })
+    }
+    let whole = types[0]
+    if types.len() > 1 {
+        whole = TypeId { raw: m.types.len().to_u32() }
+        m.types.push(TypeExpr { kind: .Tuple(types), span: at })
+    }
+    let body = delta_slots(mut m, "changes_", delta_slot(index, inputs.len()), at)
+    let param = Param { name: "changes_", ty: .Some(whole), inout: false, span: at }
+    let pick = query_expr(mut m, .TypedLambda { params: [param], ret: .None, body, is_async: false }, at)
+    delta_kit(mut m, "source", [pick], at)
+}
+
+/// The sides of `a == b && c == d`. A lone column, which both sides have, is on both.
+priv fn delta_keys(mut m: Module, id: ExprId, mut left: Vec<ExprId>, mut right: Vec<ExprId>) fails { Error } {
+    let at = m.expr(id).span
+    match m.expr(id).kind.clone() {
+        .Binary { op: .And, lhs, rhs } => {
+            delta_keys(mut m, lhs, mut left, mut right)?
+            delta_keys(mut m, rhs, mut left, mut right)?
+        }
+        .Binary { op: .Eq, lhs, rhs } => {
+            left.push(lhs)
+            right.push(rhs)
+        }
+        .Name(_) => {
+            left.push(id)
+            right.push(id)
+        }
+        _ => fail Error { at, message: "a join condition needs `left == right` pairs separated by `&&`" }
+    }
+}
+
+/// One `name = aggregate(expr)` of an aggregate block.
+priv struct DeltaAggregate { priv name: str, priv op: str, priv value: Option<ExprId>, priv span: Span }
