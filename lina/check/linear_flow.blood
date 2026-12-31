@@ -1,0 +1,499 @@
+namespace lina.check
+
+/// A loop the followed path is inside of.
+priv struct LinearLoop {
+    /// How many entries of `LinearFlow.live` were in scope when it began.
+    mark: u64
+    /// What was used up when it began.
+    entry: Set<u32>
+    broke: bool = false
+}
+
+/// Follows every path through a function body and checks that a linear value is used up on all
+/// of them or on none, and at most once on each.
+///
+/// Using a value up is naming it whole where its value goes somewhere: an argument, a receiver
+/// taken by value, a `return`, the subject of a `match`, a field of a literal, another binding.
+/// Reading a field (`h.fd`), a comparison, text, and lending it with `&h` leave it usable.
+///
+/// The path a failing call takes (`f()?`) is not followed, and a closure body counts as run once.
+priv struct LinearFlow {
+    /// Linear locals in scope, outermost first.
+    live: Vec<u32> = []
+    /// Linear locals used up on the path being followed.
+    done: Set<u32> = Set.new()
+    /// Whether the path being followed has left (`return`, `raise`, `break`, `continue`).
+    dead: bool = false
+    /// Enclosing loops of the same function or closure, innermost last.
+    loops: Vec<LinearLoop> = []
+    /// Entries of `live` below this belong to code outside the closure being followed.
+    fn_floor: u64 = 0
+    /// Entries of `live` below this can still be used up by the handler of the enclosing `try`.
+    raise_floor: u64 = 0
+    /// Values still held when a path left the function, with the place it left.
+    exits: Vec<(u32, lina.syntax.Span)> = []
+    /// Linear locals used up on some path.
+    ever: Set<u32> = Set.new()
+    /// Linear locals already reported: one message each is enough.
+    told: Set<u32> = Set.new()
+}
+
+priv fn linear_flow_report(mut c: Checker, mut f: LinearFlow, slot: u32, at: lina.syntax.Span, what: str) {
+    if !f.told.insert(slot) { return }
+    let shown = c.out.show_ty(c.out.locals[slot].ty)
+    report(mut c, at, "linear value `${c.out.locals[slot].name}` of type `$shown` $what")
+}
+
+/// Brings a new linear local into scope, still to be used up.
+priv fn LinearFlow.hold(mut f: LinearFlow, slot: u32) {
+    let _ = f.done.remove(slot)
+    if !f.live.contains(slot) { f.live.push(slot) }
+}
+
+/// Brings the linear locals a pattern binds into scope. The checker keeps no list of them, so
+/// they are found by their uses; one that is never named has no path to follow.
+priv fn linear_hold_names(c: Checker, mut f: LinearFlow, names: Vec<str>, uses: Set<u32>) {
+    let slots: Vec<u32> = []
+    for slot in uses.items_view() { slots.push(slot) }
+    slots.sort()
+    for slot in slots {
+        let info = c.out.locals[slot]
+        if !names.contains(info.name) || !is_linear_ty(c.out, info.ty) || f.live.contains(slot) { continue }
+        // A `let` of the same name inside the body comes into scope at its own statement.
+        if !c.out.let_slot.contains(.Some(slot)) { f.hold(slot) }
+    }
+}
+
+/// Joins the paths of a branch: `ways` is what each path that goes on has used up.
+priv fn linear_join(mut c: Checker, mut f: LinearFlow, ways: [Set<u32>], at: lina.syntax.Span) {
+    f.dead = ways.len() == 0
+    if f.dead { return }
+    let joined = ways[0].clone()
+    for i in 1..ways.len() {
+        for slot in ways[i].items_view() { let _ = joined.insert(slot) }
+    }
+    for i in 0..f.live.len() {
+        let slot = f.live[i]
+        if !joined.contains(slot) { continue }
+        let everywhere = for way in ways {
+            if !way.contains(slot) { break false }
+        } else {
+            true
+        }
+        if !everywhere {
+            linear_flow_report(mut c, mut f, slot, at, "is consumed in one branch but not in another; consume it in every branch")
+        }
+    }
+    f.done = joined
+}
+
+/// Ends the path being followed at a `return` or `raise`, and notes what it still holds.
+priv fn linear_leave(mut f: LinearFlow, at: lina.syntax.Span, floor: u64) {
+    if !f.dead {
+        for i in floor..f.live.len() {
+            if !f.done.contains(f.live[i]) { f.exits.push((f.live[i], at)) }
+        }
+    }
+    f.dead = true
+}
+
+/// Refuses a value from outside the innermost loop that one pass of it uses up.
+priv fn linear_loop_turn(mut c: Checker, mut f: LinearFlow, at: lina.syntax.Span) {
+    let n = f.loops.len()
+    if f.dead || n == 0 { return }
+    for i in 0..f.loops[n - 1].mark {
+        let slot = f.live[i]
+        if f.done.contains(slot) && !f.loops[n - 1].entry.contains(slot) {
+            linear_flow_report(mut c, mut f, slot, at, "is declared outside this loop but consumed inside it, so another pass would consume it again; consume it after the loop, or give it a new value in the same pass")
+        }
+    }
+}
+
+priv fn linear_break(mut c: Checker, mut f: LinearFlow, at: lina.syntax.Span) {
+    linear_loop_turn(mut c, mut f, at)
+    let n = f.loops.len()
+    if !f.dead && n > 0 { f.loops[n - 1].broke = true }
+    f.dead = true
+}
+
+priv fn linear_loop_begin(mut f: LinearFlow) {
+    f.loops.push(LinearLoop { mark: f.live.len(), entry: f.done.clone() })
+}
+
+/// Ends the innermost loop. `endless` is a `loop { .. }`, which only a `break` ends.
+priv fn linear_loop_end(mut c: Checker, mut f: LinearFlow, endless: bool, at: lina.syntax.Span) {
+    linear_loop_turn(mut c, mut f, at)
+    let Result.Ok(loop_) = try f.loops.pop() else { return }
+    f.live.truncate(loop_.mark)
+    f.dead = endless && !loop_.broke
+    f.done = loop_.entry
+}
+
+priv fn linear_block(mut c: Checker, m: lina.syntax.Module, mut f: LinearFlow, bid: lina.syntax.BlockId, moved: bool) {
+    let mark = f.live.len()
+    for i in 0..m.block(bid).stmts.len() { linear_stmt(mut c, m, mut f, bid, i) }
+    if m.block(bid).tail is .Some(t) { linear_expr(mut c, m, mut f, t, moved) }
+    f.live.truncate(mark)
+}
+
+/// Follows `body`, whose pattern binds `names`, in a scope of its own.
+priv fn linear_arm(mut c: Checker, m: lina.syntax.Module, mut f: LinearFlow, names: Vec<str>, guard: Option<lina.syntax.ExprId>, body: lina.syntax.ExprId, moved: bool) {
+    let mark = f.live.len()
+    if names.len() > 0 {
+        let uses: Set<u32> = Set.new()
+        if guard is .Some(g) { mark_used_expr(m, c.out, g, mut uses) }
+        mark_used_expr(m, c.out, body, mut uses)
+        linear_hold_names(c, mut f, names, uses)
+    }
+    if guard is .Some(g) { linear_expr(mut c, m, mut f, g, false) }
+    linear_expr(mut c, m, mut f, body, moved)
+    f.live.truncate(mark)
+}
+
+priv fn linear_block_arm(mut c: Checker, m: lina.syntax.Module, mut f: LinearFlow, names: Vec<str>, guard: Option<lina.syntax.ExprId>, body: lina.syntax.BlockId, moved: bool) {
+    let mark = f.live.len()
+    if names.len() > 0 {
+        let uses: Set<u32> = Set.new()
+        if guard is .Some(g) { mark_used_expr(m, c.out, g, mut uses) }
+        mark_used_block(m, c.out, body, mut uses)
+        linear_hold_names(c, mut f, names, uses)
+    }
+    if guard is .Some(g) { linear_expr(mut c, m, mut f, g, false) }
+    linear_block(mut c, m, mut f, body, moved)
+    f.live.truncate(mark)
+}
+
+priv fn binder_names(binder: Option<str>) -> Vec<str> {
+    if binder is .Some(name) { [name.clone()] } else { [] }
+}
+
+priv fn linear_names_of(pat: lina.syntax.Pat) -> Vec<str> {
+    let names: Vec<str> = []
+    lina.syntax.pat_names(pat, mut names)
+    names
+}
+
+/// Ends one path of a branch: keeps what it used up when it goes on, then returns to the start.
+priv fn linear_way(mut f: LinearFlow, mut ways: Vec<Set<u32>>, start: Set<u32>) {
+    let end = std.mem.replace(mut f.done, start.clone())
+    if !f.dead { ways.push(end) }
+    f.dead = false
+}
+
+priv fn linear_stmt(mut c: Checker, m: lina.syntax.Module, mut f: LinearFlow, bid: lina.syntax.BlockId, at_stmt: u64) {
+    let sid = m.block(bid).stmts[at_stmt]
+    let st = m.stmt(sid)
+    match st.kind {
+        .Let { value, otherwise, .. } => {
+            linear_expr(mut c, m, mut f, value, true)
+            if otherwise is .Some(b) { linear_else(mut c, m, mut f, b) }
+            if c.out.let_slot[sid.raw] is .Some(slot) && is_linear_ty(c.out, c.out.locals[slot].ty) { f.hold(slot) }
+        }
+        .LetPat { pat, value, otherwise, .. } => {
+            linear_expr(mut c, m, mut f, value, true)
+            if otherwise is .Some(b) { linear_else(mut c, m, mut f, b) }
+            let names = linear_names_of(pat)
+            if names.len() > 0 {
+                let uses: Set<u32> = Set.new()
+                for k in at_stmt + 1..m.block(bid).stmts.len() { mark_used_stmt_only(m, c.out, m.block(bid).stmts[k], mut uses) }
+                if m.block(bid).tail is .Some(t) { mark_used_expr(m, c.out, t, mut uses) }
+                linear_hold_names(c, mut f, names, uses)
+            }
+        }
+        .Assign { target, op, value } => {
+            linear_expr(mut c, m, mut f, value, op is .None)
+            if c.out.target[target.raw] is .Local(slot) && m.expr(target).kind is .Name(_) {
+                let _ = f.done.remove(slot)
+            } else {
+                linear_expr(mut c, m, mut f, target, false)
+            }
+        }
+        .Expr(e) => linear_expr(mut c, m, mut f, e, true)
+        .Check(e) => linear_expr(mut c, m, mut f, e, false)
+        .Collect(e) | .Yield(e) | .Defer(e) => linear_expr(mut c, m, mut f, e, true)
+        .Raise(e) => {
+            linear_expr(mut c, m, mut f, e, true)
+            linear_leave(mut f, st.span, f.raise_floor)
+        }
+        .Return(v) => {
+            if v is .Some(e) { linear_expr(mut c, m, mut f, e, true) }
+            linear_leave(mut f, st.span, f.fn_floor)
+        }
+        .Break(v) => {
+            if v is .Some(e) { linear_expr(mut c, m, mut f, e, true) }
+            linear_break(mut c, mut f, st.span)
+        }
+        .Continue => {
+            linear_loop_turn(mut c, mut f, st.span)
+            f.dead = true
+        }
+        .For { binders, iter, body, guard, .. } => {
+            linear_expr(mut c, m, mut f, iter, true)
+            linear_loop_begin(mut f)
+            linear_block_arm(mut c, m, mut f, binders, guard, body, false)
+            linear_loop_end(mut c, mut f, false, st.span)
+        }
+        .ForCollect { binders, iter, body, guard, .. } => {
+            linear_expr(mut c, m, mut f, iter, true)
+            linear_loop_begin(mut f)
+            linear_arm(mut c, m, mut f, binders, guard, body, true)
+            linear_loop_end(mut c, mut f, false, st.span)
+        }
+        .While { cond, body } => {
+            linear_loop_begin(mut f)
+            linear_expr(mut c, m, mut f, cond, false)
+            linear_block(mut c, m, mut f, body, false)
+            linear_loop_end(mut c, mut f, false, st.span)
+        }
+        .WhileLet { pat, value, body } => {
+            linear_loop_begin(mut f)
+            linear_expr(mut c, m, mut f, value, true)
+            linear_block_arm(mut c, m, mut f, linear_names_of(pat), .None, body, false)
+            linear_loop_end(mut c, mut f, false, st.span)
+        }
+        .Loop(b) => {
+            linear_loop_begin(mut f)
+            linear_block(mut c, m, mut f, b, false)
+            linear_loop_end(mut c, mut f, true, st.span)
+        }
+        .Needs(_) | .Module(_) => {}
+    }
+}
+
+/// The `else` block of a `let`, which must leave.
+priv fn linear_else(mut c: Checker, m: lina.syntax.Module, mut f: LinearFlow, b: lina.syntax.BlockId) {
+    let start = f.done.clone()
+    let was_dead = f.dead
+    linear_block(mut c, m, mut f, b, false)
+    f.done = start
+    f.dead = was_dead
+}
+
+/// The operand of `&&`, `||` or `??` that may not run.
+priv fn linear_maybe(mut c: Checker, m: lina.syntax.Module, mut f: LinearFlow, id: lina.syntax.ExprId, moved: bool) {
+    let start = f.done.clone()
+    let ways: Vec<Set<u32>> = [start.clone()]
+    linear_expr(mut c, m, mut f, id, moved)
+    linear_way(mut f, mut ways, start)
+    linear_join(mut c, mut f, ways, m.expr(id).span)
+}
+
+/// Whether the call `id` takes its receiver by value.
+priv fn linear_recv_moved(c: Checker, id: lina.syntax.ExprId) -> bool {
+    match c.out.target[id.raw] {
+        .Fn(k) => c.out.fns[k].params.len() > 0 && !c.out.fns[k].params[0].inout
+        .PactMethod(p, k) => !c.out.pacts[p].methods[k].self_inout
+        _ => false
+    }
+}
+
+/// Follows an expression. `moved` says its value goes somewhere, so a linear local named
+/// here is used up.
+priv fn linear_expr(mut c: Checker, m: lina.syntax.Module, mut f: LinearFlow, id: lina.syntax.ExprId, moved: bool) {
+    if f.dead { return }
+    let e = m.expr(id)
+    match e.kind {
+        .Name(_) => {
+            if moved && c.out.target[id.raw] is .Local(slot) && f.live.contains(slot) {
+                let _ = f.ever.insert(slot)
+                if !f.done.insert(slot) {
+                    linear_flow_report(mut c, mut f, slot, e.span, "is consumed twice on the same path; a linear value is used exactly once")
+                }
+            }
+        }
+        .Quantity { number, .. } => linear_expr(mut c, m, mut f, number, false)
+        .Field { base, .. } | .OptionalField { base, .. } => linear_expr(mut c, m, mut f, base, false)
+        .Index { base, index } | .OptionalIndex { base, index } => {
+            linear_expr(mut c, m, mut f, base, false)
+            linear_expr(mut c, m, mut f, index, false)
+        }
+        .Call { callee, args } | .GenericCall { callee, args, .. } | .OptionalCall { callee, args } => {
+            linear_expr(mut c, m, mut f, callee, false)
+            // `print(h)` and the like only read their argument.
+            let takes = !(c.out.target[id.raw] is .Builtin(_))
+            for a in args { linear_expr(mut c, m, mut f, a.value, takes) }
+            if c.out.expr_ty[id.raw] is .Never { f.dead = true }
+        }
+        .MethodCall { recv, args, .. } | .GenericMethodCall { recv, args, .. } => {
+            linear_expr(mut c, m, mut f, recv, linear_recv_moved(c, id))
+            for a in args { linear_expr(mut c, m, mut f, a.value, true) }
+        }
+        .Try(operand) | .Unwrap(operand) | .Collect(operand) | .Await(operand) => linear_expr(mut c, m, mut f, operand, moved)
+        .Unary { operand, .. } | .Norm(operand) | .Is { value: operand, .. } | .PrefixGlyph { operand, .. } | .PostfixGlyph { operand, .. } => {
+            linear_expr(mut c, m, mut f, operand, false)
+        }
+        .Raise(operand) => {
+            linear_expr(mut c, m, mut f, operand, true)
+            linear_leave(mut f, e.span, f.raise_floor)
+        }
+        .Return(v) => {
+            if v is .Some(x) { linear_expr(mut c, m, mut f, x, true) }
+            linear_leave(mut f, e.span, f.fn_floor)
+        }
+        .Break(v) => {
+            if v is .Some(x) { linear_expr(mut c, m, mut f, x, true) }
+            linear_break(mut c, mut f, e.span)
+        }
+        .Continue => {
+            linear_loop_turn(mut c, mut f, e.span)
+            f.dead = true
+        }
+        .Binary { op, lhs, rhs } => {
+            let through = moved && op is .Coalesce
+            linear_expr(mut c, m, mut f, lhs, through)
+            match op {
+                .And | .Or | .Coalesce => linear_maybe(mut c, m, mut f, rhs, through)
+                _ => linear_expr(mut c, m, mut f, rhs, false)
+            }
+        }
+        .NamedOp { lhs, rhs, .. } => {
+            linear_expr(mut c, m, mut f, lhs, false)
+            linear_expr(mut c, m, mut f, rhs, false)
+        }
+        .ChainCmp { first, steps } => {
+            linear_expr(mut c, m, mut f, first, false)
+            for st in steps { linear_expr(mut c, m, mut f, st.rhs, false) }
+        }
+        .If { cond, then, otherwise } => {
+            linear_expr(mut c, m, mut f, cond, false)
+            if f.dead { return }
+            let start = f.done.clone()
+            let ways: Vec<Set<u32>> = []
+            linear_block(mut c, m, mut f, then, moved)
+            linear_way(mut f, mut ways, start)
+            if otherwise is .Some(o) { linear_expr(mut c, m, mut f, o, moved) }
+            linear_way(mut f, mut ways, start)
+            linear_join(mut c, mut f, ways, e.span)
+        }
+        .IfLet { pat, value, then, otherwise, .. } => {
+            linear_expr(mut c, m, mut f, value, true)
+            if f.dead { return }
+            let start = f.done.clone()
+            let ways: Vec<Set<u32>> = []
+            linear_block_arm(mut c, m, mut f, linear_names_of(pat), .None, then, moved)
+            linear_way(mut f, mut ways, start)
+            if otherwise is .Some(o) { linear_expr(mut c, m, mut f, o, moved) }
+            linear_way(mut f, mut ways, start)
+            linear_join(mut c, mut f, ways, e.span)
+        }
+        .Match { scrutinee, arms, .. } => {
+            linear_expr(mut c, m, mut f, scrutinee, true)
+            if f.dead { return }
+            let start = f.done.clone()
+            let ways: Vec<Set<u32>> = []
+            for a in arms {
+                linear_arm(mut c, m, mut f, linear_names_of(a.pat), a.guard, a.body, moved)
+                linear_way(mut f, mut ways, start)
+            }
+            linear_join(mut c, mut f, ways, e.span)
+        }
+        .Catch { body, handler, is_try, binder, .. } => linear_catch(mut c, m, mut f, body, handler, binder_names(binder), is_try, moved, e.span)
+        .Absolve { body, handler } => linear_catch(mut c, m, mut f, body, handler, [], false, moved, e.span)
+        .Block(b) => linear_block(mut c, m, mut f, b, moved)
+        .StructLit { fields, base, .. } | .PathStructLit { fields, base, .. } => {
+            for x in fields { linear_expr(mut c, m, mut f, x.value, true) }
+            if base is .Some(b) { linear_expr(mut c, m, mut f, b, true) }
+        }
+        .ListLit(elems) | .SetLit(elems) | .Tuple(elems) => {
+            for x in elems { linear_expr(mut c, m, mut f, x, true) }
+        }
+        .MapLit(entries) => {
+            for x in entries {
+                linear_expr(mut c, m, mut f, x.key, true)
+                linear_expr(mut c, m, mut f, x.value, true)
+            }
+        }
+        .FStr(parts) => {
+            for p in parts {
+                match p {
+                    .Hole(x) | .HoleSpec { expr: x, .. } => linear_expr(mut c, m, mut f, x, false)
+                    _ => {}
+                }
+            }
+        }
+        .TStr { holes, .. } => {
+            for h in holes { linear_expr(mut c, m, mut f, h.expr, false) }
+        }
+        .Lambda { body, .. } | .TypedLambda { body, .. } => linear_closure(mut c, m, mut f, body)
+        .Range { start, end, .. } => {
+            if start is .Some(x) { linear_expr(mut c, m, mut f, x, false) }
+            if end is .Some(x) { linear_expr(mut c, m, mut f, x, false) }
+        }
+        .With { bindings, body } => {
+            for b in bindings { linear_expr(mut c, m, mut f, b.value, true) }
+            linear_block(mut c, m, mut f, body, moved)
+        }
+        .WhileLet { pat, value, body } => {
+            linear_loop_begin(mut f)
+            linear_expr(mut c, m, mut f, value, true)
+            linear_block_arm(mut c, m, mut f, linear_names_of(pat), .None, body, false)
+            linear_loop_end(mut c, mut f, false, e.span)
+        }
+        .While { cond, body } => {
+            linear_loop_begin(mut f)
+            linear_expr(mut c, m, mut f, cond, false)
+            linear_block(mut c, m, mut f, body, false)
+            linear_loop_end(mut c, mut f, false, e.span)
+        }
+        .For { binders, iter, body, guard, .. } => {
+            linear_expr(mut c, m, mut f, iter, true)
+            linear_loop_begin(mut f)
+            linear_arm(mut c, m, mut f, binders, guard, body, true)
+            linear_loop_end(mut c, mut f, false, e.span)
+        }
+        .Loop(b) => {
+            linear_loop_begin(mut f)
+            linear_block(mut c, m, mut f, b, false)
+            linear_loop_end(mut c, mut f, true, e.span)
+        }
+        _ => {}
+    }
+}
+
+/// `body catch |e| handler`. The operand of a plain `catch` has used up its arguments whether or
+/// not it failed. A `try { .. }` block may fail anywhere, so its handler may use up what the
+/// block did or did not get to.
+priv fn linear_catch(mut c: Checker, m: lina.syntax.Module, mut f: LinearFlow, body: lina.syntax.ExprId, handler: lina.syntax.ExprId, names: Vec<str>, is_try: bool, moved: bool, at: lina.syntax.Span) {
+    let start = f.done.clone()
+    let ways: Vec<Set<u32>> = []
+    let saved_floor = f.raise_floor
+    f.raise_floor = f.live.len()
+    linear_expr(mut c, m, mut f, body, moved)
+    f.raise_floor = saved_floor
+    let after = f.done.clone()
+    linear_way(mut f, mut ways, if is_try { start } else { after })
+    linear_arm(mut c, m, mut f, names, .None, handler, moved)
+    linear_way(mut f, mut ways, start)
+    if is_try && ways.len() == 2 {
+        let union = ways[0].clone()
+        for slot in ways[1].items_view() { let _ = union.insert(slot) }
+        ways = [union]
+    }
+    linear_join(mut c, mut f, ways, at)
+}
+
+/// A closure body, taken as run once where it is written.
+priv fn linear_closure(mut c: Checker, m: lina.syntax.Module, mut f: LinearFlow, body: lina.syntax.ExprId) {
+    let mark = f.live.len()
+    let saved_floor = std.mem.replace(mut f.fn_floor, mark)
+    let saved_raise = std.mem.replace(mut f.raise_floor, mark)
+    let saved_loops = std.mem.replace(mut f.loops, [])
+    linear_expr(mut c, m, mut f, body, true)
+    f.live.truncate(mark)
+    f.loops = saved_loops
+    f.raise_floor = saved_raise
+    f.fn_floor = saved_floor
+    f.dead = false
+}
+
+/// Follows the body of one function whose linear parameters are `params`.
+priv fn check_linear_flow(mut c: Checker, m: lina.syntax.Module, body: lina.syntax.BlockId, params: [u32]) {
+    let f = LinearFlow {}
+    for slot in params { f.hold(slot) }
+    linear_block(mut c, m, mut f, body, true)
+    for (slot, at) in f.exits.clone() {
+        if f.ever.contains(slot) {
+            linear_flow_report(mut c, mut f, slot, at, "is still held on this path out of the function, though another path consumes it; consume it before leaving")
+        }
+    }
+}
