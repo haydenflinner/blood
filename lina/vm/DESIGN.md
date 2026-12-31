@@ -221,6 +221,21 @@ the slot alone. A mutating list method whose argument is evaluated after the
 receiver (a closure or an explicit borrow) projects its receiver the ordinary
 shared way, since that argument may capture the parent.
 
+A dictionary row is a list of keys and values in insertion order. After
+lookups have read a row of 16 or more entries eight times over, the machine
+keeps an index of its keys beside it, `KeyIndex`. The index is not a value:
+`find_key` gives the same answer without it, and compaction and rewinding
+move or drop it with its row. A removed key leaves its entry number in
+`gone`, so that the entries after it still give their positions, until an
+eighth of the row is gone and the index is made again. Removal itself moves
+the entries after the key, and so takes time in proportion to the row.
+
+A closure that keeps state between calls works on its captures in place
+while one register holds it. The VM runs one body for all instances of a
+generic function, so such a closure writes its captures back when any
+instance changes them. An inline closure captures only the locals that it
+uses. A capture shares its row, and the next write to that row copies it.
+
 Direct calls with no world access move `inout` parameters into and out of
 the callee. Eligible local arguments to direct calls with no world access
 can lend their value for a read. Parameters marked mutated by the checker
