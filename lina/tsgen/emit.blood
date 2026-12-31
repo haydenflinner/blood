@@ -53,11 +53,12 @@ priv fn finally_stmt(m: Source, id: lina.syntax.ExprId) -> Option<str> fails { U
 // producer needs to test the returned value and leave its caller.
 priv fn fallible_call(m: Source, id: lina.syntax.ExprId) -> bool {
     let .Call { callee, .. } = m.tree.expr(id).kind else { return false }
+    if m.tree.expr(callee).kind is .Path { owner, name } { return m.imported_fallible.contains("$owner::$name") }
     let .Name(n) = m.tree.expr(callee).kind else { return false }
     for item in m.tree.items {
         if item is .Fn(f) && f.name == n && f.ret is .Some(t) { return m.tree.type_expr(t).kind is .Fallible(_) }
     }
-    false
+    m.imported_fallible.contains(n)
 }
 
 // A return in a conditional initializer exits the containing function.
@@ -212,13 +213,18 @@ priv fn conditional(m: Source, id: lina.syntax.ExprId, returns: bool = false, as
     }
 }
 
+priv const TYPED_RAISE_REFUSED: str = "raising an enum or struct value (only a struct with `message: str` whose `impl Show` returns it becomes a JS error)"
+
 priv fn exception(m: Source, id: lina.syntax.ExprId) -> str fails { Unsupported } {
     let kind = m.tree.expr(id).kind
     if kind is .Atom(_) || (kind is .Call { callee, .. } && m.tree.expr(callee).kind is .Atom(_)) {
         return expr(m, id)?
     }
-    if is_typed_error_value(m, id) {
-        fail Unsupported { at: m.tree.expr(id).span.start, reason: "raising an enum or struct value (a JS error keeps only its text)" }
+    let ty = shape(m, id)
+    // Its fields go with the error, and its text is `message` here as in the other targets.
+    if shows_message(m, ty) { return "__linaRaise(${expr(m, id)?})" }
+    if is_typed_error_value(m, id) || is_lina_value_type(m, ty) {
+        fail Unsupported { at: m.tree.expr(id).span.start, reason: TYPED_RAISE_REFUSED }
     }
     let value = expr(m, id)?
     if m.tree.expr(id).kind is .Call { callee, .. } && m.tree.expr(callee).kind is .Name(n) && n == "error_new" { return value }
@@ -527,6 +533,8 @@ priv fn generate_source(m: Source, tests: bool) -> str fails { Unsupported } {
         match item {
             .Fn(f) => {
                 if ts_pact_impl(m, f)? is .Some(method) { out.push(method); continue }
+                // `__linaRaise` takes the text of the error from its `message`.
+                if is_message_show(m, f) { continue }
                 if f.pact == .Some("Approx") && f.name == "approx" {
                     out.push(approx_method_text(m, f)?)
                     continue
@@ -645,6 +653,7 @@ priv fn generate_source(m: Source, tests: bool) -> str fails { Unsupported } {
             }
             .PactImpl(imp) if ts_pact_impl_decl(m, imp) => ()
             .PactImpl(imp) if imp.pact == "Approx" => ()
+            .PactImpl(imp) if imp.pact == "Show" && shows_message(m, imp.target) => ()
             .PactImpl(imp) if imp.pact == "Upgrade" || imp.pact == "FromList" => ()
             _ => fail Unsupported { at: 0, reason: "module item" }
         }
@@ -681,11 +690,26 @@ priv fn handles_object(m: Source, handler: lina.syntax.ExprId, name: str) -> boo
     for e in m.tree.exprs {
         if e.span.start < span.start || e.span.end > span.end { continue }
         if e.kind is .Field { base, .. } && m.tree.expr(base).kind is .Name(n) && n == name { return true }
-        if e.kind is .Call { callee, args } && !args.is_empty()
-            && m.tree.expr(callee).kind is .Name(n) && (n == "is_error" || n == "js_as" || n == "js_instanceof")
-            && m.tree.expr(args[0].value).kind is .Name(arg) && arg == name { return true }
+        if asks_js_class(m, e, name) { return true }
     }
     false
+}
+
+priv fn asks_js_class(m: Source, e: lina.syntax.Expr, name: str) -> bool {
+    e.kind is .Call { callee, args } && !args.is_empty()
+        && m.tree.expr(callee).kind is .Name(n) && (n == "is_error" || n == "js_as" || n == "js_instanceof")
+        && m.tree.expr(args[0].value).kind is .Name(arg) && arg == name
+}
+
+/// The thrown object `caught` for a handler that reads a field of it as `name`. TypeScript knows
+/// nothing of a caught value, so it is `any` in a handler that does not ask for its class.
+priv fn caught_object(m: Source, handler: lina.syntax.ExprId, name: str, caught: str) -> str {
+    if !m.ts { return caught.clone() }
+    let span = m.tree.expr(handler).span
+    for e in m.tree.exprs {
+        if e.span.start >= span.start && e.span.end <= span.end && asks_js_class(m, e, name) { return caught.clone() }
+    }
+    "$caught as any"
 }
 
 /// `absolve` replaces an error with a value. As in the VM and in native builds, a bug in the program
@@ -698,7 +722,7 @@ priv fn absolve(m: Source, inner: lina.syntax.ExprId, handler: lina.syntax.ExprI
         _ => fail Unsupported { at: h.span.start, reason: "absolve handler" }
     }
     let bind = if name == "_" { "" }
-        else if handles_object(m, result, name) { "const ${ident(name)} = __error;" }
+        else if handles_object(m, result, name) { "const ${ident(name)} = ${caught_object(m, result, name, "__error")};" }
         else { "const ${ident(name)} = ${caught_js(m, "__error")};" }
     "try ${protected_body(m, inner, returns)?} catch (__error) { if (__linaBug(__error)) throw __error; $bind ${protected_body(m, result, returns)?} }"
 }
@@ -755,6 +779,7 @@ priv fn helpers(mut out: str, extra: str, ts: bool) {
         out.push(copy_helper(ts, out.contains("new __LinaMap(") || extra.contains("new __LinaMap(") || out.contains("/zset.gen.")))
     }
     if out.contains("__linaBug(") || extra.contains("__linaBug(") { out.push(bug_helper(ts)) }
+    if out.contains("__linaRaise(") || extra.contains("__linaRaise(") { out.push(raise_helper(ts)) }
     if out.contains("__linaUnwrap(") || extra.contains("__linaUnwrap(") { out.push(unwrap_helper(ts)) }
     if out.contains("__linaLen(") || extra.contains("__linaLen(") { out.push(length_helper(ts)) }
     if out.contains("__linaAxis(") || extra.contains("__linaAxis(") { out.push(axis_helper(ts)) }
@@ -769,6 +794,30 @@ priv fn helpers(mut out: str, extra: str, ts: bool) {
     for name in ["__linaNarrowAnd(", "__linaNarrowOr(", "__linaNarrowXor(", "__linaOr32("] {
         if out.contains(name) || extra.contains(name) { out.push(narrow_bits_runtime(ts)); break }
     }
+}
+
+/// True for `impl Show for S { fn show(self) -> str { self.message } }`: the text of `S` is its
+/// `message`, so a JS `Error` that carries the fields of an `S` also prints the same.
+priv fn is_message_show(m: Source, f: lina.syntax.FnDef) -> bool {
+    if f.pact != .Some("Show") || f.name != "show" || f.is_async { return false }
+    let block = m.tree.block(f.body)
+    let tail = block.tail ?? return false
+    if !block.stmts.is_empty() || !(m.tree.expr(tail).kind is .Field { name: "message", .. }) { return false }
+    let .Field { base, .. } = m.tree.expr(tail).kind else { return false }
+    m.tree.expr(base).kind is .Name("self")
+}
+
+/// True when struct `name` of this file has `message: str` and an `impl Show` that returns it.
+priv fn shows_message(m: Source, name: str) -> bool {
+    let text = false
+    let shown = false
+    for it in m.tree.items {
+        if it is .Struct(s) && s.name == name && is_lina_value_type(m, name) {
+            for f in s.fields { if f.name == "message" && m.tree.type_expr(f.ty).kind is .Name("str") { text = true } }
+        }
+        if it is .Fn(f) && f.owner is .Some(owner) && owner == name && is_message_show(m, f) { shown = true }
+    }
+    text && shown
 }
 
 /// True when raised expression `id` is written as an enum or struct value (`E::V`, `E::V(..)`,
