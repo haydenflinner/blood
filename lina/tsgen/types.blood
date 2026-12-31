@@ -7,7 +7,11 @@ priv fn marked(attrs: [lina.syntax.Attr], key: str) -> bool {
     false
 }
 
+/// The kits that `std::kit::name` paths reach without a `use` line, through the import `std_kit`.
+priv const NAMESPACED_KITS: [str; 1] = ["zset"]
+
 priv fn js_path(move name: str) -> str {
+    for kit in NAMESPACED_KITS { if name == "std::$kit" { return "std_$kit" } }
     name.replace("::", ".")
 }
 
@@ -41,7 +45,7 @@ priv fn ts_type(m: Source, id: lina.syntax.TypeId) -> str fails { Unsupported } 
     match t.kind {
         .Name(n) => {
             if n == "Interval" && !declares_item(m, n) { "__LinaInterval" } else if decimal_type_name(n) && !declares_item(m, n) { "string" }
-            else if lina.check.parse_unit_expr_in_table(m.units, n).is_some() { "number" }
+            else if lina.check.parse_unit_expr_in_table(m.units, n).is_some() && !type_param_at(m, t.span.start, n) { "number" }
             else { type_name(n.clone()) }
         }
         .UnitQuotient { .. } | .UnitProduct { .. } | .UnitPow { .. } => "number"
@@ -56,7 +60,7 @@ priv fn ts_type(m: Source, id: lina.syntax.TypeId) -> str fails { Unsupported } 
         .Generic { owner: .None, name: "dec", args } if args.len() == 1 => "string"
         .Generic { owner: .None, name: "Ref", args } if args.len() == 2 && m.tree.type_expr(args[1]).kind is .RefColumns(_) => "Ref<${ts_type(m, args[0])?}>"
         .Generic { owner, name, args } => {
-            let prefix = if owner is .Some(o) { "${ident(o)}." } else { "" }
+            let prefix = if owner is .Some(o) { "${if o.contains("::") { js_path(o.clone()) } else { ident(o) }}." } else { "" }
             let base = "$prefix${type_name(name.clone())}"
             if args.is_empty() { base.clone() } else { "$base<${type_list(m, args, ", ")?}>" }
         }
@@ -79,12 +83,26 @@ priv fn annotation(m: Source, ty: Option<lina.syntax.TypeId>) -> str fails { Uns
     if m.ts && ty is .Some(t) { ": ${ts_type(m, t)?}" } else { "" }
 }
 
-priv fn generic(m: Source, params: [lina.syntax.TypeParam]) -> str fails { Unsupported } {
+/// Whether the parameter `input` is a callback that returns the type parameter `name` or a list of it.
+priv fn returns_param(m: Source, input: lina.syntax.Param, name: str) -> bool {
+    let .Some(ty) = input.ty else { return false }
+    let .Fn { ret, .. } = m.tree.type_expr(ty).kind else { return false }
+    let result = if m.tree.type_expr(ret).kind is .List(item) { item } else { ret }
+    m.tree.type_expr(result).kind is .Name(n) && n == name
+}
+
+/// The type parameters of a declaration. `inputs` are the parameters of a function.
+priv fn generic(m: Source, params: [lina.syntax.TypeParam], inputs: [lina.syntax.Param] = []) -> str fails { Unsupported } {
     if !m.ts || params.is_empty() { return "" }
     let names: Vec<str> = []
     for p in params {
         let name = p.name.clone()
-        if !p.bounds.is_empty() { name.push(" extends ${type_list(m, p.bounds, " & ")?}") }
+        // TypeScript has no type for a built-in pact: every value has its operation.
+        let bounds = p.bounds.filter({ t => !(m.tree.type_expr(t).kind is .Name(n)
+            && (n == "Eq" || n == "Ord" || n == "Hash" || n == "Show") && !declares_item(m, n)) })
+        if !bounds.is_empty() { name.push(" extends ${type_list(m, bounds, " & ")?}") }
+        // A tuple in the bound makes TypeScript read `[a, b]` from a callback as a tuple, not an array.
+        else if m.kit && p.bounds.is_empty() && inputs.any({ i => returns_param(m, i, p.name) }) { name.push(" extends {} | [unknown] | null | undefined | void") }
         if p.default is .Some(t) { name.push(" = ${ts_type(m, t)?}") }
         names.push(move name)
     }
@@ -113,10 +131,34 @@ priv fn dict_result(m: Source, id: lina.syntax.ExprId) -> bool {
     false
 }
 
-/// Whether JS must compare `id` by its contents: a collection, which `===` compares by identity.
+/// Whether `name` is a type parameter of the declaration around the offset `at`. It hides a
+/// unit of the same name, such as `K`.
+priv fn type_param_at(m: Source, at: u32, name: str) -> bool {
+    let owner = ""
+    for item in m.tree.items {
+        let (span, params) = match item {
+            .Fn(f) => (f.span, f.type_params.clone())
+            .Struct(s) => (s.span, s.type_params.clone())
+            .Enum(e) => (e.span, e.type_params.clone())
+            .TypeAlias(a) => (a.span, a.type_params.clone())
+            _ => continue
+        }
+        if span.start > at || at >= span.end { continue }
+        if params.any({ p => p.name == name }) { return true }
+        if item is .Fn(f) && f.owner is .Some(o) { owner = o.clone() }
+    }
+    // A method in an `impl` block sees the parameters of its struct.
+    for item in m.tree.items {
+        if item is .Struct(s) && s.name == owner && s.type_params.any({ p => p.name == name }) { return true }
+    }
+    false
+}
+
+/// Whether JS must compare `id` by its contents: a collection, which `===` compares by identity,
+/// or a value of a type parameter, which can be one.
 priv fn structural(m: Source, id: lina.syntax.ExprId) -> bool {
     let kind = shape(m, id)
-    kind == "list" || kind == "Bytes" || kind == "set" || kind == "map" || dict_result(m, id) || m.tree.expr(id).kind is .MapLit(_)
+    type_param_at(m, m.tree.expr(id).span.start, kind) || kind == "list" || kind == "Bytes" || kind == "set" || kind == "map" || dict_result(m, id) || m.tree.expr(id).kind is .MapLit(_) || m.tree.expr(id).kind is .Tuple(_)
 }
 
 /// `lina.tuple.axis`: the tuple slot that `.x` .. `.t` names on `base`. This untyped emitter
@@ -297,6 +339,55 @@ priv fn type_shape(m: Source, ty: lina.syntax.TypeId, level: u64 = 0) -> str {
     module_shape(m.tree, ty)
 }
 
+/// The `Map` that holds `{K: V}` entries. JS compares object keys by identity, so a key that
+/// can be a struct, a tuple or an enum with fields needs the class that compares contents.
+priv fn map_class(m: Source, key: lina.syntax.TypeId) -> str {
+    match m.tree.type_expr(key).kind {
+        .Name(n) if n == "str" || n == "int" || n == "bool" || n == "char" || n.starts_with("u") || n.starts_with("i") => {
+            if type_name(n.clone()) == "string" || type_name(n.clone()) == "number" || type_name(n.clone()) == "boolean" { "Map" } else { "__LinaMap" }
+        }
+        _ => "__LinaMap"
+    }
+}
+
+/// `value` where a `ty` is expected: `{:}` is an empty `Map` for a dictionary type.
+priv fn expr_as(m: Source, value: lina.syntax.ExprId, ty: Option<lina.syntax.TypeId>) -> str fails { Unsupported } {
+    let e = m.tree.expr(value)
+    if ty is .Some(t) && m.tree.type_expr(t).kind is .Map { key, .. } && e.kind is .MapLit(items) && items.is_empty()
+        && m.text[e.span.start..e.span.end].contains(":") {
+        return "new ${map_class(m, key)}()"
+    }
+    expr(m, value)?
+}
+
+/// The declared type of the place `id`: an annotated variable or a field of a struct here.
+priv fn place_type(m: Source, id: lina.syntax.ExprId) -> Option<lina.syntax.TypeId> {
+    match m.tree.expr(id).kind {
+        .Field { base, name } => {
+            let owner = shape(m, base)
+            for item in m.tree.items {
+                let .Struct(def) = item else { continue }
+                if def.name != owner { continue }
+                for f in def.fields { if f.name == name { return .Some(f.ty) } }
+            }
+            .None
+        }
+        .Name(name) => {
+            let at = m.tree.expr(id).span.start
+            let best: Option<lina.syntax.TypeId> = .None
+            let from: u32 = 0
+            for st in m.tree.stmts {
+                if st.kind is .Let { name: n, ty, .. } && n == name && st.span.end <= at && st.span.start >= from {
+                    best = ty
+                    from = st.span.start
+                }
+            }
+            best
+        }
+        _ => .None
+    }
+}
+
 priv fn module_shape(tree: lina.syntax.Module, ty: lina.syntax.TypeId) -> str {
     match tree.type_expr(ty).kind {
         .Name(n) => n.clone()
@@ -304,6 +395,12 @@ priv fn module_shape(tree: lina.syntax.Module, ty: lina.syntax.TypeId) -> str {
         .Map { .. } => "map"
         .Generic { name, .. } if name == "Map" || name == "SvelteMap" => "map"
         .Generic { name, .. } if name == "Set" || name == "SvelteSet" => "set"
+        .Generic { owner: .None, name, .. } => {
+            for item in tree.items {
+                if item is .Struct(def) && def.name == name { return name.clone() }
+            }
+            ""
+        }
         .Set(_) => "dict"
         .Fallible(inner) => module_shape(tree, inner)
         _ => ""
