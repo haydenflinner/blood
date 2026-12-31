@@ -1,0 +1,528 @@
+// `std::diff`: the edits between two texts by line, unified diffs, and three-way merges.
+//
+//   diff::unified(old, new, "a/x.txt", "b/x.txt")      a patch, as `diff -u` writes it
+//   diff::diff_lines(old, new)                          the same edits as data
+//   let m = diff::merge3(base, ours, theirs)
+//   diff::merged_text(m) ?? diff::conflict_text(m)      the merge, or the text with markers
+//
+// A line keeps its line break, so `lines(t).join("")` is `t`, and a last line with no break
+// differs from the same line with one.
+//
+// The search is patience on a large range: lines that occur once on both sides, in the
+// longest run that keeps their order. Between them, and on a small range, it is the
+// linear-space search of Myers. A stretch that needs more than `MAX_COST` steps is split where
+// the search got furthest, so the time stays near the length of the texts and the edits may
+// then be more than the fewest possible.
+//
+// Plain Lina: the same answer in a native build, the VM, WebAssembly and `tsgen` output.
+
+/// What an edit does with its lines.
+pub enum Op { Equal, Delete, Insert }
+
+/// One run of lines, counted from 0. `Delete` has `b_len` 0 and `Insert` has `a_len` 0; both
+/// still say where they are on the other side. Between two `Equal` runs there is at most one
+/// `Delete` and then one `Insert`.
+pub struct Edit { op: Op, a_start: int, a_len: int, b_start: int, b_len: int }
+
+/// Edits with the equal lines around them. The starts count from 1, as `@@` prints them; a side
+/// with no lines has the line before it.
+pub struct Hunk { a_start: int, a_count: int, b_start: int, b_count: int, edits: [Edit] }
+
+/// Both sides changed the same lines in different ways.
+pub struct Conflict { base: str, ours: str, theirs: str }
+
+/// A piece of a merge, in order.
+pub enum Part {
+    Text(str)
+    Clash(Conflict)
+}
+
+/// The result of `merge3`. No two `Text` parts are next to each other.
+pub struct Merge { parts: [Part] }
+
+/// Half the edits one search follows before it splits a stretch without the exact answer.
+const MAX_COST: int = 256
+
+/// The number of lines, on both sides together, from which lines that occur once are looked for.
+const ANCHOR_MIN: int = 2000
+
+/// How often a range between such lines is searched for more of them.
+const ANCHOR_DEPTH: int = 24
+
+/// The lines of `text`, each with its line break. An empty text has none.
+pub fn lines(text: str) -> [str] {
+    let parts = text.split("\n")
+    let last = parts.len() - 1
+    let out: [str] = []
+    for i in 0..last { out.push(parts[i] + "\n") }
+    if last >= 0 && parts[last] != "" { out.push(parts[last]) }
+    out
+}
+
+// ── The search ───────────────────────────────────────────────────────
+
+/// Two sides as numbers, equal where the items are, and the items that are not kept.
+struct Sides { a: [int], b: [int], kinds: int, drop_a: [bool], drop_b: [bool] }
+
+/// `a[a0..a1]` against `b[b0..b1]`. `depth` counts the searches for anchors that are left.
+struct Range { a0: int, a1: int, b0: int, b1: int, depth: int }
+
+fn number_items(a: [str], b: [str]) -> Sides {
+    let seen: {str: int} = {:}
+    let na: [int] = []
+    let nb: [int] = []
+    for x in a {
+        let id = seen.get(x) ?? seen.len()
+        if id == seen.len() { seen[x] = id }
+        na.push(id)
+    }
+    for x in b {
+        let id = seen.get(x) ?? seen.len()
+        if id == seen.len() { seen[x] = id }
+        nb.push(id)
+    }
+    let kinds = seen.len()
+    Sides { a: na, b: nb, kinds, drop_a: array::new_filled(false, a.len()), drop_b: array::new_filled(false, b.len()) }
+}
+
+/// Marks the items that the edits drop. Items with no equal on the other side go first: no
+/// edit script can keep them, and texts with little in common are then short.
+fn search(inout s: Sides) {
+    let in_a = array::new_filled(false, s.kinds)
+    let in_b = array::new_filled(false, s.kinds)
+    for id in s.a { in_a[id] = true }
+    for id in s.b { in_b[id] = true }
+    let a: [int] = []
+    let b: [int] = []
+    let at_a: [int] = []
+    let at_b: [int] = []
+    for i in 0..s.a.len() {
+        if in_b[s.a[i]] { a.push(s.a[i]); at_a.push(i) } else { s.drop_a[i] = true }
+    }
+    for i in 0..s.b.len() {
+        if in_a[s.b[i]] { b.push(s.b[i]); at_b.push(i) } else { s.drop_b[i] = true }
+    }
+    // For `anchors`: how often a number occurs in the range, and where. All 0 between calls.
+    let count_a = array::new_filled(0, s.kinds)
+    let count_b = array::new_filled(0, s.kinds)
+    let place = array::new_filled(0, s.kinds)
+    let todo = [Range { a0: 0, a1: a.len(), b0: 0, b1: b.len(), depth: ANCHOR_DEPTH }]
+    while todo.len() > 0 {
+        let r = todo.pop()!
+        let a0 = r.a0
+        let a1 = r.a1
+        let b0 = r.b0
+        let b1 = r.b1
+        while a0 < a1 && b0 < b1 && a[a0] == b[b0] { a0 += 1; b0 += 1 }
+        while a0 < a1 && b0 < b1 && a[a1 - 1] == b[b1 - 1] { a1 -= 1; b1 -= 1 }
+        if a0 == a1 || b0 == b1 {
+            for i in a0..a1 { s.drop_a[at_a[i]] = true }
+            for i in b0..b1 { s.drop_b[at_b[i]] = true }
+            continue
+        }
+        if r.depth > 0 && a1 - a0 + b1 - b0 >= ANCHOR_MIN {
+            let kept = anchors(a, b, Range { a0, a1, b0, b1, depth: 0 }, &count_a, &count_b, &place)
+            if kept.len() > 0 {
+                for p in kept {
+                    if a0 < p.0 || b0 < p.1 { todo.push(Range { a0, a1: p.0, b0, b1: p.1, depth: r.depth - 1 }) }
+                    a0 = p.0 + 1
+                    b0 = p.1 + 1
+                }
+                if a0 < a1 || b0 < b1 { todo.push(Range { a0, a1, b0, b1, depth: r.depth - 1 }) }
+                continue
+            }
+        }
+        let mid = split_point(a, b, a0, a1, b0, b1)
+        todo.push(Range { a0, a1: mid.0, b0, b1: mid.1, depth: 0 })
+        todo.push(Range { a0: mid.0, a1, b0: mid.1, b1, depth: 0 })
+    }
+}
+
+/// The items that occur once on each side of the range, as `(a, b)` places, thinned to the
+/// longest run in which both places grow.
+@scans
+fn anchors(a: [int], b: [int], r: Range, inout count_a: [int], inout count_b: [int], inout place: [int]) -> [(int, int)] {
+    for i in r.a0..r.a1 { count_a[a[i]] += 1; place[a[i]] = i }
+    for i in r.b0..r.b1 { count_b[b[i]] += 1 }
+    let once: [(int, int)] = []
+    for i in r.b0..r.b1 {
+        let id = b[i]
+        if count_b[id] == 1 && count_a[id] == 1 { once.push((place[id], i)) }
+    }
+    for i in r.a0..r.a1 { count_a[a[i]] = 0 }
+    for i in r.b0..r.b1 { count_b[b[i]] = 0 }
+    // `tails[k]`: the pair with the least place in `a` that ends a run of `k + 1` pairs.
+    let tails: [int] = []
+    let before: [int] = []
+    for i in 0..once.len() {
+        let lo = 0
+        let hi = tails.len()
+        while lo < hi {
+            let mid = (lo + hi) div 2
+            if once[tails[mid]].0 < once[i].0 { lo = mid + 1 } else { hi = mid }
+        }
+        before.push(if lo > 0 { tails[lo - 1] } else { -1 })
+        if lo == tails.len() { tails.push(i) } else { tails[lo] = i }
+    }
+    let run: [(int, int)] = []
+    if tails.len() == 0 { return run }
+    let at = tails[tails.len() - 1]
+    while at >= 0 {
+        run.push(once[at])
+        at = before[at]
+    }
+    run.reverse()
+    run
+}
+
+/// A point that a shortest edit script passes through, from a search that runs from both ends
+/// until the two meet. The range starts and ends with items that differ. After `MAX_COST` steps
+/// it is the furthest point that either end reached.
+@scans
+fn split_point(a: [int], b: [int], a0: int, a1: int, b0: int, b1: int) -> (int, int) {
+    let n = a1 - a0
+    let m = b1 - b0
+    let max_d = ((n + m + 1) div 2).min(MAX_COST)
+    let off = max_d + 1
+    let size = 2 * max_d + 3
+    // `fore[off + k]`: how far on `a` a path from the start gets on diagonal `k`; `back` is the
+    // same from the end. -1 where no path has been.
+    let fore = array::new_filled(-1, size)
+    let back = array::new_filled(-1, size)
+    fore[off + 1] = 0
+    back[off + 1] = 0
+    let delta = n - m
+    let odd = delta mod 2 != 0
+    // Diagonals that left the range are skipped from then on.
+    let f_lo = 0
+    let f_hi = 0
+    let b_lo = 0
+    let b_hi = 0
+    for d in 0..max_d {
+        let k = f_lo - d
+        while k <= d - f_hi {
+            let at = off + k
+            let x = if k == -d || (k != d && fore[at - 1] < fore[at + 1]) { fore[at + 1] } else { fore[at - 1] + 1 }
+            let y = x - k
+            while x < n && y < m && a[a0 + x] == b[b0 + y] { x += 1; y += 1 }
+            fore[at] = x
+            if x > n { f_hi += 2 }
+            else if y > m { f_lo += 2 }
+            else if odd {
+                let other = off + delta - k
+                if other >= 0 && other < size && back[other] >= 0 && x >= n - back[other] { return (a0 + x, b0 + y) }
+            }
+            k += 2
+        }
+        k = b_lo - d
+        while k <= d - b_hi {
+            let at = off + k
+            let x = if k == -d || (k != d && back[at - 1] < back[at + 1]) { back[at + 1] } else { back[at - 1] + 1 }
+            let y = x - k
+            while x < n && y < m && a[a1 - 1 - x] == b[b1 - 1 - y] { x += 1; y += 1 }
+            back[at] = x
+            if x > n { b_hi += 2 }
+            else if y > m { b_lo += 2 }
+            else if !odd {
+                let other = off + delta - k
+                if other >= 0 && other < size && fore[other] >= 0 {
+                    let fx = fore[other]
+                    let fy = fx - (delta - k)
+                    if fx <= n && fy <= m && fx >= n - x { return (a0 + fx, b0 + fy) }
+                }
+            }
+            k += 2
+        }
+    }
+    let best = 0
+    let point = (a0 + 1, b0)
+    for k in (1 - off)..off {
+        let x = fore[off + k]
+        let y = x - k
+        if x >= 0 && y >= 0 && x <= n && y <= m && x + y > best { best = x + y; point = (a0 + x, b0 + y) }
+        let u = back[off + k]
+        let v = u - k
+        if u >= 0 && v >= 0 && u <= n && v <= m && u + v > best { best = u + v; point = (a1 - u, b1 - v) }
+    }
+    point
+}
+
+/// Moves each run of dropped items as far down as equal items let it go, and joins the runs it
+/// meets. A run that can stand opposite a change of the other side stays there. The kept items
+/// stay the same, so the edits still lead from one side to the other.
+fn slide(items: [int], inout drop: [bool], other: [bool]) {
+    let n = items.len()
+    let i = 0
+    let j = 0
+    while i < n {
+        while i < n && !drop[i] {
+            while j < other.len() && other[j] { j += 1 }
+            i += 1
+            j += 1
+        }
+        if i >= n { break }
+        let start = i
+        while i < n && drop[i] { i += 1 }
+        while j < other.len() && other[j] { j += 1 }
+        let stop = -1
+        while true {
+            let size = i - start
+            while start > 0 && items[start - 1] == items[i - 1] {
+                start -= 1
+                i -= 1
+                drop[start] = true
+                drop[i] = false
+                while start > 0 && drop[start - 1] { start -= 1 }
+                j -= 1
+                while j > 0 && other[j] { j -= 1 }
+            }
+            stop = if j > 0 && other[j - 1] { i } else { -1 }
+            while i < n && items[start] == items[i] {
+                drop[start] = false
+                drop[i] = true
+                start += 1
+                i += 1
+                while i < n && drop[i] { i += 1 }
+                j += 1
+                while j < other.len() && other[j] {
+                    stop = i
+                    j += 1
+                }
+            }
+            if i - start == size { break }
+        }
+        while stop >= 0 && stop < i {
+            start -= 1
+            i -= 1
+            drop[start] = true
+            drop[i] = false
+            j -= 1
+            while j > 0 && other[j] { j -= 1 }
+        }
+    }
+}
+
+/// The edits that turn the items `a` into `b`, in order. `[]` when both are empty.
+pub fn diff_items(a: [str], b: [str]) -> [Edit] {
+    let s = number_items(a, b)
+    search(&s)
+    slide(s.a, &s.drop_a, s.drop_b)
+    slide(s.b, &s.drop_b, s.drop_a)
+    let out: [Edit] = []
+    let i = 0
+    let j = 0
+    while i < a.len() || j < b.len() {
+        let i0 = i
+        let j0 = j
+        while i < a.len() && s.drop_a[i] { i += 1 }
+        if i > i0 { out.push(Edit { op: Op::Delete, a_start: i0, a_len: i - i0, b_start: j, b_len: 0 }) }
+        while j < b.len() && s.drop_b[j] { j += 1 }
+        if j > j0 { out.push(Edit { op: Op::Insert, a_start: i, a_len: 0, b_start: j0, b_len: j - j0 }) }
+        i0 = i
+        j0 = j
+        while i < a.len() && j < b.len() && !s.drop_a[i] && !s.drop_b[j] { i += 1; j += 1 }
+        if i > i0 { out.push(Edit { op: Op::Equal, a_start: i0, a_len: i - i0, b_start: j0, b_len: i - i0 }) }
+    }
+    out
+}
+
+/// The edits that turn the lines of `a` into the lines of `b`.
+pub fn diff_lines(a: str, b: str) -> [Edit] { diff_items(lines(a), lines(b)) }
+
+// ── Unified diffs ────────────────────────────────────────────────────
+
+/// Groups the changes, each with up to `context` equal lines around it. Changes with at most
+/// twice that many equal lines between them share a hunk.
+pub fn hunks(edits: [Edit], context: int = 3) -> [Hunk] {
+    let room = context.max(0)
+    let out: [Hunk] = []
+    let part: [Edit] = []
+    for i in 0..edits.len() {
+        let e = edits[i]
+        if e.op != Op::Equal {
+            part.push(e)
+            continue
+        }
+        let last = i + 1 == edits.len()
+        if part.len() > 0 && !last && e.a_len <= 2 * room {
+            part.push(e)
+            continue
+        }
+        if part.len() > 0 {
+            let n = e.a_len.min(room)
+            if n > 0 { part.push(Edit { op: Op::Equal, a_start: e.a_start, a_len: n, b_start: e.b_start, b_len: n }) }
+            out.push(hunk_of(part))
+            part = []
+        }
+        let n = e.a_len.min(room)
+        if !last && n > 0 {
+            let skip = e.a_len - n
+            part.push(Edit { op: Op::Equal, a_start: e.a_start + skip, a_len: n, b_start: e.b_start + skip, b_len: n })
+        }
+    }
+    if part.any(|e| e.op != Op::Equal) { out.push(hunk_of(part)) }
+    out
+}
+
+@scans
+fn hunk_of(edits: [Edit]) -> Hunk {
+    let a_count = 0
+    let b_count = 0
+    for e in edits {
+        a_count += e.a_len
+        b_count += e.b_len
+    }
+    let a0 = edits[0].a_start
+    let b0 = edits[0].b_start
+    Hunk { a_start: if a_count > 0 { a0 + 1 } else { a0 }, a_count, b_start: if b_count > 0 { b0 + 1 } else { b0 }, b_count, edits }
+}
+
+fn span_text(start: int, count: int) -> str { if count == 1 { f"{start}" } else { f"{start},{count}" } }
+
+/// The patch from `a` to `b`, as `diff -u` writes it. Empty when the texts are equal.
+pub fn unified(a: str, b: str, a_name: str = "a", b_name: str = "b", context: int = 3) -> str {
+    let la = lines(a)
+    let lb = lines(b)
+    let groups = hunks(diff_items(la, lb), context)
+    if groups.len() == 0 { return "" }
+    let out = [f"--- {a_name}\n+++ {b_name}\n"]
+    for h in groups {
+        out.push(f"@@ -{span_text(h.a_start, h.a_count)} +{span_text(h.b_start, h.b_count)} @@\n")
+        for e in h.edits {
+            let mark = match e.op { Op::Equal => " ", Op::Delete => "-", Op::Insert => "+" }
+            let from = if e.op == Op::Insert { e.b_start } else { e.a_start }
+            let count = if e.op == Op::Insert { e.b_len } else { e.a_len }
+            for k in from..(from + count) {
+                let line = if e.op == Op::Insert { lb[k] } else { la[k] }
+                out.push(mark + line)
+                if !line.ends_with("\n") { out.push("\n\\ No newline at end of file\n") }
+            }
+        }
+    }
+    out.join("")
+}
+
+// ── Three-way merge ──────────────────────────────────────────────────
+
+/// Lines `b0..b1` of the base became `s0..s1` of one side.
+struct Change { b0: int, b1: int, s0: int, s1: int }
+
+fn changes(base: [str], side: [str]) -> [Change] {
+    let out: [Change] = []
+    let open = false
+    for e in diff_items(base, side) {
+        if e.op == Op::Equal { open = false; continue }
+        let c = Change { b0: e.a_start, b1: e.a_start + e.a_len, s0: e.b_start, s1: e.b_start + e.b_len }
+        if open { out[out.len() - 1] = Change { b0: out[out.len() - 1].b0, b1: c.b1, s0: out[out.len() - 1].s0, s1: c.s1 } }
+        else { out.push(c) }
+        open = true
+    }
+    out
+}
+
+/// Merges two texts that both come from `base`, by line, as `git merge-file` does: a change of
+/// one side is taken, the same change on both sides is taken once, and different changes that
+/// touch are a conflict. Swapping `ours` and `theirs` swaps only the sides of the conflicts,
+/// except where an edit script has a choice.
+pub fn merge3(base: str, ours: str, theirs: str) -> Merge {
+    let lo = lines(base)
+    let la = lines(ours)
+    let lb = lines(theirs)
+    let ca = changes(lo, la)
+    let cb = changes(lo, lb)
+    let parts: [Part] = []
+    let text: [str] = []
+    let at = 0
+    let i = 0
+    let j = 0
+    // What to add to a place in the base for the same place on that side.
+    let shift_a = 0
+    let shift_b = 0
+    while i < ca.len() || j < cb.len() {
+        let from = if j >= cb.len() || (i < ca.len() && ca[i].b0 <= cb[j].b0) { ca[i].b0 } else { cb[j].b0 }
+        let to = from
+        let i0 = i
+        let j0 = j
+        let grew = true
+        while grew {
+            grew = false
+            if i < ca.len() && ca[i].b0 <= to { to = to.max(ca[i].b1); i += 1; grew = true }
+            if j < cb.len() && cb[j].b0 <= to { to = to.max(cb[j].b1); j += 1; grew = true }
+        }
+        for k in at..from { text.push(lo[k]) }
+        let end_a = if i > i0 { ca[i - 1].s1 - ca[i - 1].b1 } else { shift_a }
+        let end_b = if j > j0 { cb[j - 1].s1 - cb[j - 1].b1 } else { shift_b }
+        let mine = la.slice(from + shift_a, to + end_a).join("")
+        let other = lb.slice(from + shift_b, to + end_b).join("")
+        if j == j0 || mine == other { text.push(mine) }
+        else if i == i0 { text.push(other) }
+        else {
+            let before = text.join("")
+            if before != "" { parts.push(Part::Text(before)) }
+            text = []
+            parts.push(Part::Clash(Conflict { base: lo.slice(from, to).join(""), ours: mine, theirs: other }))
+        }
+        shift_a = end_a
+        shift_b = end_b
+        at = to
+    }
+    for k in at..lo.len() { text.push(lo[k]) }
+    let rest = text.join("")
+    if rest != "" { parts.push(Part::Text(rest)) }
+    Merge { parts }
+}
+
+/// The conflicts, in order. `[]` for a clean merge.
+pub fn conflicts(m: Merge) -> [Conflict] {
+    let out: [Conflict] = []
+    for p in m.parts {
+        match p {
+            Part::Clash(c) => { out.push(c) }
+            Part::Text(_) => {}
+        }
+    }
+    out
+}
+
+/// The merged text, or `null` when there is a conflict.
+pub fn merged_text(m: Merge) -> str? {
+    let out: [str] = []
+    for p in m.parts {
+        match p {
+            Part::Text(t) => { out.push(t) }
+            Part::Clash(_) => { return null }
+        }
+    }
+    out.join("")
+}
+
+/// The merged text with each conflict between `<<<<<<<`, `|||||||`, `=======` and `>>>>>>>`
+/// lines, as `git merge-file --diff3` writes it.
+pub fn conflict_text(m: Merge, ours: str = "ours", base: str = "base", theirs: str = "theirs") -> str {
+    let eol = "\n"
+    for p in m.parts {
+        let crlf = match p {
+            Part::Text(t) => t.contains("\r\n"),
+            Part::Clash(c) => c.ours.contains("\r\n") || c.theirs.contains("\r\n"),
+        }
+        if crlf { eol = "\r\n" }
+    }
+    let out: [str] = []
+    for p in m.parts {
+        match p {
+            Part::Text(t) => { out.push(t) }
+            Part::Clash(c) => {
+                out.push(f"<<<<<<< {ours}{eol}{whole(c.ours, eol)}")
+                out.push(f"||||||| {base}{eol}{whole(c.base, eol)}")
+                out.push(f"======={eol}{whole(c.theirs, eol)}>>>>>>> {theirs}{eol}")
+            }
+        }
+    }
+    out.join("")
+}
+
+/// `text` with a line break at its end, so that a marker starts its own line.
+fn whole(text: str, eol: str) -> str { if text == "" || text.ends_with("\n") { text } else { text + eol } }
+
+check unified("a\nb\n", "a\nc\n") == "--- a\n+++ b\n@@ -1,2 +1,2 @@\n a\n-b\n+c\n"
+check merged_text(merge3("a\nb\nc\n", "A\nb\nc\n", "a\nb\nC\n")) == "A\nb\nC\n"

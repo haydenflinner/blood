@@ -4,7 +4,7 @@
 //   node lina/tsgen/fixtures_node_test.mjs TSGEN
 //
 // TSGEN is the emitter (`blood build lina.tsgen.main -o TSGEN`). The script emits each
-// fixture and then checks five things.
+// fixture and then checks six things.
 //
 // 1. Every check of every fixture holds in Node. `fixtures/int_bits.lina`,
 //    `fixtures/lists.lina` and `fixtures/value_copies.lina` hold the same checks under
@@ -19,6 +19,8 @@
 // 5. The SHA-256 of the web fixture is not slow. The measure is a ratio in one process, so a
 //    loaded machine does not fail it: the emitted code against the same loop written with
 //    plain JS operators, and against the same loop with the BigInt forms it once had.
+// 6. `std::diff` passes `lina/examples/diff_laws.lina`, names no BigInt, and its time does not
+//    grow with the square of the length.
 import { execFileSync, spawnSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -209,6 +211,35 @@ try {
     // forms. A return to BigInt, or to a helper call for each operator, falls under both lines.
     expect(emittedRate * 16 >= plainRate, 'the emitted SHA-256 is under 1/16 of plain JS operators');
     expect(emittedRate >= bigRate * 5, 'the emitted SHA-256 is under 5 times the BigInt forms');
+
+    // 6. The diff kit, through the example that `lina test` and the VM run too.
+    const laws = join(here, '..', 'examples', 'diff_laws.lina');
+    execFileSync(tsgen, [laws, join(out, 'diff_laws.mjs')], { stdio: 'inherit' });
+    execFileSync(tsgen, ['--tests-only', laws, join(out, 'diff_laws.test.mjs')], { stdio: 'inherit' });
+    const held = spawnSync(process.execPath, ['--test', join(out, 'diff_laws.test.mjs')], { encoding: 'utf8' });
+    expect(held.status === 0, 'diff_laws: the emitted suite fails in Node\n' + held.stdout + held.stderr);
+    const kit = join(out, '.lina-std', 'diff.gen.mjs');
+    expect(!/BigInt|\b[0-9]+n\b/.test(readFileSync(kit, 'utf8')), 'the diff kit uses BigInt');
+    const diff = await import(pathToFileURL(kit).href);
+    const made = (n, kinds) => Array.from({ length: n }, () => `line ${(next() >>> 8) % kinds}\n`);
+    const changed = (xs) => xs.map((x) => ((next() >>> 8) % 60 ? x : `new ${next() % 50}\n`));
+    // Four times the lines: the square would take 16 times as long.
+    const cases = [
+        ['1 line in 60 changed', (n) => { const a = made(n, n); return [a, changed(a)]; }],
+        ['no line in common', (n) => { const a = made(n, n); return [a, a.map((x) => 'x' + x)]; }],
+        ['all lines reversed', (n) => { const a = made(n, n); return [a, a.slice().reverse()]; }],
+        ['two kinds of line', (n) => [made(n, 2), made(n, 2)]],
+    ];
+    for (const [name, make] of cases) {
+        const [a, b] = make(5000), [c, d] = make(20000);
+        const small = time(() => diff.diffItems(a, b)), large = time(() => diff.diffItems(c, d));
+        console.log(`diff, ${name}: 5000 lines ${small.toFixed(2)} ms, 20000 lines ${large.toFixed(2)} ms`);
+        expect(large <= Math.max(small, 1) * 10, `the diff of ${name} is not linear: ${small} ms, then ${large} ms`);
+    }
+    const old = made(5000, 5000), ours = changed(old).join(''), theirs = changed(old).join('');
+    const merge = time(() => diff.merge3(old.join(''), ours, theirs));
+    console.log(`merge3 of 5000 lines: ${merge.toFixed(2)} ms`);
+    expect(merge < 500, `a merge of 5000 lines takes ${merge} ms`);
     console.log(`${compared} helper answers compared`);
 } finally {
     rmSync(out, { recursive: true, force: true });

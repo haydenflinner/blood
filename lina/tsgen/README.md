@@ -90,7 +90,7 @@ tuple or a type parameter the file gets a `__LinaMap`, a `Map` that finds a key 
 contents. A type parameter hides a unit of the same name, such as `K` or `V`.
 
 `std::zset`, which `query delta` uses, is written to `.lina-std/zset.gen.ts` beside the
-output, as `std::tlv` is. The header of a `.lina-std` file names the kit, not the folder
+output, as `std::tlv` and `std::diff` are. The header of a `.lina-std` file names the kit, not the folder
 of the dist, so a newer dist replaces the file. A file without that header is refused. A closure and its copies share one state in JS, so make one view
 for each table instead of copying a view. `==` between two structs compares identity here
 unless one side has a type parameter as its type; put the rows in a Z-set to compare them.
@@ -131,6 +131,7 @@ them on a path of 53 bits or fewer:
 which also passes `lina test` and the VM, it compares each helper with
 64-bit two's complement, and it fails when the emitted SHA-256 names
 BigInt or falls under 1/16 of the speed of plain JS operators.
+It also runs `lina/examples/diff_laws.lina` and times `std::diff`.
 `fixtures/lists.lina` covers the lists of the next section, and
 `fixtures/js_forms.lina` holds forms that JS reads differently from
 Lina: a list that spreads bytes, `eq` on an object from JS, and a
