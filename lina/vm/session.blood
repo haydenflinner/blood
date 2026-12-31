@@ -89,9 +89,18 @@ priv struct VmSession {
     priv exit_code: i64 = 0
     /// Host replies land here. Empty until the first host call, and all zero between calls.
     priv reply: Vec<u8> = []
+    /// The snapshot that the machine's rows below `Machine.clean` still equal, or 0.
+    priv image: u64 = 0
+    /// How many snapshots this session has made. Numbers them.
+    priv images: u64 = 0
+    /// A finished reply that waits for `lina_vm_take_reply`.
+    priv held: Vec<u8> = []
 }
 
 priv struct VmSnapshot {
+    /// The session it was made from, and its number there.
+    priv owner: u64
+    priv image: u64
     priv machine: Machine
     priv yielded_site: i64
     priv last_call_ret_ty: Option<lina.check.Ty>
@@ -129,17 +138,64 @@ priv fn hot_image_prefix() -> Option<(u64, bool)> {
     .Some((prefix, first_ever))
 }
 
-priv fn claim_existing_kit_registry(prefix: u64) -> Option<(std.hot.BoxLease<KitRegistry>, KitRegistry)> {
+/// The first kit registry of this image in a slot from `from` on.
+priv fn next_kit_registry(prefix: u64, from: u64) -> Option<u64> {
     let limit: u64 = if std.os.target() is .Wasm { 1024u64 } else { 65536u64 }
     let gen1: u64 = 1u64 << 16u64
-    for slot in 1u64..limit {
+    for slot in from..limit {
         let candidate = prefix | gen1 | slot
         match std.hot.try_box_ticket<KitRegistry>(candidate, KIT_REGISTRY_KEY) {
-            .Claimed(ticket) => return .Some(std.hot.box_open(move ticket))
-            .Busy | .Invalid => {}
+            .Claimed(ticket) => {
+                let (lease, reg) = std.hot.box_open(move ticket)
+                std.hot.box_restore(move lease, move reg)
+                return .Some(candidate)
+            }
+            .Busy => return .Some(candidate)
+            .Invalid => {}
         }
     }
     .None
+}
+
+/// Runs `f` on the kits of a registry. Another thread holds it only for one such call, so a
+/// busy one is tried again. The registry is opened here and not returned from a helper,
+/// because taking it out of an `Option` copies the source of every kit.
+priv fn with_kits<R>(handle: u64, f: |mut Map<str, str>| -> R) -> Option<R> {
+    for _ in 0u64..1000000u64 {
+        match std.hot.try_box_ticket<KitRegistry>(handle, KIT_REGISTRY_KEY) {
+            .Claimed(ticket) => {
+                let (lease, reg) = std.hot.box_open(move ticket)
+                let out = f(mut reg.kits)
+                std.hot.box_restore(move lease, move reg)
+                return .Some(out)
+            }
+            .Busy => {}
+            .Invalid => return .None
+        }
+    }
+    .None
+}
+
+/// The kit registry of this image. The first use makes it, so later searches find it in one of
+/// the first slots and do not probe the whole table.
+priv fn kit_registry() -> Option<u64> {
+    let .Some((prefix, first_ever)) = hot_image_prefix() else { return .None }
+    if !first_ever {
+        if next_kit_registry(prefix, 1) is .Some(handle) { return .Some(handle) }
+    }
+    if !new_kit_registry() { return .None }
+    let first = next_kit_registry(prefix, 1) ?? return .None
+    // Two threads can each make one at the same moment. The first slot takes what the others hold.
+    let from = (first & 0xFFFFu64) + 1
+    while next_kit_registry(prefix, from) is .Some(other) {
+        from = (other & 0xFFFFu64) + 1
+        let extra: Map<str, str> = with_kits(other, { mut kits => std.mem.take(mut kits) }) ?? Map.new()
+        for (path, text) in move extra.entries() {
+            let _ = with_kits(first, { mut kits => kits.insert(path.clone(), text.clone()) })
+        }
+        let _ = std.hot.try_box_drop<KitRegistry>(other)
+    }
+    .Some(first)
 }
 
 priv fn normalize_kit_virtual_path(raw: str) -> Option<str> {
@@ -162,19 +218,19 @@ priv fn normalize_kit_virtual_path(raw: str) -> Option<str> {
 
 priv fn register_kit_impl(raw_path: str, src_text: str) -> i32 {
     let .Some(vpath) = normalize_kit_virtual_path(raw_path) else { return -1 }
-    let .Some((prefix, first_ever)) = hot_image_prefix() else { return -2 }
-    if !first_ever {
-        if claim_existing_kit_registry(prefix) is .Some((lease, reg)) {
-            reg.kits.insert(move vpath, src_text.clone())
-            std.hot.box_restore(move lease, move reg)
-            return 0
-        }
-    }
+    let .Some(handle) = kit_registry() else { return -2 }
+    let done = with_kits(handle, { mut kits =>
+        kits.insert(vpath.clone(), src_text.clone())
+        true
+    })
+    if done.is_some() { 0 } else { -2 }
+}
+
+/// Puts an empty registry in a slot of the first generation, where `next_kit_registry` looks.
+priv fn new_kit_registry() -> bool {
     let parked: Vec<u64> = []
     let created = false
-    let initial = KitRegistry {}
-    initial.kits.insert(move vpath, src_text.clone())
-    let pending: Option<KitRegistry> = .Some(move initial)
+    let pending: Option<KitRegistry> = .Some(KitRegistry {})
     while pending is .Some(next_reg) {
         pending = .None
         match std.hot.try_box_new_shared_with_key<KitRegistry>(move next_reg, KIT_REGISTRY_KEY) {
@@ -198,32 +254,33 @@ priv fn register_kit_impl(raw_path: str, src_text: str) -> i32 {
     for old in parked {
         let _ = std.hot.try_box_drop<KitRegistry>(old)
     }
-    if created { 0 } else { -2 }
+    created
 }
 
 priv fn clear_kits_impl() {
-    let .Some((prefix, first_ever)) = hot_image_prefix() else { return }
-    if first_ever { return }
-    if claim_existing_kit_registry(prefix) is .Some((lease, reg)) {
-        reg.kits.clear()
-        std.hot.box_restore(move lease, move reg)
-    }
+    let .Some(handle) = kit_registry() else { return }
+    let _ = with_kits(handle, { mut kits =>
+        kits.clear()
+        true
+    })
 }
 
-priv fn snapshot_registered_kits() -> Map<str, str> {
-    let .Some((prefix, first_ever)) = hot_image_prefix() else { return Map.new() }
-    if first_ever { return Map.new() }
-    if claim_existing_kit_registry(prefix) is .Some((lease, reg)) {
-        let copy = reg.kits.clone()
-        std.hot.box_restore(move lease, move reg)
-        return copy
+/// The virtual paths of the registered kits.
+priv fn registered_paths(registry: Option<u64>) -> Vec<str> {
+    let paths: Vec<str> = []
+    if registry is .Some(handle) {
+        let _ = with_kits(handle, { mut kits =>
+            for path in kits.keys_view() { paths.push(path.clone()) }
+            true
+        })
     }
-    Map.new()
+    paths
 }
 
-priv fn lookup_virtual_kit(registered: Map<str, str>, req_path: str) -> Option<str> {
-    if registered.get_cloned(req_path) is .Some(src) {
-        return .Some(src)
+priv fn lookup_virtual_kit(registry: Option<u64>, req_path: str) -> Option<str> {
+    if registry is .Some(handle) {
+        let source = with_kits(handle, { mut kits => kits.get_cloned(req_path) }) ?? .None
+        if source.is_some() { return source }
     }
     lookup_embedded_std_kit(req_path)
 }
@@ -234,9 +291,10 @@ priv fn load_virtual_program(
     strict_uses: bool,
     implicit_ui_fallback: bool = false,
 ) -> lina.load.LoadedProgram {
-    let registered = snapshot_registered_kits()
+    let registry = kit_registry()
+    let registered = registered_paths(registry)
     let std_kits = embedded_std_kit_names()
-    for k in registered.keys_view() {
+    for k in registered {
         if k.starts_with("/std/") && k.ends_with(".lina") && k.len() > 10u64 {
             let name = k[5u64..k.len() - 5u64].clone()
             if !name.contains("/") && !std_kits.contains(name) {
@@ -259,7 +317,7 @@ priv fn load_virtual_program(
         extra_ui,
     )
     while loader.next_request() is .Some(req_path) {
-        loader.supply(req_path, lookup_virtual_kit(registered, req_path))
+        loader.supply(req_path, lookup_virtual_kit(registry, req_path))
     }
     loader.finish()
 }
@@ -329,46 +387,64 @@ priv struct InspectCheckJson {
     priv message: Option<str>
 }
 
-priv fn clone_machine(m: Machine) -> Machine {
-    let heap_copy: Vec<Vec<Value>> = Vec.with_capacity(m.heap.len())
-    for r in m.heap { heap_copy.push(r.clone()) }
-    Machine {
-        random_state: m.random_state
-        system_random_state: m.system_random_state
-        regs: m.regs.clone()
-        stack: m.stack.clone()
-        heap: move heap_copy
-        exclusive: m.exclusive.clone()
-        indexes: m.indexes.clone()
-        index_slots: m.index_slots.clone()
-        pc: m.pc
-        base: m.base
-        depth: m.depth
-        active_entry: m.active_entry
-        passed: m.passed
-        resume: m.resume
-        check_at: m.check_at
-        world_rows: m.world_rows
-        sweep_at: m.sweep_at
-        copied_cells: m.copied_cells
-        total_copied_cells: m.total_copied_cells
-        fault: m.fault
-        fuel: m.fuel
-        total_ops: m.total_ops
-        trace_enabled: m.trace_enabled
-        path_enabled: m.path_enabled
-        hit_counts: m.hit_counts.clone()
-        call_edges: m.call_edges.clone()
-        trace_path: m.trace_path.clone()
-        path_seq: m.path_seq
-        in_call: m.in_call
-        call_floor: m.call_floor
-        saved_pc: m.saved_pc
-        saved_base: m.saved_base
-        saved_entry: m.saved_entry
-        call_result: m.call_result.clone()
-        pending_yield_reg: m.pending_yield_reg
+/// Makes `m` equal to `image` and returns how many rows that copied. The rows of `m` below
+/// `m.clean` must be those of `image` already: they stay. Afterwards no row is private to `m`,
+/// so the first write to one copies it, and the kept rows are right for the next restore.
+priv fn restore_machine(mut m: Machine, image: Machine) -> u64 {
+    let keep = std.num.min(m.clean, image.heap.len().to_i64())
+    rewind_rows(mut m, keep)
+    m.exclusive.clear()
+    for i in keep.to_u64()..image.heap.len() { m.heap.push(image.heap[i].clone()) }
+    for side in image.sides {
+        if side.row >= keep {
+            m.sides.push(side.clone())
+            let _ = link_side(mut m)
+        }
     }
+    m.clean = m.heap.len().to_i64()
+    m.random_state = image.random_state
+    m.system_random_state = image.system_random_state
+    m.regs = image.regs.clone()
+    m.stack = image.stack.clone()
+    m.pc = image.pc
+    m.base = image.base
+    m.depth = image.depth
+    m.active_entry = image.active_entry
+    m.passed = image.passed
+    m.resume = image.resume
+    m.check_at = image.check_at
+    m.world_rows = image.world_rows
+    m.sweep_at = image.sweep_at
+    m.copied_cells = image.copied_cells
+    m.total_copied_cells = image.total_copied_cells
+    m.fault = image.fault
+    m.fuel = image.fuel
+    m.total_ops = image.total_ops
+    m.trace_enabled = image.trace_enabled
+    m.path_enabled = image.path_enabled
+    m.hit_counts = image.hit_counts.clone()
+    m.call_edges = image.call_edges.clone()
+    m.trace_path = image.trace_path.clone()
+    m.path_seq = image.path_seq
+    m.in_call = image.in_call
+    m.call_floor = image.call_floor
+    m.saved_pc = image.saved_pc
+    m.saved_base = image.saved_base
+    m.saved_entry = image.saved_entry
+    m.call_result = image.call_result.clone()
+    m.pending_yield_reg = image.pending_yield_reg
+    image.heap.len() - keep.to_u64()
+}
+
+/// Copies the live rows of `m`. The copy and `m` share none of them, but `m` then counts as
+/// unchanged since it, so `restore_machine` can go back to it without copying every row.
+priv fn machine_image(mut m: Machine) -> Machine {
+    compact_rows(mut m)
+    m.exclusive.clear()
+    m.clean = m.heap.len().to_i64()
+    let image = new_machine(0, 0)
+    let _ = restore_machine(mut image, m)
+    image
 }
 
 priv fn clone_events(evs: [Event]) -> Vec<Event> {
@@ -518,12 +594,12 @@ priv fn bridge_host_invoke(
     for i in 0..args.len() {
         let pty: Option<lina.check.Ty> = if i < site.param_tys.len() { .Some(site.param_tys[i].clone()) } else { .None }
         let tv = vm_value_to_tlv(args[i], heap, pty, defs, true, mut bulk, site.open_args.lookup(i)) catch {
-            TlvError { message } => return HostOutcome { code: -3, rows: [], root: string_value("TLV encode error: $message") }
+            TlvError { message } => return HostOutcome { code: -3, rows: [], packs: [], root: string_value("TLV encode error: $message") }
         }
         tlv_args.push(move tv)
     }
     let req_bytes = tlv_encode_args(tlv_args) catch {
-        TlvError { message } => return HostOutcome { code: -3, rows: [], root: string_value("TLV args encode error: $message") }
+        TlvError { message } => return HostOutcome { code: -3, rows: [], packs: [], root: string_value("TLV args encode error: $message") }
     }
     let req_opt: Option<[u8]> = if req_bytes.is_empty() { .None } else { .Some(req_bytes.view_of()) }
     let bulk_opt: Option<[u8]> = if bulk.is_empty() { .None } else { .Some(bulk.view_of()) }
@@ -573,17 +649,11 @@ priv fn bridge_host_invoke(
 priv fn decode_host_reply(site: HostSite, defs: JsonDefs, heap: [Vec<Value>], status: i32, payload: [u8]) -> HostOutcome {
     if status == 0 {
         if payload.is_empty() {
-            return HostOutcome { code: 0, rows: [], root: whole(0) }
+            return HostOutcome { code: 0, rows: [], packs: [], root: whole(0) }
         }
-        let rows: Vec<Vec<Value>> = []
-        let decoded = try {
-            let tlv = tlv_decode(payload)?
-            if site.generic_ret { tlv = checked_reply(tlv, site.ret_ty)? }
-            tlv_to_vm_value(tlv, .Some(site.ret_ty.clone()), defs, [], heap.len().to_i64(), mut rows)?
-        }
-        return match decoded {
-            .Ok(val) => HostOutcome { code: 0, rows, root: val }
-            .Err(TlvError { message }) => HostOutcome { code: -3, rows: [], root: string_value("TLV decode error: $message") }
+        return match read_outcome(site, defs, heap, payload, site.generic_ret) {
+            .Ok((root, got)) => HostOutcome { code: 0, rows: move got.rows, packs: move got.packs, root }
+            .Err(TlvError { message }) => HostOutcome { code: -3, rows: [], packs: [], root: string_value("TLV decode error: $message") }
         }
     }
 
@@ -591,34 +661,36 @@ priv fn decode_host_reply(site: HostSite, defs: JsonDefs, heap: [Vec<Value>], st
         let err_msg = decode_error_payload(payload, "host call raised an error")
         let err_val = string_value(err_msg)
         err_val.kind = .Error
-        return HostOutcome { code: 1, rows: [], root: err_val }
+        return HostOutcome { code: 1, rows: [], packs: [], root: err_val }
     }
 
     if status == 2 {
         if payload.is_empty() {
-            return HostOutcome { code: 2, rows: [], root: whole(0) }
+            return HostOutcome { code: 2, rows: [], packs: [], root: whole(0) }
         }
-        let rows: Vec<Vec<Value>> = []
-        let decoded = try {
-            let tlv = tlv_decode(payload)?
-            tlv_to_vm_value(tlv, .Some(site.ret_ty.clone()), defs, [], heap.len().to_i64(), mut rows)?
-        }
-        return match decoded {
-            .Ok(val) => HostOutcome { code: 2, rows, root: val }
-            .Err(TlvError { message }) => HostOutcome { code: -3, rows: [], root: string_value("TLV yield decode error: $message") }
+        return match read_outcome(site, defs, heap, payload, false) {
+            .Ok((root, got)) => HostOutcome { code: 2, rows: move got.rows, packs: move got.packs, root }
+            .Err(TlvError { message }) => HostOutcome { code: -3, rows: [], packs: [], root: string_value("TLV yield decode error: $message") }
         }
     }
 
     let fault_msg = decode_error_payload(payload, "host fault ($status)")
-    HostOutcome { code: status.to_i64(), rows: [], root: string_value(fault_msg) }
+    HostOutcome { code: status.to_i64(), rows: [], packs: [], root: string_value(fault_msg) }
+}
+
+priv fn read_outcome(site: HostSite, defs: JsonDefs, heap: [Vec<Value>], payload: [u8], checked: bool) -> Result<(Value, HostRows), TlvError> {
+    try {
+        let got = HostRows { base: heap.len().to_i64() }
+        let root = read_reply(payload, site.ret_ty, checked, defs, mut got)?
+        (root, got)
+    }
 }
 
 priv fn decode_error_payload(payload: [u8], fallback: str) -> str {
     if payload.is_empty() { return fallback.clone() }
-    if payload[0] == vm.tlv.TLV_UTF8.to_u8() {
-        if (try tlv_decode(payload)) is .Ok(.Utf8(s)) {
-            return s
-        }
+    if payload[0] == 4 {
+        let got = HostRows { base: 0 }
+        if (try read_reply(payload, .Str, true, JsonDefs {}, mut got)) is .Ok(text) { return text.text.clone() }
     }
     if (try std.text.from_utf8_slice(payload)) is .Ok(raw) {
         if !raw.is_empty() { return raw }
@@ -792,7 +864,9 @@ pub fn vm_clear_kits() {
 /// Returns a non-zero generational `u64` handle on success, or `0` on refusal (writing the
 /// UTF-8 diagnostic into `diag_out`).
 @export("lina_vm_compile")
-pub fn vm_compile(src: [u8], runtime_tag: u32, mut diag_out: [u8]) -> u64 {
+pub fn vm_compile(src: [u8], runtime_tag: u32, mut diag_out: [u8]) -> u64 { vm_compile_impl(src, runtime_tag, mut diag_out) }
+
+priv fn vm_compile_impl(src: [u8], runtime_tag: u32, mut diag_out: [u8]) -> u64 {
     let .Ok(input) = try std.text.from_utf8_slice(src) else {
         let _ = write_trunc_bytes(mut diag_out, std.bytes.of_str("invalid UTF-8 source\n"))
         return 0u64
@@ -876,12 +950,7 @@ pub fn vm_resume(vm_id: u64, session_ctx: u64, step_mode: u32, mut out: [u8]) ->
     } else if res.state == 3 {
         // A previously yielded `lina_vm_call` finished during `lina_vm_resume`:
         // write the encoded TLV return value into `out` when space permits.
-        let bulk: Vec<u8> = []
-        let rty = sbox.slots[0].last_call_ret_ty.clone()
-        if (try {
-            let tv = vm_value_to_tlv(sbox.slots[0].machine.call_result, sbox.slots[0].machine.heap, rty, sbox.slots[0].program.json, false, mut bulk)?
-            tlv_encode(tv)?
-        }) is .Ok(tlv_bytes) {
+        if (try call_result_tlv(mut sbox.slots[0])) is .Ok(tlv_bytes) {
             if tlv_bytes.len() <= out.len() {
                 let _ = std.slice.copy_bytes(mut out, tlv_bytes)
             }
@@ -925,9 +994,55 @@ pub fn vm_call(
         return -1
     }
 
-    let rc: i32 = call_on_session(mut sbox.slots[0], session_ctx, name, args_tlv, mut resp_out)
+    let answer = call_on_session(mut sbox.slots[0], session_ctx, name, args_tlv)
     let _ = std.hot.try_box_put<SessionBox>(vm_id, move sbox)
-    rc
+    let failure = match answer {
+        .Yielded => return 0
+        .Done(bytes) => {
+            if bytes.len() <= resp_out.len() { return write_exact_or_zero(mut resp_out, bytes) }
+            "response buffer too small (${bytes.len()} > ${resp_out.len()})"
+        }
+        .Failed(text) => text.clone()
+    }
+    let n = write_trunc_bytes(mut resp_out, std.bytes.of_str(failure))
+    if n > 0 { -n } else { -1 }
+}
+
+/// What a call into a session came to.
+priv enum CallAnswer {
+    /// The encoded result.
+    Done(Vec<u8>)
+    /// A host call yielded. `lina_vm_resume` finishes the call.
+    Yielded
+    Failed(str)
+}
+
+/// Encodes a value of the machine, with no bulk buffer beside it.
+priv fn value_tlv(mut m: Machine, v: Value, ty: Option<lina.check.Ty>, defs: JsonDefs) -> Vec<u8> fails { TlvError } {
+    settle_value(mut m, v)
+    let bulk: Vec<u8> = []
+    tlv_encode(vm_value_to_tlv(v, m.heap, ty, defs, false, mut bulk)?)?
+}
+
+priv fn call_result_tlv(mut s: VmSession) -> Vec<u8> fails { TlvError } {
+    let result = s.machine.call_result.clone()
+    value_tlv(mut s.machine, result, s.last_call_ret_ty, s.program.json)?
+}
+
+/// Reads an argument frame into `got`, as the parameter types of the function `name`.
+priv fn read_args(name: str, frame: [u8], params: [lina.check.Ty], defs: JsonDefs, mut got: HostRows) -> Vec<Value> fails { TlvError } {
+    let (at, count) = args_frame(frame) catch { TlvError { message } => fail TlvError { message: "TLV args error: $message" } }
+    if count != params.len() {
+        fail TlvError { message: "`$name` expects ${params.len()} argument(s), got $count" }
+    }
+    let args: Vec<Value> = Vec.with_capacity(count)
+    for i in 0..count {
+        args.push(read_tlv(frame, mut at, params[i], false, defs, [], 0, mut got) catch {
+            TlvError { message } => fail TlvError { message: "TLV arg $i error: $message" }
+        })
+    }
+    if at != frame.len() { fail TlvError { message: "TLV args error: trailing bytes after TLV argument list" } }
+    args
 }
 
 priv fn call_on_session(
@@ -935,47 +1050,20 @@ priv fn call_on_session(
     session_ctx: u64,
     name: str,
     args_tlv: [u8],
-    mut resp_out: [u8],
-) -> i32 needs { Plugins, HostBridge } {
+) -> CallAnswer needs { Plugins, HostBridge } {
     if s.machine.in_call || s.machine.pending_yield_reg >= 0 {
-        let n = write_trunc_bytes(mut resp_out, std.bytes.of_str("cannot invoke `$name` while VM session is yielded"))
-        return if n > 0 { -n } else { -1 }
+        return .Failed("cannot invoke `$name` while VM session is yielded")
     }
-    let .Some(callable_view) = s.program.callable_fns.get_view(name) else {
-        let n = write_trunc_bytes(mut resp_out, std.bytes.of_str("no callable function `$name`"))
-        return if n > 0 { -n } else { -1 }
+    let .Some(callable) = s.program.callable_fns.get_view(name) else {
+        return .Failed("no callable function `$name`")
     }
-    let entry_idx = callable_view.entry
-    let param_tys = callable_view.param_tys.clone()
-    let ret_ty = callable_view.ret_ty.clone()
-
-    let decoded_args = tlv_decode_args(args_tlv) catch {
-        TlvError { message } => {
-            let n = write_trunc_bytes(mut resp_out, std.bytes.of_str("TLV args error: $message"))
-            return if n > 0 { -n } else { -1 }
-        }
+    let entry_idx = callable.entry
+    let ret_ty = callable.ret_ty.clone()
+    let got = HostRows { base: s.machine.heap.len().to_i64() }
+    let vm_args = read_args(name, args_tlv, callable.param_tys, s.program.json, mut got) catch {
+        TlvError { message } => return .Failed(message.clone())
     }
-    if decoded_args.len() != param_tys.len() {
-        let n = write_trunc_bytes(
-            mut resp_out,
-            std.bytes.of_str("`$name` expects ${param_tys.len()} argument(s), got ${decoded_args.len()}"),
-        )
-        return if n > 0 { -n } else { -1 }
-    }
-
-    let new_rows: Vec<Vec<Value>> = []
-    let vm_args: Vec<Value> = Vec.with_capacity(decoded_args.len())
-    let base_row = s.machine.heap.len().to_i64()
-    for i in 0..decoded_args.len() {
-        let val = tlv_to_vm_value(decoded_args[i], .Some(param_tys[i].clone()), s.program.json, [], base_row, mut new_rows) catch {
-            TlvError { message } => {
-                let n = write_trunc_bytes(mut resp_out, std.bytes.of_str("TLV arg $i error: $message"))
-                return if n > 0 { -n } else { -1 }
-            }
-        }
-        vm_args.push(move val)
-    }
-    for r in move new_rows { s.machine.heap.push(move r) }
+    adopt_rows(mut s.machine, mut got.rows, mut got.packs)
 
     let entry = s.program.entries[entry_idx.to_u64()]
     let g_count = s.program.globals.len().to_i64()
@@ -1001,9 +1089,7 @@ priv fn call_on_session(
     s.last_fault = ""
 
     let res = run_session_step(mut s, session_ctx, STEP_RUN)
-    if res.state == 1 {
-        return 0
-    }
+    if res.state == 1 { return .Yielded }
     if res.state < 0 {
         s.machine.pc = s.machine.saved_pc
         s.machine.base = s.machine.saved_base
@@ -1012,33 +1098,14 @@ priv fn call_on_session(
         s.machine.in_call = false
         let diag = fault_reason(res.fault, s.last_fault)
         s.last_fault = diag.clone()
-        let n = write_trunc_bytes(mut resp_out, std.bytes.of_str(diag))
-        return if n > 0 { -n } else { -1 }
+        return .Failed(diag)
     }
-
     if ret_ty is .Fallible(_) && s.machine.call_result.kind is .Error {
-        let n = write_trunc_bytes(mut resp_out, std.bytes.of_str(s.machine.call_result.text))
-        return if n > 0 { -n } else { -1 }
+        return .Failed(s.machine.call_result.text.clone())
     }
-
-    let dummy_bulk: Vec<u8> = []
-    let encoded = try {
-        let tlv_val = vm_value_to_tlv(s.machine.call_result, s.machine.heap, .Some(ret_ty), s.program.json, false, mut dummy_bulk)?
-        tlv_encode(tlv_val)?
-    }
-    match encoded {
-        .Ok(bytes) => {
-            if bytes.len() > resp_out.len() {
-                let n = write_trunc_bytes(mut resp_out, std.bytes.of_str("response buffer too small (${bytes.len()} > ${resp_out.len()})"))
-                return if n > 0 { -n } else { -1 }
-            }
-            let _ = std.slice.copy_bytes(mut resp_out, bytes)
-            bytes.len().to_i32()
-        }
-        .Err(TlvError { message }) => {
-            let n = write_trunc_bytes(mut resp_out, std.bytes.of_str("TLV result encode error: $message"))
-            if n > 0 { -n } else { -1 }
-        }
+    match (try call_result_tlv(mut s)) {
+        .Ok(bytes) => .Done(bytes)
+        .Err(TlvError { message }) => .Failed("TLV result encode error: $message")
     }
 }
 
@@ -1051,8 +1118,13 @@ pub fn vm_snapshot(vm_id: u64) -> u64 {
         let _ = std.hot.try_box_put<SessionBox>(vm_id, move sbox)
         return 0u64
     }
+    let image = sbox.slots[0].images + 1
+    sbox.slots[0].images = image
+    sbox.slots[0].image = image
     let snap = VmSnapshot {
-        machine: clone_machine(sbox.slots[0].machine)
+        owner: vm_id
+        image
+        machine: machine_image(mut sbox.slots[0].machine)
         yielded_site: sbox.slots[0].yielded_site
         last_call_ret_ty: sbox.slots[0].last_call_ret_ty.clone()
         breakpoints: sbox.slots[0].breakpoints.clone()
@@ -1072,7 +1144,28 @@ pub fn vm_snapshot(vm_id: u64) -> u64 {
     }
 }
 
+/// Puts the session `vm_id` back to `snap`. Returns how many heap rows that copied.
+priv fn restore_session(mut s: VmSession, vm_id: u64, snap: VmSnapshot) -> u64 {
+    if snap.owner != vm_id || snap.image != s.image { s.machine.clean = 0 }
+    let copied = restore_machine(mut s.machine, snap.machine)
+    s.image = if snap.owner == vm_id { snap.image } else { 0 }
+    s.yielded_site = snap.yielded_site
+    s.last_call_ret_ty = snap.last_call_ret_ty.clone()
+    s.breakpoints = snap.breakpoints.clone()
+    s.stdout = snap.stdout.clone()
+    s.stderr = snap.stderr.clone()
+    s.events = clone_events(snap.events)
+    s.checks = clone_verdicts(snap.checks)
+    s.failed = snap.failed.clone()
+    s.truncated = snap.truncated
+    s.last_fault = snap.last_fault.clone()
+    s.exit_code = snap.exit_code
+    copied
+}
+
 /// Rolls `vm_id` back to `snap_id` (leaving `snap_id` intact so it can be restored again).
+/// Going back to the snapshot that this session last made or restored copies only the rows
+/// that are missing since then, whatever the size of the heap.
 /// Returns `0` on success, `-1` on invalid session or snapshot handle.
 @export("lina_vm_restore")
 pub fn vm_restore(vm_id: u64, snap_id: u64) -> i32 {
@@ -1091,18 +1184,7 @@ pub fn vm_restore(vm_id: u64, snap_id: u64) -> i32 {
         return -1
     }
     let snap = snap_box.slots[0]
-    sbox.slots[0].machine = clone_machine(snap.machine)
-    sbox.slots[0].yielded_site = snap.yielded_site
-    sbox.slots[0].last_call_ret_ty = snap.last_call_ret_ty.clone()
-    sbox.slots[0].breakpoints = snap.breakpoints.clone()
-    sbox.slots[0].stdout = snap.stdout.clone()
-    sbox.slots[0].stderr = snap.stderr.clone()
-    sbox.slots[0].events = clone_events(snap.events)
-    sbox.slots[0].checks = clone_verdicts(snap.checks)
-    sbox.slots[0].failed = snap.failed.clone()
-    sbox.slots[0].truncated = snap.truncated
-    sbox.slots[0].last_fault = snap.last_fault.clone()
-    sbox.slots[0].exit_code = snap.exit_code
+    let _ = restore_session(mut sbox.slots[0], vm_id, snap)
     let _ = std.hot.try_box_put<SessionBox>(vm_id, move sbox)
     let _ = std.hot.try_box_put<SnapshotBox>(snap_id, move snap_box)
     0
@@ -1209,7 +1291,72 @@ priv fn vm_inspect_impl(vm_id: u64, query_kind: u32, arg: [u8], mut out: [u8]) -
         let _ = std.hot.try_box_put<SessionBox>(vm_id, move sbox)
         return -1
     }
-    let rc = inspect_session(mut sbox.slots[0], query_kind, arg, mut out)
+    let rc: i32 = match (try inspect_session(mut sbox.slots[0], query_kind, arg)) {
+        .Ok(bytes) => write_exact_or_zero(mut out, bytes)
+        .Err(InspectError { code }) => code
+    }
+    let _ = std.hot.try_box_put<SessionBox>(vm_id, move sbox)
+    rc
+}
+
+/// The status of a held-reply export for a handle that names no idle session.
+priv const NO_SESSION: i32 = std.i32.MIN
+
+/// Keeps `bytes` in the session for `lina_vm_take_reply` and returns their count, which is
+/// negative when they are an error's text.
+priv fn hold_reply(mut s: VmSession, move bytes: Vec<u8>, ok: bool) -> i32 {
+    let n = bytes.len().to_i32()
+    s.held = move bytes
+    if ok { n } else { -n }
+}
+
+/// Copies the reply that the last `_held` export kept into `out`, and forgets it. Returns its
+/// byte count, `0` when nothing is kept or `out` is too small (the reply then stays), or `-1`
+/// for a bad handle.
+@export("lina_vm_take_reply")
+pub fn vm_take_reply(vm_id: u64, mut out: [u8]) -> i32 { vm_take_reply_impl(vm_id, mut out) }
+
+priv fn vm_take_reply_impl(vm_id: u64, mut out: [u8]) -> i32 {
+    let .Some(sbox) = std.hot.try_box_take<SessionBox>(vm_id) else { return -1 }
+    let rc = if sbox.slots.is_empty() { -1 } else { write_exact_or_zero(mut out, sbox.slots[0].held) }
+    if rc > 0 { sbox.slots[0].held = [] }
+    let _ = std.hot.try_box_put<SessionBox>(vm_id, move sbox)
+    rc
+}
+
+/// `lina_vm_call` for a reply of any size: the call runs once, and the session keeps its reply
+/// for `lina_vm_take_reply`. Returns the byte count of the TLV result, `0` if the call yielded,
+/// the negative byte count of the error text, or `INT32_MIN` for a bad handle.
+@export("lina_vm_call_held")
+pub fn vm_call_held(vm_id: u64, session_ctx: u64, fn_name: [u8], args_tlv: [u8]) -> i32 needs { Plugins, HostBridge } {
+    let .Some(sbox) = std.hot.try_box_take<SessionBox>(vm_id) else { return NO_SESSION }
+    let rc = if sbox.slots.is_empty() { NO_SESSION } else {
+        let answer = match (try std.text.from_utf8_slice(fn_name)) {
+            .Ok(name) => call_on_session(mut sbox.slots[0], session_ctx, name, args_tlv)
+            .Err(_) => CallAnswer.Failed("invalid UTF-8 function name")
+        }
+        match move answer {
+            .Yielded => 0
+            .Done(bytes) => hold_reply(mut sbox.slots[0], move bytes, true)
+            .Failed(text) => hold_reply(mut sbox.slots[0], std.bytes.of_str(if text.is_empty() { "error" } else { text }), false)
+        }
+    }
+    let _ = std.hot.try_box_put<SessionBox>(vm_id, move sbox)
+    rc
+}
+
+/// `lina_vm_inspect` for a reply of any size: the session keeps it for `lina_vm_take_reply`.
+/// Returns its byte count, or `<0` on an invalid handle or query. A trace that is taken this
+/// way is never lost to a short buffer.
+@export("lina_vm_inspect_held")
+pub fn vm_inspect_held(vm_id: u64, query_kind: u32, arg: [u8]) -> i32 {
+    let .Some(sbox) = std.hot.try_box_take<SessionBox>(vm_id) else { return -1 }
+    let rc = if sbox.slots.is_empty() { -1 } else {
+        match (try inspect_session(mut sbox.slots[0], query_kind, arg)) {
+            .Ok(bytes) => hold_reply(mut sbox.slots[0], move bytes, true)
+            .Err(InspectError { code }) => code
+        }
+    }
     let _ = std.hot.try_box_put<SessionBox>(vm_id, move sbox)
     rc
 }
@@ -1221,7 +1368,10 @@ pub fn vm_inspect(vm_id: u64, query_kind: u32, arg: [u8], mut out: [u8]) -> i32 
     vm_inspect_impl(vm_id, query_kind, arg, mut out)
 }
 
-priv fn inspect_session(mut s: VmSession, query_kind: u32, arg: [u8], mut out: [u8]) -> i32 {
+@derive(Copy)
+priv struct InspectError { priv code: i32 }
+
+priv fn inspect_session(mut s: VmSession, query_kind: u32, arg: [u8]) -> Vec<u8> fails { InspectError } {
     match query_kind {
         0u32 => {
             let cur_line = line_of_pc(s.pc_lines, s.machine.pc)
@@ -1242,7 +1392,7 @@ priv fn inspect_session(mut s: VmSession, query_kind: u32, arg: [u8], mut out: [
                 fault: s.last_fault.clone()
             }
             let json = std.json.encode(summary)
-            write_exact_or_zero(mut out, std.bytes.of_str(json))
+            std.bytes.of_str(json)
         }
         1u32 => {
             let vars: Vec<InspectVarJson> = []
@@ -1253,6 +1403,7 @@ priv fn inspect_session(mut s: VmSession, query_kind: u32, arg: [u8], mut out: [
                     if !seen.insert(lname.clone()) { continue }
                     let reg_idx = (g_count + s.machine.base + rel_reg).to_u64()
                     if reg_idx < s.machine.regs.len() {
+                        settle_register(mut s.machine, reg_idx.to_i64())
                         let v = s.machine.regs[reg_idx]
                         vars.push(InspectVarJson {
                             name: lname.clone()
@@ -1265,6 +1416,7 @@ priv fn inspect_session(mut s: VmSession, query_kind: u32, arg: [u8], mut out: [
                 for (gname, reg_pos) in s.program.global_names {
                     let idx = reg_pos.to_u64()
                     if idx < s.machine.regs.len() {
+                        settle_register(mut s.machine, reg_pos)
                         let v = s.machine.regs[idx]
                         vars.push(InspectVarJson {
                             name: gname.clone()
@@ -1274,7 +1426,7 @@ priv fn inspect_session(mut s: VmSession, query_kind: u32, arg: [u8], mut out: [
                     }
                 }
             }
-            write_exact_or_zero(mut out, std.bytes.of_str(std.json.encode(vars)))
+            std.bytes.of_str(std.json.encode(vars))
         }
         2u32 => {
             let frames: Vec<InspectFrameJson> = []
@@ -1296,33 +1448,26 @@ priv fn inspect_session(mut s: VmSession, query_kind: u32, arg: [u8], mut out: [
                     line: line_of_pc(s.pc_lines, caller_pc)
                 })
             }
-            write_exact_or_zero(mut out, std.bytes.of_str(std.json.encode(frames)))
+            std.bytes.of_str(std.json.encode(frames))
         }
         3u32 | 4u32 => {
-            let .Ok(gname) = try std.text.from_utf8_slice(arg) else { return -2 }
+            let .Ok(gname) = try std.text.from_utf8_slice(arg) else { fail InspectError { code: -2 } }
             for (name, reg_pos) in s.program.global_names {
                 if name == gname && reg_pos.to_u64() < s.machine.regs.len() {
-                    let val = s.machine.regs[reg_pos.to_u64()]
+                    settle_register(mut s.machine, reg_pos)
+                    let val = s.machine.regs[reg_pos.to_u64()].clone()
                     if query_kind == INSPECT_GLOBAL_JSON {
                         let info = InspectVarJson {
                             name: name.clone()
                             kind: kind_label(val.kind)
                             value: display(s.machine.heap, val)
                         }
-                        return write_exact_or_zero(mut out, std.bytes.of_str(std.json.encode(info)))
+                        return std.bytes.of_str(std.json.encode(info))
                     }
-                    let bulk: Vec<u8> = []
-                    let encoded = try {
-                        let tv = vm_value_to_tlv(val, s.machine.heap, .None, s.program.json, false, mut bulk)?
-                        tlv_encode(tv)?
-                    }
-                    return match encoded {
-                        .Ok(bytes) => write_exact_or_zero(mut out, bytes)
-                        .Err(_) => -3
-                    }
+                    return value_tlv(mut s.machine, val, .None, s.program.json) catch { _ => fail InspectError { code: -3 } }
                 }
             }
-            -2
+            fail InspectError { code: -2 }
         }
         5u32 => {
             let pcs: Vec<InspectTracePcJson> = Vec.with_capacity(s.program.tape.len())
@@ -1350,7 +1495,7 @@ priv fn inspect_session(mut s: VmSession, query_kind: u32, arg: [u8], mut out: [
                 fns.push(InspectTraceFnJson { id: fid, name: ename, line: eline, pc: epc })
             }
             let map_json = std.json.encode(InspectTraceMapJson { pcs, fns })
-            write_exact_or_zero(mut out, std.bytes.of_str(map_json))
+            std.bytes.of_str(map_json)
         }
         6u32 => {
             let enable = arg.is_empty() || arg[0] != 0u8
@@ -1364,20 +1509,20 @@ priv fn inspect_session(mut s: VmSession, query_kind: u32, arg: [u8], mut out: [
                 s.machine.trace_path.clear()
                 s.machine.path_seq = 0
             }
-            write_exact_or_zero(mut out, std.bytes.of_str("ok"))
+            std.bytes.of_str("ok")
         }
         7u32 => {
             let packed = pack_trace_buffer(mut s.machine)
-            write_exact_or_zero(mut out, packed)
+            packed
         }
         8u32 => {
             s.breakpoints = parse_breakpoints_arg(arg)
-            write_exact_or_zero(mut out, std.bytes.of_str("ok"))
+            std.bytes.of_str("ok")
         }
         9u32 => {
             let reg = s.machine.pending_yield_reg
             if reg < 0 || reg.to_u64() >= s.machine.regs.len() {
-                return -2
+                fail InspectError { code: -2 }
             }
             if !arg.is_empty() && arg[0] == 0xFFu8 {
                 let msg = std.text.from_utf8_slice(arg[1..arg.len()]) ?? "async host error"
@@ -1386,24 +1531,20 @@ priv fn inspect_session(mut s: VmSession, query_kind: u32, arg: [u8], mut out: [
                 s.machine.regs[reg.to_u64()] = err_val
                 s.machine.pending_yield_reg = -1
                 s.yielded_site = -1
-                return write_exact_or_zero(mut out, std.bytes.of_str("ok"))
+                return std.bytes.of_str("ok")
             }
             let rty: Option<lina.check.Ty> = if s.yielded_site >= 0 && s.yielded_site.to_u64() < s.program.host_sites.len() {
                 .Some(s.program.host_sites[s.yielded_site.to_u64()].ret_ty.clone())
             } else {
                 .None
             }
-            let new_rows: Vec<Vec<Value>> = []
-            let decoded = try {
-                let tv = tlv_decode(arg)?
-                tlv_to_vm_value(tv, rty, s.program.json, [], s.machine.heap.len().to_i64(), mut new_rows)?
-            }
-            let .Ok(val) = decoded else { return -3 }
-            for r in move new_rows { s.machine.heap.push(move r) }
+            let got = HostRows { base: s.machine.heap.len().to_i64() }
+            let val = read_reply(arg, rty ?? .Error, false, s.program.json, mut got) catch { _ => fail InspectError { code: -3 } }
+            adopt_rows(mut s.machine, mut got.rows, mut got.packs)
             s.machine.regs[reg.to_u64()] = val
             s.machine.pending_yield_reg = -1
             s.yielded_site = -1
-            write_exact_or_zero(mut out, std.bytes.of_str("ok"))
+            std.bytes.of_str("ok")
         }
         10u32 => {
             let items: Vec<InspectCheckJson> = Vec.with_capacity(s.checks.len())
@@ -1417,20 +1558,10 @@ priv fn inspect_session(mut s: VmSession, query_kind: u32, arg: [u8], mut out: [
                     message: chk.message.clone()
                 })
             }
-            write_exact_or_zero(mut out, std.bytes.of_str(std.json.encode(items)))
+            std.bytes.of_str(std.json.encode(items))
         }
-        11u32 => {
-            let bulk: Vec<u8> = []
-            let encoded = try {
-                let tv = vm_value_to_tlv(s.machine.call_result, s.machine.heap, s.last_call_ret_ty, s.program.json, false, mut bulk)?
-                tlv_encode(tv)?
-            }
-            match encoded {
-                .Ok(bytes) => write_exact_or_zero(mut out, bytes)
-                .Err(_) => -3
-            }
-        }
-        _ => -2
+        11u32 => call_result_tlv(mut s) catch { _ => fail InspectError { code: -3 } }
+        _ => fail InspectError { code: -2 }
     }
 }
 

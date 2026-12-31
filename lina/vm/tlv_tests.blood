@@ -40,8 +40,8 @@ test "VM values convert to and from TLV handles, records, variants, and zero-cop
     let h = handle_value(1, 777)
     let h_tlv = vm_value_to_tlv(h, heap, .None, JsonDefs {}, false, mut bulk)?
     assert h_tlv is .Handle { tag: 1i64, slot: 777i64 }
-    let rows: Vec<Vec<Value>> = []
-    let h_back = tlv_to_vm_value(h_tlv, .None, JsonDefs {}, [], 0, mut rows)?
+    let got = HostRows { base: 0 }
+    let h_back = read_reply(tlv_encode(h_tlv)?, .Error, false, JsonDefs {}, mut got)?
     assert h_back.kind is .Handle && h_back.tag == 1 && h_back.n == 777
 
     // Contiguous float list >= TLV_BULK_THRESHOLD packs into BulkSpan and materializes back.
@@ -54,20 +54,149 @@ test "VM values convert to and from TLV handles, records, variants, and zero-cop
     assert span_tlv is .BulkSpan { elem_kind: 5i64, byte_off: 0i64, elem_len: 80i64 }
     assert bulk.len() == 640u64
 
-    let out_rows: Vec<Vec<Value>> = []
-    let unpacked = tlv_to_vm_value(span_tlv, .Some(.List(.Float)), JsonDefs {}, bulk, 0, mut out_rows)?
-    assert unpacked.kind is .Row && out_rows.len() == 1u64 && out_rows[0].len() == 80u64
-    assert out_rows[0][0].x == 0.0 && out_rows[0][79].x == 39.5
+    let back = HostRows { base: 0 }
+    let at: u64 = 0
+    let unpacked = read_tlv(tlv_encode(span_tlv)?, mut at, .List(.Float), false, JsonDefs {}, bulk, 0, mut back)?
+    assert unpacked.kind is .Row && back.rows.len() == 1 && back.packs.len() == 1
+    assert back.packs[0].reals.len() == 80 && back.packs[0].reals[0] == 0.0 && back.packs[0].reals[79] == 39.5
 }
 
-test "generated TLV accepts count and list argument frames" {
-    let args: Vec<vm.tlv.TlvValue> = [.Bool(true), .Null]
-    let expected: Vec<u8> = [2u8, 0u8, 0u8, 0u8, 1u8, 1u8, 0u8]
-    assert tlv_encode_args(args)? == expected
-    let counted = tlv_decode_args(expected)?
-    let listed = tlv_decode_args([7u8, 2u8, 0u8, 0u8, 0u8, 1u8, 1u8, 0u8])?
-    assert counted.len() == 2u64 && counted[0] is .Bool(true) && counted[1] is .Null
-    assert listed.len() == 2u64 && listed[0] is .Bool(true) && listed[1] is .Null
-    assert tlv_decode_args([])?.is_empty()
-    assert (try tlv_decode_args([2u8, 0u8, 0u8, 0u8, 1u8, 1u8])).is_err()
+/// What a machine shows for `frame` read as `ty`, or the error text.
+priv fn shown_reply(frame: [u8], ty: lina.check.Ty, checked: bool = false) -> str {
+    let m = new_machine(0, 1000)
+    let got = HostRows { base: 0 }
+    let v = read_reply(frame, ty, checked, JsonDefs {}, mut got) catch { TlvError { message } => return message.clone() }
+    adopt_rows(mut m, mut got.rows, mut got.packs)
+    settle_value(mut m, v)
+    display(m.heap, v)
+}
+
+test "an argument frame is a count or one list" {
+    let ints: [lina.check.Ty] = [.Int, .Int]
+    let frames: Vec<Vec<u8>> = [
+        [2u8, 0u8, 0u8, 0u8, 2u8, 5u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8],
+        [7u8, 2u8, 0u8, 0u8, 0u8, 2u8, 5u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8],
+    ]
+    for frame in frames {
+        let got = HostRows { base: 0 }
+        let args = read_args("f", frame, ints, JsonDefs {}, mut got)?
+        assert args.len() == 2 && args[0].n == 5 && args[1].kind is .Missing
+        let none = HostRows { base: 0 }
+        assert (try read_args("f", frame, ints[0..1], JsonDefs {}, mut none)) is .Err(TlvError { message: "`f` expects 1 argument(s), got 2" })
+        assert (try read_args("f", frame[0..frame.len() - 1], ints, JsonDefs {}, mut none)).is_err()
+    }
+    // Seven arguments start with the same byte as a list.
+    let seven: Vec<u8> = [7u8, 0u8, 0u8, 0u8]
+    let types: Vec<lina.check.Ty> = []
+    for _ in 0..7 {
+        seven.push(0u8)
+        types.push(.Int)
+    }
+    let got = HostRows { base: 0 }
+    assert read_args("f", seven, types, JsonDefs {}, mut got)?.len() == 7
+    assert read_args("f", [], [], JsonDefs {}, mut got)?.is_empty()
+    seven.push(0u8)
+    assert (try read_args("f", seven, types, JsonDefs {}, mut got)).is_err()
+}
+
+test "malformed host values are refused and never read past their buffer" {
+    let whole_frame = tlv_encode(.List([
+        .Struct { type_id: 7i64, fields: [.Utf8("ada"), .I64(99), .Handle { tag: 1i64, slot: 3i64 }] },
+        .Variant { enum_id: 4i64, discr: 2i64, payload: [.List([.I64(5), .Bool(false)])] },
+        .Dict([vm.tlv.KvEntry { key: .Utf8("a"), val: .F64(1.5) }]),
+        .Bytes(vm.tlv.lina_sym_bytes_u3a__u3a_Bytes { data: [1u8, 2u8] }),
+    ]))?
+    for n in 0..whole_frame.len() {
+        let got = HostRows { base: 0 }
+        assert (try read_reply(whole_frame[0..n], .Error, false, JsonDefs {}, mut got)).is_err()
+        let at: u64 = 0
+        assert (try tlv_skip(whole_frame[0..n], mut at, 0)).is_err()
+    }
+    let got = HostRows { base: 0 }
+    let _ = read_reply(whole_frame, .Error, false, JsonDefs {}, mut got)?
+    assert shown_reply([0xFFu8], .Error) == "unknown TLV tag 255"
+    assert shown_reply([1u8, 2u8], .Error) == "invalid TLV bool payload 2"
+    assert shown_reply([0u8, 0u8], .Error) == "trailing 1 byte(s) after TLV value"
+    assert shown_reply([4u8, 1u8, 0u8, 0u8, 0u8, 0xFFu8], .Str) == "invalid UTF-8 in TLV string"
+    // A count that the buffer cannot hold.
+    for tag in [4u8, 5u8, 7u8, 8u8] {
+        assert shown_reply([tag, 255u8, 255u8, 255u8, 255u8], .Error).starts_with("truncated TLV")
+    }
+    assert shown_reply([12u8, 5u8, 255u8, 255u8, 255u8, 255u8], .Error) == "truncated TLV packed list"
+    assert shown_reply([12u8, 9u8, 0u8, 0u8, 0u8, 0u8], .Error) == "unknown TLV BulkSpan element kind 9"
+    assert shown_reply([11u8, 5u8, 0u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8], .Error).starts_with("BulkSpan (0 + 8) exceeds")
+    let deep: Vec<u8> = []
+    for _ in 0..200 { deep.push_bytes([7u8, 1u8, 0u8, 0u8, 0u8]) }
+    deep.push(0u8)
+    assert shown_reply(deep, .Error) == "TLV nesting depth exceeded"
+}
+
+priv fn packed_frame(kind: u8, count: u32) -> Vec<u8> {
+    let out: Vec<u8> = [TLV_PACKED, kind]
+    out.push_u32_le(count)
+    for i in 0..count {
+        match kind {
+            1 => out.push((i & 255u32).to_u8())
+            2 => out.push_u32_le((3i32 - i.to_i32()).to_u32())
+            3 => out.push_u64_le((3i64 - i.to_i64()).to_u64())
+            4 => out.push_u32_le(std.f32.to_bits(i.to_f32() * 0.5f32))
+            _ => out.push_u64_le(std.f64.to_bits(i.to_f64() * 0.5))
+        }
+    }
+    out
+}
+
+test "packed bytes, integers and floats read as the tagged list does, at every size" {
+    for kind in [1u8, 2u8, 3u8, 4u8, 5u8] {
+        for count in [0u32, 1u32, 63u32, 64u32, 300u32] {
+            let items: Vec<vm.tlv.TlvValue> = []
+            for i in 0..count {
+                items.push(match kind {
+                    1 => .I64((i & 255u32).to_i64())
+                    2 | 3 => .I64(3 - i.to_i64())
+                    _ => .F64(i.to_f64() * 0.5)
+                })
+            }
+            let ty: lina.check.Ty = .List(if kind < 4 { .Int } else { .Float })
+            let tagged = shown_reply(tlv_encode(.List(items))?, ty)
+            let frame = packed_frame(kind, count)
+            assert shown_reply(frame, ty) == tagged
+            let got = HostRows { base: 0 }
+            let _ = read_reply(frame, ty, false, JsonDefs {}, mut got)?
+            // Many numbers stay in one buffer and get no cells.
+            assert got.rows.len() == 1 && got.packs.len() == (if count >= 64 { 1u64 } else { 0u64 })
+            assert got.rows[0].len() == (if count >= 64 { 0u64 } else { count.to_u64() })
+            let at: u64 = 0
+            tlv_skip(frame, mut at, 0)?
+            assert at == frame.len()
+        }
+    }
+    let raw: Vec<u8> = []
+    for i in 0..100 { raw.push((i * 2).to_u8()) }
+    let got = HostRows { base: 0 }
+    let _ = read_reply(tlv_encode(.Bytes(vm.tlv.lina_sym_bytes_u3a__u3a_Bytes { data: raw.clone() }))?, .Error, false, JsonDefs {}, mut got)?
+    assert got.packs.len() == 1 && got.packs[0].bytes == raw
+}
+
+test "a generic reply fills floats from whole numbers and refuses other scalars" {
+    let mismatch = "the reply is not the type this call asked for"
+    assert shown_reply(tlv_encode(.I64(3))?, .Float, true) == shown_reply(tlv_encode(.F64(3.0))?, .Float)
+    assert shown_reply(tlv_encode(.F64(3.0))?, .Int, true) == mismatch
+    assert shown_reply([0u8], .Int, true) == mismatch
+    assert shown_reply([0u8], .Nullable(.Int), true) == shown_reply([0u8], .Nullable(.Int))
+    assert shown_reply(tlv_encode(.Utf8("x"))?, .Bool, true) == mismatch
+    let ints: Vec<vm.tlv.TlvValue> = []
+    let floats: Vec<vm.tlv.TlvValue> = []
+    for i in 0..100 {
+        ints.push(.I64(i.to_i64()))
+        floats.push(.F64(i.to_f64()))
+    }
+    let want = shown_reply(tlv_encode(.List(floats.clone()))?, .List(.Float))
+    assert shown_reply(tlv_encode(.List(ints.clone()))?, .List(.Nullable(.Float)), true) == want
+    assert shown_reply(tlv_encode(.List(floats))?, .List(.Int), true) == mismatch
+    assert shown_reply(packed_frame(5, 100), .List(.Int), true) == mismatch
+    let short: Vec<u8> = [TLV_PACKED, 1u8, 2u8, 0u8, 0u8, 0u8, 1u8, 2u8]
+    assert shown_reply(short, .List(.Float), true) == shown_reply(tlv_encode(.List([.F64(1.0), .F64(2.0)]))?, .List(.Float))
+    ints[50] = .Utf8("x")
+    assert shown_reply(tlv_encode(.List(ints))?, .List(.Int), true) == mismatch
 }

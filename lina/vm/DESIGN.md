@@ -222,13 +222,27 @@ receiver (a closure or an explicit borrow) projects its receiver the ordinary
 shared way, since that argument may capture the parent.
 
 A dictionary row is a list of keys and values in insertion order. After
-lookups have read a row of 16 or more entries eight times over, the machine
-keeps an index of its keys beside it, `KeyIndex`. The index is not a value:
-`find_key` gives the same answer without it, and compaction and rewinding
-move or drop it with its row. A removed key leaves its entry number in
-`gone`, so that the entries after it still give their positions, until an
-eighth of the row is gone and the index is made again. Removal itself moves
-the entries after the key, and so takes time in proportion to the row.
+lookups have read a row of 32 or more cells eight times over, the machine
+keeps an index of its keys beside it, in a `RowSide`. A large set has one
+too. The index is not a value: `find_key` gives the same answer without it,
+and compaction and rewinding move or drop it with its row. A key that is
+removed from an indexed row leaves a hole in its cells, so removal does not
+move the entries after it. Once a quarter of the row is holes, or an
+instruction needs the plain cells, `settle_row` closes them. Their entry
+numbers go to `gone`, so that the entries after them still give their
+positions, until an eighth of the row is gone and the index is made again.
+
+A `RowSide` also holds the numbers of a packed row. A list of 64 or more
+bytes, integers or floats from the host stays one buffer of that type with no
+cells. `len`, indexing, `get` and slices read the buffer. Any other
+instruction settles the row first, which gives it cells once.
+`settle_operands` names, for every instruction, the operands it settles. Blood
+code that reads the heap after a step calls `settle_value` or `settle_all`.
+
+`unique`, `key`, `membership`, `index_of` with a list, and list minus make one
+pass with a hash table over `key_text`, the text that two values share exactly
+when they are equal. Each charges the budget one instruction for each item it
+reads, so one instruction cannot pass over a huge list for free.
 
 A closure that keeps state between calls works on its captures in place
 while one register holds it. The VM runs one body for all instances of a
@@ -325,6 +339,43 @@ buffer is too short. A refused import leaves the destination unchanged.
 The success report has `carried` and `fresh` fields. Layout version 1
 requires existing bindings and fields to match and reports an empty `fresh`
 list. Supply state produced by the trusted resident host.
+
+### Snapshots
+
+`lina_vm_snapshot(session)` drops unreachable rows and copies the rest once.
+`lina_vm_restore(session, snapshot)` then costs only what changed. After either
+call no row of the session is private, so the first write to a row copies it
+and leaves the row of the snapshot alone. `Machine.clean` counts the rows
+that still equal the snapshot. A restore of the same snapshot drops the
+rows above it and copies the ones that are missing, which is none of them
+unless a check or a sweep dropped some. A restore of another snapshot, or in
+another session, copies every row. Registers, frames and captured output are
+copied each time.
+
+### Replies of any size
+
+`lina_vm_call`, `lina_vm_inspect` and `lina_vm_export_state_json` write into a
+buffer that the host sizes beforehand, and a short buffer loses the work.
+`lina_vm_call_held(session, ctx, name, args)`,
+`lina_vm_inspect_held(session, kind, arg)` and
+`lina_vm_export_state_held(session)` run once, keep the finished reply in the
+session and return its exact byte count, negative for an error's text.
+`lina_vm_take_reply(session, out)` copies it out and forgets it. It returns
+zero and keeps the reply when `out` is too short. The next held call replaces
+a reply that was not taken. For a bad handle, `lina_vm_call_held` and
+`lina_vm_export_state_held` return `INT32_MIN`, and the other two return -1. A
+call that yields returns zero; when `lina_vm_resume` has finished it, query 11
+of `lina_vm_inspect_held` holds its result.
+
+### Packed numbers from the host
+
+A host reply, a yield value or a call argument can carry a list of numbers
+without a tag for each one: `[0x0C, kind u8, count u32, elements]`, little-endian,
+with the element kinds of `BulkSpan` (1 `u8`, 2 `i32`, 3 `i64`, 4 `f32`,
+5 `f64`). It reads as the same list that tag `0x07` gives, and `0x05` still
+carries bytes. The VM accepts tag `0x0C` and never sends it, so `std::tlv`
+does not know it. The decoder reads the host's buffer in place and builds
+rows from it with no value tree between them.
 
 Tool exports in `lina/vm/exports_tools.blood` follow the same UTF-8 slice and
 `mut out: [u8]` buffer convention:

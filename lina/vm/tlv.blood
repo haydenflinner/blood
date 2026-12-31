@@ -28,10 +28,6 @@ priv fn tlv_encode_args(args: Vec<vm.tlv.TlvValue>) -> Vec<u8> fails { TlvError 
     move encoded.data
 }
 
-priv fn tlv_decode_args(buf: [u8]) -> Vec<vm.tlv.TlvValue> fails { TlvError } {
-    tlv_result(vm.tlv.decode_args(vm.tlv.lina_sym_bytes_u3a__u3a_Bytes { data: buf.to_vec() }))?
-}
-
 // --- Conversion between VM `(Value, heap)` and `vm.tlv.TlvValue` (+ optional bulk buffer) ---
 
 priv fn vm_value_to_tlv(
@@ -232,215 +228,443 @@ priv fn host_any_record(
     .Dict(entries)
 }
 
-/// A generic host reply read as the type its caller asked for: a whole number fills a float,
-/// and any other scalar mismatch is an error.
-priv fn checked_reply(move tlv: vm.tlv.TlvValue, want: lina.check.Ty) -> vm.tlv.TlvValue fails { TlvError } {
-    match want {
-        .Nullable(inner) => return if tlv is .Null { tlv } else { checked_reply(move tlv, inner)? }
-        .List(inner) => {
-            let .List(items) = tlv else { return tlv }
-            let out: Vec<vm.tlv.TlvValue> = Vec.with_capacity(items.len())
-            for it in items { out.push(checked_reply(it.clone(), inner)?) }
-            return .List(move out)
-        }
-        .Float | .Quantity(_) | .Percent | .Num(.F32) => {
-            if tlv is .I64(n) { return .F64(n.to_f64()) }
-            if tlv is .F64(_) { return tlv }
-        }
-        .Int | .IntQuantity(_) | .Num(_) => if tlv is .I64(_) { return tlv }
-        .Str => if tlv is .Utf8(_) { return tlv }
-        .Bool => if tlv is .Bool(_) { return tlv }
-        _ => return tlv
-    }
-    fail TlvError { message: "the reply is not the type this call asked for" }
+/// Rows decoded from one host buffer. The handles in them name places from `base` on, where
+/// `adopt_rows` puts them.
+priv struct HostRows {
+    priv base: i64
+    priv rows: Vec<Vec<Value>> = []
+    priv packs: Vec<RowSide> = []
 }
 
-priv fn tlv_to_vm_value(
-    tlv: vm.tlv.TlvValue,
-    ty_opt: Option<lina.check.Ty>,
-    defs: JsonDefs,
-    bulk: [u8],
-    base: i64,
-    mut rows: Vec<Vec<Value>>,
-) -> Value fails { TlvError } {
-    if rows.len() >= 1048576u64 { fail TlvError { message: "VM row limit exceeded decoding TLV" } }
-    let unwrapped: Option<lina.check.Ty> = if ty_opt is .Some(t) {
-        match t {
-            .Fallible(inner) => .Some(inner.clone())
-            _ => .Some(t.clone())
+/// The most rows that one host buffer may decode to.
+priv const HOST_ROWS_MAX: u64 = 1048576
+priv const TLV_DEPTH_MAX: u32 = 128
+/// `[0x0C, elem_kind u8, count u32_le, count elements in little-endian order]`: a list of
+/// numbers without a tag for each. A host may send it wherever a list can be. The element
+/// kinds are those of `BulkSpan`. The machine never sends it.
+priv const TLV_PACKED: u8 = 12
+/// A shorter list of numbers gets ordinary cells.
+priv const PACKED_ITEMS_MIN: u64 = 64
+
+priv fn tlv_need(buf: [u8], at: u64, n: u64, what: str) -> () fails { TlvError } {
+    if n > buf.len() - at { fail TlvError { message: "unexpected EOF reading TLV $what" } }
+}
+
+priv fn tlv_u16(buf: [u8], at: u64) -> u64 { buf[at].to_u64() | (buf[at + 1].to_u64() << 8) }
+priv fn tlv_u32(buf: [u8], at: u64) -> u64 { std.bytes.load_u32_le(buf, at).to_u64() }
+
+/// Reads the element count of a list, dictionary or byte string and moves past it.
+priv fn tlv_count(buf: [u8], mut at: u64, what: str) -> u64 fails { TlvError } {
+    tlv_need(buf, at, 4, what)?
+    let n = tlv_u32(buf, at)
+    at += 4
+    n
+}
+
+/// Moves past one value and checks its frame, without reading its content.
+priv fn tlv_skip(buf: [u8], mut at: u64, depth: u32) -> () fails { TlvError } {
+    if depth > TLV_DEPTH_MAX { fail TlvError { message: "TLV nesting depth exceeded" } }
+    tlv_need(buf, at, 1, "byte")?
+    let tag = buf[at]
+    at += 1
+    let (size, items): (u64, u64) = match tag {
+        0 => (0, 0)
+        1 => (1, 0)
+        2 | 3 => (8, 0)
+        4 | 5 => (tlv_count(buf, mut at, "length")?, 0)
+        6 => (6, 0)
+        7 => (0, tlv_count(buf, mut at, "list len")?)
+        8 => (0, tlv_count(buf, mut at, "dict len")? * 2)
+        9 => {
+            tlv_need(buf, at, 6, "struct header")?
+            (6, tlv_u16(buf, at + 4))
         }
-    } else {
-        .None
+        10 => (6, 1)
+        11 => (9, 0)
+        TLV_PACKED => {
+            tlv_need(buf, at, 5, "packed list")?
+            (5 + tlv_u32(buf, at + 1) * tlv_stride(buf[at])?, 0)
+        }
+        _ => fail TlvError { message: "unknown TLV tag $tag" }
     }
-    if tlv is .Null {
-        if unwrapped is .Some(.Unit) { return whole(0) }
-        return value(.Missing, 0)
+    tlv_need(buf, at, size, "value")?
+    at += size
+    for _ in 0..items { tlv_skip(buf, mut at, depth + 1)? }
+}
+
+/// Bytes in one element of a `BulkSpan` or packed list.
+priv fn tlv_stride(kind: u8) -> u64 fails { TlvError } {
+    match kind {
+        1 => 1
+        2 | 4 => 4
+        3 | 5 => 8
+        _ => fail TlvError { message: "unknown TLV BulkSpan element kind $kind" }
     }
-    if unwrapped is .Some(.Nullable(inner)) {
-        return tlv_to_vm_value(tlv, .Some(inner.clone()), defs, bulk, base, mut rows)?
+}
+
+priv fn wants_float(ty: lina.check.Ty) -> bool {
+    match ty {
+        .Nullable(inner) => wants_float(inner)
+        .Float | .Quantity(_) | .Percent | .Num(.F32) => true
+        _ => false
     }
-    match tlv {
-        .Null => value(.Missing, 0)
-        .Bool(b) => flag(b)
-        .I64(n) => whole(n)
-        .F64(x) => decimal(x)
-        .Utf8(s) => string_value(s)
-        .Bytes(bs) => {
-            let items: Vec<Value> = Vec.with_capacity(bs.data.len())
-            for b in bs.data { items.push(whole(b.to_i64())) }
-            let list_val = row(mut rows, base, move items)
-            if unwrapped is .Some(.Struct(si)) && si.to_u64() < defs.structs.len() && defs.structs[si].name == "Bytes" {
-                let wrap = row(mut rows, base, [list_val])
-                wrap.tag = si.to_i64() + 1
+}
+
+/// True when a value with this wire tag can be the scalar that a generic host call asked for.
+/// Types other than scalars are not checked.
+priv fn reply_fits(tag: u8, ty: lina.check.Ty) -> bool {
+    match ty {
+        .Nullable(inner) => tag == 0 || reply_fits(tag, inner)
+        .Float | .Quantity(_) | .Percent | .Num(.F32) => tag == 2 || tag == 3
+        .Int | .IntQuantity(_) | .Num(_) => tag == 2
+        .Str => tag == 4
+        .Bool => tag == 1
+        _ => true
+    }
+}
+
+/// Reads one value at `at` as the type `ty` and moves past it. `.Error` stands for an unknown
+/// type. With `checked`, a whole number fills a float and any other scalar mismatch is an
+/// error: that is how a generic host call reads its reply. `bulk` holds what a `BulkSpan`
+/// points into.
+priv fn read_tlv(
+    buf: [u8], mut at: u64, ty: lina.check.Ty, checked: bool, defs: JsonDefs, bulk: [u8], depth: u32, mut out: HostRows,
+) -> Value fails { TlvError } {
+    if depth > TLV_DEPTH_MAX { fail TlvError { message: "TLV nesting depth exceeded" } }
+    if out.rows.len() >= HOST_ROWS_MAX { fail TlvError { message: "VM row limit exceeded decoding TLV" } }
+    tlv_need(buf, at, 1, "byte")?
+    let tag = buf[at]
+    if checked && !reply_fits(tag, ty) {
+        fail TlvError { message: "the reply is not the type this call asked for" }
+    }
+    if tag == 0 {
+        at += 1
+        return if ty is .Unit || ty is .Fallible(.Unit) { whole(0) } else { value(.Missing, 0) }
+    }
+    if ty is .Fallible(inner) { return read_tlv(buf, mut at, inner, false, defs, bulk, depth, mut out)? }
+    if ty is .Nullable(inner) { return read_tlv(buf, mut at, inner, checked, defs, bulk, depth, mut out)? }
+    at += 1
+    match tag {
+        1 => {
+            tlv_need(buf, at, 1, "bool")?
+            let b = buf[at]
+            if b > 1 { fail TlvError { message: "invalid TLV bool payload $b" } }
+            at += 1
+            flag(b == 1)
+        }
+        2 => {
+            tlv_need(buf, at, 8, "i64")?
+            let n = std.bytes.load_u64_le(buf, at).to_i64()
+            at += 8
+            if checked && wants_float(ty) { decimal(n.to_f64()) } else { whole(n) }
+        }
+        3 => {
+            tlv_need(buf, at, 8, "f64")?
+            let bits = std.bytes.load_u64_le(buf, at)
+            at += 8
+            decimal(std.f64.from_bits(bits))
+        }
+        4 => {
+            let n = tlv_count(buf, mut at, "string len")?
+            if n > buf.len() - at { fail TlvError { message: "truncated TLV UTF-8 string" } }
+            let .Ok(s) = try std.text.from_utf8_slice(buf[at..at + n]) else {
+                fail TlvError { message: "invalid UTF-8 in TLV string" }
+            }
+            at += n
+            string_value(s)
+        }
+        5 => {
+            let n = tlv_count(buf, mut at, "bytes len")?
+            if n > buf.len() - at { fail TlvError { message: "truncated TLV bytes" } }
+            let list = number_row(buf, at, 1, n, false, mut out)?
+            at += n
+            if ty is .Struct(index) && index.to_u64() < defs.structs.len() && defs.structs[index].name == "Bytes" {
+                let wrap = row(mut out.rows, out.base, [list])
+                wrap.tag = index.to_i64() + 1
                 return wrap
             }
-            list_val
+            list
         }
-        .Handle { tag, slot } => handle_value(tag, slot)
-        .List(items) => {
-            if unwrapped is .Some(.Tuple(elem_tys)) {
-                if items.len() != elem_tys.len() {
-                    fail TlvError { message: "TLV tuple length mismatch: expected ${elem_tys.len()}, got ${items.len()}" }
-                }
-                let out: Vec<Value> = Vec.with_capacity(items.len())
-                for i in 0..items.len() {
-                    out.push(tlv_to_vm_value(items[i], .Some(elem_tys[i].clone()), defs, bulk, base, mut rows)?)
-                }
-                return row(mut rows, base, move out)
-            }
-            let elem_ty: Option<lina.check.Ty> = match unwrapped {
-                .Some(.List(et)) | .Some(.Span(et)) => .Some(et.clone())
-                _ => .None
-            }
-            let out: Vec<Value> = Vec.with_capacity(items.len())
-            for it in items {
-                out.push(tlv_to_vm_value(it, elem_ty, defs, bulk, base, mut rows)?)
-            }
-            row(mut rows, base, move out)
+        6 => {
+            tlv_need(buf, at, 6, "handle")?
+            let kind = tlv_u16(buf, at).to_i64()
+            let slot = tlv_u32(buf, at + 2).to_i64()
+            at += 6
+            handle_value(kind, slot)
         }
-        .Dict(entries) => {
-            let (k_ty, v_ty): (Option<lina.check.Ty>, Option<lina.check.Ty>) = match unwrapped {
-                .Some(.Dict(kt, vt)) => (.Some(kt.clone()), .Some(vt.clone()))
-                _ => (.None, .None)
+        7 => {
+            let count = tlv_count(buf, mut at, "list len")?
+            if count > buf.len() - at { fail TlvError { message: "truncated TLV list" } }
+            match ty {
+                .Tuple(types) => {
+                    if count != types.len() {
+                        fail TlvError { message: "TLV tuple length mismatch: expected ${types.len()}, got $count" }
+                    }
+                    let cells: Vec<Value> = Vec.with_capacity(count)
+                    for t in types { cells.push(read_tlv(buf, mut at, t, false, defs, bulk, depth + 1, mut out)?) }
+                    row(mut out.rows, out.base, move cells)
+                }
+                .List(elem) => read_items(buf, mut at, count, elem, checked, defs, bulk, depth, mut out)?
+                .Span(elem) => read_items(buf, mut at, count, elem, false, defs, bulk, depth, mut out)?
+                _ => read_items(buf, mut at, count, .Error, false, defs, bulk, depth, mut out)?
             }
-            let fields: Vec<Value> = Vec.with_capacity(entries.len() * 2u64)
-            for entry in entries {
-                fields.push(tlv_to_vm_value(entry.key, k_ty, defs, bulk, base, mut rows)?)
-                fields.push(tlv_to_vm_value(entry.val, v_ty, defs, bulk, base, mut rows)?)
+        }
+        8 => {
+            let count = tlv_count(buf, mut at, "dict len")?
+            if count * 2 > buf.len() - at { fail TlvError { message: "truncated TLV dict" } }
+            let cells: Vec<Value> = Vec.with_capacity(count * 2)
+            for _ in 0..count {
+                if ty is .Dict(key, item) {
+                    cells.push(read_tlv(buf, mut at, key, false, defs, bulk, depth + 1, mut out)?)
+                    cells.push(read_tlv(buf, mut at, item, false, defs, bulk, depth + 1, mut out)?)
+                } else {
+                    cells.push(read_tlv(buf, mut at, .Error, false, defs, bulk, depth + 1, mut out)?)
+                    cells.push(read_tlv(buf, mut at, .Error, false, defs, bulk, depth + 1, mut out)?)
+                }
             }
-            let dict = row(mut rows, base, move fields)
+            let dict = row(mut out.rows, out.base, move cells)
             dict.kind = .Dictionary
             dict
         }
-        .Struct { type_id, fields } => {
-            let s_idx: Option<u32> = match unwrapped {
-                .Some(.Struct(s)) | .Some(.GenericStruct { idx: s, .. }) => .Some(s)
-                _ => if type_id.to_u64() < defs.structs.len() { .Some(type_id.to_u32()) } else { .None }
+        9 => {
+            tlv_need(buf, at, 6, "struct header")?
+            let type_id = match ty {
+                .Struct(index) | .GenericStruct { idx: index, .. } => index.to_u64()
+                _ => tlv_u32(buf, at)
             }
-            let args = if unwrapped is .Some(ut) { type_args(ut) } else { [] }
-            let out: Vec<Value> = Vec.with_capacity(fields.len())
-            for fi in 0..fields.len() {
-                let fty: Option<lina.check.Ty> = if s_idx is .Some(si) && si.to_u64() < defs.structs.len() && fi < defs.structs[si].fields.len() {
-                    .Some(json_type(defs.structs[si].fields[fi].ty, args))
-                } else {
-                    .None
-                }
-                out.push(tlv_to_vm_value(fields[fi], fty, defs, bulk, base, mut rows)?)
-            }
-            let rec = row(mut rows, base, move out)
-            rec.tag = if s_idx is .Some(si) { si.to_i64() + 1 } else { type_id + 1 }
+            let fields: [lina.check.FieldInfo] = if type_id < defs.structs.len() { defs.structs[type_id].fields } else { [] }
+            let cells = read_fields_tlv(buf, mut at, fields, type_args(ty), defs, bulk, depth, mut out)?
+            let rec = row(mut out.rows, out.base, move cells)
+            rec.tag = type_id.to_i64() + 1
             rec
         }
-        .Variant { enum_id, discr, payload } => {
-            let _ = enum_id
-            let e_idx: Option<u32> = match unwrapped {
-                .Some(.Enum(e)) | .Some(.EnumVariant(e, _)) | .Some(.GenericEnum { idx: e, .. }) => .Some(e)
+        10 => {
+            tlv_need(buf, at, 6, "variant header")?
+            let index: Option<u32> = match ty {
+                .Enum(e) | .EnumVariant(e, _) | .GenericEnum { idx: e, .. } => .Some(e)
                 _ => .None
             }
-            let args = if unwrapped is .Some(ut) { type_args(ut) } else { [] }
-            let fields: Vec<Value> = []
-            if payload.get_view(0) is .Some(inner) && !(inner is .Null) {
-                if e_idx is .Some(e) && e.to_u64() < defs.enums.len() && discr.to_u64() < defs.enums[e].variants.len() {
-                    let vinfo = defs.enums[e].variants[discr.to_u64()]
-                    if !vinfo.fields.is_empty() {
-                        let .Struct { fields: raw_fields, .. } = inner else {
-                            fail TlvError { message: "expected Struct payload for named-field enum variant" }
-                        }
-                        for fi in 0..raw_fields.len() {
-                            let fty: Option<lina.check.Ty> = if fi < vinfo.fields.len() { .Some(json_type(vinfo.fields[fi].ty, args)) } else { .None }
-                            fields.push(tlv_to_vm_value(raw_fields[fi], fty, defs, bulk, base, mut rows)?)
-                        }
-                    } else if vinfo.payload.len() == 1u64 {
-                        fields.push(tlv_to_vm_value(inner, .Some(json_type(vinfo.payload[0], args)), defs, bulk, base, mut rows)?)
-                    } else {
-                        let .List(items) = inner else {
-                            fail TlvError { message: "expected List payload for multi-element enum variant" }
-                        }
-                        for pi in 0..items.len() {
-                            let pty: Option<lina.check.Ty> = if pi < vinfo.payload.len() { .Some(json_type(vinfo.payload[pi], args)) } else { .None }
-                            fields.push(tlv_to_vm_value(items[pi], pty, defs, bulk, base, mut rows)?)
-                        }
-                    }
-                } else if inner is .List(items) {
-                    for it in items {
-                        fields.push(tlv_to_vm_value(it, .None, defs, bulk, base, mut rows)?)
-                    }
-                } else if inner is .Struct { fields: raw_fields, .. } {
-                    for rf in raw_fields {
-                        fields.push(tlv_to_vm_value(rf, .None, defs, bulk, base, mut rows)?)
-                    }
-                } else {
-                    fields.push(tlv_to_vm_value(inner, .None, defs, bulk, base, mut rows)?)
-                }
-            }
-            let var_val = row(mut rows, base, move fields)
-            var_val.kind = .Variant
-            var_val.tag = discr
-            if e_idx is .Some(e) { var_val.x = e.to_f64() + 1.0 }
-            var_val
+            let variant = tlv_u16(buf, at + 4)
+            at += 6
+            let cells = read_payload(buf, mut at, index, variant, type_args(ty), defs, bulk, depth + 1, mut out)?
+            let v = row(mut out.rows, out.base, move cells)
+            v.kind = .Variant
+            v.tag = variant.to_i64()
+            if index is .Some(e) { v.x = e.to_f64() + 1.0 }
+            v
         }
-        .BulkSpan { elem_kind, byte_off, elem_len } => {
-            let off = byte_off.to_u64()
-            let count = elem_len.to_u64()
-            let stride: u64 = match elem_kind {
-                1i64 => 1u64
-                2i64 | 4i64 => 4u64
-                3i64 | 5i64 => 8u64
-                _ => fail TlvError { message: "unsupported BulkSpan element kind $elem_kind" }
-            }
-            if off > bulk.len() || count * stride > bulk.len() - off {
-                fail TlvError { message: "BulkSpan ($off + ${count * stride}) exceeds bulk buffer (${bulk.len()})" }
-            }
-            let items: Vec<Value> = Vec.with_capacity(count)
-            let cur = off
-            for _ in 0..count {
-                match elem_kind {
-                    1i64 => {
-                        let b = bulk[cur]
-                        items.push(whole(b.to_i64()))
-                    }
-                    2i64 => {
-                        let u = std.bytes.load_u32_le(bulk, cur)
-                        let signed: i32 = u.to_i32()
-                        items.push(whole(signed.to_i64()))
-                    }
-                    3i64 => {
-                        let u = std.bytes.load_u64_le(bulk, cur)
-                        items.push(whole(u.to_i64()))
-                    }
-                    4i64 => {
-                        let u = std.bytes.load_u32_le(bulk, cur)
-                        let f = std.f32.from_bits(u)
-                        items.push(decimal(f.to_f64()))
-                    }
-                    _ => {
-                        let u = std.bytes.load_u64_le(bulk, cur)
-                        items.push(decimal(std.f64.from_bits(u)))
-                    }
+        11 | TLV_PACKED => {
+            let inline = tag == TLV_PACKED
+            tlv_need(buf, at, if inline { 5 } else { 9 }, "number list")?
+            let kind = buf[at]
+            let stride = tlv_stride(kind)?
+            let floats = kind >= 4
+            let as_float = if checked && ty is .List(elem) {
+                if !reply_fits(if floats { 3 } else { 2 }, elem) {
+                    fail TlvError { message: "the reply is not the type this call asked for" }
                 }
-                cur += stride
+                wants_float(elem)
+            } else { false }
+            if inline {
+                let count = tlv_u32(buf, at + 1)
+                at += 5
+                if count * stride > buf.len() - at { fail TlvError { message: "truncated TLV packed list" } }
+                let list = number_row(buf, at, kind, count, as_float, mut out)?
+                at += count * stride
+                list
+            } else {
+                let off = tlv_u32(buf, at + 1)
+                let count = tlv_u32(buf, at + 5)
+                at += 9
+                if off > bulk.len() || count * stride > bulk.len() - off {
+                    fail TlvError { message: "BulkSpan ($off + ${count * stride}) exceeds bulk buffer (${bulk.len()})" }
+                }
+                number_row(bulk, off, kind, count, as_float, mut out)?
             }
-            row(mut rows, base, move items)
+        }
+        _ => fail TlvError { message: "unknown TLV tag $tag" }
+    }
+}
+
+/// The items of a tagged list. A long list whose items are all integers, or all floats, is
+/// kept packed like an inline packed list.
+priv fn read_items(
+    buf: [u8], mut at: u64, count: u64, elem: lina.check.Ty, checked: bool, defs: JsonDefs, bulk: [u8], depth: u32, mut out: HostRows,
+) -> Value fails { TlvError } {
+    if count >= PACKED_ITEMS_MIN && count * 9 <= buf.len() - at {
+        let tag = buf[at]
+        let same = (tag == 2 || tag == 3) && (!checked || reply_fits(tag, elem))
+        if same {
+            for i in 1..count {
+                if buf[at + i * 9] != tag {
+                    same = false
+                    break
+                }
+            }
+        }
+        if same {
+            let list = row(mut out.rows, out.base, [])
+            let side = key_side(list.n)
+            if tag == 3 || (checked && wants_float(elem)) {
+                side.form = .Reals
+                side.reals = Vec.with_capacity(count)
+                for i in 0..count {
+                    let bits = std.bytes.load_u64_le(buf, at + i * 9 + 1)
+                    side.reals.push(if tag == 3 { std.f64.from_bits(bits) } else { bits.to_i64().to_f64() })
+                }
+            } else {
+                side.form = .Integers
+                side.ints = Vec.with_capacity(count)
+                for i in 0..count { side.ints.push(std.bytes.load_u64_le(buf, at + i * 9 + 1).to_i64()) }
+            }
+            out.packs.push(move side)
+            at += count * 9
+            return list
         }
     }
+    let cells: Vec<Value> = Vec.with_capacity(count)
+    for _ in 0..count { cells.push(read_tlv(buf, mut at, elem, checked, defs, bulk, depth + 1, mut out)?) }
+    row(mut out.rows, out.base, move cells)
+}
+
+/// The fields of a struct frame whose tag is already read.
+priv fn read_fields_tlv(
+    buf: [u8], mut at: u64, fields: [lina.check.FieldInfo], args: [lina.check.Ty], defs: JsonDefs, bulk: [u8], depth: u32, mut out: HostRows,
+) -> Vec<Value> fails { TlvError } {
+    tlv_need(buf, at, 6, "struct header")?
+    let count = tlv_u16(buf, at + 4)
+    at += 6
+    if count > buf.len() - at { fail TlvError { message: "truncated TLV struct" } }
+    let cells: Vec<Value> = Vec.with_capacity(count)
+    for i in 0..count {
+        cells.push(if i >= fields.len() {
+            read_tlv(buf, mut at, .Error, false, defs, bulk, depth + 1, mut out)?
+        } else {
+            read_part(buf, mut at, fields[i].ty, args, defs, bulk, depth + 1, mut out)?
+        })
+    }
+    cells
+}
+
+/// Reads a value as the declared type `ty` of a type whose arguments are `args`.
+priv fn read_part(
+    buf: [u8], mut at: u64, ty: lina.check.Ty, args: [lina.check.Ty], defs: JsonDefs, bulk: [u8], depth: u32, mut out: HostRows,
+) -> Value fails { TlvError } {
+    if args.is_empty() { return read_tlv(buf, mut at, ty, false, defs, bulk, depth, mut out)? }
+    read_tlv(buf, mut at, lina.check.subst_ty(ty, args), false, defs, bulk, depth, mut out)?
+}
+
+/// The cells of a variant, from its payload frame.
+priv fn read_payload(
+    buf: [u8], mut at: u64, index: Option<u32>, variant: u64, args: [lina.check.Ty], defs: JsonDefs, bulk: [u8], depth: u32, mut out: HostRows,
+) -> Vec<Value> fails { TlvError } {
+    if depth > TLV_DEPTH_MAX { fail TlvError { message: "TLV nesting depth exceeded" } }
+    tlv_need(buf, at, 1, "byte")?
+    let tag = buf[at]
+    if tag == 0 {
+        at += 1
+        return []
+    }
+    let known: Option<u32> = if index is .Some(e) && e.to_u64() < defs.enums.len() && variant < defs.enums[e].variants.len() {
+        index
+    } else { .None }
+    let fields: [lina.check.FieldInfo] = if known is .Some(e) { defs.enums[e].variants[variant].fields } else { [] }
+    let payload: [lina.check.Ty] = if known is .Some(e) { defs.enums[e].variants[variant].payload } else { [] }
+    if tag == 9 && (known.is_none() || !fields.is_empty()) {
+        at += 1
+        return read_fields_tlv(buf, mut at, fields, args, defs, bulk, depth, mut out)?
+    }
+    if !fields.is_empty() { fail TlvError { message: "expected Struct payload for named-field enum variant" } }
+    if known.is_some() && payload.len() == 1 {
+        return [read_part(buf, mut at, payload[0], args, defs, bulk, depth, mut out)?]
+    }
+    if tag != 7 {
+        if known.is_some() { fail TlvError { message: "expected List payload for multi-element enum variant" } }
+        return [read_tlv(buf, mut at, .Error, false, defs, bulk, depth, mut out)?]
+    }
+    at += 1
+    let count = tlv_count(buf, mut at, "list len")?
+    if count > buf.len() - at { fail TlvError { message: "truncated TLV list" } }
+    let cells: Vec<Value> = Vec.with_capacity(count)
+    for i in 0..count {
+        cells.push(if i >= payload.len() {
+            read_tlv(buf, mut at, .Error, false, defs, bulk, depth + 1, mut out)?
+        } else {
+            read_part(buf, mut at, payload[i], args, defs, bulk, depth + 1, mut out)?
+        })
+    }
+    cells
+}
+
+/// A list of `count` numbers of a `BulkSpan` element kind at `from`, which lie in `data`.
+priv fn number_row(data: [u8], from: u64, kind: u8, count: u64, as_float: bool, mut out: HostRows) -> Value fails { TlvError } {
+    let list = row(mut out.rows, out.base, [])
+    let side = key_side(list.n)
+    match kind {
+        1 if !as_float => {
+            side.form = .Octets
+            side.bytes = data[from..from + count].to_vec()
+        }
+        1 | 2 | 3 if as_float => {
+            side.form = .Reals
+            side.reals = Vec.with_capacity(count)
+            for i in 0..count { side.reals.push(wire_int(data, from, kind, i).to_f64()) }
+        }
+        2 | 3 => {
+            side.form = .Integers
+            side.ints = Vec.with_capacity(count)
+            for i in 0..count { side.ints.push(wire_int(data, from, kind, i)) }
+        }
+        4 => {
+            side.form = .Reals
+            side.reals = Vec.with_capacity(count)
+            for i in 0..count { side.reals.push(std.f32.from_bits(std.bytes.load_u32_le(data, from + i * 4)).to_f64()) }
+        }
+        5 => {
+            side.form = .Reals
+            side.reals = Vec.with_capacity(count)
+            for i in 0..count { side.reals.push(std.f64.from_bits(std.bytes.load_u64_le(data, from + i * 8))) }
+        }
+        _ => fail TlvError { message: "unknown TLV BulkSpan element kind $kind" }
+    }
+    if count >= PACKED_ITEMS_MIN {
+        out.packs.push(move side)
+        return list
+    }
+    let last = out.rows.len() - 1
+    for i in 0..count.to_i64() { out.rows[last].push(packed_item(side, i)) }
+    list
+}
+
+priv fn wire_int(data: [u8], from: u64, kind: u8, i: u64) -> i64 {
+    match kind {
+        1 => data[from + i].to_i64()
+        2 => {
+            let n: i32 = std.bytes.load_u32_le(data, from + i * 4).to_i32()
+            n.to_i64()
+        }
+        _ => std.bytes.load_u64_le(data, from + i * 8).to_i64()
+    }
+}
+
+/// Reads one complete value: a host reply, or the value that settles a yield.
+priv fn read_reply(buf: [u8], ty: lina.check.Ty, checked: bool, defs: JsonDefs, mut out: HostRows) -> Value fails { TlvError } {
+    let at: u64 = 0
+    let v = read_tlv(buf, mut at, ty, checked, defs, [], 0, mut out)?
+    if at != buf.len() { fail TlvError { message: "trailing ${buf.len() - at} byte(s) after TLV value" } }
+    v
+}
+
+/// Where the arguments of an argument frame start and how many there are. The frame is empty,
+/// one list value, or `[count u32_le, arguments...]`.
+priv fn args_frame(buf: [u8]) -> (u64, u64) fails { TlvError } {
+    if buf.is_empty() { return (0, 0) }
+    if buf[0] == 7 {
+        let end: u64 = 0
+        if (try tlv_skip(buf, mut end, 0)).is_ok() && end == buf.len() { return (5, tlv_u32(buf, 1)) }
+    }
+    if buf.len() < 4 { fail TlvError { message: "truncated TLV argument count" } }
+    let count = tlv_u32(buf, 0)
+    if count > buf.len() - 4 { fail TlvError { message: "truncated TLV argument list" } }
+    (4, count)
 }
