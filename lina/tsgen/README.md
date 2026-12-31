@@ -83,6 +83,17 @@ Only a module that Lina can also run gets copies. These keep JS sharing:
 - a value whose type the annotations and literals do not show
 - a variable that a closure captures
 
+## Dictionaries
+
+`{K: V}` is a JS `Map`. JS finds an object key by identity, so when `K` can be a struct, a
+tuple or a type parameter the file gets a `__LinaMap`, a `Map` that finds a key by its
+contents. A type parameter hides a unit of the same name, such as `K` or `V`.
+
+`std::zset`, which `query delta` uses, is written to `.lina-std/zset.gen.ts` beside the
+output, as `std::tlv` is. A closure and its copies share one state in JS, so make one view
+for each table instead of copying a view. `==` between two structs compares identity here
+unless one side has a type parameter as its type; put the rows in a Z-set to compare them.
+
 ## Whole numbers and BigInt
 
 A Lina `int` is a JS number in the output. Its bit operators (`&`, `|`,
