@@ -1,8 +1,14 @@
 namespace lina.cli
 
-/// Polling interval in milliseconds for `--watch`.
-/// 50 ms keeps average detection latency around 25 ms while making only 20 `stat` calls/s.
-pub const WATCH_POLL_MS: i64 = 50
+/// Shortest time between two looks at the watched files.
+priv const POLL_MIN_NS: u64 = 50_000_000u64
+/// Longest time between two looks while nothing changes.
+priv const POLL_IDLE_NS: u64 = 250_000_000u64
+/// Shortest time between two walks of the watched folders, which find new files.
+priv const WALK_NS: u64 = 1_000_000_000u64
+/// A look, or a walk, is followed by at least this many times its own cost of sleep, so a large
+/// tree on a slow disk never keeps a processor busy.
+priv const REST_FACTOR: u64 = 20
 
 /// Modification timestamp and byte length of one watched file.
 @derive(Eq, Show)
@@ -12,37 +18,82 @@ pub struct FileStamp {
     pub len: u64
 }
 
-/// Captures `(path, mtime_ns, len)` for every `.lina` file at or under `paths`.
-/// Missing files are skipped so atomic editor renames do not abort the watcher.
-pub fn snapshot_paths(paths: [str]) -> Vec<FileStamp> needs { std.sys.Fs } {
-    let out: Vec<FileStamp> = []
-    for path in paths {
-        let files: Vec<str> = if is_dir_path(path) {
-            match (try collect_lina_files(path)) {
-                .Ok(list) => list
-                .Err(_) => continue
-            }
-        } else {
-            [path.clone()]
-        }
-        for f in move files {
-            if (try std.sys.Fs.stat(f)) is .Ok(st) {
-                out.push(FileStamp { path: move f, mtime_ns: st.modified.ns, len: st.len })
-            }
-        }
-    }
-    out
+/// The files a `--watch` loop reacts to, as they were when the last run started: every `.lina`
+/// file at or under the given paths, and every file those programs asked for.
+pub struct FileWatch {
+    priv paths: Vec<str>
+    priv stamps: Map<str, Option<FileStamp>>
 }
 
-/// True when two snapshots differ in file list, modification time, or byte length.
-pub fn stamps_changed(prev: [FileStamp], next: [FileStamp]) -> bool {
-    if prev.len() != next.len() { return true }
-    for i in 0..prev.len() {
-        if prev[i].path != next[i].path || prev[i].mtime_ns != next[i].mtime_ns || prev[i].len != next[i].len {
-            return true
+/// Starts a watch of `paths`. Call it before the first run, so an edit during that run counts.
+pub fn FileWatch.new(paths: [str]) -> FileWatch needs { std.sys.Fs } {
+    let w = FileWatch { paths: paths.to_vec(), stamps: Map.new() }
+    let _ = w.add_new_files()
+    w
+}
+
+/// Adds `path` as it is now, unless it is watched already. True when it was added.
+priv fn FileWatch.add(mut w: FileWatch, path: str) -> bool needs { std.sys.Fs } {
+    if w.stamps.contains(path) { return false }
+    w.stamps.insert(path.clone(), stamp_of(path))
+    true
+}
+
+/// Walks the watched paths and adds the `.lina` files that are not watched yet. True when there
+/// were some.
+pub fn FileWatch.add_new_files(mut w: FileWatch) -> bool needs { std.sys.Fs } {
+    let added = false
+    for path in w.paths.clone() {
+        if !is_dir_path(path) {
+            if w.add(path) { added = true }
+            continue
+        }
+        let listed = try collect_lina_files(path)
+        let .Ok(files) = listed else { continue }
+        for f in files {
+            if w.add(f) { added = true }
         }
     }
-    false
+    added
+}
+
+/// Looks at every watched file, and notes and reports whether one was edited, made or removed.
+pub fn FileWatch.changed(mut w: FileWatch) -> bool needs { std.sys.Fs } {
+    let any = false
+    for path in w.stamps.keys_view().to_vec() {
+        let now = stamp_of(path)
+        let same = w.stamps.get_view(path) is .Some(was) && was == now
+        if !same {
+            w.stamps.insert(path.clone(), now)
+            any = true
+        }
+    }
+    any
+}
+
+/// Returns after a watched file changed, or a new `.lina` file appeared in a watched folder.
+/// `loaded` holds the files the last run asked for.
+pub fn FileWatch.wait(mut w: FileWatch, loaded: Set<str>) needs { std.sys.Fs, std.sys.Clock } {
+    for path in loaded.items_view() { let _ = w.add(path) }
+    let interval = POLL_MIN_NS
+    let walked = std.sys.Clock.now()
+    let walk_rest = WALK_NS
+    loop {
+        std.sys.Clock.sleep(std.time.nanos(interval))
+        let t0 = std.sys.Clock.now()
+        if w.changed() { break }
+        let t1 = std.sys.Clock.now()
+        // Slow down by a tenth each time, up to the idle interval, and for a slow look further.
+        interval = std.num.max(std.num.min(interval + interval / 10, POLL_IDLE_NS), (t1 - t0) * REST_FACTOR)
+        if t1 - walked >= walk_rest {
+            if w.add_new_files() { return }
+            walked = std.sys.Clock.now()
+            walk_rest = std.num.max(WALK_NS, (walked - t1) * REST_FACTOR)
+        }
+    }
+    // An editor that saves through a rename leaves the file missing for a moment.
+    std.sys.Clock.sleep(std.time.nanos(POLL_MIN_NS / 5))
+    let _ = w.changed()
 }
 
 /// Formats an elapsed duration with millisecond resolution below 1s and hundredths above.
