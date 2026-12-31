@@ -452,12 +452,14 @@ priv fn blood_binary() -> str needs { std.sys.Env } {
 /// Runs `blood` with `args` in `cwd`. When `blood` cannot be started, says how to fix that and exits with 127.
 priv fn run_blood(cwd: str, args: [str]) -> RunResult needs { std.sys.Env, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
     let blood = blood_binary()
-    match (try run_command(blood, cwd, args)) {
-        .Ok(ran) => ran
-        .Err(_) => {
-            std.sys.Stdio.eprintln("lina: could not start `$blood`: put Blood on PATH, or set LINA_BLOOD to the `blood` binary")
-            std.sys.Process.exit(127u8)
-            fail std.sys.io(.NotFound, blood)
+    run_command(blood, cwd, args) catch {
+        std.sys.IoError { kind, path } => {
+            // Any other failure (no free process or descriptor) is not a missing Blood.
+            if kind is .NotFound | .Denied {
+                std.sys.Stdio.eprintln("lina: could not start `$blood`: put Blood on PATH, or set LINA_BLOOD to the `blood` binary")
+                std.sys.Process.exit(127u8)
+            }
+            fail std.sys.io(kind, path)
         }
     }
 }
@@ -1315,6 +1317,111 @@ priv fn unique_ns(mut seen: Map<str, u64>, base: str) -> str {
     if n == 1 { base.clone() } else { "${base}_$n" }
 }
 
+/// Writes the packages of `prepared` into one workspace (the UI workspace when `flags` asks for
+/// UI), builds them together and puts the outcome of each file in `outcomes`. `doing` says which
+/// step is at work, for the caller to report when a step stops.
+priv fn test_packages(
+    shared_root: str,
+    rt_src: str,
+    move prepared: Vec<PreparedTest>,
+    flags: WorkspaceFlags,
+    opts: RunOptions,
+    jobs: u64,
+    mut taken_ns: Vec<str>,
+    mut session: Session,
+    mut doing: str,
+    mut outcomes: Vec<Option<FileTestOutcome>>,
+) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    let root = place_of("", flags.ui, shared_root).root
+    doing = "bringing the workspace $root up to date"
+    sync_workspace_once(mut session, root, rt_src, flags)?
+    let check_items: Vec<BatchItem> = []
+    let test_items: Vec<BatchItem> = []
+    let host_items: Vec<HostTestInput> = []
+    for p in move prepared {
+        doing = "writing the generated package of ${p.path}"
+        taken_ns.push(p.ns.clone())
+        let place = place_of(p.ns, flags.ui, shared_root)
+        let checks = p.out.checks
+        let uses_explore = p.out.uses_explore
+        let sites = p.out.check_sites.clone()
+        let line_table = p.out.line_table.clone()
+        let test_line_table = p.out.test_line_table.clone()
+        let need_cwd = tests_need_caller_cwd(p.out)
+        let tests_src = if need_cwd { p.out.tests.clone() } else { "" }
+        let has_ffi = p.out.ffi_symbols.len() > 0
+        let reads_args = need_cwd && (p.out.code.contains("std.os.args(") || p.out.tests.contains("std.os.args(") || p.out.code.contains("std.sys.Env.arg(") || p.out.tests.contains("std.sys.Env.arg("))
+        let gen_dir = write_generated_package(place, p.ns, p.out, false)?
+        if need_cwd && checks > 0 {
+            host_items.push(HostTestInput {
+                file_idx: p.file_idx,
+                gen_dir,
+                ns: p.ns,
+                path: p.path,
+                tests_src,
+                checks,
+                sites,
+                line_table,
+                test_line_table,
+                front_ns: p.front_ns,
+                elapsed_start: std.sys.Clock.now() - p.front_ns,
+                has_ffi,
+                reads_args,
+            })
+            continue
+        }
+        let stale_runner = std.path.join(gen_dir, "lina_test_runner.blood")
+        if std.sys.Fs.exists(stale_runner)? { std.sys.Fs.remove(stale_runner)? }
+        let item = BatchItem {
+            file_idx: p.file_idx,
+            path: p.path,
+            ns: p.ns,
+            target: place.target,
+            gen_dir,
+            checks,
+            uses_explore,
+            sites,
+            line_table,
+            test_line_table,
+            front_ns: p.front_ns,
+        }
+        if item.checks == 0 { check_items.push(item) } else { test_items.push(item) }
+    }
+    doing = "checking ${check_items.len()} files without checks"
+    run_check_batch(root, rt_src, check_items, opts, mut session, mut outcomes)?
+    doing = "running the checks of ${test_items.len()} files"
+    run_test_batch(root, rt_src, test_items, opts, mut session, mut outcomes)?
+    doing = "building and running the checks of ${host_items.len()} files that use the host"
+    run_host_test_batch(root, host_items, opts, jobs, taken_ns, mut outcomes)?
+}
+
+/// `test_packages` for the files of one workspace. A step that stops takes no other file with it:
+/// each file it left without an outcome fails and says why, and the others still report.
+priv fn test_workspace(
+    shared_root: str,
+    rt_src: str,
+    files: [str],
+    move prepared: Vec<PreparedTest>,
+    flags: WorkspaceFlags,
+    opts: RunOptions,
+    jobs: u64,
+    mut taken_ns: Vec<str>,
+    mut session: Session,
+    mut outcomes: Vec<Option<FileTestOutcome>>,
+) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock } {
+    if prepared.len() == 0 { return }
+    let idxs = [p.file_idx for p in prepared]
+    let doing = "starting the tests"
+    let why = try {
+        test_packages(shared_root, rt_src, move prepared, flags, opts, jobs, mut taken_ns, mut session, mut doing, mut outcomes)?
+        return
+    } catch {
+        std.sys.IoError { kind, path } => io_fault_text(doing, std.sys.io(kind, path))
+        std.Malformed { .. } => text_fault_text(doing)
+    }
+    fail_unfinished(idxs, files, why, mut outcomes)
+}
+
 priv fn exec_test(paths: [str], opts: RunOptions, mut session: Session) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, DarwinHostInfo } fails { std.sys.IoError, std.Malformed } {
     let .Some(rt_src) = find_runtime_dir() else {
         std.sys.Stdio.eprintln(MISSING_RT_MSG)
@@ -1425,121 +1532,8 @@ priv fn exec_test(paths: [str], opts: RunOptions, mut session: Session) -> u8 ne
         }
         let jobs = resolve_test_jobs(opts.jobs, HOST_TEST_CHILD_PEAK_BYTES)
         let taken_ns: Vec<str> = []
-        if plain_prepared.len() > 0 {
-            sync_workspace_once(mut session, root, rt_src, plain_flags)?
-            let check_items: Vec<BatchItem> = []
-            let test_items: Vec<BatchItem> = []
-            let host_items: Vec<HostTestInput> = []
-            for p in move plain_prepared {
-                taken_ns.push(p.ns.clone())
-                let place = place_of(p.ns, false, root)
-                let checks = p.out.checks
-                let uses_explore = p.out.uses_explore
-                let sites = p.out.check_sites.clone()
-                let line_table = p.out.line_table.clone()
-                let test_line_table = p.out.test_line_table.clone()
-                let need_cwd = tests_need_caller_cwd(p.out)
-                let tests_src = if need_cwd { p.out.tests.clone() } else { "" }
-                let has_ffi = p.out.ffi_symbols.len() > 0
-                let reads_args = need_cwd && (p.out.code.contains("std.os.args(") || p.out.tests.contains("std.os.args(") || p.out.code.contains("std.sys.Env.arg(") || p.out.tests.contains("std.sys.Env.arg("))
-                let gen_dir = write_generated_package(place, p.ns, p.out, false)?
-                if need_cwd && checks > 0 {
-                    host_items.push(HostTestInput {
-                        file_idx: p.file_idx,
-                        gen_dir,
-                        ns: p.ns,
-                        path: p.path,
-                        tests_src,
-                        checks,
-                        sites,
-                        line_table,
-                        test_line_table,
-                        front_ns: p.front_ns,
-                        elapsed_start: std.sys.Clock.now() - p.front_ns,
-                        has_ffi,
-                        reads_args,
-                    })
-                    continue
-                }
-                let stale_runner = std.path.join(gen_dir, "lina_test_runner.blood")
-                if std.sys.Fs.exists(stale_runner)? { std.sys.Fs.remove(stale_runner)? }
-                let item = BatchItem {
-                    file_idx: p.file_idx,
-                    path: p.path,
-                    ns: p.ns,
-                    target: place.target,
-                    gen_dir,
-                    checks,
-                    uses_explore,
-                    sites,
-                    line_table,
-                    test_line_table,
-                    front_ns: p.front_ns,
-                }
-                if item.checks == 0 { check_items.push(item) } else { test_items.push(item) }
-            }
-            run_check_batch(root, rt_src, check_items, opts, mut session, mut outcomes)?
-            run_test_batch(root, rt_src, test_items, opts, mut session, mut outcomes)?
-            run_host_test_batch(root, host_items, opts, jobs, taken_ns, mut outcomes)?
-        }
-        if ui_prepared.len() > 0 {
-            let ui_root = "${root}-ui"
-            sync_workspace_once(mut session, ui_root, rt_src, ui_flags)?
-            let check_items: Vec<BatchItem> = []
-            let test_items: Vec<BatchItem> = []
-            let host_items: Vec<HostTestInput> = []
-            for p in move ui_prepared {
-                taken_ns.push(p.ns.clone())
-                let place = place_of(p.ns, true, root)
-                let checks = p.out.checks
-                let uses_explore = p.out.uses_explore
-                let sites = p.out.check_sites.clone()
-                let line_table = p.out.line_table.clone()
-                let test_line_table = p.out.test_line_table.clone()
-                let need_cwd = tests_need_caller_cwd(p.out)
-                let tests_src = if need_cwd { p.out.tests.clone() } else { "" }
-                let has_ffi = p.out.ffi_symbols.len() > 0
-                let reads_args = need_cwd && (p.out.code.contains("std.os.args(") || p.out.tests.contains("std.os.args(") || p.out.code.contains("std.sys.Env.arg(") || p.out.tests.contains("std.sys.Env.arg("))
-                let gen_dir = write_generated_package(place, p.ns, p.out, false)?
-                if need_cwd && checks > 0 {
-                    host_items.push(HostTestInput {
-                        file_idx: p.file_idx,
-                        gen_dir,
-                        ns: p.ns,
-                        path: p.path,
-                        tests_src,
-                        checks,
-                        sites,
-                        line_table,
-                        test_line_table,
-                        front_ns: p.front_ns,
-                        elapsed_start: std.sys.Clock.now() - p.front_ns,
-                        has_ffi,
-                        reads_args,
-                    })
-                    continue
-                }
-                let stale_runner = std.path.join(gen_dir, "lina_test_runner.blood")
-                if std.sys.Fs.exists(stale_runner)? { std.sys.Fs.remove(stale_runner)? }
-                let item = BatchItem {
-                    file_idx: p.file_idx,
-                    path: p.path,
-                    ns: p.ns,
-                    target: place.target,
-                    gen_dir,
-                    checks,
-                    uses_explore,
-                    sites,
-                    line_table,
-                    test_line_table,
-                    front_ns: p.front_ns,
-                }
-                if item.checks == 0 { check_items.push(item) } else { test_items.push(item) }
-            }
-            run_check_batch(ui_root, rt_src, check_items, opts, mut session, mut outcomes)?
-            run_test_batch(ui_root, rt_src, test_items, opts, mut session, mut outcomes)?
-            run_host_test_batch(ui_root, host_items, opts, jobs, taken_ns, mut outcomes)?
-        }
+        test_workspace(root, rt_src, files, move plain_prepared, plain_flags, opts, jobs, mut taken_ns, mut session, mut outcomes)
+        test_workspace(root, rt_src, files, move ui_prepared, ui_flags, opts, jobs, mut taken_ns, mut session, mut outcomes)
         for idx in 0..files.len() {
             let f = files[idx]
             let .Some(out) = outcomes[idx] else { continue }
@@ -1942,10 +1936,18 @@ priv fn dispatch(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Std
     }
 }
 
-pub fn main() -> u8 fails { std.sys.IoError, std.Malformed } {
+pub fn main() -> u8 {
     provide { std.sys.Host, DarwinSysctl } {
         provide { SystemDarwinHostInfo } {
-            dispatch(std.os.args())?
+            let args = std.os.args()
+            // Here nothing is left to say which step it was, so the line names the command.
+            let doing = if args.len() > 1 { "running `lina ${args[1]}`" } else { "running `lina`" }
+            try {
+                dispatch(args)?
+            } catch {
+                std.sys.IoError { kind, path } => { write_err(io_fault_text(doing, std.sys.io(kind, path))); 1 }
+                std.Malformed { .. } => { write_err(text_fault_text(doing)); 1 }
+            }
         }
     }
 }
