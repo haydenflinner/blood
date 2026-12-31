@@ -4,8 +4,10 @@ namespace lina.check
 @derive(Eq, Show)
 pub enum PlaceStep {
     Field(str)
-    /// Any index step; treated as a wildcard because index values are dynamic.
-    Index
+    /// An index step whose value is known: a whole-number literal or a `const` that names one.
+    ConstIndex(i64)
+    /// Any other index step; treated as a wildcard because its value is known only at run time.
+    DynIndex
 }
 
 /// A rooted place path used to detect overlapping `inout` call arguments.
@@ -14,6 +16,26 @@ pub struct PlacePath {
     pub global: Option<u32>
     pub steps: Vec<PlaceStep>
     pub text: str
+    /// Whether every index can be read twice with the same result (no calls in it).
+    pub repeatable: bool = true
+}
+
+/// The value of an index that is a whole-number literal, or a `const` that names one.
+priv fn const_index_value(c: Checked, m: lina.syntax.Module, id: lina.syntax.ExprId) -> Option<i64> {
+    if int_literal_value(m, id) is .Some(v) { return .Some(v) }
+    if c.target[id.raw] is .Global(g) { return c.globals[g].const_int }
+    .None
+}
+
+/// Whether an index expression can be written twice in the emitted code: no call inside it.
+priv fn is_repeatable_index(m: lina.syntax.Module, id: lina.syntax.ExprId) -> bool {
+    match m.expr(id).kind {
+        .Int(_) | .IntSuffix { .. } | .Name(_) => true
+        .Field { base, .. } => is_repeatable_index(m, base)
+        .Unary { op: .Neg, operand } => is_repeatable_index(m, operand)
+        .Binary { lhs, rhs, .. } => is_repeatable_index(m, lhs) && is_repeatable_index(m, rhs)
+        _ => false
+    }
 }
 
 /// Extracts the rooted place path of `id`, or `.None` when `id` is not a place.
@@ -21,6 +43,7 @@ priv fn extract_place_path(c: Checked, m: lina.syntax.Module, id: lina.syntax.Ex
     let rev: Vec<PlaceStep> = []
     let rev_text: Vec<str> = []
     let at = id
+    let repeatable = true
     loop {
         let e = m.expr(at)
         match e.kind {
@@ -29,10 +52,16 @@ priv fn extract_place_path(c: Checked, m: lina.syntax.Module, id: lina.syntax.Ex
                 rev_text.push(".$name")
                 at = base
             }
-            .Index { base, .. } => {
+            .Index { base, index } => {
                 if c.expr_ty[base.raw] is .Dict(_, _) { return .None }
-                rev.push(.Index)
-                rev_text.push("[..]")
+                if const_index_value(c, m, index) is .Some(v) {
+                    rev.push(.ConstIndex(v))
+                    rev_text.push("[$v]")
+                } else {
+                    rev.push(.DynIndex)
+                    repeatable = repeatable && is_repeatable_index(m, index)
+                    rev_text.push("[..]")
+                }
                 at = base
             }
             _ => break
@@ -60,11 +89,14 @@ priv fn extract_place_path(c: Checked, m: lina.syntax.Module, id: lina.syntax.Ex
         steps.push(rev[i].clone())
         text.push(rev_text[i])
     }
-    .Some(PlacePath { local, global, steps, text })
+    .Some(PlacePath { local, global, steps, text, repeatable })
 }
 
-/// True when two place paths share the same root and do not diverge at a distinct field.
-priv fn places_overlap(a: PlacePath, b: PlacePath) -> bool {
+/// True when two place paths share the same root and do not diverge at a distinct field or
+/// at two different constant indices. A negative index counts from the end, so it may name the
+/// same element as a non-negative one; only indices of the same sign are told apart. With
+/// `any_index`, every pair of indices counts as the same element: Blood lends elements that way.
+priv fn places_overlap(a: PlacePath, b: PlacePath, any_index: bool) -> bool {
     let same_root = match (a.local, b.local) {
         (.Some(la), .Some(lb)) => la == lb
         (.None, .None) => match (a.global, b.global) {
@@ -78,6 +110,7 @@ priv fn places_overlap(a: PlacePath, b: PlacePath) -> bool {
     for i in 0..n {
         match (a.steps[i], b.steps[i]) {
             (.Field(fa), .Field(fb)) => if fa != fb { return false }
+            (.ConstIndex(ia), .ConstIndex(ib)) => if !any_index && ia != ib && (ia < 0) == (ib < 0) { return false }
             _ => {}
         }
     }
@@ -179,21 +212,30 @@ priv fn unwrap_borrow_expr(m: lina.syntax.Module, e: lina.syntax.ExprId) -> lina
 /// overlaps an `inout` argument, or a closure argument changes the local it is read from,
 /// records it in `Checked.inout_overlap_temps` so the emitter evaluates it into a temporary
 /// before the call: the callee then reads the value as it was when the call began.
+/// Two `inout` elements told apart only by their constant indices are recorded in
+/// `Checked.inout_split_args`: the emitter lends the second through a temporary.
 priv fn check_call_inout_overlaps(mut c: Checker, m: lina.syntax.Module, f: u32, recv: Option<lina.syntax.ExprId>, args: [lina.syntax.Arg], skip: u64) {
     let io: Vec<bool> = []
     for p in c.out.fns[f].params { io.push(p.inout) }
     check_inout_overlaps_by(mut c, m, io, recv, args, skip)
 }
 
+/// `check_call_inout_overlaps` for a call of the pact method `sig`.
+priv fn check_pact_inout_overlaps(mut c: Checker, m: lina.syntax.Module, sig: PactMethodSig, recv: Option<lina.syntax.ExprId>, args: [lina.syntax.Arg], skip: u64) {
+    let io: Vec<bool> = []
+    for i in 0..sig.params.len() { io.push(sig.params[i].inout || (i == 0 && sig.self_inout)) }
+    check_inout_overlaps_by(mut c, m, io, recv, args, skip)
+}
+
 /// The body of `check_call_inout_overlaps`, for a callee whose parameter `k` is `inout`
 /// when `io[k]` is true: a function, or a function value (`check_value_call_args`).
 priv fn check_inout_overlaps_by(mut c: Checker, m: lina.syntax.Module, io: [bool], recv: Option<lina.syntax.ExprId>, args: [lina.syntax.Arg], skip: u64) {
-    let inout_paths: Vec<(PlacePath, lina.syntax.Span)> = []
+    let inout_paths: Vec<(PlacePath, lina.syntax.Span, u32)> = []
     let plain_paths: Vec<(PlacePath, lina.syntax.Span, u32)> = []
     if skip == 1 && recv is .Some(r) && io.len() > 0 {
         if extract_place_path(c.out, m, r) is .Some(p) {
             if io[0] {
-                inout_paths.push((p, m.expr(r).span))
+                inout_paths.push((p, m.expr(r).span, r.raw))
             } else {
                 plain_paths.push((p, m.expr(r).span, r.raw))
             }
@@ -205,7 +247,7 @@ priv fn check_inout_overlaps_by(mut c: Checker, m: lina.syntax.Module, io: [bool
         let target_expr = if is_io { unwrap_borrow_expr(m, args[i].value) } else { args[i].value }
         if extract_place_path(c.out, m, target_expr) is .Some(p) {
             if is_io {
-                inout_paths.push((p, m.expr(args[i].value).span))
+                inout_paths.push((p, m.expr(args[i].value).span, args[i].value.raw))
             } else {
                 plain_paths.push((p, m.expr(args[i].value).span, args[i].value.raw))
             }
@@ -237,12 +279,14 @@ priv fn check_inout_overlaps_by(mut c: Checker, m: lina.syntax.Module, io: [bool
     if inout_paths.len() == 0 { return }
     for i in 0..inout_paths.len() {
         for j in (i + 1)..inout_paths.len() {
-            if places_overlap(inout_paths[i].0, inout_paths[j].0) {
+            if places_overlap(inout_paths[i].0, inout_paths[j].0, !inout_paths[j].0.repeatable) {
                 report(mut c, inout_paths[j].1, "cannot pass `${inout_paths[i].0.text}` and `${inout_paths[j].0.text}` to the same call because both are `inout` and refer to the same or overlapping place")
+            } else if places_overlap(inout_paths[i].0, inout_paths[j].0, true) {
+                c.out.inout_split_args.insert(inout_paths[j].2, true)
             }
         }
         for pl in plain_paths {
-            if places_overlap(inout_paths[i].0, pl.0) {
+            if places_overlap(inout_paths[i].0, pl.0, true) {
                 c.out.inout_overlap_temps.insert(pl.2, true)
             }
         }

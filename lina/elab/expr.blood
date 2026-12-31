@@ -6,11 +6,13 @@ priv struct VarOverride {
     ty: lina.check.Ty
 }
 
-/// Pending unwrap/write-back for an `inout` call argument borrowing a narrowed `Option<T>` place.
+/// Pending write-back for an `inout` call argument lent through a temporary: a narrowed
+/// `Option<T>` place (`optional`), or a list element beside another element of the same list.
 priv struct NarrowInoutWb {
     tmp: str
     cur: str
     place: str
+    optional: bool = true
 }
 
 /// What the emitter carries while it writes one function or test.
@@ -68,6 +70,10 @@ priv struct Out {
     spec_cbs: Map<u32, SpecCbRef> = Map.new()
 }
 
+priv fn inout_wb_text(wb: NarrowInoutWb) -> str {
+    if wb.optional { "${wb.place} = Option.Some(${wb.tmp})" } else { "${wb.place} = ${wb.tmp}" }
+}
+
 priv fn wrap_narrow_inout_call(mut o: Out, wb_mark: u64, move call: str, is_unit: bool, depth: u64) -> str {
     if o.narrow_inout_wbs.len() == wb_mark { return call }
     let wbs: Vec<NarrowInoutWb> = []
@@ -80,14 +86,18 @@ priv fn wrap_narrow_inout_call(mut o: Out, wb_mark: u64, move call: str, is_unit
     let i = wbs.len()
     while i > 0 {
         i -= 1
-        s.push("${pin}let ${wbs[i].tmp} = lina.rt.unwrap_some(move ${wbs[i].cur})\n")
+        if wbs[i].optional {
+            s.push("${pin}let ${wbs[i].tmp} = lina.rt.unwrap_some(move ${wbs[i].cur})\n")
+        } else {
+            s.push("${pin}let ${wbs[i].tmp} = ${wbs[i].cur}\n")
+        }
     }
     if is_unit {
         s.push("${pin}$call\n")
         let j = wbs.len()
         while j > 0 {
             j -= 1
-            s.push("${pin}${wbs[j].place} = Option.Some(${wbs[j].tmp})\n")
+            s.push("${pin}${inout_wb_text(wbs[j])}\n")
         }
         s.push("$p}")
     } else {
@@ -97,7 +107,7 @@ priv fn wrap_narrow_inout_call(mut o: Out, wb_mark: u64, move call: str, is_unit
         let j = wbs.len()
         while j > 0 {
             j -= 1
-            s.push("${pin}${wbs[j].place} = Option.Some(${wbs[j].tmp})\n")
+            s.push("${pin}${inout_wb_text(wbs[j])}\n")
         }
         s.push("${pin}$res\n$p}")
     }
@@ -350,6 +360,7 @@ priv fn arg_text(mut o: Out, m: lina.syntax.Module, c: lina.check.Checked, f: u3
         let inner_expr = if m.expr(id).kind is .Unary { op: .Borrow, operand } { operand } else { id }
         return narrow_inout_arg_text(mut o, m, c, id, inner_expr, depth)
     }
+    if pass == .Mut && c.inout_split_args.lookup(id.raw) is .Some(_) { return split_inout_arg_text(mut o, m, c, id, depth) }
     if pass != .Mut && c.inout_overlap_temps.lookup(id.raw) is .Some(_) {
         let val = expr(mut o, m, c, id, true, depth)
         o.next += 1
@@ -1364,11 +1375,13 @@ priv fn field_call_text(mut o: Out, m: lina.syntax.Module, c: lina.check.Checked
     }
     let .Some(ft) = fn_ty else { return "()" }
     let r = expr(mut o, m, c, recv, false, depth)
+    let wb_mark = o.narrow_inout_wbs.len()
+    let is_unit = ft is .Fn { ret: .Unit, .. }
     if lina.check.fn_type_is_mut(c, ft) {
         let s = "${fn_type_name(c, ft)}.call_mut(${fn_type_pass_lead(c, ft)}mut $r.${ident(name)}"
         for i in 0..args.len() { s.push(", ${value_arg_text(mut o, m, c, ft, i, args[i].value, depth)}") }
         s.push(")")
-        return s
+        return wrap_narrow_inout_call(mut o, wb_mark, move s, is_unit, depth)
     }
     let callee_text = "$r.${ident(name)}"
     if !is_copy(c, ft, 0) {
@@ -1378,7 +1391,7 @@ priv fn field_call_text(mut o: Out, m: lina.syntax.Module, c: lina.check.Checked
     let s = "${fn_type_name(c, ft)}.call(${fn_type_pass_lead(c, ft)}move $callee_text"
     for i in 0..args.len() { s.push(", ${value_arg_text(mut o, m, c, ft, i, args[i].value, depth)}") }
     s.push(")")
-    s
+    wrap_narrow_inout_call(mut o, wb_mark, move s, is_unit, depth)
 }
 
 priv fn as_f64_expr(c: lina.check.Checked, id: lina.syntax.ExprId, move text: str) -> str {
@@ -1522,7 +1535,11 @@ priv fn emit_method_call(mut o: Out, m: lina.syntax.Module, c: lina.check.Checke
         .SpanOp => span_member_text(mut o, m, c, recv, name, depth)
         .SimdOp => simd_method_text(mut o, m, c, recv, name, args, depth)
         .ServiceCall(svc_idx, op_idx) => service_call_text(mut o, m, c, svc_idx, op_idx, args, depth)
-        .PactMethod(p_idx, m_idx) => pact_method_call_text(mut o, m, c, id, p_idx, m_idx, .Some(recv), args, depth)
+        .PactMethod(p_idx, m_idx) => {
+            let wb_mark = o.narrow_inout_wbs.len()
+            let call_str = pact_method_call_text(mut o, m, c, id, p_idx, m_idx, .Some(recv), args, depth)
+            wrap_narrow_inout_call(mut o, wb_mark, move call_str, c.expr_ty[id.raw] is .Unit, depth)
+        }
         .Hof => {
             if name == "sort_by" && late_place_global(o, m, c, recv) is .Some(g) {
                 let scope = begin_late_globals(mut o, [g])
@@ -2076,7 +2093,11 @@ priv fn emit_call_expr(
                     }
                     wrap_narrow_inout_call(mut o, wb_mark, move call_str, c.expr_ty[id.raw] is .Unit, depth)
                 }
-                .PactMethod(p_idx, m_idx) => pact_method_call_text(mut o, m, c, id, p_idx, m_idx, .None, args, depth)
+                .PactMethod(p_idx, m_idx) => {
+                    let wb_mark = o.narrow_inout_wbs.len()
+                    let call_str = pact_method_call_text(mut o, m, c, id, p_idx, m_idx, .None, args, depth)
+                    wrap_narrow_inout_call(mut o, wb_mark, move call_str, c.expr_ty[id.raw] is .Unit, depth)
+                }
                 .Variant(e, v) => variant_call_text(mut o, m, c, id, e, v, args, depth)
                 .Builtin(b) => {
                     if try_emit_sys_builtin(mut o, m, c, id, b, args, depth, false) is .Some(sys_text) {
@@ -2130,6 +2151,8 @@ priv fn emit_call_expr(
                     if ce.kind is .Path { name, .. } { simd_call_text(mut o, m, c, id, name, args, depth) } else { "()" }
                 }
                 .CallValue => {
+                    let wb_mark = o.narrow_inout_wbs.len()
+                    let is_unit = c.expr_ty[id.raw] is .Unit
                     if c.local_calls.lookup(id.raw) is .Some(k) {
                         let (lead, n) = local_closure_lead_args(c, k)
                         let s = "lina_closure_${k + 1}($lead"
@@ -2146,7 +2169,7 @@ priv fn emit_call_expr(
                             n += 1
                         }
                         s.push(")")
-                        return s
+                        return wrap_narrow_inout_call(mut o, wb_mark, move s, is_unit, depth)
                     }
                     if c.target[callee.raw] is .Local(slot) && lina.check.is_callback_param(c, slot) {
                         if o.spec_cbs.lookup(slot) is .Some(scb) {
@@ -2162,7 +2185,7 @@ priv fn emit_call_expr(
                                 sep = true
                             }
                             s.push(")")
-                            return s
+                            return wrap_narrow_inout_call(mut o, wb_mark, move s, is_unit, depth)
                         }
                         let s = "${ident(c.locals[slot].name)}("
                         // The function hands its hubs and handlers to a callback that needs them.
@@ -2182,7 +2205,7 @@ priv fn emit_call_expr(
                             }
                         }
                         s.push(")")
-                        return s
+                        return wrap_narrow_inout_call(mut o, wb_mark, move s, is_unit, depth)
                     }
                     let cty = c.expr_ty[callee.raw]
                     if lina.check.fn_type_is_mut(c, cty) {
@@ -2190,13 +2213,13 @@ priv fn emit_call_expr(
                         s.push(expr(mut o, m, c, callee, false, depth))
                         for i in 0..args.len() { s.push(", ${value_arg_text(mut o, m, c, cty, i, args[i].value, depth)}") }
                         s.push(")")
-                        return s
+                        return wrap_narrow_inout_call(mut o, wb_mark, move s, is_unit, depth)
                     }
                     let s = "${fn_type_name(c, cty)}.call(${fn_type_pass_lead(c, cty)}move "
                     s.push(expr(mut o, m, c, callee, true, depth))
                     for i in 0..args.len() { s.push(", ${value_arg_text(mut o, m, c, cty, i, args[i].value, depth)}") }
                     s.push(")")
-                    s
+                    wrap_narrow_inout_call(mut o, wb_mark, move s, is_unit, depth)
                 }
                 _ => {
                     let _ = callee
