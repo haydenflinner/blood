@@ -477,6 +477,10 @@ Language:
   `"   3.4 s"`). `lina/vm` currently refuses format specs on quantities.
   Directional unit axes are not on this base (`4396151ea`) yet; they will
   inherit the same `Quantity` / `display_unit` path when merged.
+- **A quantity is shown in a unit the program itself writes.** Where the
+  program and an imported file write different units for one dimension, the
+  program's own unit wins, so a kit that writes `ms` does not change a
+  `--timeout <s>` option.
 - **`==` and `!=` on an enum that holds a float are refused**, except against
   a variant written out whose own payload holds no float
   (`v == Value::Null`, `v != Value::Bool(true)`).
