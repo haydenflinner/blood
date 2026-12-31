@@ -6,7 +6,7 @@ import { load } from "./runner.mjs";
 const evaluate = load(readFileSync(process.argv[2]));
 for (const [name, count] of [["float_equality", 8], ["pact_values", 7], ["free_subscript", 4], ["pitch_class", 8], ["signed_lists", 5],
     ["custom_order", 6], ["arbitrary", 6], ["member_subscript", 6], ["closure_later_change", 7], ["pow_pact", 3], ["pact_self_type", 3],
-    ["zset_laws", 11], ["query_delta", 3], ["zset_view_copy", 1], ["value_copies", 7], ["stateful_closure_nested", 11]]) {
+    ["zset_laws", 11], ["query_delta", 3], ["zset_view_copy", 1], ["value_copies", 7], ["stateful_closure_nested", 11], ["diff_laws", 38]]) {
     const result = evaluate.report(readFileSync(new URL(`../examples/${name}.lina`, import.meta.url), "utf8"));
     assert.equal(result.ok, true, `${name}: ${JSON.stringify(result)}`);
     assert.equal(result.checks_passed, count, name);
