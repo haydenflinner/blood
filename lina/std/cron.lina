@@ -1,0 +1,368 @@
+// `std::cron`: schedules in the five fields of `crontab(5)`, read, matched and followed.
+//
+//   let c = cron::parse("*/15 9-17 * * MON-FRI")?
+//   cron::matches(c, now.secs, "Europe/Berlin")?       is this minute one of them
+//   cron::next_after(c, now.secs, "Europe/Berlin")?    the next time it fires, in Unix seconds
+//   cron::upcoming(c, now.secs, 5, "+02:00")?          the next five
+//
+// Times are Unix seconds, the `secs` of a `Moment` of `std::time`. A zone is `UTC`, an offset such
+// as `-05:30`, or an IANA name.
+//
+// The fields are minute, hour, day of month, month and day of week: `*`, `7`, `1-5`, `*/10`,
+// `8-18/2`, `5/20` (from 5 to the end) and lists of these. Months and weekdays have names of three
+// letters, and Sunday is 0 or 7. As in cron, a day has to pass both day fields when one of them
+// starts with `*`, and either of them when none does. `@hourly`, `@daily` (`@midnight`),
+// `@weekly`, `@monthly` and `@yearly` (`@annually`) stand for the usual five fields.
+//
+// When clocks change, a schedule whose minute or hour starts with `*` follows the clock on the
+// wall: it skips the hour that is missing and fires in both passes of the hour that comes twice.
+// Any other schedule fires once: at the change when its time is missing, and in the first pass when
+// its time comes twice.
+//
+// Plain Lina: the same answer in a native build, the VM, WebAssembly and `tsgen` output. Zones come
+// from the IANA rules of Lina, and in `tsgen` output from those of the JS engine.
+
+/// Why a schedule or a zone was refused. `field` names the part (`minute`, `day of month`, `time
+/// zone`; `schedule` for the whole), `at` is the character it starts at, from 0, and `message` is
+/// the whole text to show.
+pub struct CronError { field: str, at: int, message: str }
+
+impl Show for CronError { fn show(self) -> str { self.message } }
+
+/// A schedule: the values each field allows, in order. `either_day` is set when one of `days` and
+/// `weekdays` is enough, and `by_clock` when the schedule follows the wall clock through a change.
+pub struct Cron {
+    minutes: [int]
+    hours: [int]
+    days: [int]
+    months: [int]
+    weekdays: [int]
+    either_day: bool
+    by_clock: bool
+}
+
+struct Field { name: str, low: int, high: int, names: [str] }
+
+const MINUTE: Field = Field { name: "minute", low: 0, high: 59, names: [] }
+const HOUR: Field = Field { name: "hour", low: 0, high: 23, names: [] }
+const DAY: Field = Field { name: "day of month", low: 1, high: 31, names: [] }
+const MONTH: Field = Field {
+    name: "month", low: 1, high: 12,
+    names: ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"],
+}
+const WEEKDAY: Field = Field { name: "day of week", low: 0, high: 7, names: ["sun", "mon", "tue", "wed", "thu", "fri", "sat"] }
+
+const LONGEST: int = 1024
+const DAY_SECS: int = 86400
+/// The first and last second of the years 1 to 9999.
+const FIRST: int = -62135596800
+const LAST: int = 253402300799
+
+/// The schedule that `text` writes.
+pub fn parse(text: str) -> Cron!CronError {
+    if text.chars().len() > LONGEST { raise bad("schedule", LONGEST, f"longer than {LONGEST} characters") }
+    let words = split(text)
+    if words.len() == 0 { raise bad("schedule", 0, "empty") }
+    if words[0].text.starts_with("@") {
+        if words.len() > 1 { raise bad("schedule", words[1].at, "nothing follows a schedule that starts with @") }
+        return parse(preset(words[0])?)?
+    }
+    if words.len() != 5 {
+        let at = if words.len() > 5 { words[5].at } else { text.chars().len() }
+        raise bad("schedule", at, f"five fields are needed, minute hour day month weekday, and this has {words.len()}")
+    }
+    let minutes = values(words[0], MINUTE)?
+    let hours = values(words[1], HOUR)?
+    let days = values(words[2], DAY)?
+    let months = values(words[3], MONTH)?
+    let weekdays = values(words[4], WEEKDAY)?
+    let either_day = !words[2].text.starts_with("*") && !words[4].text.starts_with("*")
+    if !either_day && !months.any(|m| days[0] <= longest_month(m)) {
+        raise bad(DAY.name, words[2].at, "no month of this schedule has such a day")
+    }
+    let by_clock = words[0].text.starts_with("*") || words[1].text.starts_with("*")
+    Cron { minutes, hours, days, months, weekdays, either_day, by_clock }
+}
+
+/// Whether the schedule names the minute that the Unix second `secs` lies in.
+pub fn matches(c: Cron, secs: int, zone: str = "UTC") -> bool!CronError {
+    let place = place_of(zone, secs)?
+    let local = secs + offset(place, secs)?
+    let day = whole(local, DAY_SECS)
+    let minute = whole(local - day * DAY_SECS, 60)
+    on_day(c, day, date_of(day)) && c.hours.contains(whole(minute, 60)) && c.minutes.contains(minute % 60)
+}
+
+/// The first Unix second after `after` at which the schedule fires.
+pub fn next_after(c: Cron, after: int, zone: str = "UTC") -> int!CronError { next_in(c, after, place_of(zone, after)?)? }
+
+/// The next `count` times after `after`, in order.
+pub fn upcoming(c: Cron, after: int, count: int, zone: str = "UTC") -> [int]!CronError {
+    let place = place_of(zone, after)?
+    let out: [int] = []
+    let at = after
+    while out.len() < count {
+        at = next_in(c, at, place)?
+        out.push(at)
+    }
+    out
+}
+
+fn bad(field: str, at: int, why: str) -> CronError {
+    CronError { field, at, message: f"cron {field}: {why}" }
+}
+
+// ── Reading ──────────────────────────────────────────────────────────
+
+struct Word { text: str, at: int }
+
+fn split(text: str) -> [Word] {
+    let out: [Word] = []
+    let word: [str] = []
+    let i = 0
+    for ch in text.chars() {
+        if ch == " " || ch == "\t" || ch == "\n" || ch == "\r" || ch == "\u{b}" || ch == "\u{c}" {
+            if word.len() > 0 { out.push(Word { text: word.join(""), at: i - word.len() }) }
+            word = []
+        } else {
+            word.push(ch)
+        }
+        i += 1
+    }
+    if word.len() > 0 { out.push(Word { text: word.join(""), at: i - word.len() }) }
+    out
+}
+
+fn preset(word: Word) -> str!CronError {
+    match word.text.to_lower() {
+        "@hourly" => "0 * * * *",
+        "@daily" => "0 0 * * *",
+        "@midnight" => "0 0 * * *",
+        "@weekly" => "0 0 * * 0",
+        "@monthly" => "0 0 1 * *",
+        "@yearly" => "0 0 1 1 *",
+        "@annually" => "0 0 1 1 *",
+        _ => raise bad("schedule", word.at, f"there is no {word.text}; use @hourly, @daily, @weekly, @monthly or @yearly"),
+    }
+}
+
+/// The values that a field allows, in order.
+fn values(word: Word, field: Field) -> [int]!CronError {
+    let allowed: [bool] = []
+    for i in 0..60 { allowed.push(false) }
+    let at = word.at
+    for item in word.text.split(",") {
+        if item == "" { raise bad(field.name, at, "a list has an empty item") }
+        let (from, to, step) = item_range(item, at, field)?
+        let v = from
+        while v <= to {
+            allowed[if field.high == 7 { v % 7 } else { v }] = true
+            // A step past the end stops here, however large it is.
+            v += step.min(61)
+        }
+        at += item.chars().len() + 1
+    }
+    let out: [int] = []
+    for i in 0..60 { if allowed[i] { out.push(i) } }
+    out
+}
+
+/// The first value, the last value and the step of one item of a list.
+fn item_range(item: str, at: int, field: Field) -> (int, int, int)!CronError {
+    let halves = item.split("/")
+    if halves.len() > 2 { raise bad(field.name, at, f"{item} has more than one /") }
+    let range = halves[0]
+    let step = if halves.len() == 2 { step_of(halves[1], item, at, field)? } else { 1 }
+    if range == "*" { return (field.low, if field.high == 7 { 6 } else { field.high }, step) }
+    let ends = range.split("-")
+    if ends.len() > 2 { raise bad(field.name, at, f"{item} has more than one -") }
+    let from = value_of(ends[0], item, at, field)?
+    if ends.len() == 1 { return (from, if halves.len() == 2 { field.high } else { from }, step) }
+    let to = value_of(ends[1], item, at, field)?
+    if from > to { raise bad(field.name, at, f"{range} runs backwards") }
+    (from, to, step)
+}
+
+fn step_of(text: str, item: str, at: int, field: Field) -> int!CronError {
+    let n = digits(text)
+    if n == null || n == 0 { raise bad(field.name, at, f"the step of {item} is not a whole number from 1") }
+    n ?? 1
+}
+
+fn value_of(text: str, item: str, at: int, field: Field) -> int!CronError {
+    if let n? = digits(text) {
+        if n < field.low || n > field.high { raise bad(field.name, at, f"{text} is not from {field.low} to {field.high}") }
+        return n
+    }
+    let low = text.to_lower()
+    for i in 0..field.names.len() { if field.names[i] == low { return field.low + i } }
+    raise bad(field.name, at, if item == text { f"{item} is not a value" } else { f"{item} is not a range of values" })
+}
+
+/// The number that `text` writes in ASCII digits; one past a million counts as a million.
+fn digits(text: str) -> int? {
+    let bs = text.bytes()
+    if bs.len() == 0 { return null }
+    let n = 0
+    for b in bs {
+        if b < 48 || b > 57 { return null }
+        n = (n * 10 + b - 48).min(1000000)
+    }
+    n
+}
+
+// ── The calendar ─────────────────────────────────────────────────────
+
+struct Date { year: int, month: int, day: int }
+
+/// `a / b` rounded down, for `b > 0`.
+fn whole(a: int, b: int) -> int { (a - ((a % b) + b) % b) div b }
+
+/// The date of a day counted from 1970-01-01.
+fn date_of(days: int) -> Date {
+    let z = days + 719468
+    let era = whole(z, 146097)
+    let doe = z - era * 146097
+    let yoe = (doe - doe div 1460 + doe div 36524 - doe div 146096) div 365
+    let doy = doe - (365 * yoe + yoe div 4 - yoe div 100)
+    let mp = (5 * doy + 2) div 153
+    let month = if mp < 10 { mp + 3 } else { mp - 9 }
+    Date { year: yoe + era * 400 + (if month <= 2 { 1 } else { 0 }), month, day: doy - (153 * mp + 2) div 5 + 1 }
+}
+
+fn longest_month(month: int) -> int {
+    if month == 2 { 29 } else if month == 4 || month == 6 || month == 9 || month == 11 { 30 } else { 31 }
+}
+
+fn month_len(year: int, month: int) -> int {
+    let short = month == 2 && (year % 4 != 0 || (year % 100 == 0 && year % 400 != 0))
+    if short { 28 } else { longest_month(month) }
+}
+
+fn on_day(c: Cron, day: int, date: Date) -> bool {
+    if !c.months.contains(date.month) { return false }
+    let dom = c.days.contains(date.day)
+    // 1970-01-01 was a Thursday.
+    let dow = c.weekdays.contains((((day + 4) % 7) + 7) % 7)
+    if c.either_day { dom || dow } else { dom && dow }
+}
+
+/// The first second after `from` on the wall clock that the schedule names. The calendar repeats
+/// every 400 years, and the rarest date, a Feb 29 on one weekday, comes within 40.
+fn next_local(c: Cron, from: int) -> int? {
+    let minute = whole(from, 60) + 1
+    let day = whole(minute, 1440)
+    let start = minute - day * 1440
+    let date = date_of(day)
+    let last_year = date.year + 41
+    while date.year <= last_year {
+        if on_day(c, day, date) {
+            let at = in_day(c, start)
+            if at != null { return day * DAY_SECS + at! * 60 }
+        }
+        start = 0
+        if c.months.contains(date.month) {
+            day += 1
+            date.day += 1
+        } else {
+            day += month_len(date.year, date.month) + 1 - date.day
+            date.day = 32
+        }
+        if date.day > month_len(date.year, date.month) {
+            date.day = 1
+            date.month += 1
+            if date.month > 12 {
+                date.month = 1
+                date.year += 1
+            }
+        }
+    }
+    null
+}
+
+/// The first minute of the day from `start` that the schedule names.
+fn in_day(c: Cron, start: int) -> int? {
+    for h in c.hours {
+        if h * 60 + 59 < start { continue }
+        for m in c.minutes { if h * 60 + m >= start { return h * 60 + m } }
+    }
+    null
+}
+
+// ── Zones ────────────────────────────────────────────────────────────
+
+/// A fixed offset, or an IANA name when `fixed` is null.
+struct Place { fixed: int?, name: str }
+
+@blood("lina.rt.time.zone_offset_at")
+fn prim_zone_offset_at(zone: str, unix_secs: int) -> int!;
+
+fn place_of(zone: str, at: int) -> Place!CronError {
+    if zone == "UTC" || zone == "Z" { return Place { fixed: 0, name: zone } }
+    if zone.starts_with("+") || zone.starts_with("-") {
+        let bs = zone.bytes()
+        let hours = if bs.len() == 6 && bs[3] == 58 { digits(zone.slice(1, 3)) } else { null }
+        let minutes = if hours != null { digits(zone.slice(4, 6)) } else { null }
+        if hours == null || minutes == null || (hours ?? 99) > 18 || (minutes ?? 99) > 59 {
+            raise bad("time zone", 0, f"{zone} is not an offset such as +05:30")
+        }
+        let secs = (hours ?? 0) * 3600 + (minutes ?? 0) * 60
+        return Place { fixed: if bs[0] == 45 { 0 - secs } else { secs }, name: zone }
+    }
+    let place = Place { fixed: null, name: zone }
+    let _ = offset(place, at)?
+    place
+}
+
+/// Seconds east of UTC at the Unix second `at`.
+fn offset(place: Place, at: int) -> int!CronError {
+    if at < FIRST || at > LAST { raise bad("schedule", 0, "the time is not in the years 1 to 9999") }
+    if let secs? = place.fixed { return secs }
+    prim_zone_offset_at(place.name, at) catch |_| raise bad("time zone", 0, f"{place.name} is not a time zone here")
+}
+
+/// The first second after `low`, up to `high`, with another offset than `low` has.
+fn change_in(place: Place, low: int, high: int) -> int!CronError {
+    let before = offset(place, low)?
+    let a = low
+    let b = high
+    while b - a > 1 {
+        let mid = a + (b - a) div 2
+        if offset(place, mid)? == before { a = mid } else { b = mid }
+    }
+    b
+}
+
+/// The Unix second of the next firing. The wall clock runs evenly between two changes of the
+/// offset, so the schedule is searched on the wall clock, and only the two days before a match are
+/// searched for a change.
+fn next_in(c: Cron, after: int, place: Place) -> int!CronError {
+    let window = 2 * DAY_SECS
+    let t = after
+    let from = t + offset(place, t)?
+    if !c.by_clock && place.fixed == null && t - DAY_SECS >= FIRST {
+        // In the second pass of an hour that comes twice, the first pass has fired already.
+        let earlier = offset(place, t - DAY_SECS)?
+        if earlier > offset(place, t)? { from = from.max(change_in(place, t - DAY_SECS, t)? + earlier - 1) }
+    }
+    loop {
+        let here = offset(place, t)?
+        let local = next_local(c, from) ?? raise bad("schedule", 0, "it never fires")
+        let at = local - here
+        let ahead = at.min(t + window)
+        if offset(place, ahead)? == here {
+            if ahead == at { return at }
+            t = ahead.max(at - window)
+            continue
+        }
+        let change = change_in(place, t, ahead)?
+        let there = offset(place, change)?
+        if there > here {
+            if !c.by_clock && local < change + there { return change }
+            from = change + there - 1
+        } else {
+            from = change + (if c.by_clock { there } else { here }) - 1
+        }
+        t = change
+    }
+}

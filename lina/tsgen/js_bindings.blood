@@ -1,0 +1,323 @@
+/// The `@blood` functions that also have a body in JavaScript. A native build and the VM call the
+/// Blood function; emitted code calls the helper here, which has to give the same answers. The laws
+/// in `lina/examples` and `fixtures_node_test.mjs` compare the two.
+namespace lina.tsgen
+
+/// The Blood path that `f` is bound to, or "" for a function with a body.
+priv fn blood_path(f: lina.syntax.FnDef) -> str {
+    for a in f.attrs { if a.name == "blood" && a.args.len() == 1 { return a.args[0].clone() } }
+    ""
+}
+
+/// The helper in emitted code that stands for the Blood function `path`.
+priv fn js_binding(path: str) -> Option<str> {
+    match path {
+        "lina.rt.time.zone_offset_at" => .Some("__linaZoneOffset")
+        "lina.sysx.archive.archive_inflate" => .Some("__linaUnpack")
+        "lina.sysx.image.png_decode" => .Some("__linaPng")
+        _ => .None
+    }
+}
+
+/// `function f(a, b) { return helper(a, b); }` for a bound function, or `None` when nothing in
+/// JavaScript stands for it.
+priv fn bound_function(m: Source, f: lina.syntax.FnDef) -> Option<str> fails { Unsupported } {
+    let helper = js_binding(blood_path(f)) ?? return .None
+    let args: Vec<str> = []
+    for p in f.params { args.push(ident(p.name)) }
+    .Some("function ${ident(f.name)}(${parameters(m, f.params, f.span)?})${annotation(m, f.ret)?} { return $helper(${std.text.join(args, ", ")}); }\n")
+}
+
+/// The functions of a kit that need the host: those bound to a Blood function with no helper, and
+/// those that call one. The kit leaves them out, and a module that names one is refused.
+priv fn host_functions(tree: lina.syntax.Module) -> Set<str> {
+    let out: Set<str> = Set.new()
+    for item in tree.items {
+        if item is .Fn(f) && !f.has_body && js_binding(blood_path(f)) is .None { let _ = out.insert(f.name.clone()) }
+    }
+    while true {
+        let before = out.len()
+        for item in tree.items {
+            let .Fn(f) = item else { continue }
+            if !f.has_body || out.contains(f.name) { continue }
+            for e in tree.exprs {
+                if e.span.start >= f.span.start && e.span.end <= f.span.end && e.kind is .Name(n) && out.contains(n) {
+                    let _ = out.insert(f.name.clone())
+                    break
+                }
+            }
+        }
+        if out.len() == before { return out }
+    }
+    out
+}
+
+/// Refuses a module that names a function of the kit `name` that needs the host. `imports` are the
+/// names of its `use` line.
+priv fn refuse_host_functions(m: Source, kit: lina.syntax.Module, name: str, imports: [str], at: u32) fails { Unsupported } {
+    let host = host_functions(kit)
+    if host.len() == 0 { return }
+    for i in imports { if host.contains(i) { fail Unsupported { at, reason: "`$name::$i`, which needs the native build or the VM" } } }
+    for e in m.tree.exprs {
+        if e.kind is .Path { owner, name: member, .. } && (owner == name || owner == "std::$name") && host.contains(member) {
+            fail Unsupported { at: e.span.start, reason: "`$name::$member`, which needs the native build or the VM" }
+        }
+    }
+}
+
+/// The offset of a time zone, from the rules of the JS engine. `Intl` also takes names in the wrong
+/// case and offsets such as `+02:00`, which the Blood function refuses.
+priv fn zone_runtime(ts: bool) -> str {
+    let sig = if ts { "(zone: string, secs: number): number" } else { "(zone, secs)" }
+    let of = if ts { "<string, Intl.DateTimeFormat>" } else { "" }
+    let n = if ts { ": Record<string, number>" } else { "" }
+    """
+    const __linaZones = new Map$of();
+    function __linaZoneOffset$sig {
+        let f = __linaZones.get(zone);
+        if (!f) {
+            const unknown = `Unknown time zone '$${zone}'`;
+            if (!/^[A-Z][A-Za-z0-9_+-]*(\\/[A-Z][A-Za-z0-9_+-]*)*$$/.test(zone) || /\\/[A-Z]{4}/.test(zone)) throw new Error(unknown);
+            try {
+                f = new Intl.DateTimeFormat('en-US', { timeZone: zone, calendar: 'gregory', numberingSystem: 'latn', hourCycle: 'h23', era: 'short',
+                    year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: 'numeric', second: 'numeric' });
+            } catch { throw new Error(unknown); }
+            __linaZones.set(zone, f);
+        }
+        const p$n = {};
+        let before = false;
+        for (const { type, value } of f.formatToParts(secs * 1000)) { if (type === 'era') before = value[0] === 'B'; else p[type] = Number(value); }
+        const local = new Date(0);
+        local.setUTCFullYear(before ? 1 - p.year : p.year, p.month - 1, p.day);
+        local.setUTCHours(p.hour, p.minute, p.second);
+        return local.getTime() / 1000 - secs;
+    }
+
+    """
+}
+
+/// Raw DEFLATE, with the checks and the error names of `std.compress.deflate`. Codes are read from
+/// one table a block that has an entry for each value of the longest code.
+priv fn inflate_runtime(ts: bool) -> str {
+    let u8 = if ts { ": Uint8Array" } else { "" }
+    let n = if ts { ": number" } else { "" }
+    let list = if ts { ": number[]" } else { "" }
+    let bytes = if ts { ": ArrayLike<number>" } else { "" }
+    let code = if ts { ": { table: Uint16Array; bits: number; lone: boolean }" } else { "" }
+    let done = if ts { ": { out: Uint8Array; end: number }" } else { "" }
+    """
+    /** The table of a Huffman code: length + 16 * symbol for each value of the next bits, or 0. A code has to use every value, except that a
+     * lone code of one bit will do, and for distances no code at all. */
+    function __linaCodes(lengths$u8, kind$n) {
+        const count = new Uint16Array(16), next = new Uint16Array(16);
+        let bits = 0, used = 0, sum = 0;
+        for (const w of lengths) if (w) { count[w]++; used++; if (w > bits) bits = w; }
+        for (let w = 1; w < 16; w++) { next[w] = sum >> (15 - w); sum += count[w] << (15 - w); if (sum > 32768) throw new Error('malformed'); }
+        const lone = used === 1 && bits === 1;
+        if (sum !== 32768 && !(kind > 0 && lone) && !(kind === 2 && used === 0)) throw new Error('malformed');
+        const table = new Uint16Array(1 << bits);
+        for (let s = 0; s < lengths.length; s++) {
+            const w = lengths[s];
+            if (!w) continue;
+            let at = 0;
+            for (let c = next[w]++, i = 0; i < w; i++, c >>= 1) at = at << 1 | c & 1;
+            for (; at < table.length; at += 1 << w) table[at] = s << 4 | w;
+        }
+        return { table, bits, lone };
+    }
+    const __linaLengthBase = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258];
+    const __linaLengthExtra = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0];
+    /** Reads one stream from `at` on. `end` is the place after it. */
+    function __linaInflate(src$u8, at$n, most$n, reach$n, blocks$n)$done {
+        let out = new Uint8Array(Math.min(most, src.length * 4 + 4096)), pos = 0, held = 0, count = 0;
+        const fill = (want$n) => { while (count < want && at < src.length) { held |= src[at++] << count; count += 8; } };
+        const take = (want$n) => {
+            fill(want);
+            if (count < want) throw new Error('truncated');
+            const v = held & (1 << want) - 1;
+            held >>>= want; count -= want;
+            return v;
+        };
+        const read = (code$code) => {
+            fill(15);
+            const e = code.table[held & code.table.length - 1], w = e & 15;
+            if (!e) throw new Error(code.lone && count === 0 ? 'truncated' : 'malformed');
+            if (w > count) throw new Error('truncated');
+            held >>>= w; count -= w;
+            return e >> 4;
+        };
+        const room = (more$n) => {
+            if (pos + more > most) throw new Error('too large');
+            if (pos + more > out.length) { const big = new Uint8Array(Math.min(most, Math.max(out.length * 2, pos + more))); big.set(out); out = big; }
+        };
+        for (let last = 0, block = 0; !last; block++) {
+            if (block === blocks) throw new Error('malformed');
+            last = take(1);
+            const kind = take(2);
+            if (kind === 3) throw new Error('malformed');
+            if (kind === 0) {
+                at -= count >> 3; held = count = 0;
+                if (src.length - at < 4) throw new Error('truncated');
+                const size = src[at] | src[at + 1] << 8;
+                if ((size ^ 65535) !== (src[at + 2] | src[at + 3] << 8)) throw new Error('malformed');
+                room(size);
+                at += 4;
+                if (size > src.length - at) throw new Error('truncated');
+                out.set(src.subarray(at, at + size), pos);
+                at += size; pos += size;
+                continue;
+            }
+            let lengths = new Uint8Array(320), literals = 288, all = 320;
+            if (kind === 1) {
+                lengths.fill(8, 0, 144); lengths.fill(9, 144, 256); lengths.fill(7, 256, 280); lengths.fill(8, 280, 288); lengths.fill(5, 288, 320);
+            } else {
+                const head = take(14);
+                literals = (head & 31) + 257; all = literals + (head >> 5 & 31) + 1;
+                if (literals > 286 || all - literals > 30) throw new Error('malformed');
+                const sizes = new Uint8Array(19), order$list = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15];
+                for (let i = 0; i < (head >> 10) + 4; i++) sizes[order[i]] = take(3);
+                const code = __linaCodes(sizes, 0);
+                lengths = new Uint8Array(all);
+                for (let i = 0; i < all;) {
+                    const s = read(code);
+                    if (s < 16) { lengths[i++] = s; continue; }
+                    if (s === 16 && i === 0) throw new Error('malformed');
+                    const value = s === 16 ? lengths[i - 1] : 0, end = i + (s === 16 ? 3 + take(2) : s === 17 ? 3 + take(3) : 11 + take(7));
+                    if (end > all) throw new Error('malformed');
+                    lengths.fill(value, i, end); i = end;
+                }
+            }
+            const words = __linaCodes(lengths.subarray(0, literals), 1), far = __linaCodes(lengths.subarray(literals, all), 2);
+            for (;;) {
+                const s = read(words);
+                if (s < 256) { room(1); out[pos++] = s; continue; }
+                if (s === 256) break;
+                if (s > 285) throw new Error('malformed');
+                const size = __linaLengthBase[s - 257] + take(__linaLengthExtra[s - 257]), d = read(far);
+                if (d > 29) throw new Error('malformed');
+                const more = d < 4 ? 0 : (d >> 1) - 1, back = d < 4 ? d + 1 : (2 + (d & 1) << more) + take(more) + 1;
+                if (back > pos || back > reach) throw new Error('malformed');
+                room(size);
+                for (const end = pos + size; pos < end; pos++) out[pos] = out[pos - back];
+            }
+        }
+        return { out: out.subarray(0, pos), end: at - (count >> 3) };
+    }
+    function __linaUnpack(data$bytes, most$n)$list {
+        const src = Uint8Array.from(data), got = __linaInflate(src, 0, Math.max(0, most), 32768, Infinity);
+        if (got.end !== src.length) throw new Error('trailing');
+        return Array.from(got.out);
+    }
+
+    """
+}
+
+/// PNG files, by the rules and with the error names of `pkg/image`: the chunks in order with their
+/// checksums, the size before any memory is taken, then the rows.
+priv fn png_runtime(ts: bool) -> str {
+    let n = if ts { ": number" } else { "" }
+    let bytes = if ts { ": ArrayLike<number>" } else { "" }
+    let ret = if ts { ": [number, number, number[]]" } else { "" }
+    let parts = if ts { ": Uint8Array[]" } else { "" }
+    let maybe = if ts { ": Uint8Array | null" } else { "" }
+    """
+    function __linaPng(data$bytes, most$n)$ret {
+        const src = Uint8Array.from(data), bad = () => new Error('malformed'), odd = () => new Error('unsupported');
+        const u32 = (i$n) => src[i] * 16777216 + (src[i + 1] << 16 | src[i + 2] << 8 | src[i + 3]);
+        const sums = new Int32Array(256).map((_, i) => { for (let k = 0; k < 8; k++) i = i & 1 ? i >>> 1 ^ -306674912 : i >>> 1; return i; });
+        const sound = (from$n, to$n) => { let c = -1; for (let i = from; i < to; i++) c = c >>> 8 ^ sums[(c ^ src[i]) & 255]; return (c ^ -1) >>> 0 === u32(to); };
+        if ([137, 80, 78, 71, 13, 10, 26, 10].some((b, i) => src[i] !== b)) throw new Error('not png');
+        if (src.length < 33 || u32(8) !== 13 || u32(12) !== 1229472850 || !sound(12, 29)) throw bad();
+        const width = u32(16), height = u32(20), depth = src[24], color = src[25], woven = src[28];
+        if (width > 2147483647 || height > 2147483647 || src[26] || src[27] || woven > 1) throw bad();
+        if (![1, 2, 4, 8, 16].includes(depth) || ![0, 2, 3, 4, 6].includes(color) || (color !== 0 && depth < 8 && color !== 3) || (color === 3 && depth > 8)) throw odd();
+        if (width === 0 || height === 0) throw bad();
+        if (width * height > Math.min(Math.max(0, most), 67108864)) throw new Error('too large');
+        const channels = color === 2 ? 3 : color === 4 ? 2 : color === 6 ? 4 : 1;
+        // The chunks. `stage` is 0 before the first IDAT, 1 in the run of them and 2 after it.
+        const packed$parts = [];
+        let palette$maybe = null, clear$maybe = null, stage = 0, chunks = 0, size = 0;
+        for (let at = 33;;) {
+            if (stage ? ++chunks > 4096 : chunks++ >= 4096) throw bad();
+            if (src.length - at < 8) throw bad();
+            const len = u32(at), from = at + 8, to = from + len, name = String.fromCharCode(src[at + 4], src[at + 5], src[at + 6], src[at + 7]);
+            if (len >= 2147483648 || !/^[A-Za-z]{2}[A-Z][A-Za-z]$$/.test(name) || src.length - from < len + 4) throw bad();
+            const part = src.subarray(from, to), critical = name[0] < 'a';
+            at = to + 4;
+            if (stage && critical && !sound(from - 4, to)) throw bad();
+            if (name === 'IHDR' || (name === 'IEND' && !stage)) throw bad();
+            if (name === 'PLTE') {
+                if (stage || palette || clear || ![2, 3, 6].includes(color) || len === 0 || len % 3 || len > 768 || (color === 3 && len / 3 > 1 << depth) || !sound(from - 4, to)) throw bad();
+                palette = part;
+            } else if (name === 'tRNS') {
+                if (stage || clear || !(color === 0 ? len === 2 : color === 2 ? len === 6 : color === 3 && palette && len && len <= palette.length / 3) || !sound(from - 4, to)) throw bad();
+                clear = part;
+            } else if (name === 'IDAT') {
+                if (stage === 2 || (color === 3 && !palette)) throw bad();
+                if (!stage) { stage = 1; if (++chunks > 4096 || !sound(from - 4, to)) throw bad(); }
+                size += len;
+                packed.push(part);
+            } else if (name === 'IEND') {
+                if (len || at !== src.length) throw bad();
+                break;
+            } else {
+                if (stage) stage = 2;
+                if (critical) throw odd();
+            }
+        }
+        // One pass over the whole image, or the seven of Adam7: x, y, step in x, step in y.
+        const passes = (woven ? [[0, 0, 8, 8], [4, 0, 8, 8], [0, 4, 4, 8], [2, 0, 4, 4], [0, 2, 2, 4], [1, 0, 2, 2], [0, 1, 1, 2]] : [[0, 0, 1, 1]])
+            .map(([x, y, dx, dy]) => ({ x, y, dx, dy, w: Math.ceil((width - x) / dx), h: Math.ceil((height - y) / dy) })).filter((p) => p.w > 0 && p.h > 0);
+        const row = (w$n) => Math.ceil(w * channels * depth / 8);
+        const total = passes.reduce((sum, p) => sum + (row(p.w) + 1) * p.h, 0);
+        if (total > 268435456) throw new Error('too large');
+        const z = new Uint8Array(size);
+        for (let i = 0, at = 0; i < packed.length; at += packed[i++].length) z.set(packed[i], at);
+        if (z.length < 6 || (z[0] & 15) !== 8 || z[0] >> 4 > 7 || (z[0] * 256 + z[1]) % 31) throw bad();
+        if (z[1] & 32) throw odd();
+        let got;
+        try { got = __linaInflate(z, 2, total, 1 << (z[0] >> 4) + 8, Math.min(1000000, total + 4096)); } catch { throw bad(); }
+        const raw = got.out;
+        let a = 1, b = 0;
+        for (let i = 0; i < raw.length;) { for (const end = Math.min(i + 3800, raw.length); i < end; i++) { a += raw[i]; b += a; } a %= 65521; b %= 65521; }
+        if (raw.length !== total || z.length - got.end < 4 || (z[got.end] << 8 | z[got.end + 1]) !== b || (z[got.end + 2] << 8 | z[got.end + 3]) !== a) throw bad();
+        const rgba = new Uint8Array(width * height * 4), wide = Math.max(1, channels * depth >> 3), mask = (1 << depth) - 1;
+        const key = clear && color !== 3 ? Array.from({ length: channels }, (_, i) => (clear[i * 2] << 8 | clear[i * 2 + 1]) & mask) : null;
+        let at = 0;
+        for (const p of passes) {
+            const bytes = row(p.w);
+            for (let y = 0; y < p.h; y++, at += bytes + 1) {
+                const filter = raw[at], from = at + 1, up = y ? from - bytes - 1 : -1;
+                if (filter > 4) throw bad();
+                if (filter) for (let i = 0; i < bytes; i++) {
+                    const l = i < wide ? 0 : raw[from + i - wide], u = up < 0 ? 0 : raw[up + i];
+                    let v = filter === 1 ? l : filter === 2 ? u : l + u >> 1;
+                    if (filter === 4) { const c = up < 0 || i < wide ? 0 : raw[up + i - wide], e = l + u - c, pl = Math.abs(e - l), pu = Math.abs(e - u), pc = Math.abs(e - c); v = pl <= pu && pl <= pc ? l : pu <= pc ? u : c; }
+                    raw[from + i] += v;
+                }
+                for (let x = 0; x < p.w; x++) {
+                    // `full` compares with the transparent colour, `high` is the byte to show.
+                    const full = [0, 0, 0, 0], high = [0, 0, 0, 0];
+                    for (let c = 0; c < channels; c++) {
+                        const i = x * channels + c;
+                        if (depth === 16) { full[c] = raw[from + i * 2] << 8 | raw[from + i * 2 + 1]; high[c] = full[c] >> 8; }
+                        else if (depth === 8) full[c] = high[c] = raw[from + i];
+                        else { full[c] = raw[from + (i * depth >> 3)] >> 8 - depth - (i * depth & 7) & mask; high[c] = Math.floor(full[c] * 255 / mask); }
+                    }
+                    const o = ((p.y + y * p.dy) * width + p.x + x * p.dx) * 4;
+                    let alpha = channels === 4 ? high[3] : channels === 2 ? high[1] : 255;
+                    if (key && key.every((k, c) => k === full[c])) alpha = 0;
+                    if (color === 3 && palette) {
+                        const i = full[0], known = i * 3 < palette.length;
+                        for (let c = 0; c < 3; c++) rgba[o + c] = known ? palette[i * 3 + c] : 0;
+                        if (known && clear && i < clear.length) alpha = clear[i];
+                    } else for (let c = 0; c < 3; c++) rgba[o + c] = channels > 2 ? high[c] : high[0];
+                    rgba[o + 3] = alpha;
+                }
+            }
+        }
+        return [width, height, Array.from(rgba)];
+    }
+
+    """
+}

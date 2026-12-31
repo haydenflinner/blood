@@ -97,10 +97,18 @@ tuple or a type parameter the file gets a `__LinaMap`, a `Map` that finds a key 
 contents. A type parameter hides a unit of the same name, such as `K` or `V`.
 
 `std::zset`, which `query delta` uses, is written to `.lina-std/zset.gen.ts` beside the
-output, as `std::tlv`, `std::diff`, `std::csv`, `std::html`, `std::url` and `std::xml` are. The header of a `.lina-std` file names the kit, not the folder
-of the dist, so a newer dist replaces the file. A file without that header is refused. A closure and its copies share one state in JS, so make one view
+output, as `std::tlv` and the kits of `NAMESPACED_KITS` (`types.blood`) are. The header of a
+`.lina-std` file names the kit, not the folder of the dist, so a newer dist replaces the file. A file without that header is refused. A closure and its copies share one state in JS, so make one view
 for each table instead of copying a view. `==` between two structs compares identity here
 unless one side has a type parameter as its type; put the rows in a Z-set to compare them.
+
+## Functions of the host
+
+A `@blood` function has no body in Lina. `js_bindings.blood` holds the ones that have one in
+JavaScript: the offset of a time zone (`std::cron`), raw inflate (`std::archive`) and PNG decoding
+(`std::image`). A kit is written without its other bound functions and what calls them, and a module
+that names one of those is refused. To add a function there, write its helper and a law that both
+sides pass.
 
 ## Whole numbers and BigInt
 
@@ -139,7 +147,7 @@ which also passes `lina test` and the VM, it compares each helper with
 64-bit two's complement, and it fails when the emitted SHA-256 names
 BigInt or falls under 1/16 of the speed of plain JS operators.
 It also runs `lina/examples/diff_laws.lina` and times `std::diff`, and does the same for
-the laws of `std::csv`, `std::html`, `std::url` and `std::xml`.
+the laws of the kits in Lina.
 `fixtures/lists.lina` covers the lists of the next section, and
 `fixtures/js_forms.lina` holds forms that JS reads differently from
 Lina: a list that spreads bytes, `eq` on an object from JS, and a

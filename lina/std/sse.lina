@@ -1,0 +1,185 @@
+// `std::sse`: reads a stream of server-sent events (`text/event-stream`), by the rules of the
+// WHATWG HTML standard, from chunks that are cut anywhere.
+//
+//   let p = sse::parser()
+//   for e in sse::feed(&p, chunk)? { print(f"{e.event}: {e.data}") }   for each read
+//   p.last_id, p.retry                                                 to connect again
+//
+//   sse::parse(text)?                                                  a stream that is all here
+//
+// An event ends with an empty line. One that the stream breaks off in is not an event, so there is
+// nothing to call at the end. Lines end with `\r\n`, `\n` or `\r`, and bytes that are not UTF-8
+// become U+FFFD. An unfinished event may hold 16 MiB; `parser(limit)` changes that.
+//
+// Plain Lina: the same answer in a native build, the VM, WebAssembly and `tsgen` output.
+
+/// An event that grew over `limit` bytes before it ended. `message` is the whole text to show.
+pub struct SseError { limit: int, message: str }
+
+impl Show for SseError { fn show(self) -> str { self.message } }
+
+/// `event` is `message` when the stream gives no name. `data` has its lines joined with `\n`, and
+/// `id` is the last one the stream gave, in this event or an earlier one.
+pub struct Event { event: str, data: str, id: str }
+
+/// What a parser keeps between two chunks. `last_id` is what a client sends as `Last-Event-ID` when
+/// it connects again, and `retry` the milliseconds it waits first, null when the stream gave none.
+/// The other fields hold the event that is not finished.
+pub struct Parser {
+    last_id: str
+    retry: int?
+    limit: int
+    line: [int]
+    after_cr: bool
+    started: bool
+    lost: bool
+    event: str
+    data: [str]
+    id: str
+    held: int
+}
+
+/// A parser at the start of a stream. After a lost connection, give the new one the `last_id` of
+/// the old one.
+pub fn parser(limit: int = 16777216, last_id: str = "") -> Parser {
+    Parser {
+        last_id, retry: null, limit, line: [], after_cr: false, started: false, lost: false,
+        event: "", data: [], id: last_id, held: 0,
+    }
+}
+
+/// The events of a whole stream.
+pub fn parse(text: str) -> [Event]!SseError {
+    let p = parser()
+    feed(&p, text.bytes())
+}
+
+/// Reads the next bytes of the stream and returns the events that end in them. An event over the
+/// limit is an error, and so is every call after it: the rest of the stream cannot be trusted.
+@scans
+pub fn feed(inout p: Parser, chunk: [int]) -> [Event]!SseError {
+    let out: [Event] = []
+    if p.lost { raise too_big(p.limit) }
+    let from = 0
+    for i in 0..chunk.len() {
+        let b = chunk[i]
+        if b == 10 && p.after_cr {
+            // The second half of `\r\n`.
+            p.after_cr = false
+            from = i + 1
+        } else if b == 10 || b == 13 {
+            p.after_cr = b == 13
+            if p.held + p.line.len() + i - from > p.limit {
+                p.lost = true
+                raise too_big(p.limit)
+            }
+            let line = chunk.slice(from, i)
+            if !p.line.is_empty() {
+                p.line.extend(line)
+                line = p.line
+                p.line = []
+            }
+            from = i + 1
+            if !p.started {
+                p.started = true
+                if line.len() >= 3 && line[0] == 239 && line[1] == 187 && line[2] == 191 { line = line.slice(3, line.len()) }
+            }
+            if !line.is_empty() {
+                take_line(&p, line)
+            } else {
+                p.last_id = p.id
+                if !p.data.is_empty() {
+                    out.push(Event { event: if p.event == "" { "message" } else { p.event }, data: p.data.join("\n"), id: p.id })
+                }
+                p.event = ""
+                p.data = []
+                p.held = 0
+            }
+        } else {
+            p.after_cr = false
+        }
+    }
+    if p.held + p.line.len() + chunk.len() - from > p.limit {
+        p.lost = true
+        raise too_big(p.limit)
+    }
+    if from < chunk.len() { p.line.extend(chunk.slice(from, chunk.len())) }
+    out
+}
+
+fn too_big(limit: int) -> SseError { SseError { limit, message: f"an event of the stream is over the limit of {limit} bytes" } }
+
+/// Takes in one line that is not empty: `name: value`, or a comment.
+fn take_line(inout p: Parser, line: [int]) {
+    let n = line.len()
+    let colon = 0
+    while colon < n && line[colon] != 58 { colon += 1 }
+    if colon == 0 { return }
+    let start = if colon + 1 < n && line[colon + 1] == 32 { colon + 2 } else { (colon + 1).min(n) }
+    match decode(line.slice(0, colon)) {
+        "data" => {
+            // The line end counts too, so that empty lines cannot pile up for free.
+            p.held += n - start + 1
+            p.data.push(decode(line.slice(start, n)))
+        }
+        "event" => { p.event = decode(line.slice(start, n)) }
+        "id" => { if !line.slice(start, n).contains(0) { p.id = decode(line.slice(start, n)) } }
+        "retry" => {
+            let ms = milliseconds(line, start)
+            if ms != null { p.retry = ms }
+        }
+        _ => {}
+    }
+}
+
+/// The number that `line` holds from `start` on, or null when it is not all digits or too large.
+fn milliseconds(line: [int], start: int) -> int? {
+    if start == line.len() { return null }
+    let ms = 0
+    for i in start..line.len() {
+        if line[i] < 48 || line[i] > 57 { return null }
+        ms = ms * 10 + line[i] - 48
+        if ms > 9007199254740991 { return null }
+    }
+    ms
+}
+
+/// The text of `bs`, with U+FFFD for each run of bytes that starts a character and does not end it,
+/// and for each other byte that is not UTF-8.
+@scans
+fn decode(bs: [int]) -> str {
+    let good = str::from_bytes(bs)
+    if good != null { return good! }
+    let out: [int] = []
+    let i = 0
+    while i < bs.len() {
+        let size = char_size(bs, i)
+        if size > 0 {
+            for k in i..i + size { out.push(bs[k]) }
+            i += size
+        } else {
+            out.push(239)
+            out.push(191)
+            out.push(189)
+            i -= size
+        }
+    }
+    str::from_bytes(out) ?? ""
+}
+
+/// The bytes of the character at `i`, or minus the bytes to skip when there is none.
+fn char_size(bs: [int], i: int) -> int {
+    let b = bs[i]
+    if b < 128 { return 1 }
+    let size = if b >= 194 && b <= 223 { 2 } else if b >= 224 && b <= 239 { 3 } else if b >= 240 && b <= 244 { 4 } else { 0 }
+    if size == 0 { return -1 }
+    // Overlong forms, surrogates and values over U+10FFFF end at the second byte.
+    let low = if b == 224 { 160 } else if b == 240 { 144 } else { 128 }
+    let high = if b == 237 { 159 } else if b == 244 { 143 } else { 191 }
+    for k in 1..size {
+        if i + k >= bs.len() || bs[i + k] < low || bs[i + k] > high { return 0 - k }
+        low = 128
+        high = 191
+    }
+    size
+}

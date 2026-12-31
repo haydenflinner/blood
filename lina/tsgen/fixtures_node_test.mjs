@@ -22,12 +22,13 @@
 // 6. `std::diff` passes `lina/examples/diff_laws.lina`, names no BigInt, and its time does not
 //    grow with the square of the length.
 // 7. `absolve` lets a bug in the program through and absorbs a failure of the outside world.
-// 8. `std::csv`, `std::html`, `std::url`, `std::xml` and the division of `std::Decimal` pass their
-//    laws in `lina/examples`. The four kits name no BigInt, their time does not grow with the
-//    square of the length, and `std::html` knows every entity of `pkg/html`.
+// 8. The kits in Lina and the division of `std::Decimal` pass their laws in `lina/examples`. The
+//    kits name no BigInt, their time does not grow with the square of the length, `std::html` knows
+//    every entity of `pkg/html`, and the JavaScript helpers for inflate and PNG agree with zlib.
 // 9. Loading a module puts its `@ts(browser)` functions in `globalThis.__memexBrowserRpc`, beside
 //    those of other modules.
 import { execFileSync, spawnSync } from 'node:child_process';
+import { crc32, deflateRawSync, deflateSync } from 'node:zlib';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -290,28 +291,52 @@ try {
     expect(merge < 500, `a merge of 5000 lines takes ${merge} ms`);
 
     // 8. The text kits and the division of decimals.
-    for (const name of ['csv', 'html', 'url', 'xml', 'decimal_div']) {
+    const kits = { csv: 'csv', html: 'html', url: 'url', xml: 'xml', cron: 'cron', sse: 'sse', fuzzy: 'fuzzy', inflate: 'archive', image: 'image', decimal_div: '' };
+    for (const [name, kit] of Object.entries(kits)) {
         const source = join(here, '..', 'examples', name + '_laws.lina');
         execFileSync(tsgen, [source, join(out, name + '_laws.mjs')], { stdio: 'inherit' });
         execFileSync(tsgen, ['--tests-only', source, join(out, name + '_laws.test.mjs')], { stdio: 'inherit' });
         const run = spawnSync(process.execPath, ['--test', join(out, name + '_laws.test.mjs')], { encoding: 'utf8' });
         expect(run.status === 0, name + '_laws: the emitted suite fails in Node\n' + run.stdout + run.stderr);
-        if (name === 'decimal_div') continue;
-        const text = readFileSync(join(out, '.lina-std', name + '.gen.mjs'), 'utf8');
-        expect(!/BigInt|\b[0-9]+n\b/.test(text), 'the ' + name + ' kit uses BigInt');
+        if (!kit) continue;
+        const text = readFileSync(join(out, '.lina-std', kit + '.gen.mjs'), 'utf8');
+        expect(!/BigInt|\b[0-9]+n\b/.test(text), 'the ' + kit + ' kit uses BigInt');
     }
-    const [csv, html, url, xml] = await Promise.all(['csv', 'html', 'url', 'xml'].map((name) =>
+    const [csv, html, url, xml, sse, fuzzy, archive, image] = await Promise.all(['csv', 'html', 'url', 'xml', 'sse', 'fuzzy', 'archive', 'image'].map((name) =>
         import(pathToFileURL(join(out, '.lina-std', name + '.gen.mjs')).href)));
     const long = [
         ['csv', (n) => 'a,"b, ""c""",é\r\n'.repeat(n), (t) => csv.parseRows(t)],
         ['html', (n) => '<p class=a>é &amp; <a href=/x>y</a>'.repeat(n), (t) => html.parseFragment(t)],
         ['url', (n) => 'é a%'.repeat(n), (t) => url.decodeComponent(url.encodeComponent(t))],
         ['xml', (n) => '<r>' + '<a b="1">é &amp;</a>'.repeat(n) + '</r>', (t) => xml.parse(t)],
+        ['sse', (n) => 'id: 1\r\ndata: é a\r\ndata: b\r\n\r\n'.repeat(n), (t) => { const p = sse.parser(), bytes = new TextEncoder().encode(t); for (let i = 0; i < bytes.length; i += 7) sse.feed(p, bytes.slice(i, i + 7)); }],
+        ['fuzzy', (n) => 'src/deep/fooBar_baz.ts\n'.repeat(n / 2), (t) => fuzzy.rank('sfbz', t.split('\n'), 20)],
     ];
     for (const [name, make, read] of long) {
         const few = make(5000), many = make(20000);
         const small = time(() => read(few)), large = time(() => read(many));
         console.log(`${name}: ${few.length} characters ${small.toFixed(2)} ms, ${many.length} characters ${large.toFixed(2)} ms`);
+        expect(large <= Math.max(small, 1) * 10, `${name} is not linear: ${small} ms, then ${large} ms`);
+    }
+    // Packed data from zlib, and a PNG file with every row filter.
+    const sample = (n) => Uint8Array.from({ length: n }, (_, i) => (i * i >> 5) & 63);
+    const part = (name, data) => { const b = Buffer.alloc(12 + data.length); b.writeUInt32BE(data.length); b.write(name, 4, 'latin1'); b.set(data, 8); b.writeUInt32BE(crc32(b.subarray(4, 8 + data.length)), 8 + data.length); return b; };
+    const file = (size) => {
+        const rows = new Uint8Array((size * 4 + 1) * size).map((_, i) => i % (size * 4 + 1) ? i & 255 : i / (size * 4 + 1) % 5), head = Buffer.alloc(13);
+        head.writeUInt32BE(size); head.writeUInt32BE(size, 4); head[8] = 8; head[9] = 6;
+        return new Uint8Array(Buffer.concat([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), part('IHDR', head), part('IDAT', deflateSync(rows)), part('IEND', [])]));
+    };
+    for (const level of [0, 1, 6, 9]) {
+        const src = sample(100000);
+        expect(Buffer.compare(archive.inflate(new Uint8Array(deflateRawSync(src, { level }))), src) === 0, `inflate of zlib level ${level}`);
+    }
+    for (const [name, make, read] of [
+        ['inflate', (n) => new Uint8Array(deflateRawSync(sample(n * 250000))), (z) => archive.inflate(z)],
+        ['image', (n) => file(n * 200), (f) => image.decodePng(f)],
+    ]) {
+        const few = make(1), many = make(name === 'image' ? 2 : 4);
+        const small = time(() => read(few)), large = time(() => read(many));
+        console.log(`${name}: ${few.length} bytes ${small.toFixed(2)} ms, ${many.length} bytes ${large.toFixed(2)} ms`);
         expect(large <= Math.max(small, 1) * 10, `${name} is not linear: ${small} ms, then ${large} ms`);
     }
     // The kit has its own copy of the table of `pkg/html`, since a kit in Lina cannot read it.

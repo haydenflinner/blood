@@ -236,6 +236,43 @@ the place too. The kits are plain Lina′ with one answer in a native build, the
 and `tsgen` output, where `catch |e|` reads the same fields. The laws are in
 `lina/examples/{csv,html,url,xml}_laws.lina`.
 
+## Schedules, event streams, fuzzy search, deflate and PNG
+
+```lina
+use std::archive;
+use std::cron;
+use std::fuzzy;
+use std::image;
+use std::sse;
+
+let c = cron::parse("*/15 9-17 * * MON-FRI")?
+print(f"{cron::upcoming(c, Moment::now().secs, 5, "Europe/Berlin")?}")   // the next five, in Unix seconds
+
+let p = sse::parser()
+for e in sse::feed(&p, chunk)? { print(f"{e.event} {e.id}: {e.data}") }   // chunks cut anywhere
+print(f"{p.last_id} {p.retry ?? 3000}")                                   // to connect again
+
+for r in fuzzy::rank("gtf", names, 20) { print(f"{r.score} {names[r.index]} {r.positions}") }
+
+let body = archive::inflate(entry, 1000000)?                          // at most 1,000,000 bytes
+let img = image::decode_png(file)?                                    // img.pixels has red, green, blue, alpha
+```
+
+`cron`, `sse` and `fuzzy` are plain Lina′. `archive::inflate` and `image::decode_png` are the
+decoders of `std.compress` and `pkg/image`, and `tsgen` puts decoders in JavaScript in their place;
+zones in `tsgen` output come from `Intl`. The other functions of `archive` and `image` need a
+native build or the VM, and `tsgen` refuses a module that names one. The errors are structs with a
+`message`: `CronError` has the `field` and `at`, `SseError` the `limit`, and `ArchiveError` and
+`ImageError` a `fault` (`Malformed`, `Truncated` or `Unsupported`, `TooLarge`). The laws are in
+`lina/examples/{cron,sse,fuzzy,inflate,image}_laws.lina`.
+
+## Values that are used once
+
+A value of a `@linear` struct is used by exactly one call on every path. `lina check` refuses an
+`if` or `match` that uses it in one branch only, a path that uses it twice, a loop that uses one
+from outside the loop, and a `return` or `raise` that still holds one which another path uses. It
+does not follow the way out of a `?`, and a value inside a list is not tracked.
+
 ## Warnings
 
 `lina check` also warns about code that is correct but costly or unclear, and names the lint in

@@ -7,7 +7,8 @@ const evaluate = load(readFileSync(process.argv[2]));
 for (const [name, count] of [["float_equality", 8], ["pact_values", 7], ["free_subscript", 4], ["pitch_class", 8], ["signed_lists", 5],
     ["custom_order", 6], ["arbitrary", 6], ["member_subscript", 6], ["closure_later_change", 7], ["pow_pact", 3], ["pact_self_type", 3],
     ["zset_laws", 11], ["query_delta", 3], ["zset_view_copy", 1], ["value_copies", 7], ["stateful_closure_nested", 11], ["diff_laws", 38],
-    ["csv_laws", 40], ["html_laws", 54], ["url_laws", 91], ["xml_laws", 73], ["decimal_div_laws", 11]]) {
+    ["csv_laws", 40], ["html_laws", 54], ["url_laws", 91], ["xml_laws", 73],
+    ["cron_laws", 49], ["sse_laws", 34], ["fuzzy_laws", 35], ["inflate_laws", 22], ["image_laws", 24], ["decimal_div_laws", 11]]) {
     const result = evaluate.report(readFileSync(new URL(`../examples/${name}.lina`, import.meta.url), "utf8"));
     assert.equal(result.ok, true, `${name}: ${JSON.stringify(result)}`);
     assert.equal(result.checks_passed, count, name);
