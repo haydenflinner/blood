@@ -242,6 +242,38 @@ the place too. The kits are plain Lina′ with one answer in a native build, the
 and `tsgen` output, where `catch |e|` reads the same fields. The laws are in
 `lina/examples/{csv,html,url,xml}_laws.lina`.
 
+## Raw bytes, sockets, children and host failures
+
+```lina
+use std::crypto;
+use std::process;
+use std::ws;
+
+let raw = Path::new("in.bin").read_bytes()?                       // also write_bytes, fs::read_bytes
+let mac = crypto::hmac_sha256_bytes(key, raw)                     // Bytes in, 32 Bytes out
+print(raw.to_base64() + mac.to_hex())                             // bytes::from_base64 and from_hex go back
+
+ws::send_bytes(conn, raw)?
+match ws::recv_frame(conn, 5000)? ?? ws::WsFrame::Text("") {      // null is a timeout
+    ws::WsFrame::Text(text) => print(text),
+    ws::WsFrame::Binary(data) => print(f"{data.len()} bytes"),
+    ws::WsFrame::Closed { code, reason } => print(f"closed {code} {reason}"),
+}
+
+let opts = process::SpawnOpts::new().streams(stdout: process::Stdio::Bytes)
+let child = process::spawn("cat", ["in.bin"], opts)?
+child.signal(process::Signal::Term)?
+```
+
+`std::bytes` holds the one base64 and hex codec that the kits share. `SqlValue` and `DdbValue`
+have `from_bytes` and `as_bytes` for a blob, and `proto::decode_bytes` reads a message from
+`Bytes`. The forms that take text (`.stdout("pipe")`, `child.kill("SIGTERM")`, `ws::recv`) do the
+same work; `sys::platform()` is `sys::os()` as an enum.
+
+A failing file, HTTP or database call gives `fs::IoError`, `http::HttpError`, `SqlError` or
+`DdbError`. The host reports which kind of failure it was, so the variant does not depend on the
+words of the message.
+
 ## Schedules, event streams, fuzzy search, deflate and PNG
 
 ```lina
