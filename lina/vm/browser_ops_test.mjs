@@ -6,7 +6,7 @@ import { load } from "./runner.mjs";
 const bytes = readFileSync(process.argv[2]);
 const run = load(bytes);
 for (const [name, count] of [
-    ["geometric_dot", 3], ["approx_records", 4], ["space_defaults", 5],
+    ["geometric_dot", 3], ["approx_records", 6], ["space_defaults", 5],
     ["interval_quotient", 12], ["bag_union", 3],
     ["dict_equality", 13], ["arc_trig", 8],
     ["nested_sets", 13], ["nested_sets_changed", 1],
@@ -32,7 +32,7 @@ const broken = run.report(`
     impl Flip for int { fn flipped(self) -> int { self + 1 } }
 `);
 assert.equal(broken.ok, false, JSON.stringify(broken));
-assert.match(JSON.stringify(broken), /law `back` for `impl Flip for int`/);
+assert.match(JSON.stringify(broken), /law Flip for int: back.*fails for x = 0/);
 
 const hooks = [];
 const decoder = new TextDecoder();
