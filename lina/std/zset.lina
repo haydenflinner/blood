@@ -15,7 +15,11 @@
 //   let notes = query delta lines: Line { filter text.starts_with("//")  select id, text }
 //   let change = notes.step(edit(&table, 7, Line { id: 7, text: "// né" }))
 //
+// `then_joined` joins several views at once and keeps no pairs; see the end of the file.
+//
 // Functions, not methods, so the kit is the same in a native build, the VM and `tsgen`.
+
+use std::tensor_geometry as tg;
 
 /// Rows of any plain type with integer weights. No row has the weight 0.
 pub struct ZSet<T> { weights: {T: int} }
@@ -670,4 +674,370 @@ pub fn then_reduce<I, T, K, R>(v: View<I, T>, key: (T) -> K, make: (K, [(T, int)
     let filed: Index<K, T> = index()
     let sizes: Trace<K> = trace()
     View { step: |d: I| step_reduce(&filed, &sizes, up(d), key, make) }
+}
+
+// ── Joins of several views at once ───────────────────────────────────
+//
+// `then_join` after `then_join` keeps every pair of the first join, which can be far more
+// rows than the result. `then_joined` keeps none: each leg is filed by its keys, and the
+// change of one leg meets the other legs one at a time, in the order that looks at the
+// fewest rows by their sizes now (`std::tensor_geometry::join_path`: the legs are a net
+// of tables and the changed leg is one row of it). `query delta` builds one for two or
+// more `join` clauses in a row.
+//
+// A leg keeps its rows by slot, and a link turns the keys of its two legs into small
+// numbers, so the join itself works on numbers whatever the row and key types are. Each
+// layer is a closure that owns its part of the state and asks the one below.
+
+const ENTER: int = 0
+const DUMP: int = 1
+const ROWS: int = 2
+const RESET: int = 3
+
+/// What a layer answers. `events` are (leg, slot, weight change); `keys` are (end, slot,
+/// key number), end `2 * link + side` being one side of a link; `rows` answer `ROWS`.
+/// `links` is always empty: it gives each layer a type of its own.
+struct Told<R, L> { ready: bool, events: [(int, int, int)], keys: [(int, int, int)], rows: [R], links: [L] }
+
+/// Views of one input that `then_joined` joins at once: `join_start`, then `join_more` for
+/// each further leg and `join_on` for each pair of keys that must agree.
+pub struct Joins<I, R, L> { legs: int, links: [(int, int)], ask: (int, [I], [[int]]) -> Told<R, L> }
+
+/// The rows of one leg by slot. A slot whose weight comes to 0 is used again a step later.
+struct Slots<T> { slot: {T: int}, rows: [T], weights: [int], free: [int], dead: [int] }
+
+fn slots<T>() -> Slots<T> { Slots { slot: {:}, rows: [], weights: [], free: [], dead: [] } }
+
+fn enter<T>(inout s: Slots<T>, leg: int, d: ZSet<T>, inout events: [(int, int, int)]) {
+    for id in s.dead { s.free.push(id) }
+    s.dead = []
+    for p in d.weights.pairs() {
+        let found = s.slot.get(p.0)
+        let id = 0
+        if found == null {
+            if s.free.len() > 0 {
+                id = s.free.pop() ?? 0
+                s.rows[id] = p.0
+            } else {
+                id = s.rows.len()
+                s.rows.push(p.0)
+                s.weights.push(0)
+            }
+            let _ = s.slot.insert(p.0, id)
+        } else { id = found }
+        s.weights[id] = s.weights[id] + p.1
+        if s.weights[id] == 0 {
+            let _ = s.slot.remove(p.0)
+            s.dead.push(id)
+        }
+        events.push((leg, id, p.1))
+    }
+}
+
+fn dump<T>(s: Slots<T>, leg: int, inout events: [(int, int, int)]) {
+    for id in 0..s.rows.len() {
+        if s.weights[id] != 0 { events.push((leg, id, s.weights[id])) }
+    }
+}
+
+/// The first leg of a join.
+pub fn join_start<I, A>(a: View<I, A>) -> Joins<I, A, int> {
+    let up = a.step
+    let store: Slots<A> = slots()
+    Joins { legs: 1, links: [], ask: |op: int, ds: [I], picks: [[int]]| {
+        let told: Told<A, int> = Told { ready: false, events: [], keys: [], rows: [], links: [] }
+        if op == ENTER { enter(&store, 0, up(ds[0]), &told.events) }
+        if op == DUMP { dump(store, 0, &told.events) }
+        if op == ROWS { for p in picks { told.rows.push(store.rows[p[0]]) } }
+        told.ready = store.rows.len() > 0
+        told
+    } }
+}
+
+/// One more leg. Its row sits beside the rows so far, as `then_join` pairs them.
+pub fn join_more<I, R, L, B>(m: Joins<I, R, L>, b: View<I, B>) -> Joins<I, (R, B), L> {
+    let below = m.ask
+    let up = b.step
+    let leg = m.legs
+    let store: Slots<B> = slots()
+    Joins { legs: leg + 1, links: m.links, ask: |op: int, ds: [I], picks: [[int]]| {
+        let got = below(op, ds, picks)
+        let told: Told<(R, B), L> = Told { ready: false, events: got.events, keys: got.keys, rows: [], links: [] }
+        if op == ENTER { enter(&store, leg, up(ds[0]), &told.events) }
+        if op == DUMP { dump(store, leg, &told.events) }
+        if op == ROWS { for i in 0..picks.len() { told.rows.push((got.rows[i], store.rows[picks[i][leg]])) } }
+        told.ready = got.ready && store.rows.len() > 0
+        told
+    } }
+}
+
+/// The keys of one link as small numbers, so that keys of any type file the same way.
+struct Keys<K> { ids: {K: int} }
+
+fn key_id<K>(inout keys: Keys<K>, key: K) -> int {
+    let found = keys.ids.get(key)
+    if found != null { return found }
+    let id = keys.ids.len()
+    let _ = keys.ids.insert(key, id)
+    id
+}
+
+fn forget<K>(inout keys: Keys<K>) { keys.ids = {:} }
+
+/// The newest leg joins leg `a`: a row of leg `a` and a row of the newest leg go together
+/// where `ka` of the rows so far equals `kb` of the new row. `ka` reads leg `a` alone.
+pub fn join_on<I, R, B, L, K>(m: Joins<I, (R, B), L>, a: int, ka: (R) -> K, kb: (B) -> K) -> Joins<I, (R, B), (L, K)> {
+    let below = m.ask
+    let legs = m.legs
+    let b = legs - 1
+    let link = m.links.len()
+    let links = m.links
+    links.push((a, b))
+    let ids: Keys<K> = Keys { ids: {:} }
+    Joins { legs: legs, links: links, ask: |op: int, ds: [I], picks: [[int]]| {
+        let got = below(op, ds, picks)
+        let told: Told<(R, B), (L, K)> = Told { ready: got.ready, events: got.events, keys: got.keys, rows: got.rows, links: [] }
+        if op == RESET { forget(&ids) }
+        if (op == ENTER || op == DUMP) && told.ready {
+            // A row of one leg beside the first row of every other leg is enough to read
+            // its key; once every leg has had a row, there is such a row.
+            let asks: [[int]] = []
+            for e in told.events {
+                if e.0 == a || e.0 == b {
+                    let pick = [0 for _ in 0..legs]
+                    pick[e.0] = e.1
+                    asks.push(pick)
+                }
+            }
+            if asks.len() > 0 {
+                let rows = below(ROWS, [], asks).rows
+                let i = 0
+                for e in told.events {
+                    if e.0 == a {
+                        told.keys.push((2 * link, e.1, key_id(&ids, ka(rows[i].0))))
+                        i += 1
+                    } else if e.0 == b {
+                        told.keys.push((2 * link + 1, e.1, key_id(&ids, kb(rows[i].1))))
+                        i += 1
+                    }
+                }
+            }
+        }
+        told
+    } }
+}
+
+/// The state of a join of several legs, in slots and key numbers alone. The rows of leg `v`
+/// under one key of end `e` are a list through `next[e]` and `prev[e]`; `head` finds the
+/// first by `key * ends + e`, and `leg_of[e]` is the leg of end `e`.
+///
+/// The functions that a step calls take the state `inout` and none takes it by value: in the
+/// VM a call that takes it by value between two writes costs a copy of the lists it holds.
+struct Joint {
+    legs: int,
+    links: [(int, int)],
+    ends: int,
+    leg_of: [int],
+    held: int,
+    ready: bool,
+    weights: [[int]],
+    live: [int],
+    key: [[int]],
+    head: {int: int},
+    distinct: [int],
+    next: [[int]],
+    prev: [[int]],
+    plans: [[(int, int)]],
+    planned: [int],
+    entered: int,
+}
+
+fn joint(legs: int, links: [(int, int)]) -> Joint {
+    let ends = 2 * links.len()
+    let leg_of: [int] = []
+    for l in links {
+        leg_of.push(l.0)
+        leg_of.push(l.1)
+    }
+    Joint {
+        legs: legs, links: links, ends: ends, leg_of: leg_of, held: 0, ready: false,
+        weights: [[] for _ in 0..legs], live: [0 for _ in 0..legs],
+        key: [[] for _ in 0..ends], head: {:}, distinct: [0 for _ in 0..ends],
+        next: [[] for _ in 0..ends], prev: [[] for _ in 0..ends],
+        plans: [], planned: [], entered: 0,
+    }
+}
+
+fn hang(inout j: Joint, e: int, at: int) {
+    let k = j.key[e][at] * j.ends + e
+    let first = j.head.get(k) ?? -1
+    if first < 0 { j.distinct[e] = j.distinct[e] + 1 }
+    j.next[e][at] = first
+    j.prev[e][at] = -1
+    if first >= 0 { j.prev[e][first] = at }
+    let _ = j.head.insert(k, at)
+}
+
+fn unhang(inout j: Joint, e: int, at: int) {
+    let k = j.key[e][at] * j.ends + e
+    let after = j.next[e][at]
+    let before = j.prev[e][at]
+    if after >= 0 { j.prev[e][after] = before }
+    if before >= 0 {
+        j.next[e][before] = after
+    } else if after >= 0 {
+        let _ = j.head.insert(k, after)
+    } else {
+        let _ = j.head.remove(k)
+        j.distinct[e] = j.distinct[e] - 1
+    }
+}
+
+/// For each leg, the order in which its change meets the other legs, each with the end it
+/// is looked up by, or -1 where it shares no key with the legs before it and is read whole.
+fn replan(inout j: Joint) {
+    let n = tg::net(j.legs)
+    for l in 0..j.links.len() {
+        tg::link(&n, [j.links[l].0, j.links[l].1], j.distinct[2 * l].max(j.distinct[2 * l + 1]).max(1))
+    }
+    let plans: [[(int, int)]] = []
+    for first in 0..j.legs {
+        let rows = [c.to_float() for c in j.live]
+        rows[first] = 1.0
+        let order = tg::join_path(n, rows, first).order
+        let plan: [(int, int)] = []
+        let bound = 1 << first
+        for v in order {
+            if v == first { continue }
+            let pick = -1
+            let most = -1
+            for l in 0..j.links.len() {
+                let ends = j.links[l]
+                let e = if ends.0 == v && (bound >> ends.1) & 1 == 1 { 2 * l } else if ends.1 == v && (bound >> ends.0) & 1 == 1 { 2 * l + 1 } else { -1 }
+                if e >= 0 && j.distinct[e] > most {
+                    most = j.distinct[e]
+                    pick = e
+                }
+            }
+            plan.push((v, pick))
+            bound = bound | (1 << v)
+        }
+        plans.push(plan)
+    }
+    j.plans = plans
+    j.planned = [c for c in j.live]
+}
+
+/// Adds to `out` every full match of the legs bound in `pick`, with its weight. The next leg
+/// of `plan` is looked up by the key of its end, or read whole where it has none, and a slot
+/// goes on where it agrees with the legs bound so far on every other link.
+fn extend(inout j: Joint, plan: [(int, int)], depth: int, inout pick: [int], w: int, inout out: [([int], int)]) {
+    if depth == plan.len() {
+        out.push(([x for x in pick], w))
+        return
+    }
+    let v = plan[depth].0
+    let e = plan[depth].1
+    let at = 0
+    let slots = j.weights[v].len()
+    if e >= 0 {
+        let from = if e mod 2 == 0 { e + 1 } else { e - 1 }
+        let beside = pick[j.leg_of[from]]
+        at = j.head.get(j.key[from][beside] * j.ends + e) ?? -1
+    }
+    while (e >= 0 && at >= 0) || (e < 0 && at < slots) {
+        let fits = j.weights[v][at] != 0
+        for l in 0..j.links.len() {
+            if !fits || 2 * l == e || 2 * l + 1 == e { continue }
+            let ends = j.links[l]
+            if ends.0 == v && pick[ends.1] >= 0 {
+                fits = j.key[2 * l][at] == j.key[2 * l + 1][pick[ends.1]]
+            } else if ends.1 == v && pick[ends.0] >= 0 {
+                fits = j.key[2 * l + 1][at] == j.key[2 * l][pick[ends.0]]
+            }
+        }
+        if fits {
+            pick[v] = at
+            extend(&j, plan, depth + 1, &pick, w * j.weights[v][at], &out)
+            pick[v] = -1
+        }
+        at = if e >= 0 { j.next[e][at] } else { at + 1 }
+    }
+}
+
+/// The change of the join when its legs change by `events`: for each leg in turn, its change
+/// against the other legs as they stand, then the change goes into the leg. So a pair of
+/// changed rows is counted once, as in `step_join`.
+fn joint_step(inout j: Joint, events: [(int, int, int)], keys: [(int, int, int)]) -> [([int], int)] {
+    j.ready = true
+    for k in keys {
+        while j.key[k.0].len() <= k.1 {
+            j.key[k.0].push(-1)
+            j.next[k.0].push(-1)
+            j.prev[k.0].push(-1)
+        }
+        j.key[k.0][k.1] = k.2
+    }
+    let out: [([int], int)] = []
+    let leg = -1
+    for ev in events {
+        if ev.0 != leg {
+            leg = ev.0
+            // A plan holds until a leg has grown or shrunk by half.
+            let drift = j.planned.len() == 0
+            for i in 0..j.legs {
+                if !drift && (j.live[i] > 2 * j.planned[i] + 8 || 2 * j.live[i] + 8 < j.planned[i]) { drift = true }
+            }
+            if drift { replan(&j) }
+        }
+        let at = ev.1
+        while j.weights[leg].len() <= at { j.weights[leg].push(0) }
+        let pick = [-1 for _ in 0..j.legs]
+        pick[leg] = at
+        extend(&j, j.plans[leg], 0, &pick, ev.2, &out)
+        let old = j.weights[leg][at]
+        j.weights[leg][at] = old + ev.2
+        if old == 0 || old + ev.2 == 0 {
+            for e in 0..j.ends {
+                if j.leg_of[e] == leg {
+                    if old == 0 { hang(&j, e, at) } else { unhang(&j, e, at) }
+                }
+            }
+            j.live[leg] = j.live[leg] + (if old == 0 { 1 } else { -1 })
+            j.held += if old == 0 { 1 } else { -1 }
+        }
+        j.entered += 1
+    }
+    out
+}
+
+fn gather<R>(rows: [R], found: [([int], int)]) -> ZSet<R> {
+    let out: ZSet<R> = empty()
+    for i in 0..rows.len() { put(&out, rows[i], found[i].1) }
+    out
+}
+
+/// The join of the legs of `m` as one view, with the rows nested as `then_join` nests them.
+/// Its state is the legs themselves, and a step costs the rows it looks at.
+pub fn then_joined<I, R, L>(m: Joins<I, R, L>) -> View<I, R> {
+    let ask = m.ask
+    let j = joint(m.legs, m.links)
+    View { step: |d: I| {
+        let told = ask(ENTER, [d], [])
+        // The keys of a row are read beside a row of every other leg, so nothing joins
+        // until each leg has had one; then all that came before joins at once.
+        if told.ready && !j.ready { told = ask(DUMP, [], []) }
+        let found: [([int], int)] = []
+        if told.ready { found = joint_step(&j, told.events, told.keys) }
+        // The key numbers hold far more keys than the rows now have: number them anew.
+        if j.entered > 4 * j.held + 1024 {
+            let _ = ask(RESET, [], [])
+            let all = ask(DUMP, [], [])
+            j = joint(j.legs, j.links)
+            let _ = joint_step(&j, all.events, all.keys)
+        }
+        let rows: [R] = []
+        if found.len() > 0 { rows = ask(ROWS, [], [p.0 for p in found]).rows }
+        gather(rows, found)
+    } }
 }
