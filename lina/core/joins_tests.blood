@@ -1,0 +1,118 @@
+namespace lina.core
+
+priv const EDGES: str = """
+    use std::zset;
+    type Node = int where 1 <= it <= 100
+    struct Edge { from: int, to: int }
+    struct Short { from: Node, to: Node }
+    type In = (zset::ZSet<Edge>, zset::ZSet<Edge>, zset::ZSet<Edge>)
+    type Shorts = (zset::ZSet<Short>, zset::ZSet<Short>, zset::ZSet<Short>)
+    """
+
+/// The program `body` after `EDGES`, lowered and with its joins planned.
+priv fn with_joins(body: str) -> Program needs { std.sys.Fs } {
+    let src = "$EDGES$body"
+    let loader = lina.load.Loader.new_with_std_kits("joins.lina", src, .Some("lina/std"), ["zset", "tensor_geometry"])
+    while loader.next_request() is .Some(path) {
+        let found: Option<str> = try std.sys.Fs.read_text(path)
+        loader.supply(path, found)
+    }
+    let loaded = loader.finish()
+    assert loaded.diags.is_empty()
+    let checked = lina.check.check(loaded.module)
+    for d in checked.diags { let _ = dbg(d.message.clone()) }
+    assert checked.diags.is_empty()
+    let p = lower(loaded.module, checked)
+    assert verify(p).is_empty()
+    plan_joins(mut p, loaded.module, checked)
+    p
+}
+
+test "a run of joins in a delta query is one net, with a link for each leg that a join reads" {
+    provide { std.sys.SystemFs } {
+        let p = with_joins("""
+            fn paths() -> zset::View<In, (int, int)> {
+                query delta a: Edge, b: Edge, c: Edge {
+                    join b (to == from)
+                    join c (b.to == from)
+                    select x = from, z = c.to
+                }
+            }
+            """)
+        assert p.joins.len() == 1
+        let n = p.joins[0]
+        assert n.at_once && n.tables == 3
+        assert n.links == [JoinLink { a: 0, b: 1, values: .None }, JoinLink { a: 1, b: 2, values: .None }]
+        // A path has no cycle: two at a time holds no more than the result may.
+        assert !n.cyclic()
+        assert join_warnings(p).is_empty()
+        assert print(p, lina.syntax.parse("")?).contains("{ tables 3, links [0-1, 1-2], at once, plan ")
+    }
+}
+
+test "three tables joined in a triangle are a cyclic join, at once and by pairs" {
+    provide { std.sys.SystemFs } {
+        let p = with_joins("""
+            fn triangles() -> zset::View<In, (int, int)> {
+                query delta a: Edge, b: Edge, c: Edge {
+                    join b (to == from)
+                    join c (b.to == from && from == to)
+                    select x = from, z = c.to
+                }
+            }
+            fn by_hand() -> zset::View<In, ((Edge, Edge), Edge)> {
+                let ab = zset::then_join(zset::source(|d: In| d.0), zset::source(|d: In| d.1), |a| a.to, |b| b.from, |a, b| (a, b))
+                zset::then_join(ab, zset::source(|d: In| d.2), |ab| { let a = ab.0; let b = ab.1; (b.to, a.from) }, |c| (c.from, c.to), |ab, c| (ab, c))
+            }
+            """)
+        assert p.joins.len() == 2
+        for n in p.joins {
+            assert n.tables == 3 && n.links.len() == 3
+            assert n.cyclic()
+            // Of tables of n rows: n^1.5 in the result, n^2 in a step.
+            assert n.bound > ASSUMED_ROWS * 1000.0 && n.bound < ASSUMED_ROWS * 1100.0
+            assert n.pairwise > ASSUMED_ROWS * ASSUMED_ROWS * 0.99
+        }
+        assert p.joins[0].at_once && !p.joins[1].at_once
+        let warnings = join_warnings(p)
+        assert warnings.len() == 2
+        assert warnings[0].lint == .Some("cyclic_join")
+        assert warnings[0].message.contains("at most n^1.5 rows, but joined one table after another, a step can hold n^2")
+        assert warnings[1].message.contains("joined two at a time, a step can hold n^2")
+    }
+}
+
+test "the type of a key bounds its link, and a bounded triangle is no cyclic join" {
+    provide { std.sys.SystemFs } {
+        let p = with_joins("""
+            fn triangles() -> zset::View<Shorts, (Node, Node)> {
+                query delta a: Short, b: Short, c: Short {
+                    join b (to == from)
+                    join c (b.to == from && from == to)
+                    select x = from, z = c.to
+                }
+            }
+            """)
+        assert p.joins.len() == 1
+        assert p.joins[0].links == [JoinLink { a: 0, b: 1, values: .Some(100) }, JoinLink { a: 1, b: 2, values: .Some(100) }, JoinLink { a: 0, b: 2, values: .Some(100) }]
+        // 100 values a key: no step holds more than the 100^3 triples, which the result may hold too.
+        assert !p.joins[0].cyclic()
+        assert join_warnings(p).is_empty()
+    }
+}
+
+test "a program without a join has no nets, and a lone join is not planned" {
+    provide { std.sys.SystemFs } {
+        let none = with_joins("fn f() -> int { 1 }")
+        assert none.joins.is_empty()
+        let one = with_joins("""
+            fn pairs() -> zset::View<In, (int, int)> {
+                query delta a: Edge, b: Edge, c: Edge {
+                    join b (to == from)
+                    select x = from, z = b.to
+                }
+            }
+            """)
+        assert one.joins.is_empty()
+    }
+}

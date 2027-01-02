@@ -196,6 +196,14 @@ in Lina′ and gives the same result in a native build, the VM, WebAssembly and 
 `lina/examples/query_delta.lina` checks every clause against the same query on the whole
 input, and `lina/bench/zset_cards_time.lina` measures one edit in a 50,000-line file.
 
+Joins that follow one another are joined at once (`zset::then_joined`), and the order they
+run in is picked from the rows the tables hold, again when the sizes change: a small table
+is read first wherever the query names it. No pairs of rows are kept between steps. In
+`lina/bench/zset_joins.lina` three joins are written from the largest table down; loading
+20,000 rows takes 76 ms where the joins in the written order take 694 ms, and an edited row
+18 us where it took 82 us. `lina core FILE` prints each run of joins as a net of tables with
+its links and the plan for tables of one size. The planner is `std::tensor_geometry`.
+
 ## Text diffs and merges
 
 ```lina
@@ -316,7 +324,10 @@ does not follow the way out of a `?`, and a value inside a list is not tracked.
 `lina check` also warns about code that is correct but costly or unclear, and names the lint in
 brackets. `silent_absolve` marks an `absolve` handler whose body is empty or a constant, and
 `silent_catch` the same in `.catch(..)`: the error is lost and the failure looks like an
-ordinary value. Allow one line with a reason of at least 10 characters, or a whole file in its
+ordinary value. `cyclic_join` marks joins whose keys close a cycle, such as the three tables of
+a triangle: joined one table after another, a step can hold n^2 rows of tables with n rows
+where the result holds at most n^1.5. A key whose type has few values, such as
+`int where 0 <= it <= 99`, bounds the step and the warning goes. Allow one line with a reason of at least 10 characters, or a whole file in its
 first comment:
 
 ```lina

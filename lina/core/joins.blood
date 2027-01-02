@@ -1,0 +1,469 @@
+namespace lina.core
+
+// The joins of a program as nets of tables. A view that `std::zset::then_joined` makes, and a
+// chain of `std::zset::then_join`, is a net in the sense of `std::tensor_geometry`: each input
+// is a table, each join key a link between two tables. `plan_joins` finds every net, gives
+// each link the number of values that the type of its key allows, and asks the planner of
+// `std::tensor_geometry` (the same code that a Lina′ program runs, as `lina.tensor_geometry`)
+// for a plan and for the two bounds that show a join with a cycle.
+//
+// A program does not say how many rows its tables hold, so every table is taken to hold
+// `ASSUMED_ROWS`. A `then_joined` view therefore runs in the order that it picks itself from
+// the rows it holds; the plan here is the one that holds for tables of one size, and it is
+// what `lina core` prints and what the `cyclic_join` lint reads.
+
+/// The rows of a table whose size the program does not say.
+pub const ASSUMED_ROWS: f64 = 1048576.0
+
+/// The most values of a key that a type is taken to bound: above this the bound tells nothing.
+priv const MOST_VALUES: u64 = 1099511627776
+
+/// A slot that is a named field: the read has left the tuples of the row.
+priv const NAMED: u32 = 4294967295
+
+/// One join key between two tables of a `JoinNet`.
+@derive(Copy, Eq, Show)
+pub struct JoinLink {
+    pub a: u32
+    pub b: u32
+    /// The most values the key takes by its type: a `bool`, an enum without payloads, an
+    /// `int where 1 <= it <= 100`, or a tuple of these. `None` when the type sets no bound.
+    pub values: Option<u64>
+}
+
+/// The joins of one view as a net of tables.
+@derive(Show)
+pub struct JoinNet {
+    /// The call that makes the view: `then_joined`, or the last `then_join` of a chain.
+    pub node: NodeId
+    pub span: lina.syntax.Span
+    /// The tables, in the order the program joins them.
+    pub tables: u32
+    pub links: Vec<JoinLink>
+    /// True for `then_joined`, which picks its order as it runs. False for a chain of
+    /// `then_join`, which joins in the order written.
+    pub at_once: bool
+    /// The cheapest way to join tables of `ASSUMED_ROWS` rows two at a time, as
+    /// `std::tensor_geometry::join_plan` writes it: `((0 2) 1)`.
+    pub plan: str
+    /// `join_bound`: the most rows the join of all the tables can hold.
+    pub bound: f64
+    /// `pairwise_bound`: the least that the largest step of a join two at a time can be held
+    /// to. Above `bound` when the links close a cycle.
+    pub pairwise: f64
+}
+
+/// True when joining the tables two at a time must hold more rows than the result can.
+pub fn JoinNet.cyclic(n: JoinNet) -> bool { n.pairwise > n.bound * 1.5 }
+
+/// The arguments of the call `id` when it calls the `std::zset` function `name` by value.
+priv fn zset_call(p: Program, id: NodeId, name: str) -> Option<Vec<NodeId>> {
+    match p.node(id).kind {
+        .Call { callee, args, .. } => {
+            let f = p.fn_decl(callee)
+            if !f.from_std || f.name != "zset::$name" { return .None }
+            let out: Vec<NodeId> = []
+            for arg in args {
+                match arg {
+                    .ByValue(value) => out.push(value)
+                    .Inout(_) => return .None
+                }
+            }
+            .Some(out)
+        }
+        _ => .None
+    }
+}
+
+/// The value that every `let` of the program gives its local, for locals bound once.
+priv fn let_values(p: Program) -> Map<u32, NodeId> {
+    let out: Map<u32, NodeId> = Map.new()
+    let changed: Set<u32> = Set.new()
+    let blocks: Vec<Block> = []
+    for f in p.fns { if f.body is .Block(b) { blocks.push(b.clone()) } }
+    for n in p.nodes {
+        match n.kind {
+            .Block(b) => blocks.push(b.clone())
+            .If { then_branch, .. } => blocks.push(then_branch.clone())
+            .Loop { body, .. } => blocks.push(body.clone())
+            _ => {}
+        }
+    }
+    for b in blocks {
+        for s in b.stmts {
+            match s {
+                .Let { local, value, .. } => {
+                    if out.contains(local.raw) { let _ = changed.insert(local.raw) }
+                    out.insert(local.raw, value)
+                }
+                .Assign { target, .. } => { if target.root is .Local(l) { let _ = changed.insert(l.raw) } }
+                _ => {}
+            }
+        }
+    }
+    for raw in changed.items_view() { let _ = out.remove(raw) }
+    out
+}
+
+/// `id`, or the value of the local that it reads whole.
+priv fn seen_through(p: Program, lets: Map<u32, NodeId>, id: NodeId) -> NodeId {
+    let at = id
+    for _ in 0..64 {
+        match p.node(at).kind {
+            .Use { place, .. } => {
+                if !place.steps.is_empty() { return at }
+                let .Local(l) = place.root else { return at }
+                let .Some(value) = lets.get_cloned(l.raw) else { return at }
+                at = value
+            }
+            _ => return at
+        }
+    }
+    at
+}
+
+/// The key function that the Core node `id` holds. Core keeps a lambda as the expression that
+/// the program wrote, which is where the checker's type of its result still has its bounds.
+priv fn key_lambda(p: Program, lets: Map<u32, NodeId>, id: NodeId) -> Option<lina.syntax.ExprId> {
+    match p.node(seen_through(p, lets, id)).kind {
+        .Surface(e) => .Some(e)
+        _ => .None
+    }
+}
+
+/// The slots that lead from a row in `env` to the value `e`.
+priv fn slot_path(m: lina.syntax.Module, e: lina.syntax.ExprId, env: Map<str, Vec<u32>>) -> Option<Vec<u32>> {
+    match m.expr(e).kind {
+        .Name(n) => env.get_cloned(n)
+        .Field { base, name } => {
+            let out = slot_path(m, base, env)?
+            let slot = if name.len() == 1 && name.byte(0) >= 48 && name.byte(0) <= 57 { (name.byte(0) - 48).to_u32() } else { NAMED }
+            out.push(slot)
+            .Some(out)
+        }
+        _ => .None
+    }
+}
+
+/// The slots of its row that the key function `e` reads, one path for each part of the key:
+/// `row.0.1.x` and `(row.0.x, row.1.y)`, also through `let b = row.1`. `None` for a key that is
+/// anything else.
+priv fn key_paths(m: lina.syntax.Module, e: lina.syntax.ExprId) -> Option<Vec<Vec<u32>>> {
+    let env: Map<str, Vec<u32>> = Map.new()
+    let body: lina.syntax.ExprId = match m.expr(e).kind {
+        .Lambda { params, body, .. } => {
+            if params.len() != 1 { return .None }
+            env.insert(params[0].clone(), [])
+            body
+        }
+        .TypedLambda { params, body, .. } => {
+            if params.len() != 1 { return .None }
+            env.insert(params[0].name.clone(), [])
+            body
+        }
+        _ => return .None
+    }
+    let value = body
+    if m.expr(body).kind is .Block(b) {
+        for s in m.block(b).stmts {
+            let .Let { name, value: bound, unwrap, otherwise, .. } = m.stmt(s).kind else { return .None }
+            if unwrap || otherwise is .Some(_) { return .None }
+            let path = slot_path(m, bound, env)?
+            env.insert(name.clone(), path)
+        }
+        value = m.block(b).tail?
+    }
+    match m.expr(value).kind {
+        .Tuple(parts) => {
+            let out: Vec<Vec<u32>> = []
+            for part in parts { out.push(slot_path(m, part, env)?) }
+            .Some(out)
+        }
+        _ => .Some([slot_path(m, value, env)?])
+    }
+}
+
+/// The table that a key of the join number `join` of a chain reads by the slots `path`: the
+/// row of `join` earlier joins is `((first, second), third)`, so the first table sits under
+/// `join` zeros and each later one under one zero fewer.
+priv fn chain_table(path: [u32], join: u32) -> u32 {
+    let zeros: u32 = 0
+    while zeros < join && zeros.to_u64() < path.len() && path[zeros.to_u64()] == 0 { zeros += 1 }
+    join - zeros
+}
+
+/// The whole number that `e` writes, also with a minus.
+priv fn int_written(m: lina.syntax.Module, e: lina.syntax.ExprId) -> Option<i64> {
+    match m.expr(e).kind {
+        .Int(v) => .Some(v)
+        .Unary { op: .Neg, operand } => {
+            let .Int(v) = m.expr(operand).kind else { return .None }
+            .Some(0 - v)
+        }
+        _ => .None
+    }
+}
+
+priv fn is_it(m: lina.syntax.Module, e: lina.syntax.ExprId) -> bool { m.expr(e).kind is .Name("it") }
+
+/// Narrows `lo..=hi` by `left op right` when one side is `it` and the other a whole number.
+priv fn narrow(m: lina.syntax.Module, left: lina.syntax.ExprId, op: lina.syntax.BinOp, right: lina.syntax.ExprId, mut range: (i64, i64)) {
+    // `it op n`, or `n op it` turned around.
+    let (of, n) = if is_it(m, left) && int_written(m, right) is .Some(v) { (op, v) } else if is_it(m, right) && int_written(m, left) is .Some(v) {
+        let turned: lina.syntax.BinOp = match op {
+            .Lt => .Gt
+            .Le => .Ge
+            .Gt => .Lt
+            .Ge => .Le
+            _ => op
+        }
+        (turned, v)
+    } else { return }
+    match of {
+        .Lt => range.1 = std.num.min(range.1, n - 1)
+        .Le => range.1 = std.num.min(range.1, n)
+        .Gt => range.0 = std.num.max(range.0, n + 1)
+        .Ge => range.0 = std.num.max(range.0, n)
+        .Eq => range = (std.num.max(range.0, n), std.num.min(range.1, n))
+        _ => {}
+    }
+}
+
+/// Narrows `range` by the `where` condition `e` of a refined whole number.
+priv fn narrow_by(m: lina.syntax.Module, e: lina.syntax.ExprId, mut range: (i64, i64)) {
+    match m.expr(e).kind {
+        .Binary { op: .And, lhs, rhs } => {
+            narrow_by(m, lhs, mut range)
+            narrow_by(m, rhs, mut range)
+        }
+        .Binary { op, lhs, rhs } => narrow(m, lhs, op, rhs, mut range)
+        .ChainCmp { first, steps } => {
+            let left = first
+            for step in steps {
+                narrow(m, left, step.op, step.rhs, mut range)
+                left = step.rhs
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The most values a key of type `t` takes, when its type bounds them.
+priv fn key_values(m: lina.syntax.Module, c: lina.check.Checked, t: lina.check.Ty) -> Option<u64> {
+    match t {
+        .Bool => .Some(2)
+        .Nullable(inner) => .Some(key_values(m, c, inner)? + 1)
+        .Enum(idx) => {
+            for v in c.enums[idx].variants { if !v.payload.is_empty() || !v.fields.is_empty() { return .None } }
+            .Some(c.enums[idx].variants.len())
+        }
+        .Tuple(parts) => {
+            let all: u64 = 1
+            for part in parts {
+                all *= key_values(m, c, part)?
+                if all > MOST_VALUES { return .None }
+            }
+            .Some(all)
+        }
+        .Refined(r) => {
+            let range: (i64, i64) = (0 - 4611686018427387904, 4611686018427387904)
+            let at = r
+            for _ in 0..32 {
+                let info = c.refined[at]
+                if !(info.root is .Int) { return .None }
+                for cond in info.conds { narrow_by(m, cond, mut range) }
+                let .Refined(parent) = info.base else { break }
+                at = parent
+            }
+            if range.1 < range.0 { return .Some(1) }
+            let span = (range.1 - range.0).to_u64()
+            if span >= MOST_VALUES { .None } else { .Some(span + 1) }
+        }
+        _ => .None
+    }
+}
+
+/// The fewer of two bounds: a key is equal on both sides, so either side bounds it.
+priv fn fewer(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    match (a, b) {
+        (.Some(x), .Some(y)) => .Some(std.num.min(x, y))
+        (.Some(x), .None) => .Some(x)
+        _ => b
+    }
+}
+
+/// The type that the function value `e` returns.
+priv fn returned(c: lina.check.Checked, e: lina.syntax.ExprId) -> Option<lina.check.Ty> {
+    match c.expr_ty[e.raw] {
+        .Fn { ret, .. } => .Some(ret.clone())
+        _ => .None
+    }
+}
+
+/// The bound of the whole key that the function `e` returns.
+priv fn whole_values(m: lina.syntax.Module, c: lina.check.Checked, e: Option<lina.syntax.ExprId>) -> Option<u64> {
+    key_values(m, c, returned(c, e?)?)
+}
+
+/// The bound of part `k` of the key that the function `e` returns, a key of `parts` parts.
+priv fn part_values(m: lina.syntax.Module, c: lina.check.Checked, e: lina.syntax.ExprId, k: u64, parts: u64) -> Option<u64> {
+    let t = returned(c, e)?
+    if parts == 1 { return key_values(m, c, t) }
+    let .Tuple(types) = t else { return .None }
+    if k < types.len() { key_values(m, c, types[k]) } else { .None }
+}
+
+/// The links of a chain of `then_join` whose last call is `id`, and its tables. `None` when a
+/// key is not a plain read of the row.
+priv fn chain_links(p: Program, m: lina.syntax.Module, c: lina.check.Checked, lets: Map<u32, NodeId>, id: NodeId) -> Option<(u32, Vec<JoinLink>)> {
+    // The joins from the last to the first: each is the left view of the one after it.
+    let calls: Vec<Vec<NodeId>> = []
+    let at = id
+    while zset_call(p, at, "then_join") is .Some(args) {
+        at = seen_through(p, lets, args[0])
+        calls.push(args)
+    }
+    let joins = calls.len().to_u32()
+    let links: Vec<JoinLink> = []
+    for back in 0..calls.len() {
+        let join = joins - 1 - back.to_u32()
+        let left = key_lambda(p, lets, calls[back][2])?
+        let right = key_lambda(p, lets, calls[back][3])?
+        let paths = key_paths(m, left)?
+        // The parts of a key that read one table are one link, bounded by the types of them all.
+        let tables: Vec<u32> = []
+        for path in paths { tables.push(chain_table(path, join)) }
+        for i in 0..tables.len() {
+            let first = for k in 0..i { if tables[k] == tables[i] { break false } } else { true }
+            if !first { continue }
+            let values: Option<u64> = .Some(1)
+            for k in i..tables.len() {
+                if tables[k] != tables[i] { continue }
+                let part = fewer(part_values(m, c, left, k, tables.len()), part_values(m, c, right, k, tables.len()))
+                values = if values is .Some(v) && part is .Some(w) && v * w <= MOST_VALUES { .Some(v * w) } else { .None }
+            }
+            links.push(JoinLink { a: tables[i], b: join + 1, values })
+        }
+    }
+    .Some((joins + 1, links))
+}
+
+/// The links of the `join_start`, `join_more` and `join_on` calls under the `then_joined`
+/// call `id`, and the tables. `None` when the calls are not nested in one another, or a leg
+/// is not a literal.
+priv fn joined_links(p: Program, m: lina.syntax.Module, c: lina.check.Checked, lets: Map<u32, NodeId>, id: NodeId) -> Option<(u32, Vec<JoinLink>)> {
+    let args = zset_call(p, id, "then_joined")?
+    let at = seen_through(p, lets, args[0])
+    // (leg, tables that came after the newest one of this link, its two key functions)
+    let found: Vec<(u32, u32, NodeId, NodeId)> = []
+    let after: u32 = 0
+    while true {
+        if zset_call(p, at, "join_on") is .Some(on) {
+            let .Int(leg) = p.node(seen_through(p, lets, on[1])).kind else { return .None }
+            if leg < 0 { return .None }
+            found.push((leg.to_u32(), after, on[2], on[3]))
+            at = seen_through(p, lets, on[0])
+        } else if zset_call(p, at, "join_more") is .Some(more) {
+            after += 1
+            at = seen_through(p, lets, more[0])
+        } else if zset_call(p, at, "join_start") is .Some(_) {
+            break
+        } else {
+            return .None
+        }
+    }
+    let links: Vec<JoinLink> = []
+    for i in 0..found.len() {
+        let (leg, later, left, right) = found[found.len() - 1 - i]
+        let newest = after - later
+        if leg >= newest { return .None }
+        let values = fewer(whole_values(m, c, key_lambda(p, lets, left)), whole_values(m, c, key_lambda(p, lets, right)))
+        links.push(JoinLink { a: leg, b: newest, values })
+    }
+    .Some((after + 1, links))
+}
+
+/// True when `e` names the `std::zset` function `name`: the loader writes `zset::name` for the
+/// path that the program wrote.
+priv fn names_zset(e: lina.syntax.Expr, name: str) -> bool {
+    match e.kind {
+        .Name(n) => n == "zset::$name"
+        .Path { name: n, .. } => n == name
+        _ => false
+    }
+}
+
+/// True when `m` names a `std::zset` join at all: only then is there a net to plan.
+pub fn has_joins(m: lina.syntax.Module) -> bool {
+    for e in m.exprs {
+        if names_zset(e, "then_joined") || names_zset(e, "then_join") { return true }
+    }
+    false
+}
+
+/// Plans the net of `tables` and `links`: every table holds `ASSUMED_ROWS`, and a key whose
+/// type sets no bound takes as many values.
+priv fn planned(node: NodeId, span: lina.syntax.Span, tables: u32, move links: Vec<JoinLink>, at_once: bool) -> JoinNet {
+    let net = lina.tensor_geometry.net(tables.to_i64())
+    let rows: Vec<f64> = []
+    for _ in 0..tables { rows.push(ASSUMED_ROWS) }
+    for l in links {
+        let values = if l.values is .Some(v) { v.to_i64() } else { ASSUMED_ROWS.to_i64() }
+        lina.tensor_geometry.link(mut net, [l.a.to_i64(), l.b.to_i64()], values)
+    }
+    let plan = lina.tensor_geometry.join_plan(net, rows)
+    let bound = lina.tensor_geometry.join_bound(net, rows)
+    let pairwise = lina.tensor_geometry.pairwise_bound(net, rows)
+    JoinNet { node, span, tables, links, at_once, plan: plan.tree.clone(), bound, pairwise }
+}
+
+/// Finds the joins of `p` and plans each as a net: `p.joins`, in the order of the nodes. `m`
+/// and `c` are the tree and the types that `p` was lowered from. A chain of fewer than three
+/// tables has one order and is left out, and so is a net of more than 12 tables, because the
+/// exact planner triples its work with each table.
+pub fn plan_joins(mut p: Program, m: lina.syntax.Module, c: lina.check.Checked) {
+    p.joins = []
+    if !has_joins(m) { return }
+    let lets = let_values(p)
+    // A `then_join` that is the left view of another is an inner step of that chain.
+    let inner: Set<u32> = Set.new()
+    for i in 0..p.nodes.len() {
+        let id = NodeId { raw: i.to_u32() }
+        if zset_call(p, id, "then_join") is .Some(args) { let _ = inner.insert(seen_through(p, lets, args[0]).raw) }
+    }
+    for i in 0..p.nodes.len() {
+        let id = NodeId { raw: i.to_u32() }
+        let span = p.nodes[i].span
+        if joined_links(p, m, c, lets, id) is .Some((tables, links)) {
+            if tables < 2 || tables > 12 { continue }
+            p.joins.push(planned(id, span, tables, links, true))
+        } else if !inner.contains(id.raw) && chain_links(p, m, c, lets, id) is .Some((tables, links)) {
+            if tables < 3 || tables > 12 { continue }
+            p.joins.push(planned(id, span, tables, links, false))
+        }
+    }
+}
+
+/// `2^20` as `n`, its powers as `n^1.5`: the size of a join in the rows `n` of one table.
+priv fn in_rows(size: f64) -> str {
+    let tenths = (lina.tensor_geometry.log2(size) / lina.tensor_geometry.log2(ASSUMED_ROWS) * 10.0 + 0.5).to_i64()
+    if tenths == 10 { return "n" }
+    if tenths % 10 == 0 { "n^${tenths / 10}" } else { "n^${tenths / 10}.${tenths % 10}" }
+}
+
+/// One `cyclic_join` warning for each net of `p` whose links close a cycle.
+pub fn join_warnings(p: Program) -> Vec<lina.check.Diag> {
+    let out: Vec<lina.check.Diag> = []
+    for n in p.joins {
+        if !n.cyclic() { continue }
+        let how = if n.at_once { "one table after another" } else { "two at a time" }
+        out.push(lina.check.Diag {
+            at: n.span
+            message: "these ${n.tables} tables are joined in a cycle: of tables with n rows the result holds at most ${in_rows(n.bound)} rows, but joined $how, a step can hold ${in_rows(n.pairwise)}"
+            help: .Some("a key with few values bounds the step: give it a type such as `int where 0 <= it <= 99`, or filter a table before the join; `//# allow(cyclic_join): reason` keeps it as it is")
+            severity: .Warning
+            lint: .Some("cyclic_join")
+        })
+    }
+    out
+}
