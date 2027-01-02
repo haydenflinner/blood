@@ -1,0 +1,208 @@
+namespace vm
+
+// A `machine` block runs as one check, as natively. It is expanded on the syntax tree: each
+// clause becomes a function, and the check explores them with the kit `std::explore`, the engine
+// that a native build runs too.
+//
+//     fn __machine_3_step_inc(s: Counter) -> Counter { .. }
+//     check explore::machine_failure("M", [("init", __machine_3_init_init())], ["inc"],
+//         |i, s| __machine_3_step_inc(s), [..], .., |s| f"{s}", 16, 8) == ""
+//
+// The number is the place of the block among the items of the program.
+
+/// The kit that has the engine.
+priv const MACHINE_KIT: str = "explore"
+priv const MACHINE_FN: str = "__machine_"
+
+priv fn has_machines(m: lina.syntax.Module) -> bool {
+    m.items.any { item => item is .Machine(_) }
+}
+
+/// The place of the `machine` block that the function `name` was made from.
+priv fn machine_of(name: str) -> Option<u64> {
+    if !name.starts_with(MACHINE_FN) { return .None }
+    let digits = name[MACHINE_FN.len()..name.find_from("_", MACHINE_FN.len()) ?? name.len()]
+    let at: Option<i64> = try std.num.parse_i64(digits)
+    if at is .Some(n) { .Some(n.to_u64()) } else { .None }
+}
+
+/// The engine's entry in the loaded kit. Merging files puts the kit's name before its own.
+priv fn machine_engine(m: lina.syntax.Module) -> Option<str> {
+    for item in m.items {
+        if item is .Fn(f) && f.from_std && (f.name == "machine_failure" || f.name.ends_with("::machine_failure")) {
+            return .Some(f.name.clone())
+        }
+    }
+    .None
+}
+
+priv fn call_expr(mut m: lina.syntax.Module, move callee: str, values: [lina.syntax.ExprId], at: lina.syntax.Span) -> lina.syntax.ExprId {
+    let target = m.add_expr(.Name(callee), at)
+    let args: Vec<lina.syntax.Arg> = []
+    for value in values { args.push(lina.syntax.Arg { name: .None, value }) }
+    m.add_expr(.Call { callee: target, args }, at)
+}
+
+/// Adds the function of one clause. `state` is the parameter of a step or a property.
+priv fn add_clause(mut m: lina.syntax.Module, name: str, state: Option<lina.syntax.Param>, state_ty: lina.syntax.TypeId, ret: lina.syntax.TypeId, body: lina.syntax.BlockId, span: lina.syntax.Span) {
+    let params: Vec<lina.syntax.Param> = []
+    if state is .Some(param) {
+        // The state after a step is the step's value, so a clause changes only its own copy.
+        params.push(lina.syntax.Param { name: param.name.clone(), ty: .Some(state_ty), inout: false, span: param.span })
+    }
+    m.items.push(.Fn(lina.syntax.FnDef { name: name.clone(), owner: .None, pact: .None, params, ret: .Some(ret), body, span }))
+}
+
+/// `["a", "b"]`, and a lambda that hands the state to the function with that index. `otherwise`
+/// is the lambda's value when there are none.
+priv fn clause_table(mut m: lina.syntax.Module, names: [str], fns: [str], otherwise: lina.syntax.ExprKind, at: lina.syntax.Span) -> (lina.syntax.ExprId, lina.syntax.ExprId) {
+    let words: Vec<lina.syntax.ExprId> = []
+    for name in names { words.push(m.add_expr(.Str(name.clone()), at)) }
+    let list = m.add_expr(.ListLit(words), at)
+    let body = m.add_expr(otherwise.clone(), at)
+    let k = fns.len()
+    while k > 0 {
+        k -= 1
+        let state = m.add_expr(.Name("s"), at)
+        let value = call_expr(mut m, fns[k].clone(), [state], at)
+        if k + 1 == fns.len() {
+            body = value
+            continue
+        }
+        let index = m.add_expr(.Name("i"), at)
+        let number = m.add_expr(.Int(k.to_i64()), at)
+        let cond = m.add_expr(.Binary { op: .Eq, lhs: index, rhs: number }, at)
+        let then = m.add_value_block(value, at)
+        let rest = m.add_value_block(body, at)
+        let other = m.add_expr(.Block(rest), at)
+        body = m.add_expr(.If { cond, then, otherwise: .Some(other) }, at)
+    }
+    let pick = m.add_expr(.Lambda { params: ["i", "s"], body, is_async: false }, at)
+    (list, pick)
+}
+
+/// The program with a check for each `machine` block, after its own checks as natively. Blocks
+/// whose place is in `unexplored` use the host, so their check only says so.
+priv fn explore_machines(program: lina.syntax.Module, unexplored: Set<u64>) -> lina.syntax.Module fails { Refusal } {
+    let m = program.clone()
+    let checks: lina.syntax.LawChecks = m.laws.clone() ?? lina.syntax.LawChecks {}
+    for at in 0..program.items.len() {
+        let .Machine(def) = program.items[at] else { continue }
+        let .Some(engine) = machine_engine(program) else {
+            fail Refusal { at: def.span.start, reason: "machine `${def.name}` needs the kit `std::explore` of this version" }
+        }
+        let span = def.span
+        // Other items keep their places, which `use_spans` counts on.
+        m.items[at] = .Module("")
+        let outcome = if unexplored.contains(at) {
+            m.add_expr(.Str("machine `${def.name}` was not explored: clauses use host capabilities"), span)
+        } else {
+            let prefix = "$MACHINE_FN$at"
+            let flag = m.add_type(.Name("bool"), span)
+            let starts: Vec<lina.syntax.ExprId> = []
+            for clause in def.inits {
+                let name = "${prefix}_init_${clause.name}"
+                add_clause(mut m, name, .None, def.state_ty, def.state_ty, clause.body, clause.span)
+                let label = m.add_expr(.Str(clause.name.clone()), span)
+                let state = call_expr(mut m, name, [], span)
+                starts.push(m.add_expr(.Tuple([label, state]), span))
+            }
+            let steps: Vec<str> = []
+            let step_fns: Vec<str> = []
+            for clause in def.steps {
+                let name = "${prefix}_step_${clause.name}"
+                add_clause(mut m, name, .Some(clause.param.clone()), def.state_ty, def.state_ty, clause.body, clause.span)
+                steps.push(clause.name.clone())
+                step_fns.push(name)
+            }
+            let invariants: Vec<str> = []
+            let invariant_fns: Vec<str> = []
+            let goals: Vec<str> = []
+            let goal_fns: Vec<str> = []
+            for clause in def.properties {
+                let goal = clause.kind == .Eventually
+                let name = "${prefix}_${if goal { "goal" } else { "invariant" }}_${clause.name}"
+                add_clause(mut m, name, .Some(clause.param.clone()), def.state_ty, flag, clause.body, clause.span)
+                if goal {
+                    goals.push(clause.name.clone())
+                    goal_fns.push(name)
+                } else {
+                    invariants.push(clause.name.clone())
+                    invariant_fns.push(name)
+                }
+            }
+            let label = m.add_expr(.Str(def.name.clone()), span)
+            let inits = m.add_expr(.ListLit(starts), span)
+            let (step_list, apply) = clause_table(mut m, steps, step_fns, .Name("s"), span)
+            let (invariant_list, invariant) = clause_table(mut m, invariants, invariant_fns, .Bool(true), span)
+            let (goal_list, goal) = clause_table(mut m, goals, goal_fns, .Bool(true), span)
+            let state = m.add_expr(.Name("s"), span)
+            let shown = m.add_expr(.FStr([.Hole(state)]), span)
+            let show = m.add_expr(.Lambda { params: ["s"], body: shown, is_async: false }, span)
+            let budget = m.add_expr(.Int(engine_bound(def.max_states ?? lina.check.MACHINE_DEFAULT_MAX_STATES)), span)
+            let depth = m.add_expr(.Int(engine_bound(def.max_depth ?? lina.check.MACHINE_DEFAULT_MAX_DEPTH)), span)
+            call_expr(mut m, engine, [label, inits, step_list, apply, invariant_list, invariant, goal_list, goal, show, budget, depth], span)
+        }
+        let nothing = m.add_expr(.Str(""), span)
+        let cond = m.add_expr(.Binary { op: .Eq, lhs: outcome, rhs: nothing }, span)
+        checks.labels.insert(cond.raw, "machine ${def.name}")
+        let _ = checks.reports.insert(cond.raw)
+        let check = m.add_stmt(.Check(cond), span)
+        m.items.push(.Stmt(check))
+    }
+    m.laws = .Some(checks)
+    m
+}
+
+// A bound as the engine counts it.
+priv fn engine_bound(n: u64) -> i64 {
+    std.num.min(n, 0x7FFF_FFFF_FFFF_FFFFu64).to_i64()
+}
+
+/// Whether `step` leaves the program: a state after it would not follow from the state before.
+priv fn leaves_program(b: Builder, step: Step) -> bool {
+    match step.kind {
+        .Bound => !is_pure_binding_path(b.strings[step.b.to_u64()])
+        .HostCall | .Service | .Child | .Args | .Arg | .Exit | .Stdin | .Print | .DrawRandom => true
+        _ => false
+    }
+}
+
+/// The places of the `machine` blocks whose clauses can reach the host in the lowered `b`.
+priv fn host_machines(b: Builder, c: lina.check.Checked) -> Set<u64> {
+    let out: Set<u64> = Set.new()
+    if !b.tape.any({ step => leaves_program(b, step) }) { return out }
+    // Bodies follow one another on the tape, so each ends where the next one starts.
+    let starts: Vec<u64> = []
+    for entry in b.entries { if entry.pc > 0 { starts.push(entry.pc.to_u64()) } }
+    starts.sort()
+    for f in 0..c.fns.len() {
+        let .Some(at) = machine_of(c.fns[f].name) else { continue }
+        let reached: Vec<u64> = [f]
+        let seen: Set<u64> = Set.new()
+        let _ = seen.insert(f)
+        let i: u64 = 0
+        while i < reached.len() && !out.contains(at) {
+            let pc = b.entries[reached[i]].pc.to_u64()
+            i += 1
+            if pc == 0 { continue }
+            let end = b.tape.len()
+            for start in starts {
+                if start > pc {
+                    end = start
+                    break
+                }
+            }
+            for k in pc..end {
+                let step = b.tape[k]
+                if leaves_program(b, step) { let _ = out.insert(at) }
+                // A body calls only functions that it makes a value of.
+                if step.kind is .Pack && step.b == FUNCTION_KIND {
+                    let callee = step.number.to_u64()
+                    if seen.insert(callee) { reached.push(callee) }
+                }
+            }
+        }
+    }
+    out
+}

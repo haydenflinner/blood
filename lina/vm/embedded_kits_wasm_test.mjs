@@ -31,6 +31,17 @@ function run(source) {
     return seen;
 }
 
+/** The messages of the checks that failed when `source` ran. */
+function failures(source) {
+    const id = vm.lina_vm_compile(...store(source), 0, ...out);
+    vm.lina_vm_resume(id, 0n, 0, ...out);
+    new Uint8Array(vm.memory.buffer, ...out).fill(0);
+    assert(vm.lina_vm_inspect(id, 10, 0, 0, ...out) > 0);
+    const checks = JSON.parse(text());
+    vm.lina_vm_free(id);
+    return checks.map((check) => check.message ?? "").join("\n");
+}
+
 for (const source of [
     'std::sys::eprint(f"lost {1 + 1}")\nprint("on")',
     'use std::sys;\nfn warn(s: str) { sys::eprint(s) }\nwarn("lost 2")\nprint("on")',
@@ -42,6 +53,19 @@ for (const source of [
 }
 assert.equal(run('use std::sys;\nprint(sys::args().len())\nsys::exit(3)\nprint("no")').exit_code, 3);
 assert.match(run("use std::sys;\nprint(sys::pid())").refused, /lina\.sys\.sys_pid/);
+// A `machine` block is explored in the module, and its check fails with the steps to the failure.
+const counter = (top) => `
+struct Count { n: int }
+machine Counter {
+    state: Count
+    init { Count { n: 0 } }
+    step inc(s: Count) -> Count { if s.n < ${top} { Count { n: s.n + 1 } } else { s } }
+    invariant small(s: Count) -> bool { s.n < 2 }
+}`;
+const counted = (top) => { const {passed, failed, fault, refused} = run(counter(top)); return {passed, failed, fault, refused}; };
+assert.deepEqual(counted(1), {passed: 1, failed: 0, fault: "", refused: undefined});
+assert.deepEqual(counted(2), {passed: 0, failed: 1, fault: "", refused: undefined});
+assert.match(failures(counter(2)), /machine `Counter`: invariant_violated \(3 states, max depth 2\).*\[2\] inc -> Count \{ n: 2 \}/s);
 for (const file of process.argv.slice(3)) {
     const {passed, failed, fault, done, refused} = run(readFileSync(file, "utf8"));
     assert.deepEqual({refused, fault, done, failed}, {refused: undefined, fault: "", done: true, failed: 0}, file);

@@ -212,6 +212,16 @@ a pact bound. The bytecode has no types, so a function generic over a pact
 with a method called as `S::zero()` takes one more argument for `S`, which
 picks the implementation (`type_passing.blood`). Other functions take none.
 
+A `machine` block runs as one check after the checks of the file, as in a
+native build, also when the block is in an included file. `machine.blood`
+turns each clause into a function on the syntax tree and adds a check that
+calls `explore::machine_failure` of `lina/std/explore.lina`, the search that
+a native build runs too. The loader adds that kit for a file with a block.
+A check that fails gives the report of the search: the property that failed
+and the shortest steps to it, or the limit that stopped the search. Clauses
+that can reach the host (print, files, random numbers, a `@host` function)
+are not run, and the check fails and says so.
+
 `vm.lina` owns execution. A register carries a scalar or a handle into
 the evaluation's row arena. List appends, indexed list writes, struct field writes and dictionary
 updates can mutate private rows in place until
