@@ -47,7 +47,7 @@ const expect = (ok, what) => { if (!ok) { failed++; console.error('FAIL ' + what
 try {
     // 1. Emit, and run the suites.
     const emitted = {};
-    for (const name of ['int_bits', 'int_bits_web', 'js_forms', 'lists', 'value_copies', 'dict_fallback', 'absolve_bugs', 'typed_raise', 'browser_rpc', 'sorted_by', 'extern']) {
+    for (const name of ['int_bits', 'int_bits_web', 'js_forms', 'lists', 'value_copies', 'dict_fallback', 'absolve_bugs', 'typed_raise', 'browser_rpc', 'sorted_by', 'extern', 'panics']) {
         const source = join(here, 'fixtures', name + '.lina');
         execFileSync(tsgen, [source, join(out, name + '.mjs')], { stdio: 'inherit' });
         execFileSync(tsgen, ['--tests-only', source, join(out, name + '.test.mjs')], { stdio: 'inherit' });
@@ -122,6 +122,12 @@ try {
     }
     for (const work of [() => { throw new Error('disk'); }, () => JSON.parse('{'), () => new RegExp('('), () => (1).toFixed(900), () => decodeURIComponent('%'), () => new URL('no url'), () => { throw 'text'; }]) {
         expect(!passes(work), 'absolve lets the failure through in ' + work);
+    }
+    // `panic` and its like throw the message native gives, and `absolve` lets them through.
+    const panics = await import(pathToFileURL(join(out, 'panics.mjs')).href);
+    for (const [work, said] of [[() => panics.half(3), 'panic: odd: 3'], [() => panics.sign(0), 'panic: zero'], [panics.bare, 'explicit panic'], [panics.later, 'todo'], [() => panics.never(1), 'unimplemented: 1.0']]) {
+        try { work(); expect(false, said + ' did not stop'); } catch (err) { expect(err.message === said, said + ' gave ' + err.message); }
+        expect(passes(work), 'absolve absorbs ' + said);
     }
     // Bytes that are not text are bad data: `fatal` refuses them with a TypeError.
     const fatal = (label, bytes) => () => new TextDecoder(label, { fatal: true }).decode(new Uint8Array(bytes));
