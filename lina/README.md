@@ -69,6 +69,8 @@ Rules worth knowing:
 - `==` works on any plain data, floats included, by IEEE rules (`nan != nan`). Only dict keys and `unique` refuse floats.
 - `let d = g.debts[0]` copies the element. Changing `d` and then reading `g` again is refused unless you store `d` back or write `.copy()`.
 - A pact stored in a field or list (`l: Shape`) holds any implementer, and a bare `l: Shape` parameter then takes one too.
+- A pact method with no `self` is called on the type: `S::zero()` where `S: Scalar`, `Z7::zero()`, or `Self::zero()` in a default body.
+- `struct Element @ts(extern) { .. }` and `@ts(extern, "./chart.js") fn draw(at: Element);` declare typed JavaScript for `tsgen` ([tsgen/README.md](tsgen/README.md#typed-javascript)). Native builds and the VM stop at a call.
 - `subscript steps(n: int) -> int { .. yield i .. }` is a function that returns the list of what it yields, so its body must end. In an `impl`, `subscript live() -> T` is read as `s.live`, and `subscript nth(i: int) -> T` as `s.nth[i]`. These only read.
 - A closure called by its name reads the locals around it as they are at the call. A closure kept as a value (stored, returned, or put in a list) holds its own copy of them, so `lina check` refuses a later change to one of them.
 - `impl Ord for T` decides `<`, `sorted()` and `sorted_by(..)`. The VM refuses `min`, `max` and orders of a tuple or record that holds such a type.

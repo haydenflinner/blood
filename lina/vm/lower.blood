@@ -67,6 +67,13 @@ priv struct Builder {
     /// Entries known before lowering starts. Pact default bodies are appended after them.
     priv fixed_entries: u64 = 0
     priv pact_self: Option<lina.check.Ty> = .None
+    /// Pacts whose bound makes a generic function take its type (`type_passing.blood`).
+    priv passing_pacts: Vec<bool> = []
+    /// The type parameters each function takes a row for.
+    priv fn_type_ids: Vec<Vec<u32>> = []
+    priv closure_type_ids: Map<u32, Vec<u32>> = Map.new()
+    /// The rows of the body being lowered, by type parameter.
+    priv type_rows: Map<u32, Place> = Map.new()
     priv entries: Vec<Entry>
     priv entry_names: Vec<str> = []
     priv entry_spans: Vec<lina.syntax.Span> = []
@@ -780,6 +787,9 @@ priv fn collect_column(mut b: Builder, m: lina.syntax.Module, c: lina.check.Chec
 }
 
 priv fn function(mut b: Builder, f: u32, captures: [Place]) -> Place fails { Refusal } {
+    if f.to_u64() < b.fn_type_ids.len() && b.fn_type_ids[f].len() != captures.len() {
+        fail unsupported(b.cur_span, "a generic function whose type is not known here")
+    }
     if !b.pending.contains(f) { b.pending.push(f) }
     pack_values(mut b, captures, 2, f.to_i64())?
 }
@@ -795,7 +805,8 @@ priv fn dispatch_pact(mut b: Builder, c: lina.check.Checked, pact: u32, method: 
     }
     if !(ty is .Param { .. }) {
         let index = lina.check.find_pact_impl_for_ty(c, pact, ty) ?? fail unsupported(at, "pact implementation")
-        return invoke_pact(mut b, c, index, method, inputs, at)?
+        let rows = impl_rows(mut b, c, index, receiver, at)?
+        return invoke_pact(mut b, c, index, method, inputs, at, rows)?
     }
     let tag = reserve(mut b)?
     put(mut b, .Tag, tag.start, inputs[0].start, 0, true, 2)
@@ -825,7 +836,10 @@ priv fn dispatch_pact(mut b: Builder, c: lina.check.Checked, pact: u32, method: 
         let next = branch(mut b, .Unless, ok.start)
         let result = if homogeneous_op is .Some(op) && impl_info.is_builtin {
             binary(mut b, op, inputs[0], inputs[1], impl_info.target is .Float, at)?
-        } else { invoke_pact(mut b, c, index.to_u32(), method, inputs, at)? }
+        } else {
+            let rows = impl_rows(mut b, c, index.to_u32(), receiver, at)?
+            invoke_pact(mut b, c, index.to_u32(), method, inputs, at, rows)?
+        }
         copy_into(mut b, d, result)?
         done.push(branch(mut b, .Jump))
         patch(mut b, next)
@@ -842,10 +856,10 @@ priv fn dispatch_binary_pact(mut b: Builder, c: lina.check.Checked, pact: u32, m
     dispatch_pact(mut b, c, pact, method, ty, [left, right], at, if homogeneous { .Some(op) } else { .None })?
 }
 
-priv fn invoke_pact(mut b: Builder, c: lina.check.Checked, index: u32, method: u32, inputs: [Place], at: lina.syntax.Span) -> Place fails { Refusal } {
+priv fn invoke_pact(mut b: Builder, c: lina.check.Checked, index: u32, method: u32, inputs: [Place], at: lina.syntax.Span, rows: [(u32, Place)] = []) -> Place fails { Refusal } {
     let impl_info = c.pact_impls[index]
     if impl_info.method_fns[method] is .Some(f) {
-        let fn_value = function(mut b, f, [])?
+        let fn_value = typed_function(mut b, f, f, rows)?
         return invoke(mut b, c, .Fn(f), fn_value, inputs)?
     }
     if impl_info.is_builtin {
@@ -914,7 +928,8 @@ priv fn invoke_pact(mut b: Builder, c: lina.check.Checked, index: u32, method: u
         b.entry_spans.push(sig.span)
         b.entry_locals.push([])
     }
-    let fn_value = function(mut b, (first + slot).to_u32(), [])?
+    let ids = passed_ids(c, b.passing_pacts, impl_info.impl_params)
+    let fn_value = function(mut b, (first + slot).to_u32(), pick_rows(ids, rows, at)?)?
     invoke(mut b, c, .PactMethod(impl_info.pact, method), fn_value, inputs)?
 }
 
@@ -1084,7 +1099,7 @@ priv fn callable_arg(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checke
                 syncs.push((i, outer))
             }
         }
-        let fn_val = function(mut b, info.named ?? (c.fns.len().to_u32() + k), captures)?
+        let fn_val = if info.named is .Some(f) { function(mut b, f, captures)? } else { closure_value(mut b, c.fns.len().to_u32() + k, captures)? }
         return (snapshot(mut b, fn_val)?, syncs)
     }
     if c.target[arg_id.raw] is .Closure(k) {
@@ -1176,7 +1191,14 @@ priv fn self_reassign_move_arg(m: lina.syntax.Module, c: lina.check.Checked, tar
     if found is .Some(idx) { .Some(args[idx].value.raw) } else { .None }
 }
 
-priv fn call(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, target: lina.check.Target, recv: Option<(Place, lina.check.Ty)>, args: [lina.syntax.Arg], at: lina.syntax.Span, call_ret_ty: Option<lina.check.Ty> = .None, entry: Option<u32> = .None) -> Place fails { Refusal } {
+priv fn call(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, target: lina.check.Target, recv: Option<(Place, lina.check.Ty)>, args: [lina.syntax.Arg], at: lina.syntax.Span, call_ret_ty: Option<lina.check.Ty> = .None, entry: Option<u32> = .None, id: Option<lina.syntax.ExprId> = .None) -> Place fails { Refusal } {
+    let rows: Vec<(u32, Place)> = []
+    if target is .Fn(f) && !b.fn_type_ids[f].is_empty() {
+        let .Some(call_id) = id else { fail unsupported(at, "a generic call with unknown type arguments") }
+        let type_args = c.resolved_type_args.get_cloned(call_id.raw) ?? fail unsupported(at, "a generic call with unknown type arguments")
+        let ids = b.fn_type_ids[f].clone()
+        rows = type_arg_rows(mut b, c, ids, type_args, at)?
+    }
     let inputs: Vec<Place> = []
     let cb_syncs: Vec<(u64, Vec<(u64, Place)>)> = []
     let callee: Place = Place { start: 0 }
@@ -1291,13 +1313,20 @@ priv fn call(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, targe
                 moved_inputs.push(moved_slots[i])
             } else {
                 let raw = c.fns[f].params[i].default ?? fail unsupported(at, "missing argument")
+                // A default belongs to the function, so it sees the types of the function.
+                let own_rows = std.mem.take(mut b.type_rows)
+                for (id, row) in rows { b.type_rows.insert(id, row) }
                 let value = expression(mut b, m, c, lina.syntax.ExprId { raw })?
+                b.type_rows = own_rows
                 inputs.push(snapshot(mut b, value)?)
                 moved_inputs.push(false)
             }
         }
     }
     if target is .PactMethod(pact, method) {
+        if id is .Some(call_id) && c.static_pact_calls.get_cloned(call_id.raw) is .Some(self_ty) {
+            return static_pact_call(mut b, c, pact, method, self_ty, inputs, at)?
+        }
         if inputs.is_empty() { fail unsupported(at, "pact receiver") }
         let ty = if recv is .Some((_, t)) { t } else { c.expr_ty[args[0].value.raw] }
         return dispatch_pact(mut b, c, pact, method, ty, inputs, at)?
@@ -1375,7 +1404,7 @@ priv fn call(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, targe
             patch(mut b, skip)
             return d
         }
-        callee = function(mut b, entry ?? f, [])?
+        callee = typed_function(mut b, f, entry ?? f, rows)?
     } else if !(target is .CallValue) { fail unsupported(at, "call target") }
     let mut_callee = if target is .CallValue && recv is .Some((_, callee_ty)) {
         lina.check.fn_ty_or_mono_is_mut(c, callee_ty)
@@ -1855,9 +1884,9 @@ priv fn enum_names(mut b: Builder, c: lina.check.Checked, e: u32) -> i64 {
 /// Pack operands above the untyped aggregate kinds encode an enum owner.
 priv fn enum_pack_kind(owner: u32) -> i64 { owner.to_i64() + 5 }
 
-priv fn method(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, result: lina.check.Ty, target: lina.check.Target, recv: lina.syntax.ExprId, input: Place, ty: lina.check.Ty, name: str, args: [lina.syntax.Arg], at: lina.syntax.Span) -> Place fails { Refusal } {
+priv fn method(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, result: lina.check.Ty, target: lina.check.Target, recv: lina.syntax.ExprId, input: Place, ty: lina.check.Ty, name: str, args: [lina.syntax.Arg], at: lina.syntax.Span, id: Option<lina.syntax.ExprId> = .None) -> Place fails { Refusal } {
     let real = ty.dim().is_some() || c.coerce[recv.raw] is .IntToFloat
-    if target is .Fn(_) || target is .PactMethod(_, _) { return call(mut b, m, c, target, .Some((input, ty.clone())), args, at, .Some(result.clone()))? }
+    if target is .Fn(_) || target is .PactMethod(_, _) { return call(mut b, m, c, target, .Some((input, ty.clone())), args, at, .Some(result.clone()), .None, id)? }
     if target is .Builtin(.IdRaw) { return input }
     if target is .NumConv && lina.check.parse_num_conv(name) is .Some((_, conversion)) {
         let source = match c.unwrap_refined(ty) {
@@ -2559,12 +2588,12 @@ priv fn optional(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, i
         }
         .Call { callee, args } => {
             let .OptionalField { name, .. } = m.expr(callee).kind else { fail unsupported(at, "optional call") }
-            method(mut b, m, c, c.expr_ty[id.raw], c.target[id.raw], base, p, ty, name, args, at)?
+            method(mut b, m, c, c.expr_ty[id.raw], c.target[id.raw], base, p, ty, name, args, at, .Some(id))?
         }
         .OptionalCall { args, .. } => {
             call(mut b, m, c, .CallValue, .Some((p, ty.clone())), args, at)?
         }
-        .MethodCall { name, args, .. } | .GenericMethodCall { name, args, .. } => method(mut b, m, c, c.expr_ty[id.raw], c.target[id.raw], base, p, ty, name, args, at)?
+        .MethodCall { name, args, .. } | .GenericMethodCall { name, args, .. } => method(mut b, m, c, c.expr_ty[id.raw], c.target[id.raw], base, p, ty, name, args, at, .Some(id))?
         _ => fail unsupported(at, "optional access")
     }
     copy_into(mut b, d, item)?
@@ -2581,13 +2610,17 @@ priv fn optional(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, i
 @derive(Copy)
 priv enum SubscriptArm { Get, Set, Remove }
 
-priv fn call_subscript(mut b: Builder, c: lina.check.Checked, index: u32, arm: SubscriptArm, inputs: [Place]) -> Place fails { Refusal } {
+priv fn call_subscript(mut b: Builder, c: lina.check.Checked, index: u32, arm: SubscriptArm, base_ty: lina.check.Ty, inputs: [Place]) -> Place fails { Refusal } {
     let offset: u32 = match arm { .Get => 0, .Set => 1, .Remove => 2 }
-    let callee = function(mut b, b.subscript_start + index * 3 + offset, [])?
+    let sub = c.subscripts[index]
+    let rows = subscript_rows(mut b, c, sub, base_ty)?
+    let places: Vec<Place> = []
+    for (_, row) in rows { places.push(row) }
+    let callee = function(mut b, b.subscript_start + index * 3 + offset, places)?
     invoke(mut b, c, .None, callee, inputs, false, !(arm is .Get))?
 }
 
-priv fn subscript_place(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, sub: lina.check.SubscriptInfo, base: Place, key: Place) -> Place fails { Refusal } {
+priv fn subscript_place(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, sub: lina.check.SubscriptInfo, base_ty: lina.check.Ty, base: Place, key: Place) -> Place fails { Refusal } {
     let id = sub.inout_yield ?? fail unsupported(sub.span, "subscript missing inout arm")
     if sub.params.len() != 1 { fail unsupported(sub.span, "subscript index arity") }
     let param = sub.params[0].slot
@@ -2595,7 +2628,11 @@ priv fn subscript_place(mut b: Builder, m: lina.syntax.Module, c: lina.check.Che
     let saved_key = b.locals[param]
     b.locals[sub.self_slot] = .Some(base)
     b.locals[param] = .Some(key)
+    let rows = subscript_rows(mut b, c, sub, base_ty)?
+    let own_rows = std.mem.take(mut b.type_rows)
+    for (id, row) in rows { b.type_rows.insert(id, row) }
     let result = try expression(mut b, m, c, lina.syntax.ExprId { raw: id })
+    b.type_rows = own_rows
     b.locals[sub.self_slot] = saved_self
     b.locals[param] = saved_key
     result?
@@ -2610,13 +2647,13 @@ priv fn assign_subscript(mut b: Builder, m: lina.syntax.Module, c: lina.check.Ch
     let use_set = sub.set_body.is_some() && (op.is_none() || sub.inout_yield.is_none())
     if use_set {
         let input = if op is .Some(bin) {
-            let before = call_subscript(mut b, c, si, .Get, [receiver, key])?
+            let before = call_subscript(mut b, c, si, .Get, c.expr_ty[base.raw], [receiver, key])?
             let rhs = expression(mut b, m, c, value)?
             combine(mut b, c, bin, target, value, before, rhs, at)?
         } else { expression(mut b, m, c, value)? }
-        let _ = call_subscript(mut b, c, si, .Set, [receiver, key, input])?
+        let _ = call_subscript(mut b, c, si, .Set, c.expr_ty[base.raw], [receiver, key, input])?
     } else {
-        let place = subscript_place(mut b, m, c, sub, receiver, key)?
+        let place = subscript_place(mut b, m, c, sub, c.expr_ty[base.raw], receiver, key)?
         let rhs = expression(mut b, m, c, value)?
         let input = if op is .Some(bin) { combine(mut b, c, bin, target, value, place, rhs, at)? } else { rhs }
         copy_into(mut b, place, input)?
@@ -2723,13 +2760,13 @@ priv fn raw_expr(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, i
             }
         }
         b.environments.insert(f, move slots)
-        return function(mut b, f, captures)?
+        return closure_value(mut b, f, captures)?
     }
     if target is .Closure(k) {
         let info = c.closures[k]
         let captures: Vec<Place> = []
         for slot in info.captures { captures.push(b.locals[slot] ?? fail unsupported(at, "capture")) }
-        return function(mut b, info.named ?? (c.fns.len().to_u32() + k), captures)?
+        return if info.named is .Some(f) { function(mut b, f, captures)? } else { closure_value(mut b, c.fns.len().to_u32() + k, captures)? }
     }
     if target is .Variant(owner, v) {
         if e.kind is .Is { value, .. } {
@@ -2870,7 +2907,7 @@ priv fn raw_expr(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, i
                 return dispatch_pact(mut b, c, pact, method, receiver, [x], at)?
             }
             if c.op_methods.lookup(id.raw) is .Some(info) {
-                let callee = function(mut b, info.fn_idx, [])?
+                let callee = owned_function(mut b, c, info.fn_idx, c.expr_ty[operand.raw], at)?
                 return invoke(mut b, c, target, callee, [x])?
             }
             if op is .Neg && lina.check.interval_of(c.unwrap_refined(c.expr_ty[operand.raw])) is .Some(_) {
@@ -2918,7 +2955,7 @@ priv fn raw_expr(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, i
         .Binary { op: .Pipe, lhs, rhs } => {
             let (callee, args) = lina.check.pipe_parts(m, lhs, rhs)
             if target is .Fn(_) || target is .PactMethod(_, _) {
-                call(mut b, m, c, target, .None, args, at, .Some(c.expr_ty[id.raw].clone()))?
+                call(mut b, m, c, target, .None, args, at, .Some(c.expr_ty[id.raw].clone()), .None, .Some(id))?
             } else if target is .CallValue && c.local_calls.lookup(id.raw).is_none() {
                 let p = expression(mut b, m, c, callee)?
                 call(mut b, m, c, target, .Some((p, c.expr_ty[callee.raw].clone())), args, at)?
@@ -2969,7 +3006,8 @@ priv fn raw_expr(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, i
             probe_compare(mut b, id, op, x, y, at)
             if target is .PactMethod(pact, method) {
                 let result = if c.op_pact_impls.lookup(id.raw) is .Some(index) {
-                    invoke_pact(mut b, c, index, method, [x, y], at)?
+                    let rows = impl_rows(mut b, c, index, c.expr_ty[lhs.raw], at)?
+                    invoke_pact(mut b, c, index, method, [x, y], at, rows)?
                 } else {
                     dispatch_binary_pact(mut b, c, pact, method, op, lhs, rhs, x, y, at)?
                 }
@@ -2983,7 +3021,7 @@ priv fn raw_expr(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, i
                 }
             }
             if c.op_methods.lookup(id.raw) is .Some(info) {
-                let callee = function(mut b, info.fn_idx, [])?
+                let callee = owned_function(mut b, c, info.fn_idx, c.expr_ty[if info.swapped { rhs.raw } else { lhs.raw }], at)?
                 return invoke(mut b, c, target, callee, if info.swapped { [y, x] } else { [x, y] })?
             }
             if op is .Div && target is .Fn(f) {
@@ -3121,7 +3159,7 @@ priv fn raw_expr(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, i
             match target {
             .Fn(_) | .PactMethod(_, _) => {
                 let entry: Option<u32> = if c.mono_json_calls.lookup(id.raw) is .Some(name) { b.json_entries.lookup(name) } else { .None }
-                call(mut b, m, c, target, .None, args, at, .Some(c.expr_ty[id.raw].clone()), entry)?
+                call(mut b, m, c, target, .None, args, at, .Some(c.expr_ty[id.raw].clone()), entry, .Some(id))?
             }
             .LibCall(mi, fi) => {
                 let module_info = c.lib_mods[mi]
@@ -3212,7 +3250,7 @@ priv fn raw_expr(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, i
                     for slot in c.closures[k].captures {
                         inputs.push(b.locals[slot] ?? fail unsupported(at, "local capture"))
                     }
-                    let fn_value = function(mut b, c.fns.len().to_u32() + k, [])?
+                    let fn_value = closure_value(mut b, c.fns.len().to_u32() + k, [])?
                     let inout_mask = if c.expr_ty[callee.raw] is .Fn { inout, .. } { inout } else { 0u64 }
                     return invoke(mut b, c, .Closure(k), fn_value, inputs, false, false, [], inout_mask)?
                 }
@@ -3314,7 +3352,7 @@ priv fn raw_expr(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, i
                 let .Index { base, index } = m.expr(recv).kind else { fail unsupported(at, "subscript remove target") }
                 let receiver = expression(mut b, m, c, base)?
                 let key = expression(mut b, m, c, index)?
-                return call_subscript(mut b, c, si, .Remove, [receiver, key])?
+                return call_subscript(mut b, c, si, .Remove, c.expr_ty[recv.raw], [receiver, key])?
             }
             if target is .ServiceCall(si, oi) {
                 let op = c.extern_services[si].ops[oi]
@@ -3378,21 +3416,21 @@ priv fn raw_expr(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, i
                 prepare_write(mut b, p, first)
             }
             let pc = b.tape.len()
-            let result = method(mut b, m, c, c.expr_ty[id.raw], target, recv, p, c.expr_ty[recv.raw], name, args, at)?
+            let result = method(mut b, m, c, c.expr_ty[id.raw], target, recv, p, c.expr_ty[recv.raw], name, args, at, .Some(id))?
             if borrowed { lend_receiver(mut b, p, first, pc) }
             for item in saved { let _ = b.evaluated.remove(item) }
             result
         }
         .Norm(recv) => {
             let receiver = expression(mut b, m, c, recv)?
-            method(mut b, m, c, c.expr_ty[id.raw], target, recv, receiver, c.expr_ty[recv.raw], "size", [], at)?
+            method(mut b, m, c, c.expr_ty[id.raw], target, recv, receiver, c.expr_ty[recv.raw], "size", [], at, .Some(id))?
         }
         .NamedOp { op: "⋅", lhs, rhs } => {
             let .Some(info) = c.op_methods.lookup(id.raw) else { fail unsupported(at, "dot operator target") }
             let left = expression(mut b, m, c, lhs)?
             let first = snapshot(mut b, left)?
             let second = expression(mut b, m, c, rhs)?
-            let func = function(mut b, info.fn_idx, [])?
+            let func = owned_function(mut b, c, info.fn_idx, c.expr_ty[if info.swapped { rhs.raw } else { lhs.raw }], at)?
             invoke(mut b, c, target, func, if info.swapped { [second, first] } else { [first, second] })?
         }
         .StructLit { fields, base, .. } => {
@@ -3459,10 +3497,10 @@ priv fn raw_expr(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, i
                 let sub = c.subscripts[si]
                 let key = expression(mut b, m, c, index)?
                 if sub.get_body.is_some() && !(sub.inout_yield.is_some() && c.subscript_places.lookup(id.raw).is_some()) {
-                    return call_subscript(mut b, c, si, .Get, [p, key])?
+                    return call_subscript(mut b, c, si, .Get, c.expr_ty[base.raw], [p, key])?
                 }
                 let key = snapshot(mut b, key)?
-                return subscript_place(mut b, m, c, sub, p, key)?
+                return subscript_place(mut b, m, c, sub, c.expr_ty[base.raw], p, key)?
             }
             if m.expr(index).kind is .Range { .. } {
                 let (lo, hi) = bounds(mut b, m, c, p, index)?
@@ -3962,11 +4000,12 @@ priv fn statement_inner(mut b: Builder, m: lina.syntax.Module, c: lina.check.Che
             b.move_arg_expr = prev_move
             let x = if op is .Some(bin) && old is .Some(before) {
                 if c.assign_op_methods.lookup(id.raw) is .Some(info) {
-                    let callee = function(mut b, info.fn_idx, [])?
+                    let callee = owned_function(mut b, c, info.fn_idx, c.expr_ty[if info.swapped { value.raw } else { target.raw }], s.span)?
                     let inputs = if info.swapped { [x, before] } else { [before, x] }
                     invoke(mut b, c, .Fn(info.fn_idx), callee, inputs)?
                 } else if c.assign_op_pacts.lookup(id.raw) is .Some((impl_idx, method)) {
-                    invoke_pact(mut b, c, impl_idx, method, [before, x], s.span)?
+                    let rows = impl_rows(mut b, c, impl_idx, c.expr_ty[target.raw], s.span)?
+                    invoke_pact(mut b, c, impl_idx, method, [before, x], s.span, rows)?
                 } else if c.assign_op_bounds.lookup(id.raw) is .Some((pact, method)) {
                     dispatch_binary_pact(mut b, c, pact, method, bin, target, value, before, x, s.span)?
                 } else {
@@ -4071,6 +4110,8 @@ priv fn lower(m: lina.syntax.Module, c: lina.check.Checked, session_mode: bool =
         json: JsonDefs { structs: c.structs.clone(), enums: c.enums.clone(), refined: c.refined.clone() }
         coverage: CoveragePlan { enabled: session_mode }
     }
+    b.passing_pacts = lina.check.type_passing_pacts(c)
+    for info in c.fns { b.fn_type_ids.push(passed_ids(c, b.passing_pacts, info.type_params)) }
     c.narrow_reads.for_each { _, shadow => let _ = b.narrow_uses.insert(shadow.clone()) }
     for i in 0..c.mono_json_fns.len() {
         b.json_entries.insert(c.mono_json_fns[i].name.clone(), (json_start + i).to_u32())
@@ -4164,6 +4205,7 @@ priv fn lower(m: lina.syntax.Module, c: lina.check.Checked, session_mode: bool =
         i += 1
         let pc = b.tape.len().to_i64()
         b.parents = Map.new()
+        b.type_rows = Map.new()
         b.lent_param_regs.clear()
         b.move_arg_expr = .None
         b.coverage.fields.clear()
@@ -4190,7 +4232,16 @@ priv fn lower(m: lina.syntax.Module, c: lina.check.Checked, session_mode: bool =
                 let slot = reserve(mut b)?
                 b.locals[param] = .Some(slot)
             }
-            b.pact_self = .Some(lina.check.pact_target_ty(impl_info.target, impl_info.impl_params))
+            let self_ty = lina.check.pact_target_ty(impl_info.target, impl_info.impl_params)
+            if b.passing_pacts[impl_info.pact] {
+                // `Self` is the type parameter with id 0 in a default body.
+                let ids = passed_ids(c, b.passing_pacts, impl_info.impl_params)
+                reserve_type_rows(mut b, ids)?
+                let row = type_row(mut b, c, self_ty, sig.span)?
+                b.type_rows = Map.new()
+                b.type_rows.insert(0, row)
+            }
+            b.pact_self = .Some(self_ty)
             let returned = block(mut b, m, c, sig.body)? ?? literal(mut b, 0)?
             b.pact_self = .None
             returned
@@ -4222,6 +4273,8 @@ priv fn lower(m: lina.syntax.Module, c: lina.check.Checked, session_mode: bool =
                     b.lent_param_regs.push(slot.start)
                 }
             }
+            let type_ids = b.fn_type_ids[fi].clone()
+            reserve_type_rows(mut b, type_ids)?
             for clause in c.fn_wheres[fi] {
                 b.cur_span = m.expr(clause.expr).span
                 let cond = expression(mut b, m, c, clause.expr)?
@@ -4282,6 +4335,8 @@ priv fn lower(m: lina.syntax.Module, c: lina.check.Checked, session_mode: bool =
                 let p = reserve(mut b)?
                 b.locals[sub.set_val_slot] = .Some(p)
             }
+            let type_ids = passed_ids(c, b.passing_pacts, c.structs[sub.owner].type_params)
+            reserve_type_rows(mut b, type_ids)?
             block(mut b, m, c, id)? ?? literal(mut b, 0)?
         } else if b.environments.lookup(f) is .Some(captures) {
             let info = c.inline_closures[f.to_u64() - c.fns.len() - c.closures.len()]
@@ -4296,6 +4351,7 @@ priv fn lower(m: lina.syntax.Module, c: lina.check.Checked, session_mode: bool =
                 let p = reserve(mut b)?
                 b.locals[slot] = .Some(p)
             }
+            reserve_type_rows(mut b, b.closure_type_ids.get_cloned(f) ?? [])?
             expression(mut b, m, c, lina.syntax.ExprId { raw: info.body })?
         } else {
             let info = c.closures[f.to_u64() - c.fns.len()]
@@ -4310,6 +4366,7 @@ priv fn lower(m: lina.syntax.Module, c: lina.check.Checked, session_mode: bool =
                 let p = reserve(mut b)?
                 b.locals[slot] = .Some(p)
             }
+            reserve_type_rows(mut b, b.closure_type_ids.get_cloned(f) ?? [])?
             expression(mut b, m, c, lina.syntax.ExprId { raw: info.body })?
         }
         let can_move_ret = result.start >= c.globals.len().to_i64() && !b.lent_param_regs.contains(result.start)

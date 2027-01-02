@@ -1,0 +1,170 @@
+namespace lina.check
+
+/// The methods called `name` that the pact bounds of type parameter `tp_id` give, one per pact.
+priv fn bound_methods_named(c: Checker, tp_id: u32, name: str) -> Vec<(PactBound, u32)> {
+    let matches: Vec<(PactBound, u32)> = []
+    if tp_id.to_u64() >= c.type_params.len() { return matches }
+    for pb in transitive_pact_bounds(c.out, c.type_params[tp_id.to_u64()].pact_bounds) {
+        let .Some(m_idx) = find_pact_method(c.out, pb.pact, name) else { continue }
+        if !matches.any({ prev => prev.0.pact == pb.pact && prev.1 == m_idx }) { matches.push((pb.clone(), m_idx)) }
+    }
+    matches
+}
+
+/// Infers every argument of a call that is already refused, so their own mistakes still show.
+priv fn refused_call(mut c: Checker, m: lina.syntax.Module, args: [lina.syntax.Arg]) -> Ty {
+    for a in args { let _ = infer(mut c, m, a.value, .None) }
+    .Error
+}
+
+/// Checks `S::name(args)` where `S` is a type parameter: the method comes from the bounds of
+/// `S`, and the type `S` stands for picks the implementation.
+priv fn check_type_param_call(
+    mut c: Checker,
+    m: lina.syntax.Module,
+    at: lina.syntax.Span,
+    id: lina.syntax.ExprId,
+    tp_id: u32,
+    name: str,
+    args: [lina.syntax.Arg],
+) -> Ty {
+    let pname = c.type_params[tp_id.to_u64()].name.clone()
+    let matches = bound_methods_named(c, tp_id, name)
+    if matches.is_empty() {
+        report(mut c, at, "no pact bound of `$pname` has a method `$name`; write `$pname: SomePact` with a pact that declares it")
+        return refused_call(mut c, m, args)
+    }
+    if matches.len() > 1 {
+        let pnames: Vec<str> = []
+        for entry in matches { pnames.push(c.out.pacts[entry.0.pact].name.clone()) }
+        report(mut c, at, "method `$name` on `$pname` is ambiguous between bounds: ${std.text.join(pnames, ", ")}")
+        return refused_call(mut c, m, args)
+    }
+    let (pb, m_idx) = matches[0]
+    let assoc_tys = bound_assoc_tys(c.out.pacts[pb.pact].clone(), pb, pname, tp_id)
+    check_static_pact_call(mut c, m, at, id, pb, m_idx, .Param { id: tp_id, name: pname.clone() }, pname, assoc_tys, args)
+}
+
+/// Checks a call of method `m_idx` of `pb` that names the implementing type instead of
+/// finding it in an argument. A method with `self` takes it as its first argument.
+priv fn check_static_pact_call(
+    mut c: Checker,
+    m: lina.syntax.Module,
+    at: lina.syntax.Span,
+    id: lina.syntax.ExprId,
+    pb: PactBound,
+    m_idx: u32,
+    self_ty: Ty,
+    shown: str,
+    assoc_tys: [Ty],
+    args: [lina.syntax.Arg],
+) -> Ty {
+    let msig = c.out.pacts[pb.pact].methods[m_idx]
+    if args.len() != msig.params.len() {
+        report(mut c, at, "`$shown::${msig.name}` takes ${msig.params.len()} argument(s), found ${args.len()}")
+        return refused_call(mut c, m, args)
+    }
+    if has_named_arg(args) {
+        report(mut c, at, "a call through a pact takes its arguments by position")
+        return refused_call(mut c, m, args)
+    }
+    for i in 0..args.len() {
+        let pt = subst_pact_ty(msig.params[i].ty, self_ty, pb.type_args, assoc_tys)
+        if msig.params[i].inout {
+            let _ = check_inout_arg(mut c, m, msig.params[i].name, args[i].value, pt)
+        } else {
+            expect(mut c, m, args[i].value, pt)
+        }
+    }
+    check_pact_inout_overlaps(mut c, m, msig, .None, args, 0)
+    if c.out.pacts[pb.pact].is_builtin { note_pact_used(mut c, pb.pact) }
+    c.out.target[id.raw] = .PactMethod(pb.pact, m_idx)
+    c.out.pact_calls.insert(id.raw, (pb.pact, m_idx))
+    c.out.static_pact_calls.insert(id.raw, self_ty.clone())
+    if self_ty is .Param { .. } { let _ = c.out.type_called_pacts.insert(pb.pact) }
+    subst_pact_ty(msig.ret, self_ty, pb.type_args, assoc_tys)
+}
+
+/// Tries `Owner::name(args)` where a pact `Owner` implements has a default body for `name`
+/// and the impl does not write its own.
+priv fn try_default_static_call(
+    mut c: Checker,
+    m: lina.syntax.Module,
+    at: lina.syntax.Span,
+    id: lina.syntax.ExprId,
+    owner: str,
+    name: str,
+    args: [lina.syntax.Arg],
+) -> Option<Ty> {
+    let self_ty: Ty = if owner == "Self" {
+        if c.self_ty is .Some(t) { t.clone() } else { return .None }
+    } else {
+        match owner {
+            "int" => .Int
+            "float" => .Float
+            "str" => .Str
+            "bool" => .Bool
+            _ => {
+                if find_struct(c, owner) is .Some(s) && c.out.structs[s].type_params.is_empty() { .Struct(s) }
+                else if find_enum(c, owner) is .Some(e) && c.out.enums[e].type_params.is_empty() { .Enum(e) }
+                else { return .None }
+            }
+        }
+    }
+    for p in 0..c.out.pacts.len() {
+        if c.out.pacts[p].is_builtin { continue }
+        let p_idx = p.to_u32()
+        let .Some(m_idx) = find_pact_method(c.out, p_idx, name) else { continue }
+        let msig = c.out.pacts[p].methods[m_idx]
+        if msig.has_self { continue }
+        let .Some(pi) = find_pact_impl_for_ty(c.out, p_idx, self_ty) else { continue }
+        if c.out.pact_impls[pi].method_fns[m_idx] is .Some(f) {
+            // `Self::zero()` in an impl for a built-in type, which has no name to look up by.
+            if c.out.fns[f].type_params.is_empty() { return .Some(check_scalar_impl_call(mut c, m, at, id, args, f, .None)) }
+            continue
+        }
+        if !msig.has_body { continue }
+        let info = c.out.pact_impls[pi]
+        let assoc_tys: Vec<Ty> = []
+        for at_def in c.out.pacts[p].assoc_types {
+            let bound: Ty = .Error
+            for ab in info.assoc_bindings { if ab.0 == at_def.name { bound = ab.1.clone() } }
+            assoc_tys.push(bound)
+        }
+        let pb = PactBound { pact: p_idx, type_args: info.type_args.clone() }
+        return .Some(check_static_pact_call(mut c, m, at, id, pb, m_idx, self_ty, owner, assoc_tys, args))
+    }
+    .None
+}
+
+/// Which pacts need the type behind a type parameter when the program runs: a method of the
+/// pact is called as `S::name(..)`, or an impl of it is generic over such a parameter. Back
+/// ends that erase type parameters pass that type along for them; the others need nothing.
+pub fn type_passing_pacts(c: Checked) -> Vec<bool> {
+    let need = Vec.filled(c.pacts.len(), false)
+    for p in c.type_called_pacts.items_view() { need[p] = true }
+    let changed = !c.type_called_pacts.is_empty()
+    while changed {
+        changed = false
+        for pi in c.pact_impls {
+            if need[pi.pact] { continue }
+            for tp in pi.impl_params {
+                if passes_type(c, need, tp) { need[pi.pact] = true; changed = true }
+            }
+        }
+    }
+    need
+}
+
+/// Whether a function generic over `tp` gets the type `tp` stands for.
+pub fn passes_type(c: Checked, need: [bool], tp: TypeParamInfo) -> bool {
+    if !need.any({ n => n }) { return false }
+    transitive_pact_bounds(c, tp.pact_bounds).any({ pb => need[pb.pact] })
+}
+
+/// The type arguments an impl with target `pattern` takes for the type `concrete`.
+pub fn impl_type_args(pattern: Ty, concrete: Ty) -> Vec<(u32, Ty)> {
+    let found: Vec<(u32, Ty)> = []
+    let _ = match_shape_ty(pattern, concrete, mut found)
+    found
+}

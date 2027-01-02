@@ -196,7 +196,9 @@ an entry and passes consecutive arguments followed by captures. Registers
 below the global count are absolute. Other registers are relative to the
 current frame. Returns copy back only the parameters marked `inout`.
 Explicit method implementations on concrete structs can dispatch through
-a pact bound.
+a pact bound. The bytecode has no types, so a function generic over a pact
+with a method called as `S::zero()` takes one more argument for `S`, which
+picks the implementation (`type_passing.blood`). Other functions take none.
 
 `vm.lina` owns execution. A register carries a scalar or a handle into
 the evaluation's row arena. List appends, indexed list writes, struct field writes and dictionary

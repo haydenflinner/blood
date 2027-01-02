@@ -31,6 +31,8 @@ priv struct Source {
     priv decimal_literals: Map<(u32, u32), str> = Map.new()
     priv host_any_args: Map<(u32, u32), (u32, lina.check.Ty)> = Map.new()
     priv checked_ops: Option<lina.check.Checked> = .None
+    priv passing: TypePassing = TypePassing {}
+    priv externs: Externs = Externs {}
     priv host_any_defs: Option<lina.check.Checked> = .None
     priv record_ops: Option<RecordOps> = .None
     priv text: str
@@ -42,7 +44,10 @@ priv fn parse(text: str) -> Source fails { lina.syntax.Error } {
     lina.load.expand_laws(mut tree, text)
     let units: Vec<(str, lina.check.Unit)> = []
     lina.check.collect_module_units(tree, mut units)
-    Source { text: text.clone(), approx_calls: approx_dispatches(tree), atoms: uses_atoms(tree), checked_ops: checked_ops(tree), tree, units }
+    let checked = checked_ops(tree)
+    let passing = find_type_passing(tree, checked)
+    if !passing.pacts.is_empty() { name_self_types(mut tree) }
+    Source { text: text.clone(), approx_calls: approx_dispatches(tree), atoms: uses_atoms(tree), checked_ops: checked, passing, tree, units }
 }
 
 priv fn ts_num_lit(v: f64) -> str {
@@ -640,6 +645,13 @@ priv fn arrow(m: Source, params: str, inner: lina.syntax.ExprId, is_async: bool,
 
 // Lists and tuples both use arrays in JS. Spread a list only when it has
 // the same nesting depth. A row added to a matrix stays a single row.
+/// Whether `id` orders two texts. That is written `__linaText(a, b) < 0` with no parentheses, so a
+/// tighter operator next to it needs them.
+priv fn compares_text(m: Source, id: lina.syntax.ExprId) -> bool {
+    let .Binary { op, lhs, .. } = m.tree.expr(id).kind else { return false }
+    (op is .Lt || op is .Gt || op is .Le || op is .Ge) && shape(m, lhs) == "str"
+}
+
 priv fn list_operand(m: Source, lhs: lina.syntax.ExprId, rhs: lina.syntax.ExprId, right: str) -> str {
     if shape(m, rhs) != "list" { return "($right)" }
     if m.tree.expr(rhs).kind is .ListLit(items) && items.is_empty() { return "...($right)" }
@@ -677,9 +689,13 @@ priv fn bare_expr(m: Source, id: lina.syntax.ExprId, record: bool) -> str fails 
     let e = m.tree.expr(id)
     let at = e.span.start
     if m.decimal_literals.lookup((at, e.span.end)) is .Some(raw) { return std.json.encode(raw) }
+    if extern_expr(m, id)? is .Some(code) { return code }
     match e.kind {
         .Atom(name) => atom_js(name, [])
-        .Name(n) => if n == "self" { "this" } else { ident(n) }
+        .Name(n) => {
+            refuse_typed_value(m, n, at)?
+            if n == "self" { "this" } else { ident(n) }
+        }
         .Path { owner, name } => {
             if owner == "float" && name == "INF" { return "Infinity" }
             if owner == "float" && name == "NEG_INF" { return "(-Infinity)" }
@@ -814,8 +830,14 @@ priv fn bare_expr(m: Source, id: lina.syntax.ExprId, record: bool) -> str fails 
             if m.tree.expr(callee).kind is .Path { owner: "std::query", .. } {
                 fail Unsupported { at, reason: "Polars query blocks require a Lina frame host" }
             }
+            if typed_static_call(m, id, callee, args)? is .Some(code) { return code }
             if m.tree.expr(callee).kind is .Path { name, .. } && (name == "default" || name == "samples")
                 && ts_record_static_call(m, id, args)? is .Some(value) { return value.clone() }
+            let types = call_type_args(m, id)?
+            if !types.is_empty() {
+                let .Name(name) = m.tree.expr(callee).kind else { fail Unsupported { at, reason: "a generic method called as `S::name(..)`" } }
+                return "${ident(name)}(${list_text(types, arguments(m, args)?)})"
+            }
             call(m, callee, args)?
         }
         .OptionalCall { callee, args } => {
@@ -823,6 +845,7 @@ priv fn bare_expr(m: Source, id: lina.syntax.ExprId, record: bool) -> str fails 
             "${expr(m, callee)?}?.(${std.text.join(parts, ", ")})"
         }
         .MethodCall { recv, name, args } => {
+            if typed_method_call(m, id, recv, args)? is .Some(code) { return code }
             if ts_pact_site(m, id) is .Some(site) { return ts_pact_call(m, site, recv, args)? }
             let base = expr(m, recv)?
             if shape(m, recv) == "set" {
@@ -850,6 +873,7 @@ priv fn bare_expr(m: Source, id: lina.syntax.ExprId, record: bool) -> str fails 
                 && m.tree.expr(args[0].value).kind is .MapLit(_) && pushes_record(m, recv) {
                 return "($base).push(${expr(m, args[0].value, true)?})"
             }
+            if sorted_by_call(m, name, base, args)? is .Some(code) { return code }
             let parts = arguments(m, args)?
             if name == "to" && args.len() == 1 && !args[0].spread && args[0].name.is_none() {
                 if unit_arg_scale(m, args[0].value) is .Some(scale) {
@@ -987,6 +1011,15 @@ priv fn bare_expr(m: Source, id: lina.syntax.ExprId, record: bool) -> str fails 
             }
             if op is .Pipe {
                 let first = expr(m, lhs)?
+                let types = call_type_args(m, id)?
+                if !types.is_empty() {
+                    types.push(move first)
+                    let more: Vec<str> = []
+                    let callee = rhs
+                    if m.tree.expr(rhs).kind is .Call { callee: inner, args } { callee = inner; more = arguments(m, args)? }
+                    let .Name(name) = m.tree.expr(callee).kind else { fail Unsupported { at, reason: "a generic method called as `S::name(..)`" } }
+                    return "${ident(name)}(${list_text(types, more)})"
+                }
                 if m.tree.expr(rhs).kind is .Call { callee, args } {
                     let more = arguments(m, args)?
                     return "${expr(m, callee)?}($first, ${std.text.join(more, ", ")})"
@@ -994,14 +1027,14 @@ priv fn bare_expr(m: Source, id: lina.syntax.ExprId, record: bool) -> str fails 
                 return "${expr(m, rhs)?}($first)"
             }
             if (op is .Eq || op is .Ne) && !nullish(m, rhs) && !nullish(m, lhs)
-                && (structural(m, lhs) || structural(m, rhs) || variant_literal(m, lhs) || variant_literal(m, rhs) || law_compares_records(m, at)) {
+                && (structural(m, lhs) || structural(m, rhs) || variant_literal(m, lhs) || variant_literal(m, rhs) || typed_structural(m, lhs) || law_compares_records(m, at)) {
                 let prefix = if op is .Ne { "!" } else { "" }
                 return "${prefix}__linaEqual(${expr(m, lhs)?},${expr(m, rhs)?})"
             }
             if (op is .Eq || op is .Ne) && !(m.tree.expr(rhs).kind is .Null) {
                 let kind = shape(m, lhs)
                 for item in m.tree.items {
-                    if (item is .Struct(s) && s.name == kind && !marked(s.attrs, "class") && !marked(s.attrs, "import") && !marked(s.attrs, "global"))
+                    if (item is .Struct(s) && s.name == kind && !marked(s.attrs, "class") && !marked(s.attrs, "import") && !marked(s.attrs, "global") && !is_extern(s.attrs))
                         || (item is .Enum(en) && en.name == kind && !marked(en.attrs, "string_union")) {
                         fail Unsupported { at, reason: "cannot eject `==` for $kind" }
                     }
@@ -1065,6 +1098,7 @@ priv fn bare_expr(m: Source, id: lina.syntax.ExprId, record: bool) -> str fails 
                 }
                 .Borrow => return expr(m, operand)?
             }
+            if compares_text(m, operand) { return "($prefix(${expr(m, operand)?}))" }
             "($prefix${expr(m, operand)?})"
         }
         .For { binders, iter, guard, body: inner, skip_null: false, is_collect: true } if binders.len() == 1 => {
@@ -1088,6 +1122,7 @@ priv fn bare_expr(m: Source, id: lina.syntax.ExprId, record: bool) -> str fails 
             "[${std.text.join(parts, ", ")}]"
         }
         .StructLit { fields, base, .. } | .PathStructLit { fields, base, .. } => {
+            if extern_literal(m, id, fields, base)? is .Some(code) { return code }
             let parts: Vec<str> = []
             if e.kind is .PathStructLit { owner, name, .. } {
                 if enum_info(m, owner) is .Some(def) {
@@ -1209,7 +1244,7 @@ priv fn bare_expr(m: Source, id: lina.syntax.ExprId, record: bool) -> str fails 
                             continue
                         }
                         let code = expr(m, x)?
-                        values.push(if shape(m, x) == "float" { float_display(code) } else { code.clone() })
+                        values.push(if shape(m, x) == "float" { float_display(code) } else if compares_text(m, x) { "($code)" } else { code.clone() })
                     }
                     .HoleSpec { expr: x, spec } => values.push(format_hole(m, x, spec)?)
                 }

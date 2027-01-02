@@ -4,11 +4,11 @@
 //   node lina/tsgen/fixtures_node_test.mjs TSGEN
 //
 // TSGEN is the emitter (`blood build lina.tsgen.main -o TSGEN`). The script emits each
-// fixture and then checks eight things.
+// fixture and then checks ten things.
 //
 // 1. Every check of every fixture holds in Node. `fixtures/int_bits.lina`,
-//    `fixtures/lists.lina`, `fixtures/value_copies.lina` and `fixtures/dict_fallback.lina` hold
-//    the same checks under `lina test`. `fixtures/js_forms.lina` and `fixtures/int_bits_web.lina`
+//    `fixtures/lists.lina`, `fixtures/value_copies.lina`, `fixtures/dict_fallback.lina` and
+//    `fixtures/sorted_by.lina` hold the same checks under `lina test`. `fixtures/js_forms.lina` and `fixtures/int_bits_web.lina`
 //    use names only the emitter knows, and run here only.
 // 2. The emitted code of the two `int_bits` fixtures has no BigInt: not the name, and no
 //    `123n` literal.
@@ -27,9 +27,12 @@
 //    every entity of `pkg/html`, and the JavaScript helpers for inflate and PNG agree with zlib.
 // 9. Loading a module puts its `@ts(browser)` functions in `globalThis.__memexBrowserRpc`, beside
 //    those of other modules.
+// 10. Typed JavaScript (`@ts(extern)`) works on real objects of Node and on a page, and a module
+//    that breaks a declared type is not emitted. `S::zero()` on a type parameter holds the checks
+//    of `lina/examples/type_param_calls.lina`.
 import { execFileSync, spawnSync } from 'node:child_process';
 import { crc32, deflateRawSync, deflateSync } from 'node:zlib';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -44,7 +47,7 @@ const expect = (ok, what) => { if (!ok) { failed++; console.error('FAIL ' + what
 try {
     // 1. Emit, and run the suites.
     const emitted = {};
-    for (const name of ['int_bits', 'int_bits_web', 'js_forms', 'lists', 'value_copies', 'dict_fallback', 'absolve_bugs', 'typed_raise', 'browser_rpc']) {
+    for (const name of ['int_bits', 'int_bits_web', 'js_forms', 'lists', 'value_copies', 'dict_fallback', 'absolve_bugs', 'typed_raise', 'browser_rpc', 'sorted_by', 'extern']) {
         const source = join(here, 'fixtures', name + '.lina');
         execFileSync(tsgen, [source, join(out, name + '.mjs')], { stdio: 'inherit' });
         execFileSync(tsgen, ['--tests-only', source, join(out, name + '.test.mjs')], { stdio: 'inherit' });
@@ -358,6 +361,32 @@ try {
     expect(rpc.sum_scores?.fn([1, 2], 5) === 8 && rpc.sum_scores?.fn([1]) === 4, 'sum_scores through the registry');
     expect(await rpc.wait_for?.fn(1) === 2, 'wait_for through the registry');
     expect(/^[0-9a-f]{16}$/.test(rpc.sum_scores?.hash) && rpc.sum_scores.hash !== rpc.wait_for.hash, 'the hashes of the registry');
+    // 10. Typed JavaScript, and methods on a type parameter.
+    const element = () => ({ textContent: null, style: { width: '' }, children: [], append(x) { this.children.push(x); }, querySelector() { return this.title ?? null; } });
+    const body = element();
+    globalThis.document = { body, createElement: element };
+    const typed = await import(pathToFileURL(join(out, 'extern.mjs')).href);
+    expect(typed.addBar('a', 3) === 1 && body.children[0].textContent === 'a' && body.children[0].style.width === '3px', 'extern: the page after one bar');
+    body.title = element();
+    expect(typed.addBar('b', 4) === 2 && body.title.children[0] === body.children[1], 'extern: the page after two bars');
+    expect(await typed.slowLength('a,b,c') === 3, 'extern: a function that waits');
+    const declared = readFileSync(join(here, 'fixtures', 'extern.lina'), 'utf8');
+    for (const [use, reason] of [
+        ['bar.text = 3', 'expected `str?`, found `int`'],
+        ['page().body.append("x")', 'expected `Element`, found `str`'],
+        ['page().body.find("x")?.append(1)', 'expected `Element`, found `int`'],
+        ['maths().hypot(1.0, "2")', 'expected `float`, found `str`'],
+        ['bar.colour', 'has no field `colour`'],
+    ]) {
+        const bad = join(out, 'bad.lina');
+        writeFileSync(bad, declared.replace('    bar.text = text\n', `    bar.text = text\n    ${use}\n`));
+        const run = spawnSync(tsgen, [bad, join(out, 'bad.mjs')], { encoding: 'utf8' });
+        expect(run.status !== 0 && !existsSync(join(out, 'bad.mjs')) && run.stderr.includes('use of typed JavaScript') && run.stderr.includes(reason), `extern: \`${use}\` gives ${run.stderr}`);
+    }
+    const calls = join(here, '..', 'examples', 'type_param_calls.lina');
+    execFileSync(tsgen, ['--tests-only', calls, join(out, 'type_param_calls.test.mjs')], { stdio: 'inherit' });
+    const called = spawnSync(process.execPath, ['--test', join(out, 'type_param_calls.test.mjs')], { encoding: 'utf8' });
+    expect(called.status === 0, 'type_param_calls: the emitted suite fails in Node\n' + called.stdout + called.stderr);
     console.log(`${compared} helper answers compared`);
 } finally {
     rmSync(out, { recursive: true, force: true });

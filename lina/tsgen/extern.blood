@@ -1,0 +1,472 @@
+namespace lina.tsgen
+
+// Typed JavaScript: `@ts(extern)` declares a function or an object that JavaScript has. The
+// checker holds every use to the declared types, and the emitted code is a plain property or
+// call under the JavaScript name. Only the checker knows which object a name such as `el` is,
+// so a file that can name such a type is loaded and checked whole, and what it finds is kept by
+// the place of each use. `extern_files.blood` loads the files; other programs are not loaded.
+
+/// A call of a function of the type itself, as in `Event::new("click")`.
+priv struct ExternStatic {
+    priv owner: str
+    priv name: str
+}
+
+/// One key of an object literal of an `@ts(extern)` type.
+priv struct ExternKey {
+    priv field: str
+    priv key: str
+    /// The field is `@ts(optional)`: without a value it is left out.
+    priv optional: bool
+}
+
+priv struct Externs {
+    /// The file names some `@ts(extern)` declaration, its own or an imported one.
+    priv active: bool = false
+    /// The JavaScript name of the member that the field or method call at this place uses.
+    priv members: Map<(u32, u32), str> = Map.new()
+    /// What `shape` says of the value at this place, and of its items, theirs, and so on.
+    priv shapes: Map<(u32, u32), Vec<str>> = Map.new()
+    priv statics: Map<(u32, u32), ExternStatic> = Map.new()
+    priv literals: Map<(u32, u32), Vec<ExternKey>> = Map.new()
+}
+
+priv fn extern_value_name(owner: str) -> str { "__linaJs$owner" }
+
+priv fn is_extern(attrs: [lina.syntax.Attr]) -> bool { lina.syntax.ts_extern(attrs).is_some() }
+
+priv fn extern_member(m: Source, id: lina.syntax.ExprId) -> Option<str> {
+    if !m.externs.active { return .None }
+    let span = m.tree.expr(id).span
+    m.externs.members.get_cloned((span.start, span.end))
+}
+
+/// Whether the text of a module can declare typed JavaScript.
+priv fn names_extern(text: str) -> bool { text.contains("@ts(extern") || text.contains("@ts( extern") }
+
+/// `Event` for `dom::Event`.
+priv fn bare_name(name: str) -> str {
+    let at = name.rfind("::") catch { std.NotFound { .. } => return name.clone() }
+    name[at + 2..name.len()].clone()
+}
+
+/// The struct with `@ts(extern)` that a value of type `ty` is, also when it can be null.
+priv fn extern_owner(c: lina.check.Checked, ty: lina.check.Ty) -> Option<u32> {
+    match c.unwrap_refined(ty) {
+        .Nullable(inner) => extern_owner(c, inner)
+        .Struct(s) | .GenericStruct { idx: s, .. } => if c.structs[s].ts_extern { .Some(s) } else { .None }
+        _ => .None
+    }
+}
+
+/// The JavaScript name of member `name` of the struct `owner`.
+priv fn extern_member_name(tree: lina.syntax.Module, owner: str, name: str) -> str {
+    for item in tree.items {
+        if item is .Struct(def) && def.name == owner {
+            for f in def.fields { if f.name == name { return lina.syntax.ts_member_name(f.attrs, field_name(def, name)) } }
+        }
+        if item is .Fn(f) && f.name == name && f.owner is .Some(o) && o == owner { return lina.syntax.ts_member_name(f.attrs, name) }
+    }
+    name.clone()
+}
+
+/// Records each use of typed JavaScript in the root file of `prog`, and refuses a wrong one.
+/// Gives the types whose own functions the file calls.
+priv fn set_externs(mut m: Source, prog: lina.load.LoadedProgram) -> Vec<str> fails { Unsupported } {
+    let root = prog.source_map.files[prog.source_map.files.len() - 1]
+    let tree = prog.module.clone()
+    make_checkable(mut tree, m.svelte)
+    let c = lina.check.check(tree)
+    // One call can be the argument or the receiver of another, so this can take more than one turn.
+    while gather_rest_arguments(mut tree, c, prog.module) { c = lina.check.check(tree) }
+    let found = Externs { active: true }
+    let used: Vec<str> = []
+    // The places where a mistake is one in the use of typed JavaScript.
+    let sites: Set<(u32, u32)> = Set.new()
+    for i in 0..tree.exprs.len() {
+        let span = tree.exprs[i].span
+        if span.start < root.base || span.end > root.base + root.len { continue }
+        let key = (span.start - root.base, span.end - root.base)
+        let values: Vec<lina.syntax.ExprId> = []
+        match tree.exprs[i].kind {
+            .Field { base, name } | .OptionalField { base, name } => {
+                if m.svelte { refuse_untyped_markup(prog.module, tree, c, base, name, key)? }
+                let s = extern_owner(c, c.expr_ty[base.raw]) ?? continue
+                found.members.insert(key, extern_member_name(tree, c.structs[s].name, name))
+            }
+            .MethodCall { recv, name, args } => {
+                if m.svelte { refuse_untyped_markup(prog.module, tree, c, recv, name, key)? }
+                let s = extern_owner(c, c.expr_ty[recv.raw]) ?? continue
+                found.members.insert(key, extern_member_name(tree, c.structs[s].name, name))
+                for a in args { values.push(a.value) }
+            }
+            .OptionalCall { callee, args } => {
+                let .OptionalField { base, .. } = tree.expr(callee).kind else { continue }
+                if extern_owner(c, c.expr_ty[base.raw]).is_none() { continue }
+                for a in args { values.push(a.value) }
+            }
+            .Call { callee, args } => {
+                let target: Option<u32> = if c.target[i] is .Fn(f) { .Some(f) } else { extern_fn_named(c, tree, callee) }
+                let f = target ?? continue
+                if !is_extern(extern_fn_attrs(tree, f)) { continue }
+                if c.fns[f].owner is .Some(s) && tree.expr(callee).kind is .Path { .. } {
+                    let owner = c.structs[s].name.clone()
+                    found.statics.insert(key, ExternStatic { owner: bare_name(owner), name: extern_member_name(tree, owner, c.fns[f].name) })
+                    if !used.contains(owner) { used.push(move owner) }
+                }
+                for a in args { values.push(a.value) }
+            }
+            .StructLit { fields, .. } => {
+                let s = extern_owner(c, c.expr_ty[i]) ?? continue
+                found.literals.insert(key, extern_keys(tree, c.structs[s].name))
+                for f in fields { values.push(f.value) }
+            }
+            _ => continue
+        }
+        let _ = sites.insert((span.start, span.end))
+        let levels = shape_levels(c, c.expr_ty[i])
+        // `{T}` is an object here, and the checker has the type of a map for it.
+        if !levels.is_empty() && (levels[0] == "map" || levels[0] == "set") && extern_object(tree, c, tree.exprs[i].kind) { levels[0] = "dict" }
+        if !levels.is_empty() { found.shapes.insert(key, levels) }
+        for v in values { value_sites(tree, v, mut sites) }
+    }
+    for i in 0..tree.stmts.len() {
+        let .Assign { target, value, .. } = tree.stmts[i].kind else { continue }
+        let .Field { base, .. } = tree.expr(target).kind else { continue }
+        if extern_owner(c, c.expr_ty[base.raw]).is_none() { continue }
+        let _ = sites.insert((tree.stmts[i].span.start, tree.stmts[i].span.end))
+        value_sites(tree, value, mut sites)
+    }
+    for diag in c.diags {
+        if !(diag.severity is .Error) || diag.at.start < root.base || !sites.contains((diag.at.start, diag.at.end)) { continue }
+        if emitter_name(c, tree, diag.at) { continue }
+        fail Unsupported { at: diag.at.start - root.base, reason: "use of typed JavaScript: ${diag.message}" }
+    }
+    m.externs = found
+    // Typed JavaScript objects are not Lina records, which are copied and compared by their parts.
+    for s in c.structs { if s.ts_extern { let _ = m.imported_records.remove(bare_name(s.name)) } }
+    used
+}
+
+/// A value of the wrong type is reported at its place, and in a list at the place of the item.
+priv fn value_sites(tree: lina.syntax.Module, id: lina.syntax.ExprId, mut sites: Set<(u32, u32)>) {
+    let at = tree.expr(id).span
+    let _ = sites.insert((at.start, at.end))
+    if tree.expr(id).kind is .ListLit(items) { for x in items { value_sites(tree, x, mut sites) } }
+}
+
+/// Refuses `e.text` in markup when `e` has no type, as in `onclick={|e| ..}`, and some typed
+/// JavaScript object calls its `text` by another name: the name to emit would be a guess.
+priv fn refuse_untyped_markup(written: lina.syntax.Module, tree: lina.syntax.Module, c: lina.check.Checked, base: lina.syntax.ExprId, name: str, key: (u32, u32)) fails { Unsupported } {
+    if !(c.expr_ty[base.raw] is .Error) { return }
+    let at = tree.expr(base).span
+    if !(written.exprs.any { e => e.kind is .Html(_) && e.span.start <= at.start && at.end <= e.span.end }) { return }
+    for s in c.structs {
+        if !s.ts_extern || !(s.fields.any { f => f.name == name }) { continue }
+        let js = extern_member_name(tree, s.name, name)
+        if js != name { fail Unsupported { at: key.0, reason: "`$name` of a value with no declared type: it is `$js` in `${bare_name(s.name)}`, so give the value a type or use it in a function" } }
+    }
+}
+
+/// The names that `shape` has for a value of type `ty` and for the items at each level in it.
+priv fn shape_levels(c: lina.check.Checked, ty: lina.check.Ty) -> Vec<str> {
+    let out: Vec<str> = []
+    let at = c.unwrap_refined(ty).clone()
+    loop {
+        if at is .Nullable(inner) { at = c.unwrap_refined(inner).clone(); continue }
+        let inner: Option<lina.check.Ty> = .None
+        let name: str = match at {
+            .Int => "int"
+            .Float => "float"
+            .Str => "str"
+            .Bool => "bool"
+            .List(item) => { inner = .Some(item.clone()); "list" }
+            .Dict(_, _) => "map"
+            .Set(_) => "set"
+            .Struct(s) | .GenericStruct { idx: s, .. } => bare_name(c.structs[s].name)
+            .Enum(e) => bare_name(c.enums[e].name)
+            _ => return out
+        }
+        out.push(name)
+        at = c.unwrap_refined(inner ?? return out).clone()
+    }
+}
+
+/// Whether the field that `kind` reads is declared `{T}`, an object with texts for keys.
+priv fn extern_object(tree: lina.syntax.Module, c: lina.check.Checked, kind: lina.syntax.ExprKind) -> bool {
+    let (base, name) = match kind {
+        .Field { base, name } | .OptionalField { base, name } => (base, name.clone())
+        _ => return false
+    }
+    let s = extern_owner(c, c.expr_ty[base.raw]) ?? return false
+    for item in tree.items {
+        let .Struct(def) = item else { continue }
+        if def.name == c.structs[s].name { return def.fields.any { f => f.name == name && tree.type_expr(f.ty).kind is .Set(_) } }
+    }
+    false
+}
+
+/// What `shape` says of the use of typed JavaScript `id` at `level`.
+priv fn extern_shape(m: Source, id: lina.syntax.ExprId, level: u64) -> Option<str> {
+    let span = m.tree.expr(id).span
+    let levels = m.externs.shapes.get_cloned((span.start, span.end)) ?? return .None
+    .Some(if level < levels.len() { levels[level].clone() } else { "" })
+}
+
+/// Whether the expression at `at` uses a function that only this emitter knows, such as
+/// `js_prop`. The checker has nothing to say about it.
+priv fn emitter_name(c: lina.check.Checked, tree: lina.syntax.Module, at: lina.syntax.Span) -> bool {
+    for e in tree.exprs {
+        if e.span != at { continue }
+        let name = match e.kind {
+            .Name(n) => n.clone()
+            .Call { callee, .. } => if tree.expr(callee).kind is .Name(n) { n.clone() } else { continue }
+            _ => continue
+        }
+        if !(c.fns.any { f => f.name == name }) && !(c.structs.any { s => s.name == name }) { return true }
+    }
+    false
+}
+
+/// The `@ts(extern)` function that `callee` names, for a call the checker refused.
+priv fn extern_fn_named(c: lina.check.Checked, tree: lina.syntax.Module, callee: lina.syntax.ExprId) -> Option<u32> {
+    let (owner, name): (Option<str>, str) = match tree.expr(callee).kind {
+        .Name(n) => (.None, n.clone())
+        .Path { owner, name } => (.Some(owner.clone()), name.clone())
+        _ => return .None
+    }
+    for f in 0..c.fns.len() {
+        let info = c.fns[f]
+        let own: Option<str> = if info.owner is .Some(s) { .Some(c.structs[s].name.clone()) } else { .None }
+        if info.name == name && own == owner && info.pact_impl.is_none() && info.enum_owner.is_none() { return .Some(f.to_u32()) }
+    }
+    .None
+}
+
+priv fn extern_fn_attrs(tree: lina.syntax.Module, f: u32) -> Vec<lina.syntax.Attr> {
+    let n: u32 = 0
+    for item in tree.items {
+        if item is .Fn(def) {
+            if n == f { return def.attrs.clone() }
+            n += 1
+        }
+    }
+    []
+}
+
+priv fn extern_keys(tree: lina.syntax.Module, owner: str) -> Vec<ExternKey> {
+    let keys: Vec<ExternKey> = []
+    for item in tree.items {
+        let .Struct(def) = item else { continue }
+        if def.name != owner { continue }
+        for f in def.fields {
+            keys.push(ExternKey { field: f.name.clone(), key: lina.syntax.ts_member_name(f.attrs, field_name(def, f.name)), optional: optional_field(def, f.name) })
+        }
+        break
+    }
+    keys
+}
+
+/// The literal `Init { method: "POST" }` of typed JavaScript, or `None` for another struct.
+priv fn extern_literal(m: Source, id: lina.syntax.ExprId, fields: [lina.syntax.FieldInit], base: Option<lina.syntax.ExprId>) -> Option<str> fails { Unsupported } {
+    if !m.externs.active { return .None }
+    let span = m.tree.expr(id).span
+    let .Some(keys) = m.externs.literals.get_cloned((span.start, span.end)) else { return .None }
+    let parts: Vec<str> = []
+    if base is .Some(previous) { parts.push("...(${expr(m, previous)?})") }
+    for f in fields {
+        let key = f.name.clone()
+        let optional = false
+        for k in keys { if k.field == f.name { key = k.key.clone(); optional = k.optional } }
+        let value = expr(m, f.value)?
+        if optional {
+            if m.tree.expr(f.value).kind is .Null {
+                if base.is_none() { continue }
+                value = "undefined"
+            } else if !plain_literal(m.tree.expr(f.value).kind) { value.push(" ?? undefined") }
+        }
+        parts.push("${property_key(key)}: $value")
+    }
+    .Some("({${std.text.join(parts, ", ")}})")
+}
+
+priv fn plain_literal(kind: lina.syntax.ExprKind) -> bool {
+    kind is .Str(_) || kind is .FStr(_) || kind is .Int(_) || kind is .Float(_) || kind is .Bool(_) || kind is .ListLit(_) || kind is .Lambda { .. } || kind is .TypedLambda { .. }
+}
+
+/// Whether JavaScript takes `name` after a dot.
+priv fn plain_key(name: str) -> bool {
+    if name.is_empty() || std.text.is_ascii_digit(name.byte(0)) { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != '_' && b != '$' { return false }
+    }
+    true
+}
+
+priv fn property_key(name: str) -> str { if plain_key(name) { name.clone() } else { std.json.encode(name) } }
+
+priv fn member_access(obj: str, name: str, optional: bool) -> str {
+    if plain_key(name) { return if optional { "$obj?.$name" } else { "$obj.$name" } }
+    let key = std.json.encode(name)
+    if optional { "$obj?.[$key]" } else { "$obj[$key]" }
+}
+
+/// The code of `id` when it uses typed JavaScript: a member, a call of one, or a call of a
+/// function of the type itself.
+priv fn extern_expr(m: Source, id: lina.syntax.ExprId) -> Option<str> fails { Unsupported } {
+    if !m.externs.active { return .None }
+    match m.tree.expr(id).kind {
+        .Field { base, .. } => {
+            let .Some(key) = extern_member(m, id) else { return .None }
+            .Some(member_access(extern_receiver(m, base)?, key, false))
+        }
+        .OptionalField { base, .. } => {
+            let .Some(key) = extern_member(m, id) else { return .None }
+            .Some(member_access(extern_receiver(m, base)?, key, true))
+        }
+        .MethodCall { recv, args, .. } => {
+            let .Some(key) = extern_member(m, id) else { return .None }
+            let parts = arguments(m, args)?
+            .Some("${member_access(extern_receiver(m, recv)?, key, false)}(${call_arguments(m, args, parts)})")
+        }
+        .OptionalCall { callee, args } => {
+            if extern_member(m, callee).is_none() { return .None }
+            let parts = arguments(m, args)?
+            .Some("${expr(m, callee)?}(${call_arguments(m, args, parts)})")
+        }
+        .Call { args, .. } => {
+            let span = m.tree.expr(id).span
+            let .Some(static) = m.externs.statics.get_cloned((span.start, span.end)) else { return .None }
+            let value = extern_value_name(static.owner)
+            let parts = arguments(m, args)?
+            let list = call_arguments(m, args, parts)
+            .Some(if static.name == "new" { "new $value($list)" } else { "${member_access(value, static.name, false)}($list)" })
+        }
+        _ => .None
+    }
+}
+
+priv fn extern_receiver(m: Source, id: lina.syntax.ExprId) -> str fails { Unsupported } {
+    let code = expr(m, id)?
+    match m.tree.expr(id).kind {
+        .Name(_) | .Field { .. } | .OptionalField { .. } | .MethodCall { .. } | .Call { .. } | .Unwrap(_) | .Await(_) => code
+        _ => if code.starts_with("(") && code.ends_with(")") { code } else { "($code)" }
+    }
+}
+
+// ---------------------------------------------------------------- declarations
+
+/// The type of a function in TypeScript, `(text: string) => number`, where `arrow` stands
+/// before the result.
+priv fn extern_signature(m: Source, f: lina.syntax.FnDef, arrow: str) -> str fails { Unsupported } {
+    let params: Vec<lina.syntax.Param> = []
+    for p in f.params {
+        if p.name == "self" { continue }
+        // JavaScript has the default value, so TypeScript only hears that there is one.
+        params.push(lina.syntax.Param { name: p.name.clone(), ty: p.ty, inout: false, span: p.span, rest: p.rest, optional: p.optional || p.default.is_some() })
+    }
+    let result = if f.ret is .Some(t) { ts_type(m, t)? } else { "void" }
+    if f.is_async { result = "Promise<$result>" }
+    "${generic(m, f.type_params)?}(${parameters(m, params, f.span)?})$arrow$result"
+}
+
+/// The functions of `@ts(extern)` struct `s` that are called on the type itself.
+priv fn extern_statics(m: Source, s: lina.syntax.StructDef) -> Vec<lina.syntax.FnDef> {
+    let out: Vec<lina.syntax.FnDef> = []
+    for item in m.tree.items {
+        if item is .Fn(f) && f.owner is .Some(o) && o == s.name && is_extern(f.attrs) && !(f.params.any { p => p.name == "self" }) { out.push(f.clone()) }
+    }
+    out
+}
+
+/// The bindings of the `@ts(extern)` declarations of the module. They stand first, because a
+/// `const` exists only from its own line on.
+priv fn extern_bindings(m: Source, tests: bool) -> str fails { Unsupported } {
+    let out = ""
+    if !m.externs.active || m.companion { return out }
+    for item in m.tree.items {
+        match item {
+            .Fn(f) => {
+                if f.owner.is_some() || !is_extern(f.attrs) { continue }
+                let prefix = if tests || m.svelte || marked(f.attrs, "private") { "" } else { "export " }
+                out.push(extern_function(m, f, prefix)?)
+            }
+            .Struct(s) => {
+                if !is_extern(s.attrs) { continue }
+                let statics = extern_statics(m, s)
+                if statics.is_empty() { continue }
+                let members: Vec<str> = []
+                for f in statics {
+                    let key = lina.syntax.ts_member_name(f.attrs, f.name)
+                    members.push(if f.name == "new" { "new ${extern_signature(m, f, ": ")?}" } else { "${property_key(key)}${extern_signature(m, f, ": ")?}" })
+                }
+                let prefix = if tests || m.svelte { "" } else { "export " }
+                out.push(extern_value(m, extern_value_name(s.name), s.name, "{ ${std.text.join(members, "; ")} }", lina.syntax.ts_extern(s.attrs), prefix, s.span.start)?)
+            }
+            _ => ()
+        }
+    }
+    out
+}
+
+/// Binds `local` to the JavaScript value at `place`, of TypeScript type `ty`.
+priv fn extern_value(m: Source, local: str, symbol: str, ty: str, place: Option<lina.syntax.TsExtern>, prefix: str, at: u32) -> str fails { Unsupported } {
+    match place {
+        .Some(.Global(name)) => {
+            "${prefix}const $local = ${global_value(m, name, ty)};\n"
+        }
+        .Some(.Module(spec)) => {
+            let clause = if symbol == local { local.clone() } else { "$symbol as $local" }
+            let line = "import { $clause } from ${std.json.encode(spec)};\n"
+            if prefix.is_empty() { line } else { "${line}export { $local };\n" }
+        }
+        _ => fail Unsupported { at, reason: "`$symbol` with no place to find it: `@ts(extern, \"./mod.js\")` or `@ts(extern, global = \"$symbol\")`" }
+    }
+}
+
+/// The global `name`. TypeScript can have a type of its own for it, where the declaration says
+/// which part of it the module uses.
+priv fn global_value(m: Source, name: str, ty: str) -> str {
+    let value = "Reflect.get(globalThis, ${std.json.encode(name)})"
+    if m.ts { "$value as unknown as $ty" } else { value }
+}
+
+priv fn extern_function(m: Source, f: lina.syntax.FnDef, prefix: str) -> str fails { Unsupported } {
+    let local = ident(f.name)
+    let symbol = lina.syntax.ts_member_name(f.attrs, f.name)
+    let place = lina.syntax.ts_extern(f.attrs)
+    if !marked(f.attrs, "get") {
+        return extern_value(m, local, symbol, extern_signature(m, f, " => ")?, place, prefix, f.span.start)?
+    }
+    // A value is read at each use: a global can appear or change after the module loads.
+    let ty = if f.ret is .Some(t) { ts_type(m, t)? } else { "void" }
+    if place is .Some(.Global(name)) { return "${prefix}const $local = () => ${global_value(m, name, ty)};\n" }
+    let result = if m.ts { ": $ty" } else { "" }
+    let value = extern_value_name(f.name)
+    "${extern_value(m, value, symbol, "", place, "", f.span.start)?}${prefix}const $local = ()$result => $value;\n"
+}
+
+/// The TypeScript interface of an `@ts(extern)` struct.
+priv fn extern_interface(m: Source, s: lina.syntax.StructDef, prefix: str) -> str fails { Unsupported } {
+    if !s.subscripts.is_empty() { fail Unsupported { at: s.span.start, reason: "a subscript of typed JavaScript" } }
+    if !m.ts { return "" }
+    let out = "${prefix}interface ${s.name}${generic(m, s.type_params)?} {\n"
+    for f in s.fields {
+        let key = property_key(lina.syntax.ts_member_name(f.attrs, field_name(s, f.name)))
+        let readonly = if marked(f.attrs, "readonly") { "readonly " } else { "" }
+        let optional = if optional_field(s, f.name) { "?" } else { "" }
+        out.push("$readonly$key$optional: ${ts_type(m, f.ty)?};\n")
+    }
+    for item in m.tree.items {
+        let .Fn(f) = item else { continue }
+        if f.owner != .Some(s.name.clone()) || !is_extern(f.attrs) { continue }
+        if !(f.params.any { p => p.name == "self" }) { continue }
+        // A generic struct already names its own parameters.
+        let own = f.clone()
+        own.type_params = f.type_params.filter({ tp => !(s.type_params.any { sp => sp.name == tp.name }) })
+        out.push("${property_key(lina.syntax.ts_member_name(f.attrs, f.name))}${extern_signature(m, own, ": ")?};\n")
+    }
+    out.push("}\n")
+    out
+}

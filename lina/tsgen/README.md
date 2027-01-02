@@ -167,6 +167,56 @@ number, text, bool or null with a `Map` or `indexOf`, and compare lists and
 records by their parts one at a time. `<` and `.sorted()` on texts compare UTF-16
 units up to the first difference and use code points only there.
 
+`.sorted_by(f)` calls `f` once for each item and keeps the order of items with equal keys. A key can
+be a number, text, bool, list or tuple, or null, which comes first; NaN comes last, as in the VM. A
+struct or enum as the key is refused. `fixtures/sorted_by.lina` holds the same checks in all three.
+
+## Typed JavaScript
+
+`@ts(extern)` declares an object or a function that JavaScript already has. The emitter writes a
+TypeScript interface or a typed binding for it, and refuses a module that breaks a declared type,
+with no `JsAny` between them.
+
+```lina
+struct Element @ts(extern) {
+    @ts(rename, "textContent") text: str?,
+    @ts(readonly) id: str,
+    fn append(self, child: Element);
+    fn find(self, selector: str) -> Element? @ts(rename, "querySelector");
+}
+struct Event @ts(extern, global = "Event") { fn new(kind: str) -> Event; }
+struct Page @ts(extern) { fn make(self, tag: str) -> Element @ts(rename, "createElement"); }
+
+@ts(extern, global = "document") @ts(get) fn page() -> Page;
+@ts(extern, "./chart.js") @ts(rename, "drawChart") fn draw(at: Element, size?: int) -> int;
+@ts(extern, global = "fetch") async fn fetch_page(url: str) -> Response;
+```
+
+- `@ts(extern)` alone is a shape with no value of its own. `global = "x"` is a property of
+  `globalThis`, and `"./chart.js"` a module. Exports of a WebAssembly instance are a shape too.
+- A name is the JavaScript name as written. `@ts(rename, "x")` gives another one. A field can be
+  `@ts(readonly)` or `@ts(optional)`.
+- A method without `self` belongs to the value itself: `Event::new("x")` is `new Event("x")`.
+- `@ts(get)` reads a value at each use, for what is not a function. `document` can be missing when
+  the module loads. `@ts(private)` keeps a function out of the exports.
+- The result of an `async fn` is a `Promise` outside and the declared type after `await`.
+- A JavaScript object is shared, never copied, so a write through any name changes the one object.
+- The declarations are believed, not checked against JavaScript. `lina test` and the VM check the
+  types and stop at a call.
+
+A file with such a declaration, or one that it reaches by `use`, is checked whole, also in `async`
+functions and in the `props`, `effect` and `html` of a component. Only a mistake in the use of typed
+JavaScript stops the emitter. In markup, `|e| e.text` with no type for `e` is refused when a typed
+object has another JavaScript name for `text`. `js_prop` and its kin do not take typed objects.
+
+## Methods on a type parameter
+
+JavaScript has no types at run time, so a function whose body needs `S::zero()` takes the type of
+`S` as its first argument, `__typeS`. Calls in Lina pass it. Code in JavaScript that calls such an
+exported function must pass it too, so export a function for one type instead, such as
+`pub fn sum_ints(xs: [int]) -> int { sum(xs) }`. Other generic functions take nothing more. A
+function that needs such an argument is refused as a value: write a closure that calls it.
+
 ## Errors and bugs
 
 `absolve` and `.catch(..)` handle failures and let bugs through, as in the VM. The

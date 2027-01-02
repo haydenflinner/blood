@@ -1,0 +1,190 @@
+namespace vm
+
+// The VM runs one body for every type a generic function is used with. A function whose type
+// parameter `S` has a pact that is called as `S::zero()` (`lina.check.type_passing_pacts`)
+// also gets the type: a row of a number for the type's head and one row for each type in it.
+// Such rows follow the parameters and captures of the call, in order of the parameters' ids.
+
+/// The number that stands for the head of `ty`, and the types inside it.
+priv fn type_head(ty: lina.check.Ty) -> Option<(i64, Vec<lina.check.Ty>)> {
+    match ty {
+        .Int => .Some((-1, []))
+        .Float => .Some((-2, []))
+        .Str => .Some((-3, []))
+        .Bool => .Some((-4, []))
+        .List(item) => .Some((-5, [item.clone()]))
+        .Set(item) => .Some((-6, [item.clone()]))
+        .Nullable(item) => .Some((-7, [item.clone()]))
+        .Dict(key, value) => .Some((-8, [key.clone(), value.clone()]))
+        .Tuple(parts) => .Some((-100 - parts.len().to_i64(), parts.clone()))
+        .Struct(s) => .Some((s.to_i64() * 2, []))
+        .GenericStruct { idx, args } => .Some((idx.to_i64() * 2, args.clone()))
+        .Enum(e) => .Some((e.to_i64() * 2 + 1, []))
+        .GenericEnum { idx, args } => .Some((idx.to_i64() * 2 + 1, args.clone()))
+        _ => .None
+    }
+}
+
+/// The row for `ty`, where a type parameter is the row this body was given.
+priv fn type_row(mut b: Builder, c: lina.check.Checked, ty: lina.check.Ty, at: lina.syntax.Span) -> Place fails { Refusal } {
+    let ty = c.unwrap_refined(ty).clone()
+    if ty is .Param { id, name } {
+        return b.type_rows.lookup(id) ?? fail unsupported(at, "the type behind `$name` here")
+    }
+    let (head, inner) = type_head(ty) ?? fail unsupported(at, "`${c.show_ty(ty)}` behind a type parameter")
+    let parts: Vec<Place> = [literal(mut b, head)?]
+    for t in inner { parts.push(type_row(mut b, c, t, at)?) }
+    pack_values(mut b, parts)?
+}
+
+priv fn type_row_part(mut b: Builder, row: Place, n: u64) -> Place fails { Refusal } {
+    let key = literal(mut b, n.to_i64())?
+    let d = reserve(mut b)?
+    put(mut b, .Index, d.start, row.start, key.start)
+    d
+}
+
+/// Reads the rows of the type parameters in `pattern` out of `row`. With `tested`, it first
+/// tests that the type has the shape of `pattern`: `misses` gets the branches taken when not.
+priv fn read_type_row(mut b: Builder, pattern: lina.check.Ty, row: Place, mut found: Vec<(u32, Place)>, tested: bool, mut misses: Vec<u64>, at: lina.syntax.Span) fails { Refusal } {
+    if pattern is .Param { id, .. } {
+        if !found.any({ f => f.0 == id }) { found.push((id, row)) }
+        return
+    }
+    let (head, inner) = type_head(pattern) ?? fail unsupported(at, "this impl target behind a type parameter")
+    if tested {
+        let got = type_row_part(mut b, row, 0)?
+        let want = literal(mut b, head)?
+        let same = binary(mut b, .Eq, got, want, false, at)?
+        let miss = branch(mut b, .Unless, same.start)
+        misses.push(miss)
+    }
+    for i in 0..inner.len() {
+        let part = type_row_part(mut b, row, i + 1)?
+        read_type_row(mut b, inner[i], part, mut found, tested, mut misses, at)?
+    }
+}
+
+/// The ids of the parameters of `params` whose type is passed along.
+priv fn passed_ids(c: lina.check.Checked, need: [bool], params: [lina.check.TypeParamInfo]) -> Vec<u32> {
+    let ids: Vec<u32> = []
+    for k in 0..params.len() {
+        if lina.check.passes_type(c, need, params[k]) { ids.push(k.to_u32()) }
+    }
+    ids
+}
+
+/// The rows a call passes for the parameters `ids`, when `args` are its type arguments.
+priv fn type_arg_rows(mut b: Builder, c: lina.check.Checked, ids: [u32], args: [lina.check.Ty], at: lina.syntax.Span) -> Vec<(u32, Place)> fails { Refusal } {
+    let rows: Vec<(u32, Place)> = []
+    for id in ids {
+        if id.to_u64() >= args.len() { fail unsupported(at, "a generic call with unknown type arguments") }
+        rows.push((id, type_row(mut b, c, args[id.to_u64()], at)?))
+    }
+    rows
+}
+
+/// The type arguments of the generic struct or enum `ty`.
+priv fn owner_type_args(c: lina.check.Checked, ty: lina.check.Ty) -> Vec<lina.check.Ty> {
+    match c.unwrap_refined(ty) {
+        .GenericStruct { args, .. } | .GenericEnum { args, .. } => args.clone()
+        _ => []
+    }
+}
+
+/// The value of function `f`, with the rows it takes from `rows`.
+priv fn typed_function(mut b: Builder, f: u32, entry: u32, rows: [(u32, Place)]) -> Place fails { Refusal } {
+    let ids = b.fn_type_ids[f].clone()
+    let places = pick_rows(ids, rows, b.cur_span)?
+    function(mut b, entry, places)?
+}
+
+priv fn pick_rows(ids: [u32], rows: [(u32, Place)], at: lina.syntax.Span) -> Vec<Place> fails { Refusal } {
+    let places: Vec<Place> = []
+    for id in ids {
+        let found: Option<Place> = .None
+        for (have, place) in rows { if have == id { found = .Some(place) } }
+        places.push(found ?? fail unsupported(at, "a generic function whose type is not known here"))
+    }
+    places
+}
+
+/// The value of inherent method `f`, called on a value of type `owner`.
+priv fn owned_function(mut b: Builder, c: lina.check.Checked, f: u32, owner: lina.check.Ty, at: lina.syntax.Span) -> Place fails { Refusal } {
+    let ids = b.fn_type_ids[f].clone()
+    let rows = type_arg_rows(mut b, c, ids, owner_type_args(c, owner), at)?
+    typed_function(mut b, f, f, rows)?
+}
+
+/// The value of closure `entry`: after its captures it gets every row of the body it is in.
+priv fn closure_value(mut b: Builder, entry: u32, captures: [Place]) -> Place fails { Refusal } {
+    let ids: Vec<u32> = []
+    b.type_rows.for_each { id, _ => ids.push(id) }
+    ids.sort()
+    let places = captures.to_vec()
+    for id in ids { places.push(b.type_rows.lookup(id) ?? fail unsupported(b.cur_span, "closure type")) }
+    b.closure_type_ids.insert(entry, ids)
+    function(mut b, entry, places)?
+}
+
+/// Gives the body being lowered the rows that follow what it has reserved so far.
+priv fn reserve_type_rows(mut b: Builder, ids: [u32]) fails { Refusal } {
+    for id in ids {
+        let row = reserve(mut b)?
+        b.type_rows.insert(id, row)
+    }
+}
+
+/// The rows impl `index` takes when it is called on `receiver`.
+priv fn impl_rows(mut b: Builder, c: lina.check.Checked, index: u32, receiver: lina.check.Ty, at: lina.syntax.Span) -> Vec<(u32, Place)> fails { Refusal } {
+    let info = c.pact_impls[index]
+    let ids = passed_ids(c, b.passing_pacts, info.impl_params)
+    if ids.is_empty() { return [] }
+    let pattern = lina.check.pact_target_ty(info.target, info.impl_params)
+    let ty = c.unwrap_refined(receiver).clone()
+    if ty is .Param { .. } {
+        let row = type_row(mut b, c, ty, at)?
+        let found: Vec<(u32, Place)> = []
+        let misses: Vec<u64> = []
+        read_type_row(mut b, pattern, row, mut found, false, mut misses, at)?
+        return found
+    }
+    let args: Vec<lina.check.Ty> = Vec.filled(info.impl_params.len(), .Error)
+    for (id, t) in lina.check.impl_type_args(pattern, ty) { args[id.to_u64()] = t.clone() }
+    type_arg_rows(mut b, c, ids, args, at)?
+}
+
+/// Calls a pact method on a named type, as in `S::zero()`.
+priv fn static_pact_call(mut b: Builder, c: lina.check.Checked, pact: u32, method: u32, self_ty: lina.check.Ty, inputs: [Place], at: lina.syntax.Span) -> Place fails { Refusal } {
+    let ty = c.unwrap_refined(self_ty).clone()
+    let known = if ty is .Param { id: 0, .. } && b.pact_self is .Some(t) { t.clone() } else { ty.clone() }
+    if !(known is .Param { .. }) {
+        let index = lina.check.find_pact_impl_for_ty(c, pact, known) ?? fail unsupported(at, "pact implementation")
+        let rows = impl_rows(mut b, c, index, ty, at)?
+        return invoke_pact(mut b, c, index, method, inputs, at, rows)?
+    }
+    let row = type_row(mut b, c, ty, at)?
+    let d = reserve(mut b)?
+    let done: Vec<u64> = []
+    for index in 0..c.pact_impls.len() {
+        let info = c.pact_impls[index]
+        if info.pact != pact || info.is_builtin { continue }
+        let found: Vec<(u32, Place)> = []
+        let misses: Vec<u64> = []
+        read_type_row(mut b, lina.check.pact_target_ty(info.target, info.impl_params), row, mut found, true, mut misses, at)?
+        let result = invoke_pact(mut b, c, index.to_u32(), method, inputs, at, found)?
+        copy_into(mut b, d, result)?
+        done.push(branch(mut b, .Jump))
+        for pc in misses { patch(mut b, pc) }
+    }
+    let missing = literal(mut b, 0, 0.0, false, 0)?
+    put(mut b, .Require, 0, missing.start)
+    for pc in done { patch(mut b, pc) }
+    d
+}
+
+/// The rows a subscript of a generic struct takes when it is used on a value of type `base_ty`.
+priv fn subscript_rows(mut b: Builder, c: lina.check.Checked, sub: lina.check.SubscriptInfo, base_ty: lina.check.Ty) -> Vec<(u32, Place)> fails { Refusal } {
+    let ids = passed_ids(c, b.passing_pacts, c.structs[sub.owner].type_params)
+    type_arg_rows(mut b, c, ids, owner_type_args(c, base_ty), sub.span)?
+}

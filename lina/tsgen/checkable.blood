@@ -1,0 +1,235 @@
+namespace lina.tsgen
+
+// The checker passes over what only this emitter runs: the bodies of `async` functions and of
+// those with optional or rest parameters, and the `props`, `effect` and `html` of a component. To
+// learn the types in them it is shown the same expressions as plain code. Only what it finds is
+// used: the module is emitted from the tree as it was written.
+
+/// Makes `m` a program whose every expression the checker visits.
+priv fn make_checkable(mut m: lina.syntax.Module, svelte: bool) {
+    for i in 0..m.items.len() {
+        let .Fn(f) = m.items[i] else { continue }
+        if !f.is_async && !(f.params.any { p => p.optional || p.rest }) { continue }
+        let plain = f.clone()
+        plain.is_async = false
+        plain.params = plain_params(mut m, plain.params)
+        m.items[i] = .Fn(plain)
+    }
+    for i in 0..m.exprs.len() {
+        let kind = m.exprs[i].kind.clone()
+        match kind {
+            // An `async fn` is declared with the type that `await` gives.
+            .Await(x) => {
+                let at = m.exprs[i].span
+                m.blocks.push(lina.syntax.Block { stmts: [], tail: .Some(x), span: at })
+                m.exprs[i].kind = .Block(lina.syntax.BlockId { raw: (m.blocks.len() - 1).to_u32() })
+            }
+            .Lambda { params, body, is_async: true } => m.exprs[i].kind = .Lambda { params: params.clone(), body, is_async: false }
+            .TypedLambda { params, ret, body, is_async } => {
+                if !is_async && !(params.any { p => p.optional || p.rest }) { continue }
+                let plain = plain_params(mut m, params)
+                m.exprs[i].kind = .TypedLambda { params: plain, ret, body, is_async: false }
+            }
+            .MethodCall { recv, name, args } => if spreads(args) { m.exprs[i].kind = .MethodCall { recv, name: name.clone(), args: unspread(args) } }
+            .OptionalCall { callee, args } => if spreads(args) { m.exprs[i].kind = .OptionalCall { callee, args: unspread(args) } }
+            .Call { callee, args } => if spreads(args) { m.exprs[i].kind = .Call { callee, args: unspread(args) } }
+            _ => ()
+        }
+    }
+    if svelte { component_as_code(mut m) }
+}
+
+priv fn spreads(args: [lina.syntax.Arg]) -> bool { args.any { a => a.spread } }
+
+/// `f(...xs)` passes the list itself.
+priv fn unspread(args: [lina.syntax.Arg]) -> Vec<lina.syntax.Arg> {
+    let out: Vec<lina.syntax.Arg> = []
+    for a in args { out.push(lina.syntax.Arg { name: a.name.clone(), value: a.value }) }
+    out
+}
+
+/// `b?: T` is a `T?` that is `null` when left out, and `...xs: [T]` is the list itself.
+priv fn plain_params(mut m: lina.syntax.Module, params: [lina.syntax.Param]) -> Vec<lina.syntax.Param> {
+    let out: Vec<lina.syntax.Param> = []
+    for p in params {
+        let plain = p.clone()
+        if p.optional {
+            plain.optional = false
+            if p.ty is .Some(t) && !(m.type_expr(t).kind is .Nullable(_)) {
+                let at = m.type_expr(t).span
+                m.types.push(lina.syntax.TypeExpr { kind: .Nullable(t), span: at })
+                plain.ty = .Some(lina.syntax.TypeId { raw: (m.types.len() - 1).to_u32() })
+            }
+            if p.default.is_none() { plain.default = .Some(add_node(mut m, .Null, p.span)) }
+        }
+        plain.rest = false
+        out.push(plain)
+    }
+    out
+}
+
+/// Puts the last arguments of each call of an `@ts(extern)` function with a rest parameter in one
+/// list, which is what the checker takes for it. `c` says which function a call reaches, and
+/// `written` still has the rest parameters. Gives whether there was such a call.
+priv fn gather_rest_arguments(mut m: lina.syntax.Module, c: lina.check.Checked, written: lina.syntax.Module) -> bool {
+    let changed = false
+    for i in 0..written.exprs.len() {
+        let kind = m.exprs[i].kind.clone()
+        let (owner, name, args) = match kind {
+            .MethodCall { recv, name, args } => (extern_owner(c, c.expr_ty[recv.raw]), name.clone(), args.clone())
+            .OptionalCall { callee, args } => {
+                let .OptionalField { base, name } = m.expr(callee).kind else { continue }
+                (extern_owner(c, c.expr_ty[base.raw]), name.clone(), args.clone())
+            }
+            .Call { callee, args } => {
+                let target: Option<u32> = if c.target[i] is .Fn(f) { .Some(f) } else { extern_fn_named(c, m, callee) }
+                let .Some(f) = target else { continue }
+                (c.fns[f].owner, c.fns[f].name.clone(), args.clone())
+            }
+            _ => continue
+        }
+        let owner_name: Option<str> = if owner is .Some(s) { .Some(c.structs[s].name.clone()) } else { .None }
+        let fixed = fixed_arguments(written, owner_name, name) ?? continue
+        // A list that is not in `written` is one made here.
+        if args.len() == fixed + 1 && args[fixed].value.raw.to_u64() >= written.exprs.len() { continue }
+        if args.len() < fixed { continue }
+        let spread = match written.exprs[i].kind {
+            .MethodCall { args: own, .. } | .OptionalCall { args: own, .. } | .Call { args: own, .. } => own.map({ a => a.spread })
+            _ => continue
+        }
+        if args.len() == fixed + 1 && spread[fixed] { continue }
+        // Beside other arguments, a spread list is not held to the type.
+        let items: Vec<lina.syntax.ExprId> = []
+        for k in fixed..args.len() { if !spread[k] { items.push(args[k].value) } }
+        let at = m.exprs[i].span
+        let list = add_node(mut m, .ListLit(items), at)
+        let next: Vec<lina.syntax.Arg> = []
+        for a in args[0..fixed] { next.push(a.clone()) }
+        next.push(lina.syntax.Arg { name: .None, value: list })
+        m.exprs[i].kind = match kind {
+            .MethodCall { recv, name, .. } => .MethodCall { recv, name: name.clone(), args: next }
+            .OptionalCall { callee, .. } => .OptionalCall { callee, args: next }
+            .Call { callee, .. } => .Call { callee, args: next }
+            _ => continue
+        }
+        changed = true
+    }
+    changed
+}
+
+/// How many arguments of the `@ts(extern)` function `name` come before its rest parameter.
+priv fn fixed_arguments(written: lina.syntax.Module, owner: Option<str>, name: str) -> Option<u64> {
+    for item in written.items {
+        let .Fn(f) = item else { continue }
+        if f.name != name || f.owner != owner || !is_extern(f.attrs) { continue }
+        let n: u64 = 0
+        for p in f.params {
+            if p.rest { return .Some(n) }
+            if p.name != "self" { n += 1 }
+        }
+        return .None
+    }
+    .None
+}
+
+/// Each prop is a top-level value of its type, and the markup is a block in which `if`, `match`
+/// and `for` bind what they bind on the page.
+priv fn component_as_code(mut m: lina.syntax.Module) {
+    let items: Vec<lina.syntax.Item> = []
+    for item in m.items {
+        match item {
+            .Props(def) => {
+                for f in def.fields {
+                    let value = add_node(mut m, .Null, f.span)
+                    items.push(.Const(lina.syntax.ConstDef { name: f.name.clone(), ty: .Some(f.ty), value, span: f.span }))
+                }
+            }
+            .Effect(b) => {
+                let at = m.block(b).span
+                let value = add_node(mut m, .Block(b), at)
+                items.push(.Stmt(add_line(mut m, .Expr(value), at)))
+            }
+            .Stmt(s) => {
+                if m.stmt(s).kind is .Expr(x) && m.expr(x).kind is .Html(nodes) {
+                    let own = nodes.clone()
+                    let at = m.expr(x).span
+                    let block = html_block(mut m, own, at)
+                    m.exprs[x.raw].kind = .Block(block)
+                }
+                items.push(.Stmt(s))
+            }
+            _ => items.push(item.clone())
+        }
+    }
+    m.items = items
+}
+
+priv fn add_node(mut m: lina.syntax.Module, move kind: lina.syntax.ExprKind, at: lina.syntax.Span) -> lina.syntax.ExprId {
+    m.exprs.push(lina.syntax.Expr { kind, span: at })
+    lina.syntax.ExprId { raw: (m.exprs.len() - 1).to_u32() }
+}
+
+priv fn add_line(mut m: lina.syntax.Module, move kind: lina.syntax.StmtKind, at: lina.syntax.Span) -> lina.syntax.StmtId {
+    m.stmts.push(lina.syntax.Stmt { kind, span: at })
+    lina.syntax.StmtId { raw: (m.stmts.len() - 1).to_u32() }
+}
+
+priv fn value_line(mut m: lina.syntax.Module, x: lina.syntax.ExprId) -> lina.syntax.StmtId {
+    let at = m.expr(x).span
+    add_line(mut m, .Expr(x), at)
+}
+
+priv fn html_block(mut m: lina.syntax.Module, nodes: [lina.syntax.HtmlNode], at: lina.syntax.Span) -> lina.syntax.BlockId {
+    let stmts: Vec<lina.syntax.StmtId> = []
+    html_lines(mut m, nodes, mut stmts)
+    m.blocks.push(lina.syntax.Block { stmts, tail: .None, span: at })
+    lina.syntax.BlockId { raw: (m.blocks.len() - 1).to_u32() }
+}
+
+priv fn html_lines(mut m: lina.syntax.Module, nodes: [lina.syntax.HtmlNode], mut out: Vec<lina.syntax.StmtId>) {
+    for n in nodes {
+        match n {
+            .El { attrs, children, .. } => {
+                for a in attrs {
+                    let value: Option<lina.syntax.ExprId> = match a {
+                        .Attr { value, .. } | .Directive { value, .. } => value
+                        .Spread(x) => .Some(x)
+                    }
+                    if value is .Some(x) { out.push(value_line(mut m, x)) }
+                }
+                html_lines(mut m, children, mut out)
+            }
+            .Text(x) | .Expr(x) | .Raw(x) | .Render(x) => out.push(value_line(mut m, x))
+            .Let(s) => out.push(s)
+            .If { cond, pat, then, otherwise, span } => {
+                let yes = html_block(mut m, then, span)
+                let no: Option<lina.syntax.ExprId> = .None
+                if !otherwise.is_empty() {
+                    let block = html_block(mut m, otherwise, span)
+                    no = .Some(add_node(mut m, .Block(block), span))
+                }
+                let kind: lina.syntax.ExprKind = if pat is .Some(p) { .IfLet { pat: p.clone(), value: cond, unwrap: true, then: yes, otherwise: no } } else { .If { cond, then: yes, otherwise: no } }
+                let value = add_node(mut m, move kind, span)
+                out.push(add_line(mut m, .Expr(value), span))
+            }
+            .Match { scrutinee, arms, span } => {
+                let moved: Vec<lina.syntax.MatchArm> = []
+                for a in arms {
+                    let block = html_block(mut m, a.body, a.span)
+                    let body = add_node(mut m, .Block(block), a.span)
+                    moved.push(lina.syntax.MatchArm { pat: a.pat.clone(), guard: a.guard, body, span: a.span })
+                }
+                let value = add_node(mut m, .Match { scrutinee, arms: moved, consuming: false, has_panic: false }, span)
+                out.push(add_line(mut m, .Expr(value), span))
+            }
+            .For { binders, iter, key, body, span } => {
+                let inner: Vec<lina.syntax.StmtId> = []
+                if key is .Some(k) { inner.push(value_line(mut m, k)) }
+                html_lines(mut m, body, mut inner)
+                m.blocks.push(lina.syntax.Block { stmts: inner, tail: .None, span })
+                let block = lina.syntax.BlockId { raw: (m.blocks.len() - 1).to_u32() }
+                out.push(add_line(mut m, .For { binders: binders.clone(), iter, body: block, skip_null: false, guard: .None }, span))
+            }
+        }
+    }
+}
