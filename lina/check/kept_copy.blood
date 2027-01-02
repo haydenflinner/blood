@@ -97,7 +97,7 @@ priv fn let_binding(c: Checked, tops: Map<u32, u32>, sid: u32) -> Option<Binding
 }
 
 /// Refuses the first change to a copied element that the source, read later, never sees.
-priv fn check_kept_copies(mut c: Checker, m: lina.syntax.Module) {
+priv fn check_kept_copies(mut c: Checker, m: lina.syntax.Module, audit: bool) {
     let tops: Map<u32, u32> = Map.new()
     for item in m.items {
         let .Stmt(s) = item else { continue }
@@ -110,7 +110,7 @@ priv fn check_kept_copies(mut c: Checker, m: lina.syntax.Module) {
     for sid in 0..m.stmts.len() {
         let .Let { name, value, unwrap: false, .. } = m.stmts[sid].kind else { continue }
         let vk = m.expr(value).kind
-        if !(vk is .Field { .. } || vk is .Index { .. }) { continue }
+        if !(vk is .Field { .. } || vk is .Index { .. } || (audit && vk is .Name(_))) { continue }
         if is_macro_local_name(name) || !is_container_ty(c.out, c.out.expr_ty[value.raw]) { continue }
         let .Some(copy) = let_binding(c.out, tops, sid.to_u32()) else { continue }
         let .Some(source) = binding_of(c.out, place_root_expr(m, value)) else { continue }
@@ -140,52 +140,91 @@ priv fn check_kept_copies(mut c: Checker, m: lina.syntax.Module) {
     for l in lets {
         let .Some(copy_at) = uses_of.lookup(l.2) else { continue }
         let .Some(source_at) = uses_of.lookup(l.3) else { continue }
-        let .Some(change) = first_kept_change(m, uses[copy_at], assigned) else { continue }
+        let .Let { name, .. } = m.stmts[l.0].kind else { continue }
+        let from = place_text(m, l.1)
+        if audit {
+            let rebound = std.u32.MAX
+            for u in uses[copy_at] {
+                if m.expr(u.place).kind is .Name(_) && assigned.contains(u.place.raw) {
+                    rebound = std.num.min(rebound, m.expr(u.place).span.start)
+                }
+            }
+            for u in uses[copy_at] {
+                if copy_member_change(m, c.out, u, assigned, true) is .Some(at)
+                    && at.start < rebound && source_read_after(m, uses[source_at], assigned, l.1, at.start, true) {
+                    warn_lint(mut c, at, "copy_write", "`$name` is a copy of `$from`: this write changes the copy, and `$from` is read later")
+                }
+            }
+        }
+        if m.expr(l.1).kind is .Name(_) { continue }
+        let .Some(change) = first_kept_change(m, c.out, uses[copy_at], assigned) else { continue }
         if !source_read_after(m, uses[source_at], assigned, l.1, change.start) { continue }
         let told = false
         for d in c.out.diags {
             if d.at.start == change.start { told = true }
         }
         if told { continue }
-        let .Let { name, .. } = m.stmts[l.0].kind else { continue }
-        let from = place_text(m, l.1)
         report(mut c, change, "`$name` is its own copy of `$from`, so this change does not reach `$from`, which is read again later: change `$from` itself, store the copy back with `$from = $name`, or write `let $name = $from.copy()` to keep them apart")
     }
 }
 
 /// The first change made through a member of the copy, or none when the copy is also used
 /// whole (returned, passed, stored, compared), which gives the change somewhere to go.
-priv fn first_kept_change(m: lina.syntax.Module, uses: [Use], assigned: Map<u32, u32>) -> Option<lina.syntax.Span> {
+priv fn first_kept_change(m: lina.syntax.Module, c: Checked, uses: [Use], assigned: Map<u32, u32>) -> Option<lina.syntax.Span> {
     let first: Option<lina.syntax.Span> = .None
     for u in uses {
         let whole = m.expr(u.place).kind is .Name(_)
-        let change: Option<lina.syntax.Span> = if assigned.lookup(u.place.raw) is .Some(sid) {
-            if whole { return .None }
-            .Some(m.stmts[sid].span)
-        } else if u.around is .Some(a) {
-            let e = m.expr(a)
-            match e.kind {
-                .MethodCall { name, .. } if is_mutating_member_name(name) => .Some(e.span)
-                _ => if whole { return .None } else { .None }
-            }
-        } else {
-            if whole { return .None }
-            .None
-        }
+        let change = copy_member_change(m, c, u, assigned)
+        if whole && change.is_none() { return .None }
         if change is .Some(at) && (first is .None || first is .Some(f) && at.start < f.start) { first = change }
     }
     first
 }
 
-/// True when the copied place is read after `from`, and nothing writes over it there.
-priv fn source_read_after(m: lina.syntax.Module, uses: [Use], assigned: Map<u32, u32>, source: lina.syntax.ExprId, from: u32) -> bool {
-    let read = false
-    for u in uses {
-        if m.expr(u.place).span.start <= from || !copy_source_overlaps(m, u.place, source) { continue }
-        if assigned.contains(u.place.raw) { return false }
-        read = true
+priv fn copy_member_change(m: lina.syntax.Module, c: Checked, site: Use, assigned: Map<u32, u32>, audit: bool = false) -> Option<lina.syntax.Span> {
+    if assigned.lookup(site.place.raw) is .Some(sid) {
+        if m.expr(site.place).kind is .Name(_) { return .None }
+        return .Some(m.stmts[sid].span)
     }
-    read
+    if site.around is .Some(a) {
+        let method: Option<str> = match m.expr(a).kind {
+            .MethodCall { name, .. } | .GenericMethodCall { name, .. } => .Some(name.clone())
+            _ => .None
+        }
+        if method is .Some(name) {
+            let mutates = if audit {
+                match c.target[a.raw] {
+                    .Fn(f) => !c.fns[f].params.is_empty() && c.fns[f].params[0].inout
+                    .Member => is_mutating_member_name(name)
+                    .Hof => name == "sort_by"
+                    _ => false
+                }
+            } else {
+                m.expr(a).kind is .MethodCall { .. } && is_mutating_member_name(name)
+            }
+            if mutates { return .Some(m.expr(a).span) }
+        }
+    }
+    .None
+}
+
+/// True when the copied place is read after `from`, and nothing writes over it there.
+priv fn source_read_after(m: lina.syntax.Module, uses: [Use], assigned: Map<u32, u32>, source: lina.syntax.ExprId, from: u32, audit: bool = false) -> bool {
+    let read = false
+    let first_read = std.u32.MAX
+    let first_write = std.u32.MAX
+    for u in uses {
+        let at = m.expr(u.place).span.start
+        if at <= from || !copy_source_overlaps(m, u.place, source) { continue }
+        if assigned.contains(u.place.raw) {
+            if !audit { return false }
+            first_write = std.num.min(first_write, at)
+        } else {
+            read = true
+            first_read = std.num.min(first_read, at)
+        }
+    }
+    if audit { first_read < first_write } else { read }
 }
 
 /// A place as the program wrote it, with any index that is not a name or number as `..`.
