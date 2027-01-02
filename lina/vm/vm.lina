@@ -496,6 +496,7 @@ enum Code {
     Success
     Raise
     Recover
+    Ready
     Require
     Call
     Return
@@ -525,7 +526,7 @@ enum Code {
     DrawRandom
     SeedRandom
     RestoreRandom
-    GatherRefs
+    Gather
 }
 
 struct Step {
@@ -601,6 +602,10 @@ fn handle_value(tag: int, slot: int) -> Value {
     Value { kind: Kind::Handle, n: slot, x: 0.0, text: "", tag: tag }
 }
 
+// The tags of a late global that cannot be read: its line has not run, or its value is being worked out.
+const NO_VALUE: int = -7
+const WORKING: int = -8
+
 fn missing(v: Value) -> bool {
     v.kind is Missing || v.kind is Error
 }
@@ -609,6 +614,10 @@ fn missing(v: Value) -> bool {
 fn aggregate(v: Value) -> bool {
     v.kind is Row || v.kind is Dictionary || v.kind is Function || v.kind is Variant || (v.kind is Error && v.tag > 0)
 }
+
+// Whether `v` names a row that exists. Only a bug in the compiler or the VM can give a step another
+// value. The step then stops the run, because a read outside the heap would end the whole instance.
+fn has_row(heap: [[Value]], v: Value) -> bool { aggregate(v) && v.n < heap.len() }
 
 // Registers and rows share immutable children. A write allocates only
 // the changed row, and lowering writes its handle back up the place.
@@ -1090,7 +1099,7 @@ fn settle_operands(inout m: Machine, kind: Code, a: int, b: int, count: int) {
             | Add | Sub | Mul | Div | Rem | Wrap | Pow | Approx | Min | Max | Less | LessEqual | Not | Jump
             | Unless | Pack | Abs | Sqrt | Args | Arg | Exit | Stdin | BeginCheck | BeginSequentialCheck
             | Present | Success | Raise | Recover | Require | Call | Return | Tag | Trim | Starts | Ends | Split
-            | RaiseTyped | DrawRandom | SeedRandom | RestoreRandom => ()
+            | RaiseTyped | DrawRandom | SeedRandom | RestoreRandom | Ready => ()
         // These settle what they need themselves, or read packed rows and holes as they are.
         FromBytes | FindIndex | Pop | Get | Index | Store | Append | Slice | Length | Last | Lookup | HasKey
             | Remove | Contains | RemoveAt | InsertAt | Assert => ()
@@ -1098,7 +1107,7 @@ fn settle_operands(inout m: Machine, kind: Code, a: int, b: int, count: int) {
         Unique | GroupKey | Flatten | ListSum | Json | Print | Show | Format | Spec | FindWidget | Outline | Face => {
             settle_register(&m, a)
         }
-        SortRows | IndexMany | Membership | Equal | ListMinus | GatherRefs => {
+        SortRows | IndexMany | Membership | Equal | ListMinus | Gather => {
             settle_register(&m, a)
             settle_register(&m, b)
         }
@@ -1583,6 +1592,11 @@ fn sum_values(items: [Value], form: SumForm) -> Value? {
     value(Kind::Whole, total)
 }
 
+fn no_row<T>(host: T, output: (T, str, bool, Kind, bool) -> int, step: Code, v: Value, ran: int) -> StepResult {
+    let _ = output(host, f"internal error: `{step}` needs a row and got `{v.kind}`", true, Kind::Missing, false)
+    StepResult { state: -5, fault: -5, ops: ran }
+}
+
 fn step_machine<T>(
     host: T,
     inout m: Machine,
@@ -1682,7 +1696,8 @@ fn step_machine<T>(
         match s.kind {
             Literal => {
                 m.regs[d] = if s.real { decimal(s.number) } else if s.count == 0 { none }
-                    else if s.count == 2 { flag(a != 0) } else { value(Kind::Whole, a) }
+                    else if s.count == 2 { flag(a != 0) }
+                    else if s.count == 3 { Value { kind: Kind::Missing, n: 0, x: 0.0, text: "", tag: NO_VALUE } } else { value(Kind::Whole, a) }
             }
             SeedRandom => {
                 m.regs[d] = if m.random_state == null { none } else { value(Kind::Whole, m.random_state!) }
@@ -1891,6 +1906,7 @@ fn step_machine<T>(
             }
             Get => {
                 let i = m.regs[b].n
+                if !has_row(m.heap, m.regs[a]) { return no_row(host, output, s.kind, m.regs[a], ran) }
                 let row = m.regs[a].n
                 let slot = packed_side(m, row)
                 m.regs[d] = if i < 0 { none } else if i < m.heap[row].len() { m.heap[row][i] }
@@ -1921,6 +1937,7 @@ fn step_machine<T>(
                     }
                     m.regs[d] = string_value(row.text[i])
                 } else {
+                    if !has_row(m.heap, row) { return no_row(host, output, s.kind, row, ran) }
                     if i < 0 || i >= m.heap[row.n].len() {
                         let slot = packed_side(m, row.n)
                         if i >= 0 && slot >= 0 && i < packed_len(m.sides[slot]) {
@@ -1934,11 +1951,14 @@ fn step_machine<T>(
                     if !s.real || s.count == 3 && !private_row(m.exclusive, row) { share(&m.exclusive, m.regs[d]) }
                 }
             }
-            GatherRefs => {
+            Gather => {
+                // Row `b` holds positions, or references whose first field is one.
+                if !has_row(m.heap, m.regs[a]) { return no_row(host, output, s.kind, m.regs[a], ran) }
+                if !has_row(m.heap, m.regs[b]) { return no_row(host, output, s.kind, m.regs[b], ran) }
                 let values = m.heap[m.regs[a].n]
                 let items: [Value] = []
-                for reference in m.heap[m.regs[b].n] {
-                    let i = m.heap[reference.n][0].n
+                for at in m.heap[m.regs[b].n] {
+                    let i = if s.real { m.heap[at.n][0].n } else { at.n }
                     if i < 0 || i >= values.len() {
                         m.fault = -2
                         break
@@ -1949,6 +1969,7 @@ fn step_machine<T>(
             }
             Lookup | Remove => {
                 let row = m.regs[a]
+                if !has_row(m.heap, row) { return no_row(host, output, s.kind, row, ran) }
                 let private = private_row(m.exclusive, row)
                 if m.loose > 0 {
                     settle_register(&m, b)
@@ -1969,6 +1990,7 @@ fn step_machine<T>(
             }
             HasKey => {
                 let row = m.regs[a]
+                if !has_row(m.heap, row) { return no_row(host, output, s.kind, row, ran) }
                 if s.count == 2 { m.regs[a] = none }
                 if m.loose > 0 { settle_register(&m, b) }
                 m.regs[d] = flag(seek_key(&m, row, m.regs[b], host_call) >= 0)
@@ -1998,6 +2020,7 @@ fn step_machine<T>(
             }
             Store | Append => {
                 let row = m.regs[d]
+                if !has_row(m.heap, row) { return no_row(host, output, s.kind, row, ran) }
                 let item = m.regs[a]
                 let temporary = s.kind is Store && s.real && s.count == 2
                 let private = private_row(m.exclusive, row)
@@ -2094,6 +2117,7 @@ fn step_machine<T>(
             }
             Length | Last => {
                 let v = m.regs[a]
+                if !(v.kind is Text) && !has_row(m.heap, v) { return no_row(host, output, s.kind, v, ran) }
                 if s.kind is Length && s.count == 2 { m.regs[a] = none }
                 let n = if v.kind is Text { v.text.len() } else { row_len(m, v) }
                 m.regs[d] = if s.kind is Length { value(Kind::Whole, n) } else if n == 0 { none } else { value(Kind::Whole, n-1) }
@@ -2367,6 +2391,7 @@ fn step_machine<T>(
                 let result = json(host, s.count, m.regs[a], m.heap)
                 for row in result.rows { push_row(&m.heap, &m.exclusive, row) }
                 m.regs[d] = result.root
+                if s.real && result.root.kind is Error { m.regs[d].tag = 1 }
                 share(&m.exclusive, result.root)
             }
             Exit => {
@@ -2378,6 +2403,7 @@ fn step_machine<T>(
                 let result = bound(host, strings[s.b], args, m.heap)
                 for row in result.rows { push_row(&m.heap, &m.exclusive, row) }
                 m.regs[d] = result.root
+                if s.real && result.root.kind is Error { m.regs[d].tag = 1 }
                 share(&m.exclusive, result.root)
             }
             HostCall => {
@@ -2514,6 +2540,21 @@ fn step_machine<T>(
                 let error = pack(&m.heap, &m.exclusive, [m.regs[a]], Kind::Error, s.number.to_int())
                 error.text = m.regs[b].text
                 m.regs[d] = error
+            }
+            Ready => {
+                let tag = if m.regs[a].kind is Missing { m.regs[a].tag } else { 0 }
+                if tag != NO_VALUE && tag != WORKING {
+                    m.pc = s.dst
+                    continue
+                }
+                if !s.real || tag == WORKING {
+                    let why = if tag == WORKING { "` is read while its value is being worked out" } else { "` is read before its line has run" }
+                    let _ = output(host, "`" + strings[s.b] + why, true, Kind::Missing, false)
+                    return StepResult { state: -5, fault: -5, ops: ran }
+                }
+                m.regs[a].tag = WORKING
+                // The next steps run the initializer, whose rows outlive each call that is open now.
+                for i in 0..m.depth { m.stack[i].mark = -1 }
             }
             Recover => { m.regs[d] = string_value(m.regs[a].text) }
             Require => {

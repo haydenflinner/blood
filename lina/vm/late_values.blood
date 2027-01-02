@@ -1,132 +1,108 @@
 namespace vm
 
 // A native program works out a `const`, or a top-level `let` that nothing changes, when something
-// reads it. Its place in the file does not matter: a `let` can call a function that reads a
-// `const` from a later card. The VM runs each initializer once, so `InitOrder` finds what an item
-// reads, through the functions it can reach, and `lower` runs those initializers first.
+// reads it for the first time. Its place in the file does not matter: a `let` can call a function
+// that reads a `const` from a later card. The VM does the same for each global that code can reach
+// before the line of the global has run. These are the late globals. A read of one goes through a
+// `Ready` step, which runs the initializer if it has not run yet. A late global that the program
+// changes gets its value at its line only, and a read before that stops the program. All other
+// globals have their value before any code can read them, and a read of one is a plain register.
+//
+// The reach is a safe estimate: it can call a global late that no run reads early, and the price
+// is one step for each read. So where it cannot tell, code counts as reachable.
 
-/// Code that runs as one piece: a function, a subscript arm or a top-level item.
-priv struct InitCode {
-    priv span: lina.syntax.Span
-    /// Code it calls or names, and globals it reads, by index.
-    priv calls: Vec<u32> = []
-    priv reads: Vec<u32> = []
-    /// It calls a method through a pact, and so can reach `InitOrder.pact_code`.
-    priv any_pact: bool = false
-    priv visited: bool = false
+/// The `count` of a `Literal` step that marks a late global: it has no value yet.
+priv const NO_VALUE_YET: i64 = 3
+
+/// What a top-level item's line does to its globals.
+priv enum LateItem {
+    /// No code can read them before the line.
+    Plain
+    /// The first read works the value out, or the line does. The number of the item's entry.
+    Lazy(u32)
+    /// Only the line gives the value.
+    Fixed
 }
 
-priv struct InitOrder {
-    priv codes: Vec<InitCode> = []
-    /// Each method of an `impl` and each default body of a pact.
-    priv pact_code: Vec<u32> = []
-    /// For each module item its code, and for each global the item that gives its value.
-    priv item_code: Vec<u32> = []
+priv struct LateValues {
+    /// For each global the item that gives its value, and for each item its first global.
     priv global_item: Vec<u32> = []
-    /// The first global of each item.
     priv first_global: Vec<u32> = []
-    priv done: Vec<bool> = []
+    priv items: Vec<LateItem> = []
+    /// The items with an entry of their own.
+    priv lazy: Vec<u64> = []
 }
 
-priv fn init_order(m: lina.syntax.Module, c: lina.check.Checked) -> InitOrder {
-    let out = InitOrder { done: Vec.filled(m.items.len(), false) }
-    let fn_code: Vec<u32> = []
-    let global: u32 = 0
+priv fn late_values(m: lina.syntax.Module, c: lina.check.Checked, reach: lina.check.Reach) -> LateValues {
+    let out = LateValues { items: Vec.filled(m.items.len(), .Plain) }
     for i in 0..m.items.len() {
-        let code = out.codes.len().to_u32()
-        out.item_code.push(code)
-        out.first_global.push(global)
+        out.first_global.push(out.global_item.len().to_u32())
         let count: u32 = 0
-        let span = match m.items[i] {
-            .Fn(def) => {
-                fn_code.push(code)
-                if def.pact.is_some() { out.pact_code.push(code) }
-                def.span
-            }
-            .Const(def) => {
-                count = 1
-                def.span
-            }
-            .Stmt(s) => {
-                if m.stmt(s).kind is .Let { .. } { count = 1 }
-                if c.letpat_globals.lookup(s.raw) is .Some((_, n)) { count = n }
-                m.stmt(s).span
-            }
-            .Pact(def) => {
-                out.pact_code.push(code)
-                def.span
-            }
-            .Subscript(def) => def.span
-            _ => lina.syntax.Span { start: 0, end: 0 }
+        if m.items[i] is .Const(_) { count = 1 }
+        if m.items[i] is .Stmt(s) {
+            if m.stmt(s).kind is .Let { .. } { count = 1 }
+            if c.letpat_globals.lookup(s.raw) is .Some((_, n)) { count = n }
         }
         for _ in 0..count { out.global_item.push(i.to_u32()) }
-        global += count
-        out.codes.push(InitCode { span })
     }
-    let by_start: Vec<(u32, u32)> = []
-    for i in 0..out.codes.len() {
-        if out.codes[i].span.end > 0 { by_start.push((out.codes[i].span.start, i.to_u32())) }
+    let late: Vec<bool> = Vec.filled(m.items.len(), false)
+    let visited: Vec<bool> = Vec.filled(reach.codes.len(), false)
+    let todo: Vec<u32> = [0]
+    for i in 0..m.items.len() {
+        if !(m.items[i] is .Const(_)) && !(m.items[i] is .Stmt(_)) { continue }
+        todo.push(reach.item_code[i])
+        while !todo.is_empty() {
+            let code = todo.pop() ?? break
+            if visited[code] { continue }
+            visited[code] = true
+            for g in reach.codes[code].reads {
+                if g.to_u64() >= out.global_item.len() { continue }
+                let item = out.global_item[g].to_u64()
+                // An item that reads itself runs in a loop, and the guard stops it.
+                if item < i || late[item] { continue }
+                late[item] = true
+                todo.push(reach.item_code[item])
+            }
+            todo.append_cloned(reach.codes[code].calls)
+        }
     }
-    by_start.sort()
-    for i in 0..m.exprs.len() {
-        let at = m.exprs[i].span
-        let .Some(code) = code_at(out, by_start, at) else { continue }
-        match c.target[i] {
-            .Global(g) => out.codes[code].reads.push(g)
-            .Fn(f) => if f.to_u64() < fn_code.len() { out.codes[code].calls.push(fn_code[f]) }
-            .PactMethod(_, _) => out.codes[code].any_pact = true
-            _ => {}
+    for i in 0..m.items.len() {
+        if !late[i] { continue }
+        let first = out.first_global[i]
+        let changed = false
+        for g in first.to_u64()..out.global_item.len() {
+            if out.global_item[g].to_u64() != i { break }
+            changed = changed || c.world.is_world_global(g.to_u32())
         }
-        let id = i.to_u32()
-        if c.op_methods.lookup(id) is .Some(op) && op.fn_idx.to_u64() < fn_code.len() { out.codes[code].calls.push(fn_code[op.fn_idx]) }
-        if c.expr_subscripts.lookup(id) is .Some(si) {
-            if code_at(out, by_start, c.subscripts[si].span) is .Some(arm) { out.codes[code].calls.push(arm) }
+        if changed {
+            out.items[i] = .Fixed
+        } else {
+            out.items[i] = .Lazy(out.lazy.len().to_u32())
+            out.lazy.push(i)
         }
-        // A hole shows a value with its `Show`.
-        if m.exprs[i].kind is .FStr(_) { out.codes[code].any_pact = true }
     }
     out
 }
 
-/// The code around `at`.
-priv fn code_at(order: InitOrder, by_start: [(u32, u32)], at: lina.syntax.Span) -> Option<u32> {
-    let lo: u64 = 0
-    let hi = by_start.len()
-    while lo < hi {
-        let mid = (lo + hi) / 2
-        if by_start[mid].0 <= at.start { lo = mid + 1 } else { hi = mid }
-    }
-    if lo == 0 { return .None }
-    let code = by_start[lo - 1].1
-    if at.end <= order.codes[code].span.end { .Some(code) } else { .None }
+/// The register of global `g`, for a read or a write at this place of the program.
+priv fn global_place(mut b: Builder, c: lina.check.Checked, g: u32) -> Place fails { Refusal } {
+    let place = b.globals[g]
+    let item = b.late.global_item.get_cloned(g.to_u64()) ?? return place
+    let state = b.late.items[item]
+    // After its line, a global has its value. Only a function can run before that.
+    if state is .Plain || (b.top_item >= 0 && item.to_i64() < b.top_item) { return place }
+    let name = b.strings.len().to_i64()
+    b.strings.push(c.globals[g].name.clone())
+    let ready = b.tape.len()
+    put(mut b, .Ready, 0, place.start, name, state is .Lazy(_))
+    if state is .Lazy(index) { run_late(mut b, index)? }
+    patch(mut b, ready)
+    place
 }
 
-/// The items whose initializers must run before item `item`, in order. All of them count as done
-/// afterwards, and so does `item`. A `let` that the program changes keeps its place.
-priv fn items_before(mut order: InitOrder, c: lina.check.Checked, item: u64) -> Vec<u64> {
-    let out: Vec<u64> = []
-    order.done[item] = true
-    init_visit(mut order, c, order.item_code[item], mut out)
-    out
-}
-
-priv fn init_visit(mut order: InitOrder, c: lina.check.Checked, start: u32, mut out: Vec<u64>) {
-    let todo: Vec<u32> = [start]
-    while !todo.is_empty() {
-        let code = todo.pop() ?? return
-        // Code seen once has all it reads done, or being done further up.
-        if order.codes[code].visited { continue }
-        order.codes[code].visited = true
-        let reads = order.codes[code].reads.clone()
-        for g in reads {
-            if g.to_u64() >= order.global_item.len() || c.world.is_world_global(g) { continue }
-            let item = order.global_item[g].to_u64()
-            if order.done[item] { continue }
-            order.done[item] = true
-            init_visit(mut order, c, order.item_code[item], mut out)
-            out.push(item)
-        }
-        todo.append_cloned(order.codes[code].calls)
-        if order.codes[code].any_pact { todo.append_cloned(order.pact_code) }
-    }
+/// Calls the entry that gives the globals of late item `index` their values.
+priv fn run_late(mut b: Builder, index: u32) fails { Refusal } {
+    let entry = function(mut b, b.late_start + index, [])?
+    let result = reserve(mut b)?
+    put(mut b, .Call, result.start, result.start, entry.start, false, 0, (b.cells - b.globals.len().to_i64()).to_f64())
 }

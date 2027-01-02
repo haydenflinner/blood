@@ -59,8 +59,13 @@ priv struct Builder {
     priv next_global: u64 = 0
     priv global_names: Vec<(str, i64)> = []
     priv state: StateLayout = StateLayout {}
-    priv const_entries: Map<u32, u32> = Map.new()
-    priv const_body: bool = false
+    /// For each function how running it can touch the world.
+    priv fn_world: Vec<lina.check.WorldAccess> = []
+    /// The globals that code can read before their line. Their entries start at `late_start`.
+    priv late: LateValues = LateValues {}
+    priv late_start: u32 = 0
+    /// The top-level item being lowered, or -1 in a function.
+    priv top_item: i64 = -1
     priv subscript_start: u32 = 0
     priv locals: Vec<Option<Place>>
     priv structs: Vec<u64> = []
@@ -1153,6 +1158,26 @@ priv fn local_argument(m: lina.syntax.Module, c: lina.check.Checked, id: lina.sy
     }
 }
 
+/// Whether evaluating `id` only reads. An argument like this can stand next to a lent one, since
+/// it cannot write to the lent row before the call starts.
+priv fn only_reads(b: Builder, m: lina.syntax.Module, c: lina.check.Checked, id: lina.syntax.ExprId) -> bool {
+    if c.op_methods.lookup(id.raw).is_some() || c.expr_subscripts.lookup(id.raw).is_some() { return false }
+    match m.expr(id).kind {
+        .Int(_) | .Float(_) | .Bool(_) | .Str(_) | .Null | .Name(_) => !(c.expr_ty[id.raw] is .Fn { .. })
+        .Unary { op, operand } => op != .Borrow && only_reads(b, m, c, operand)
+        .Binary { lhs, rhs, .. } => only_reads(b, m, c, lhs) && only_reads(b, m, c, rhs)
+        .Field { base, .. } => only_reads(b, m, c, base)
+        .Index { base, index } => only_reads(b, m, c, base) && only_reads(b, m, c, index)
+        .Call { args, .. } => {
+            let .Fn(f) = c.target[id.raw] else { return false }
+            if b.fn_world[f].needs_world() || c.fns[f].host { return false }
+            for arg in args { if !only_reads(b, m, c, arg.value) { return false } }
+            true
+        }
+        _ => false
+    }
+}
+
 priv fn expr_safe_from_local(m: lina.syntax.Module, c: lina.check.Checked, id: lina.syntax.ExprId, slot: u32) -> bool {
     match m.expr(id).kind {
         .Int(_) | .Float(_) | .Bool(_) | .Str(_) | .Null | .Atom(_) => true
@@ -1187,12 +1212,12 @@ priv fn expr_safe_from_local(m: lina.syntax.Module, c: lina.check.Checked, id: l
 /// Returns the argument expression id that can be moved into `value` when `target = value`
 /// overwrites a local variable with the result of a pure direct call taking that same local
 /// as a mutated value parameter (e.g. `c = with_item(c, x)`).
-priv fn self_reassign_move_arg(m: lina.syntax.Module, c: lina.check.Checked, target: lina.syntax.ExprId, value: lina.syntax.ExprId) -> Option<u32> {
+priv fn self_reassign_move_arg(b: Builder, m: lina.syntax.Module, c: lina.check.Checked, target: lina.syntax.ExprId, value: lina.syntax.ExprId) -> Option<u32> {
     if !(m.expr(target).kind is .Name(_)) { return .None }
     let .Local(target_slot) = c.target[target.raw] else { return .None }
     let .Call { args, .. } = m.expr(value).kind else { return .None }
     let .Fn(f) = c.target[value.raw] else { return .None }
-    if c.world.fn_access[f].needs_world() || c.fns[f].ret is .Fallible(_) { return .None }
+    if b.fn_world[f].needs_world() || c.fns[f].ret is .Fallible(_) { return .None }
     if lina.check.has_named_arg(args) || args.len() != c.fns[f].params.len() { return .None }
     let found: Option<u64> = .None
     for i in 0..args.len() {
@@ -1224,16 +1249,19 @@ priv fn call(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, targe
     let loans: Vec<bool> = []
     let moved_inputs: Vec<bool> = []
     let lend = false
-    if target is .Fn(f) && !c.world.fn_access[f].needs_world() && recv.is_none() && args.len() == c.fns[f].params.len() {
-        lend = true
+    if target is .Fn(f) && !b.fn_world[f].needs_world() && recv.is_none() && args.len() == c.fns[f].params.len() {
+        let all_fit = true
         for i in 0..args.len() {
-            if args[i].name.is_some() || !local_argument(m, c, args[i].value)
+            let local = local_argument(m, c, args[i].value)
+            lend = lend || local
+            if args[i].name.is_some() || !local && !only_reads(b, m, c, args[i].value)
                 || c.fns[f].params[i].inout || c.locals[c.fns[f].params[i].slot].mutated
                 || lina.check.is_callback_param(c, c.fns[f].params[i].slot)
                 || lina.check.is_sqlite_coerced_arg(c, f, c.expr_ty[args[i].value.raw], c.fns[f].params[i].ty).is_some() {
-                lend = false
+                all_fit = false
             }
         }
+        lend = lend && all_fit
     }
     let skip: u64 = if recv.is_some() && !(target is .CallValue) { 1 } else { 0 }
     if recv is .Some((p, _)) {
@@ -1243,7 +1271,7 @@ priv fn call(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, targe
         }
     }
     let held: Vec<u32> = []
-    let in_place = if target is .Fn(f) && recv.is_none() && !c.world.fn_access[f].needs_world() {
+    let in_place = if target is .Fn(f) && recv.is_none() && !b.fn_world[f].needs_world() {
         borrows_in_place(mut b, m, c, f, args, mut held)?
     } else { false }
     for i in 0..args.len() {
@@ -1275,7 +1303,7 @@ priv fn call(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, targe
             inputs.push(p)
             moved_inputs.push(false)
             if !syncs.is_empty() { cb_syncs.push((pos, syncs)) }
-        } else if lend {
+        } else if lend && local_argument(m, c, arg.value) {
             let first = b.cells
             let p = expression(mut b, m, c, arg.value, true)?
             let temporary = p.start >= first
@@ -1302,6 +1330,8 @@ priv fn call(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, targe
                 inputs.push(snapshot(mut b, p)?)
                 moved_inputs.push(false)
             }
+            // The register is the argument's own, so the call can take it.
+            if lend { loans.push(true) }
         }
     }
     for key in held { let _ = b.evaluated.remove(key) }
@@ -1438,7 +1468,7 @@ priv fn call(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, targe
 
 priv fn invoke(mut b: Builder, c: lina.check.Checked, target: lina.check.Target, callee: Place, inputs: [Place], mut_callee: bool = false, mut_receiver: bool = false, loans: [bool] = [], inout_mask: u64 = 0, moved_inputs: [bool] = []) -> Place fails { Refusal } {
     let params = reserve(mut b, inputs.len().to_i64())?
-    let movable = if target is .Fn(f) { !c.world.fn_access[f].needs_world() } else { false }
+    let movable = if target is .Fn(f) { !b.fn_world[f].needs_world() } else { false }
     let has_move = false
     for i in 0..inputs.len() {
         let moving = movable && target is .Fn(f) && (c.fns[f].params[i].inout || (i < moved_inputs.len() && moved_inputs[i]))
@@ -2602,7 +2632,7 @@ priv fn optional(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, i
                 let zero = literal(mut b, 0)?
                 project(mut b, p, zero)?
             } else { p }
-            project(mut b, container, key, ty is .Dict(_, _))?
+            if gathers(c, c.unwrap_refined(ty), index) { gather(mut b, container, key)? } else { project(mut b, container, key, ty is .Dict(_, _))? }
         }
         .Call { callee, args } => {
             let .OptionalField { name, .. } = m.expr(callee).kind else { fail unsupported(at, "optional call") }
@@ -2622,6 +2652,18 @@ priv fn optional(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, i
         propagate(mut b, m, c, err)?
         patch(mut b, ok)
     } else { patch(mut b, done) }
+    d
+}
+
+/// True for `xs[ids]`, a list indexed by a list of positions (`lina.array.indices`).
+priv fn gathers(c: lina.check.Checked, base: lina.check.Ty, index: lina.syntax.ExprId) -> bool {
+    base is .List(_) && c.unwrap_refined(c.expr_ty[index.raw]) is .List(_)
+}
+
+/// A new list with the item of `xs` at each of `positions`, in their order.
+priv fn gather(mut b: Builder, xs: Place, positions: Place) -> Place fails { Refusal } {
+    let d = reserve(mut b)?
+    put(mut b, .Gather, d.start, xs.start, positions.start)
     d
 }
 
@@ -2918,12 +2960,8 @@ priv fn raw_expr(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, i
         }
         .Name(_) => match c.target[id.raw] {
             .Global(g) => {
-                if !b.const_body { return b.globals[g] }
-                if b.const_entries.lookup(g) is .Some(entry) {
-                    let getter = function(mut b, entry, [])?
-                    return invoke(mut b, c, .None, getter, [])?
-                }
-                b.globals.get(g.to_u64()) ?? fail unsupported(at, "name or forward global")
+                if g.to_u64() >= b.globals.len() { fail unsupported(at, "name or forward global") }
+                global_place(mut b, c, g)?
             }
             .Local(slot) => b.locals[slot] ?? fail unsupported(at, "unbound local")
             .Unit(scale) => if c.expr_ty[id.raw].is_int_like() {
@@ -3460,7 +3498,7 @@ priv fn raw_expr(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, i
                 || target is .Member && c.expr_ty[recv.raw] is .Dict(_, _) && (name == "insert" || name == "remove")) {
                 prepare_write(mut b, p, first)
             }
-            if mutating && target is .Fn(f) && !c.world.fn_access[f].needs_world() && args_ready {
+            if mutating && target is .Fn(f) && !b.fn_world[f].needs_world() && args_ready {
                 prepare_write(mut b, p, first)
             }
             let pc = b.tape.len()
@@ -3561,8 +3599,12 @@ priv fn raw_expr(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, i
                 let values = field(mut b, c, base_ty, p, "values", at)?
                 let refs = expression(mut b, m, c, index)?
                 let result = reserve(mut b)?
-                put(mut b, .GatherRefs, result.start, values.start, refs.start)
+                put(mut b, .Gather, result.start, values.start, refs.start, true)
                 return result
+            }
+            if gathers(c, base_ty, index) {
+                let positions = expression(mut b, m, c, index)?
+                return gather(mut b, p, positions)?
             }
             let i = expression(mut b, m, c, index, true)?
             let container = if lina.check.is_bytes_struct(c, base_ty).is_some() {
@@ -4043,7 +4085,7 @@ priv fn statement_inner(mut b: Builder, m: lina.syntax.Module, c: lina.check.Che
             let first_rhs = b.cells
             let prev_move = b.move_arg_expr
             if op.is_none() && b.defers.is_empty() {
-                b.move_arg_expr = self_reassign_move_arg(m, c, target, value)
+                b.move_arg_expr = self_reassign_move_arg(b, m, c, target, value)
             }
             let x = expression(mut b, m, c, value, true)?
             b.move_arg_expr = prev_move
@@ -4131,26 +4173,51 @@ priv fn fn_qualified_name(c: lina.check.Checked, f: u64) -> str {
     }
 }
 
+/// Lowers the line of top-level item `i`. A declaration runs nothing.
+priv fn top_item(mut b: Builder, m: lina.syntax.Module, c: lina.check.Checked, i: u64) fails { Refusal } {
+    let item = m.items[i]
+    b.next_global = b.late.first_global[i].to_u64()
+    let init: Option<lina.syntax.ExprId> = .None
+    match item {
+        .Const(def) => init = .Some(def.value)
+        .Stmt(s) => match m.stmt(s).kind {
+            .Let { value, unwrap: false, .. } => init = .Some(value)
+            .Check(_) => {
+                if c.world.is_sequential {
+                    let resume = branch(mut b, .BeginSequentialCheck, m.stmt(s).span.start.to_i64())
+                    statement(mut b, m, c, s)?
+                    patch(mut b, resume)
+                }
+            }
+            _ => statement(mut b, m, c, s)?
+        }
+        .Struct(_) | .Fn(_) | .TypeAlias(_) | .Enum(_) | .Pact(_) | .PactImpl(_) | .Use(_) | .ExternService(_) | .Module(_) | .UnitDecl { .. } | .Subscript(_) => {}
+        // The checker has compared the two signatures, and the declaration runs nothing.
+        .LawRefines { .. } => {}
+        _ => fail Refusal { at: 0, reason: "module item" }
+    }
+    if init is .Some(id) {
+        let pc = b.tape.len()
+        let p = expression(mut b, m, c, id)?
+        init_global(mut b, p)?
+        let span = if item is .Stmt(s) { m.stmt(s).span } else { m.expr(id).span }
+        probe_statement(mut b, pc, span)
+    }
+}
+
 priv fn lower(m: lina.syntax.Module, c: lina.check.Checked, session_mode: bool = false) -> Builder fails { Refusal } {
     let subscript_start = c.fns.len() + c.closures.len() + c.inline_closures.len()
     let callable_count = subscript_start + c.subscripts.len() * 3
-    let const_defs: Vec<(u32, lina.syntax.ExprId)> = []
-    let next_global: u32 = 0
-    for item in m.items {
-        if item is .Const(def) {
-            const_defs.push((next_global, def.value))
-            next_global += 1
-        }
-        if item is .Stmt(s) {
-            if m.stmt(s).kind is .Let { .. } { next_global += 1 }
-            if c.letpat_globals.lookup(s.raw) is .Some((_, count)) { next_global += count }
-        }
-    }
-    let json_start = callable_count + const_defs.len()
+    let reach = lina.check.find_reach(m, c)
+    let late = late_values(m, c, reach)
+    let json_start = callable_count + late.lazy.len()
     let total_entries = json_start + c.mono_json_fns.len()
     let b = Builder {
         cells: c.globals.len().to_i64()
         subscript_start: subscript_start.to_u32()
+        late_start: callable_count.to_u32()
+        late: move late
+        fn_world: reach.fn_access.clone()
         entries: Vec.filled(total_entries, Entry { pc: 0, cells: 0, local_rows: false, writes_env: false })
         entry_names: Vec.filled(total_entries, "")
         entry_spans: Vec.filled(total_entries, lina.syntax.Span { start: 0, end: 0 })
@@ -4165,9 +4232,6 @@ priv fn lower(m: lina.syntax.Module, c: lina.check.Checked, session_mode: bool =
     c.narrow_reads.for_each { _, shadow => let _ = b.narrow_uses.insert(shadow.clone()) }
     for i in 0..c.mono_json_fns.len() {
         b.json_entries.insert(c.mono_json_fns[i].name.clone(), (json_start + i).to_u32())
-    }
-    for i in 0..const_defs.len() {
-        b.const_entries.insert(const_defs[i].0, (callable_count + i).to_u32())
     }
     for i in 0..m.items.len() {
         if m.items[i] is .Struct(sdef) {
@@ -4185,43 +4249,20 @@ priv fn lower(m: lina.syntax.Module, c: lina.check.Checked, session_mode: bool =
         b.global_names.push((c.globals[g].name.clone(), g.to_i64()))
         b.globals.push(Place { start: g.to_i64() })
     }
-    let order = init_order(m, c)
-    let queue: Vec<u64> = []
+    for g in 0..b.globals.len() {
+        if !(b.late.items[b.late.global_item[g]] is .Plain) { put(mut b, .Literal, g.to_i64(), 0, 0, false, NO_VALUE_YET) }
+    }
     for i in 0..m.items.len() {
-        if order.done[i] { continue }
-        queue.append_move(items_before(mut order, c, i))
-        queue.push(i)
+        b.top_item = i.to_i64()
+        if b.late.items[i] is .Lazy(index) {
+            // A read can have run it already.
+            let ready = b.tape.len()
+            put(mut b, .Ready, 0, b.late.first_global[i].to_i64(), 0, true)
+            run_late(mut b, index)?
+            patch(mut b, ready)
+        } else { top_item(mut b, m, c, i)? }
     }
-    for i in queue {
-        let item = m.items[i]
-        b.next_global = order.first_global[i].to_u64()
-        let init: Option<lina.syntax.ExprId> = .None
-        match item {
-            .Const(def) => init = .Some(def.value)
-            .Stmt(s) => match m.stmt(s).kind {
-                .Let { value, unwrap: false, .. } => init = .Some(value)
-                .Check(_) => {
-                    if c.world.is_sequential {
-                        let resume = branch(mut b, .BeginSequentialCheck, m.stmt(s).span.start.to_i64())
-                        statement(mut b, m, c, s)?
-                        patch(mut b, resume)
-                    }
-                }
-                _ => statement(mut b, m, c, s)?
-            }
-            .Struct(_) | .Fn(_) | .TypeAlias(_) | .Enum(_) | .Pact(_) | .PactImpl(_) | .Use(_) | .ExternService(_) | .Module(_) | .UnitDecl { .. } | .Subscript(_) => {}
-            // The checker has compared the two signatures, and the declaration runs nothing.
-            .LawRefines { .. } => {}
-            _ => fail Refusal { at: 0, reason: "module item" }
-        }
-        if init is .Some(id) {
-            let pc = b.tape.len()
-            let p = expression(mut b, m, c, id)?
-            init_global(mut b, p)?
-            let span = if item is .Stmt(s) { m.stmt(s).span } else { m.expr(id).span }
-            probe_statement(mut b, pc, span)
-        }
-    }
+    b.top_item = m.items.len().to_i64()
     // Only isolated checks run against snapshots of the final world.
     let saved: Vec<(Place, Place)> = []
     if c.world.has_world && !c.world.is_sequential {
@@ -4259,6 +4300,7 @@ priv fn lower(m: lina.syntax.Module, c: lina.check.Checked, session_mode: bool =
     }
     let end = branch(mut b, .Jump)
     let main_cells = b.cells
+    b.top_item = -1
     let i: u64 = 0
     while i < b.pending.len() {
         let f = b.pending[i]
@@ -4271,11 +4313,8 @@ priv fn lower(m: lina.syntax.Module, c: lina.check.Checked, session_mode: bool =
         b.coverage.fields.clear()
         b.locals = Vec.filled(c.locals.len(), .None)
         b.cells = c.globals.len().to_i64()
-        b.const_body = f.to_u64() >= callable_count && f.to_u64() < json_start
-        b.owner = if b.const_body {
-            let (g, _) = const_defs[f.to_u64() - callable_count]
-            c.globals[g].name.clone()
-        } else if f.to_u64() < c.fns.len() { fn_qualified_name(c, f.to_u64()) } else { "<closure>" }
+        let late_item: Option<u64> = if f.to_u64() >= callable_count { b.late.lazy.get_cloned(f.to_u64() - callable_count) } else { .None }
+        b.owner = if late_item is .Some(i) { c.globals[b.late.first_global[i]].name.clone() } else if f.to_u64() < c.fns.len() { fn_qualified_name(c, f.to_u64()) } else { "<closure>" }
         b.entry_names[f] = b.owner.clone()
         let prev_span = b.cur_span
         let local_rows = false
@@ -4305,18 +4344,18 @@ priv fn lower(m: lina.syntax.Module, c: lina.check.Checked, session_mode: bool =
             let returned = block(mut b, m, c, sig.body)? ?? literal(mut b, 0)?
             b.pact_self = .None
             returned
-        } else if b.const_body {
-            let (_, id) = const_defs[f.to_u64() - callable_count]
-            b.entry_spans[f] = m.expr(id).span
+        } else if late_item is .Some(i) {
+            b.entry_spans[f] = if m.items[i] is .Const(def) { def.span } else if m.items[i] is .Stmt(s) { m.stmt(s).span } else { b.cur_span }
             b.cur_span = b.entry_spans[f]
-            expression(mut b, m, c, id)?
+            top_item(mut b, m, c, i)?
+            literal(mut b, 0)?
         } else if f.to_u64() < c.fns.len() || f.to_u64() >= json_start {
             let spec: Option<lina.check.MonoJsonFn> = if f.to_u64() >= json_start {
                 c.mono_json_fns.get_cloned(f.to_u64() - json_start)
             } else { .None }
             let entry = f
             let fi = if spec is .Some(j) { j.orig_fn } else { f }
-            local_rows = !c.world.fn_access[fi].is_write()
+            local_rows = !b.fn_world[fi].is_write()
             let .Fn(def) = m.items[b.functions[fi]] else { fail Refusal { at: 0, reason: "function definition" } }
             b.entry_spans[entry] = def.span
             b.cur_span = def.span

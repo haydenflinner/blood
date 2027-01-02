@@ -1,0 +1,155 @@
+namespace lina.check
+
+/// Code that runs as one piece: a function, a pact with its default bodies, a subscript or a
+/// top-level item.
+pub struct ReachCode {
+    priv span: lina.syntax.Span
+    /// Code that it can run, by index in `Reach.codes`.
+    pub calls: Vec<u32> = []
+    /// The globals that it names, by index in `Checked.globals`.
+    pub reads: Vec<u32> = []
+}
+
+/// What each piece of a program can run. `WorldInfo` follows the calls that hand the world on, and
+/// a pact call is not one of them. `Reach` also follows each pact call to every `impl` of the
+/// pact, a function named as a value, operators, subscripts, and the `Show` and `Ord` of a value
+/// that a built-in shows or sorts. It is an estimate on the safe side.
+pub struct Reach {
+    /// Code 0 is all code outside the others, such as a field default.
+    pub codes: Vec<ReachCode> = []
+    /// For each item of the module its code.
+    pub item_code: Vec<u32> = []
+    /// For each function how running it can touch the world.
+    pub fn_access: Vec<WorldAccess> = []
+}
+
+/// The impls whose methods run without a call in the program: `user_pact_impl` and the texts of
+/// holes find them by these names.
+priv fn runs_unnamed(pact: PactInfo) -> bool { pact.is_builtin || pact.name == "Show" || pact.name == "Ord" }
+
+/// Finds what the code of a checked module can run.
+pub fn find_reach(m: lina.syntax.Module, c: Checked) -> Reach {
+    let out = Reach { codes: [ReachCode { span: lina.syntax.Span { start: 0, end: 0 } }] }
+    let fn_code: Vec<u32> = []
+    for i in 0..m.items.len() {
+        let code = out.codes.len().to_u32()
+        let span = match m.items[i] {
+            .Fn(def) => {
+                fn_code.push(code)
+                def.span
+            }
+            .Const(def) => def.span
+            .Stmt(s) => m.stmt(s).span
+            .Pact(def) => def.span
+            .Subscript(def) => def.span
+            _ => lina.syntax.Span { start: 0, end: 0 }
+        }
+        // `const P_(A, B) = (x, y)` is an item for each name. Each span starts at `const` and ends
+        // after the item's own value, so the names share one code.
+        let last = out.codes[code - 1].span
+        if span.end > 0 && last.end > 0 && last.start == span.start {
+            out.codes[code - 1].span = last.join(span)
+            out.item_code.push(code - 1)
+            continue
+        }
+        out.item_code.push(code)
+        out.codes.push(ReachCode { span })
+    }
+    let by_start: Vec<(u32, u32)> = []
+    for i in 0..out.codes.len() {
+        if out.codes[i].span.end > 0 { by_start.push((out.codes[i].span.start, i.to_u32())) }
+    }
+    by_start.sort()
+
+    // One code for each pact method stands for all its bodies, and one for all that runs unnamed.
+    let unnamed = out.codes.len()
+    out.codes.push(ReachCode { span: lina.syntax.Span { start: 0, end: 0 } })
+    let method_code: Vec<u32> = []
+    for pact in c.pacts {
+        method_code.push(out.codes.len().to_u32())
+        for _ in pact.methods {
+            if runs_unnamed(pact) { out.codes[unnamed].calls.push(out.codes.len().to_u32()) }
+            out.codes.push(ReachCode { span: lina.syntax.Span { start: 0, end: 0 } })
+        }
+    }
+    for info in c.pact_impls {
+        for i in 0..info.method_fns.len() {
+            if i >= c.pacts[info.pact].methods.len() { break }
+            let body = match info.method_fns[i] {
+                .Some(f) => if f.to_u64() < fn_code.len() { fn_code[f] } else { 0 }
+                .None => code_at(out.codes, by_start, c.pacts[info.pact].span)
+            }
+            out.codes[method_code[info.pact].to_u64() + i].calls.push(body)
+        }
+    }
+
+    for i in 0..m.exprs.len() {
+        let code = code_at(out.codes, by_start, m.exprs[i].span)
+        match c.target[i] {
+            .Global(g) => out.codes[code].reads.push(g)
+            .Fn(f) => if f.to_u64() < fn_code.len() { out.codes[code].calls.push(fn_code[f]) }
+            // The body of a closure is in the code that writes it.
+            .Closure(k) => if c.closures[k].named is .Some(f) && f.to_u64() < fn_code.len() { out.codes[code].calls.push(fn_code[f]) }
+            .PactMethod(pact, method) => out.codes[code].calls.push(method_code[pact] + method)
+            .Builtin(_) | .Member | .Hof => out.codes[code].calls.push(unnamed.to_u32())
+            _ => {}
+        }
+        let id = i.to_u32()
+        if c.op_methods.lookup(id) is .Some(op) && op.fn_idx.to_u64() < fn_code.len() { out.codes[code].calls.push(fn_code[op.fn_idx]) }
+        if c.expr_subscripts.lookup(id) is .Some(si) {
+            out.codes[code].calls.push(code_at(out.codes, by_start, c.subscripts[si].span))
+        }
+        match m.exprs[i].kind {
+            .FStr(_) | .Binary { .. } | .ChainCmp { .. } => out.codes[code].calls.push(unnamed.to_u32())
+            _ => {}
+        }
+    }
+
+    let access: Vec<WorldAccess> = Vec.filled(out.codes.len(), .None)
+    for i in 1..out.codes.len() {
+        for g in out.codes[i].reads {
+            if !c.world.is_world_global(g) { continue }
+            access[i] = WorldAccess.join(access[i], if c.world.mutated_global[g] { .Write } else { .Read })
+        }
+    }
+    // The scan of a function body tells a read from a write.
+    for f in 0..fn_code.len() { access[fn_code[f]] = c.world.fn_world(f.to_u32()) }
+    spread_access(out.codes, mut access)
+    for code in fn_code { out.fn_access.push(access[code]) }
+    out
+}
+
+/// Gives each code the access of all code that it can run.
+priv fn spread_access(codes: [ReachCode], mut access: Vec<WorldAccess>) {
+    let callers: Vec<Vec<u32>> = []
+    for _ in codes { callers.push([]) }
+    for i in 0..codes.len() {
+        for to in codes[i].calls { callers[to].push(i.to_u32()) }
+    }
+    let todo: Vec<u32> = []
+    for i in 0..codes.len() {
+        if access[i].needs_world() { todo.push(i.to_u32()) }
+    }
+    while !todo.is_empty() {
+        let code = todo.pop() ?? return
+        for caller in callers[code] {
+            let joined = WorldAccess.join(access[caller], access[code])
+            if joined == access[caller] { continue }
+            access[caller] = joined
+            todo.push(caller)
+        }
+    }
+}
+
+/// The code around `at`, or 0.
+priv fn code_at(codes: [ReachCode], by_start: [(u32, u32)], at: lina.syntax.Span) -> u32 {
+    let lo: u64 = 0
+    let hi = by_start.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if by_start[mid].0 <= at.start { lo = mid + 1 } else { hi = mid }
+    }
+    if lo == 0 { return 0 }
+    let code = by_start[lo - 1].1
+    if at.end <= codes[code].span.end { code } else { 0 }
+}

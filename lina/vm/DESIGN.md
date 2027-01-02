@@ -282,8 +282,26 @@ uses. A capture shares its row, and the next write to that row copies it.
 
 Direct calls with no world access move `inout` parameters into and out of
 the callee. Eligible local arguments to direct calls with no world access
-can lend their value for a read. Parameters marked mutated by the checker
+can lend their value for a read, next to arguments that only read
+(`peek(m, 1)`). Without the loan, one such call would share the record, the
+next field write would copy its row, and that copy shares every list in the
+record. Parameters marked mutated by the checker
 share at entry, and returning a handle shares it before it escapes.
+
+A function keeps the rows it makes only if it can write a global or has an
+`inout` parameter. `find_reach` in `lina/check` answers that, and it follows
+pact methods, operators, subscripts and `Show`, which no call names.
+
+**Late values.** Native code works out a `const`, or a top-level `let` that
+nothing changes, at its first read. The VM does the same for each global that
+code can read before its line (`late_values.blood`): a read of one runs the
+`Ready` step, which calls the initializer if the value is not there. Any other
+early read stops the run and names the global. There is no order to compute,
+so nothing moves a line of the program.
+
+**Steps that need a row** (`Index`, `Store`, `Lookup`, `Length` and others)
+test their operand with `has_row`. A wrong operand is a bug in the compiler or
+the VM. It stops the run with an internal error, and the instance stays usable.
 
 After a scalar return, a function with no world writes or `inout`
 parameters releases its temporary rows. Top-level checks also reclaim
