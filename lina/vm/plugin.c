@@ -144,7 +144,32 @@ int32_t lina_host_call(
             }
             return 0;
         }
+        if (fn_id == 10u) {
+            // `open(n)`: a new handle each time, whose last digit is `n`. `open(-1)` is handle 1 or 2.
+            static uint32_t opened = 0u;
+            if (!req_tlv_ptr || req_tlv_len != 13u) return -3;
+            opened += 1u;
+            uint32_t n = read_u32_le(req_tlv_ptr + 5);
+            uint32_t slot = n == 0xFFFFFFFFu ? 1u + opened % 2u : opened * 10u + n;
+            return write_tlv_handle(resp_tlv_out, resp_tlv_cap, resp_tlv_len_out, 1u, slot);
+        }
         return -3;
+    }
+
+    // Equality of two handles. Those that function 10 opened are equal when they stand for the
+    // same number; a handle below 10 cannot be compared.
+    if (mod_id == 0u && fn_id == 1u) {
+        if (!req_tlv_ptr || req_tlv_len != 18u || read_u32_le(req_tlv_ptr) != 2u
+            || req_tlv_ptr[4] != 0x06u || req_tlv_ptr[11] != 0x06u) return -3;
+        uint32_t left = read_u32_le(req_tlv_ptr + 7);
+        uint32_t right = read_u32_le(req_tlv_ptr + 14);
+        if (left < 10u || right < 10u) {
+            return write_tlv_utf8(resp_tlv_out, resp_tlv_cap, resp_tlv_len_out, "the frame is closed", 1);
+        }
+        resp_tlv_out[0] = 0x01u;
+        resp_tlv_out[1] = left % 10u == right % 10u;
+        *resp_tlv_len_out = 2u;
+        return 0;
     }
 
     // Test fixture module 29 (`std::polars` handle & `rows<T>` round-trip in `session_tests.blood`).
