@@ -1,7 +1,9 @@
 // `std::sys::eprint` in the Wasm VM: the text goes to the error output of the session, the program
 // goes on, and a function of `std::sys` that needs a host is refused when the program is compiled.
 //
-//   node lina/vm/stderr_wasm_test.mjs lina_vm.wasm
+// Each Lina file named after the module runs on the kits inside the module, and its checks must hold.
+//
+//   node lina/vm/embedded_kits_wasm_test.mjs lina_vm.wasm [FILE.lina ...]
 import assert from "node:assert/strict";
 import {readFileSync} from "node:fs";
 import {load} from "./runner.mjs";
@@ -40,4 +42,10 @@ for (const source of [
 }
 assert.equal(run('use std::sys;\nprint(sys::args().len())\nsys::exit(3)\nprint("no")').exit_code, 3);
 assert.match(run("use std::sys;\nprint(sys::pid())").refused, /lina\.sys\.sys_pid/);
+for (const file of process.argv.slice(3)) {
+    const {passed, failed, fault, done, refused} = run(readFileSync(file, "utf8"));
+    assert.deepEqual({refused, fault, done, failed}, {refused: undefined, fault: "", done: true, failed: 0}, file);
+    assert(passed > 0, file);
+    console.log(`${file}: ${passed} checks hold on Wasm`);
+}
 console.log("std::sys::eprint reached the error output on Wasm");
