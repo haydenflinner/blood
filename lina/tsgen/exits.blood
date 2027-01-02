@@ -1,0 +1,345 @@
+namespace lina.tsgen
+
+// Lina lets `return`, `break`, `continue` and `?` leave a function or a loop from the inside of a
+// value: `let text = match c { Yes => "yes", No => { return 0; } }`. TypeScript has no value
+// `switch` and no value block, so this emitter writes such a value as `(() => { .. })()`, and a
+// `return` in there gives its value to the arrow function and not to the caller.
+//
+// This file owns the rule against that. `find_exits` finds where each exit really goes. A value
+// that an exit leaves is hoisted: the statement around it first writes the value in statement form
+// into `__hoistN_` (see `hoisted`), and the value itself is then that name. An arrow function is
+// only made by `value_fn`, which refuses one that traps an exit, and `check_hoists` refuses a
+// module that uses a hoisted name no statement wrote.
+
+/// One `return`, `break` or `continue`, or a `?` that returns `null`.
+priv struct Exit {
+    priv at: lina.syntax.Span
+    /// What it leaves: a function or closure, or for a `jump` the body of a loop.
+    priv frame: lina.syntax.Span
+    priv jump: bool
+}
+
+/// The exits of a module, and the values that a function returns as they are. An arrow function
+/// around such a value hands a `return` on, so it needs no hoisting.
+priv struct Exits {
+    priv all: Vec<Exit> = []
+    priv returned: Set<u32> = Set.new()
+    priv returned_blocks: Set<u32> = Set.new()
+}
+
+priv fn holds(outer: lina.syntax.Span, inner: lina.syntax.Span) -> bool {
+    outer.start <= inner.start && inner.end <= outer.end
+}
+
+priv fn find_exits(m: Source) -> Exits {
+    let found: Vec<(lina.syntax.Span, bool)> = []
+    let frames: Vec<lina.syntax.Span> = []
+    let loops: Vec<lina.syntax.Span> = []
+    // `x absolve |e| handler` runs the handler in the function around it.
+    let handlers: Set<u32> = Set.new()
+    for e in m.tree.exprs {
+        if e.kind is .Absolve { handler, .. } { let _ = handlers.insert(handler.raw) }
+    }
+    for st in m.tree.stmts {
+        match st.kind {
+            .Return(_) => found.push((st.span, false))
+            .Break(_) | .Continue => found.push((st.span, true))
+            .Let { value, unwrap: false, otherwise: .None, .. } | .Assign { value, op: .None, .. } => {
+                if m.tree.expr(value).kind is .Try(v) && !fallible_call(m, v) { found.push((st.span, false)) }
+            }
+            .For { body: b, .. } | .While { body: b, .. } | .WhileLet { body: b, .. } | .Loop(b) => loops.push(m.tree.block(b).span)
+            _ => ()
+        }
+    }
+    for i in 0..m.tree.exprs.len() {
+        let e = m.tree.exprs[i]
+        match e.kind {
+            .Return(_) => found.push((e.span, false))
+            .Break(_) | .Continue => found.push((e.span, true))
+            .Lambda { .. } | .TypedLambda { .. } => if !handlers.contains(i.to_u32()) { frames.push(e.span) }
+            .For { body: x, .. } => loops.push(m.tree.expr(x).span)
+            .While { body: b, .. } | .WhileLet { body: b, .. } | .Loop(b) => loops.push(m.tree.block(b).span)
+            _ => ()
+        }
+    }
+    let out = Exits {}
+    if found.is_empty() { return out }
+    for item in m.tree.items {
+        if item is .Fn(f) { frames.push(m.tree.block(f.body).span) }
+    }
+    for (at, jump) in found {
+        let frame = lina.syntax.Span { start: 0, end: m.text.len().to_u32() }
+        for f in frames { if holds(f, at) && f.start >= frame.start { frame = f } }
+        if jump { for l in loops { if holds(l, at) && l.start >= frame.start { frame = l } } }
+        out.all.push(Exit { at, frame, jump })
+    }
+    for st in m.tree.stmts {
+        if st.kind is .Return(.Some(x)) { mark_returned(m, x, mut out) }
+    }
+    for i in 0..m.tree.exprs.len() {
+        match m.tree.exprs[i].kind {
+            .Return(.Some(x)) => mark_returned(m, x, mut out)
+            .Lambda { body: x, .. } | .TypedLambda { body: x, .. } => if !handlers.contains(i.to_u32()) { mark_returned(m, x, mut out) }
+            _ => ()
+        }
+    }
+    for item in m.tree.items {
+        if item is .Fn(f) { mark_returned_block(m, f.body, mut out) }
+        if item is .Struct(s) { for f in s.methods { mark_returned_block(m, f.body, mut out) } }
+    }
+    out
+}
+
+/// The first exit inside `span` that leaves it. `jumps` asks for a `break` or `continue` only.
+priv fn leaving(all: [Exit], span: lina.syntax.Span, jumps: bool = false) -> Option<Exit> {
+    for x in all {
+        if !holds(span, x.at) || (jumps && !x.jump) { continue }
+        let kept = holds(span, x.frame) && (span.start != x.frame.start || span.end != x.frame.end)
+        if !kept { return .Some(x.clone()) }
+    }
+    .None
+}
+
+/// Whether the `return` at `at` leaves a function declared `-> ()`.
+priv fn leaves_unit_fn(m: Source, at: lina.syntax.Span) -> bool {
+    for x in m.exits.all {
+        if x.at != at { continue }
+        for item in m.tree.items {
+            if item is .Fn(f) && m.tree.block(f.body).span == x.frame {
+                return f.ret is .Some(t) && m.tree.type_expr(t).kind is .Tuple(elems) && elems.is_empty()
+            }
+        }
+    }
+    false
+}
+
+priv fn leaves(m: Source, out: Exits, id: lina.syntax.ExprId) -> bool {
+    leaving(out.all, m.tree.expr(id).span).is_some()
+}
+
+priv fn mark_returned(m: Source, id: lina.syntax.ExprId, mut out: Exits) {
+    let e = m.tree.expr(id)
+    // The value of a `break` or `continue` is hoisted with all that is in it.
+    if leaving(out.all, e.span, true).is_some() || !stays_inline(m, out, id) { return }
+    match e.kind {
+        .Block(b) => mark_returned_block(m, b, mut out)
+        .Match { arms, .. } => for arm in arms { mark_returned(m, arm.body, mut out) }
+        .If { then, otherwise: .Some(other), .. } | .IfLet { then, otherwise: .Some(other), .. } => {
+            mark_returned_block(m, then, mut out)
+            mark_returned(m, other, mut out)
+        }
+        .Absolve { body: inner, handler } => {
+            mark_returned(m, inner, mut out)
+            if m.tree.expr(handler).kind is .Lambda { body: x, .. } { mark_returned(m, x, mut out) }
+            if m.tree.expr(handler).kind is .TypedLambda { body: x, .. } { mark_returned(m, x, mut out) }
+        }
+        .Catch { body: inner, handler, .. } => {
+            mark_returned(m, inner, mut out)
+            mark_returned(m, handler, mut out)
+        }
+        _ => return
+    }
+    let _ = out.returned.insert(id.raw)
+}
+
+priv fn mark_returned_block(m: Source, id: lina.syntax.BlockId, mut out: Exits) {
+    let _ = out.returned_blocks.insert(id.raw)
+    if m.tree.block(id).tail is .Some(x) { mark_returned(m, x, mut out) }
+}
+
+/// Whether the one JS expression for the returned value `id` has a place for each statement that
+/// a hoisted part of it needs. A `c ? a : b` has none.
+priv fn stays_inline(m: Source, out: Exits, id: lina.syntax.ExprId) -> bool {
+    if !leaves(m, out, id) { return true }
+    match m.tree.expr(id).kind {
+        .Block(b) => block_stays_inline(m, out, b)
+        .If { cond, then, otherwise: .Some(other) } => !leaves(m, out, cond) && block_stays_inline(m, out, then) && stays_inline(m, out, other)
+        .Catch { body: inner, handler, .. } => stays_inline(m, out, inner) && stays_inline(m, out, handler)
+        .Match { .. } | .Absolve { .. } => true
+        _ => false
+    }
+}
+
+priv fn block_stays_inline(m: Source, out: Exits, id: lina.syntax.BlockId) -> bool {
+    let b = m.tree.block(id)
+    if !b.stmts.is_empty() { return true }
+    if b.tail is .Some(x) { stays_inline(m, out, x) } else { true }
+}
+
+/// Whether `id` is a value that an exit leaves, so that a statement must write it first.
+priv fn hoists(m: Source, id: lina.syntax.ExprId) -> bool {
+    if m.exits.all.is_empty() || m.exits.returned.contains(id.raw) { return false }
+    let e = m.tree.expr(id)
+    let value = e.kind is .Match { .. } || e.kind is .Block(_) || e.kind is .Absolve { .. } || e.kind is .Catch { .. }
+        || e.kind is .If { otherwise: .Some(_), .. } || e.kind is .IfLet { otherwise: .Some(_), .. }
+    value && leaves(m, m.exits, id)
+}
+
+priv fn hoist_name(m: Source, id: lina.syntax.ExprId) -> str { "__hoist${m.tree.expr(id).span.start}_" }
+
+/// `(() => code)()`. Every arrow function that only makes a value is made here.
+priv fn value_fn(m: Source, span: lina.syntax.Span, returned: bool, code: str) -> str fails { Unsupported } {
+    if leaving(m.exits.all, span, returned) is .Some(x) { fail trapped(m, x) }
+    "(() => $code)()"
+}
+
+priv fn trapped(m: Source, x: Exit) -> Unsupported {
+    let word = m.text[x.at.start..x.at.end]
+    let name = if word.starts_with("return") { "return" } else if word.starts_with("break") { "break" } else if word.starts_with("continue") { "continue" } else { "?" }
+    Unsupported { at: x.at.start, reason: "`$name` out of a value in this place (bind the value with `let` first)" }
+}
+
+/// What `hoisted` knows of the parts of an expression that run before the one it looks at.
+priv struct HoistWalk {
+    priv out: Vec<lina.syntax.ExprId> = []
+    /// Names read so far. A hoisted part that assigns one would change what was read.
+    priv names: Set<str> = Set.new()
+    /// An earlier part can have an effect, so no later part can move in front of it.
+    priv effect: bool = false
+}
+
+/// The statements that write the hoisted parts of `id`, or "". The text of `expr(m, id)` can
+/// stand after them. `ty` is the declared type of `id`.
+priv fn hoisted(m: Source, id: lina.syntax.ExprId, ty: Option<lina.syntax.TypeId> = .None) -> str fails { Unsupported } {
+    if m.exits.all.is_empty() { return "" }
+    let walk = HoistWalk {}
+    hoist_walk(m, id, mut walk)
+    hoist_code(m, walk.out, .Some(id), ty)?
+}
+
+priv fn hoist_code(m: Source, parts: [lina.syntax.ExprId], whole: Option<lina.syntax.ExprId>, ty: Option<lina.syntax.TypeId>) -> str fails { Unsupported } {
+    let out = ""
+    for part in parts {
+        let name = hoist_name(m, part)
+        let ann = if whole is .Some(w) && w == part { annotation(m, ty)? } else { "" }
+        out.push("let $name$ann;\n${value_statement(m, part, name)?}\n")
+    }
+    out
+}
+
+/// The statements for the hoisted parts of the statement `s`.
+priv fn hoisted_statement(m: Source, s: lina.syntax.Stmt) -> str fails { Unsupported } {
+    if m.exits.all.is_empty() || leaving(m.exits.all, s.span).is_none() { return "" }
+    match s.kind {
+        .Let { value, ty, .. } | .LetPat { value, ty, .. } => hoisted(m, value, ty)?
+        .Assign { target, op, value } => {
+            let walk = HoistWalk {}
+            if op.is_some() || !(m.tree.expr(target).kind is .Name(_)) { hoist_walk(m, target, mut walk) }
+            hoist_walk(m, value, mut walk)
+            hoist_code(m, walk.out, .Some(value), place_type(m, target))?
+        }
+        .Expr(x) => if statement_form(m, x) { "" } else { hoisted(m, x)? }
+        .Return(.Some(x)) | .Check(x) | .Raise(x) | .For { iter: x, .. } => hoisted(m, x)?
+        _ => ""
+    }
+}
+
+/// Whether `statement` writes the expression `id` as a statement and not as a value.
+priv fn statement_form(m: Source, id: lina.syntax.ExprId) -> bool {
+    let k = m.tree.expr(id).kind
+    k is .Match { .. } || k is .Block(_) || k is .Absolve { .. } || k is .If { .. } || k is .IfLet { .. }
+}
+
+/// The value `id` in statement form. Its result goes to `assign`, or nowhere when that is "".
+priv fn value_statement(m: Source, id: lina.syntax.ExprId, assign: str) -> str fails { Unsupported } {
+    match m.tree.expr(id).kind {
+        .Match { scrutinee, arms, .. } => match_expr(m, scrutinee, arms, true, false, assign)?
+        .If { .. } | .IfLet { .. } | .Block(_) => conditional(m, id, false, assign)?
+        .Absolve { body: inner, handler } => absolve(m, inner, handler, false, assign)?
+        .Catch { body: inner, binder, handler, is_try: false, selective: false } => {
+            "try ${protected_body(m, inner, false, assign)?} catch (err) { if (err instanceof Error && Symbol.for('lina.fault') in err) throw err; ${catch_binding(m, binder, handler)} ${protected_body(m, handler, false, assign)?} }"
+        }
+        _ => protected_body(m, id, false, assign)?
+    }
+}
+
+priv fn hoist_walk(m: Source, id: lina.syntax.ExprId, mut walk: HoistWalk) {
+    let e = m.tree.expr(id)
+    if leaving(m.exits.all, e.span).is_none() {
+        if !reads_only(m, id, mut walk) { walk.effect = true }
+        return
+    }
+    if hoists(m, id) {
+        // A part that cannot move keeps its name with no statement: `check_hoists` refuses it.
+        if !walk.effect && !assigns_any(m, e.span, walk.names) { walk.out.push(id) }
+        return
+    }
+    match e.kind {
+        // The right side of these does not always run.
+        .Binary { op, lhs, .. } if op is .And || op is .Or || op is .Coalesce => hoist_walk(m, lhs, mut walk)
+        .Binary { lhs: a, rhs: b, .. } | .NamedOp { lhs: a, rhs: b, .. } | .Index { base: a, index: b } => {
+            hoist_walk(m, a, mut walk)
+            hoist_walk(m, b, mut walk)
+        }
+        .Unary { operand: x, .. } | .PrefixGlyph { operand: x, .. } | .PostfixGlyph { operand: x, .. } | .Field { base: x, .. }
+        | .OptionalField { base: x, .. } | .OptionalIndex { base: x, .. } | .Is { value: x, .. } | .Unwrap(x) | .Try(x) | .Await(x)
+        | .Norm(x) | .Raise(x) | .For { iter: x, is_collect: true, .. } => hoist_walk(m, x, mut walk)
+        .Call { callee: first, args } | .MethodCall { recv: first, args, .. } => {
+            hoist_walk(m, first, mut walk)
+            for a in args { hoist_walk(m, a.value, mut walk) }
+        }
+        .ListLit(items) | .Tuple(items) | .SetLit(items) => for x in items { hoist_walk(m, x, mut walk) }
+        .StructLit { fields, base, .. } | .PathStructLit { fields, base, .. } => {
+            if base is .Some(x) { hoist_walk(m, x, mut walk) }
+            for f in fields { hoist_walk(m, f.value, mut walk) }
+        }
+        .MapLit(items) => for kv in items {
+            if !kv.spread { hoist_walk(m, kv.key, mut walk) }
+            hoist_walk(m, kv.value, mut walk)
+        }
+        .FStr(parts) => for p in parts {
+            if p is .Hole(x) { hoist_walk(m, x, mut walk) }
+            if p is .HoleSpec { expr: x, .. } { hoist_walk(m, x, mut walk) }
+        }
+        .Range { start, end, .. } => {
+            if start is .Some(x) { hoist_walk(m, x, mut walk) }
+            if end is .Some(x) { hoist_walk(m, x, mut walk) }
+        }
+        _ => ()
+    }
+    walk.effect = true
+}
+
+/// Whether the value of `id` only reads names and literals. Its names go to `walk`.
+priv fn reads_only(m: Source, id: lina.syntax.ExprId, mut walk: HoistWalk) -> bool {
+    match m.tree.expr(id).kind {
+        .Int(_) | .Float(_) | .Str(_) | .Bool(_) | .Null | .Atom(_) | .Quantity { .. } | .Path { .. } | .Lambda { .. } | .TypedLambda { .. } => true
+        .Name(n) => {
+            let _ = walk.names.insert(n.clone())
+            true
+        }
+        .Field { base: x, .. } | .Unary { operand: x, .. } => reads_only(m, x, mut walk)
+        .ListLit(items) | .Tuple(items) => {
+            for x in items { if !reads_only(m, x, mut walk) { return false } }
+            true
+        }
+        _ => false
+    }
+}
+
+priv fn assigns_any(m: Source, span: lina.syntax.Span, names: Set<str>) -> bool {
+    for st in m.tree.stmts {
+        if !holds(span, st.span) { continue }
+        let .Assign { target, .. } = st.kind else { continue }
+        let root = target
+        loop {
+            match m.tree.expr(root).kind {
+                .Field { base, .. } | .Index { base, .. } => root = base
+                _ => break
+            }
+        }
+        if m.tree.expr(root).kind is .Name(n) && names.contains(n) { return true }
+    }
+    false
+}
+
+/// Refuses `code` when it uses a hoisted value that no statement wrote.
+priv fn check_hoists(m: Source, code: str) fails { Unsupported } {
+    if !code.contains("__hoist") { return }
+    for i in 0..m.tree.exprs.len() {
+        let id = lina.syntax.ExprId { raw: i.to_u32() }
+        if !hoists(m, id) { continue }
+        let name = hoist_name(m, id)
+        if code.contains(name) && !code.contains("let $name") && leaving(m.exits.all, m.tree.expr(id).span) is .Some(x) { fail trapped(m, x) }
+    }
+}

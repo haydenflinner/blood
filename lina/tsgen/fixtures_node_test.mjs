@@ -10,6 +10,7 @@
 //    `fixtures/lists.lina`, `fixtures/value_copies.lina`, `fixtures/dict_fallback.lina` and
 //    `fixtures/sorted_by.lina` hold the same checks under `lina test`. `fixtures/js_forms.lina` and `fixtures/int_bits_web.lina`
 //    use names only the emitter knows, and run here only.
+//    `fixtures/exits.lina` holds every way to leave a value with `return`, `break` and `continue`.
 // 2. The emitted code of the two `int_bits` fixtures has no BigInt: not the name, and no
 //    `123n` literal.
 // 3. Each helper gives the answer of 64-bit two's complement, also for values of 33 to 64
@@ -47,7 +48,7 @@ const expect = (ok, what) => { if (!ok) { failed++; console.error('FAIL ' + what
 try {
     // 1. Emit, and run the suites.
     const emitted = {};
-    for (const name of ['int_bits', 'int_bits_web', 'js_forms', 'lists', 'value_copies', 'dict_fallback', 'absolve_bugs', 'typed_raise', 'browser_rpc', 'sorted_by', 'extern', 'panics']) {
+    for (const name of ['int_bits', 'int_bits_web', 'js_forms', 'lists', 'value_copies', 'dict_fallback', 'absolve_bugs', 'typed_raise', 'browser_rpc', 'sorted_by', 'extern', 'panics', 'exits']) {
         const source = join(here, 'fixtures', name + '.lina');
         execFileSync(tsgen, [source, join(out, name + '.mjs')], { stdio: 'inherit' });
         execFileSync(tsgen, ['--tests-only', source, join(out, name + '.test.mjs')], { stdio: 'inherit' });

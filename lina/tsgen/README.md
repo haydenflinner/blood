@@ -94,7 +94,8 @@ Only a module that Lina can also run gets copies. These keep JS sharing:
 
 `{K: V}` is a JS `Map`. JS finds an object key by identity, so when `K` can be a struct, a
 tuple or a type parameter the file gets a `__LinaMap`, a `Map` that finds a key by its
-contents. A type parameter hides a unit of the same name, such as `K` or `V`.
+contents. A type parameter hides a unit of the same name, such as `K` or `V`, and so does a
+type that the file declares or imports with `@ts(import, ..)`.
 
 `std::zset`, which `query delta` uses, is written to `.lina-std/zset.gen.ts` beside the
 output, as `std::tlv` and the kits of `NAMESPACED_KITS` (`types.blood`) are. The header of a
@@ -229,8 +230,13 @@ that runs a JS program from a user must catch that program's errors in JS.
 `raise` with a text throws a JS `Error`. `raise` with a struct throws an `Error` that has the
 fields of the struct, so `catch |e| e.line` and `f"{e}"` give what they give in the VM. The
 struct needs `message: str` and `impl Show` with the body `{ self.message }`, as `CsvError`,
-`UrlError` and `XmlError` have. Other structs, enums, `catch { Pattern => .. }` and a
-`return` out of a `catch` handler are refused.
+`UrlError` and `XmlError` have. Other structs, enums and `catch { Pattern => .. }`
+are refused.
+
+`return`, `break`, `continue` and `?` inside a value `match`, `if`, block or `catch` leave the
+function or loop around the value. The output writes such a value first, as a statement that sets
+`__hoist<N>_`. Where no statement can stand in front of the value, such as the right side of
+`&&`, the file is refused: bind the value with `let` first.
 
 ## Statements outside functions
 

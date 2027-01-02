@@ -33,6 +33,7 @@ priv struct Source {
     priv checked_ops: Option<lina.check.Checked> = .None
     priv passing: TypePassing = TypePassing {}
     priv externs: Externs = Externs {}
+    priv exits: Exits = Exits {}
     priv host_any_defs: Option<lina.check.Checked> = .None
     priv record_ops: Option<RecordOps> = .None
     priv text: str
@@ -110,7 +111,7 @@ priv fn unit_arg_scale(m: Source, id: lina.syntax.ExprId) -> Option<f64> {
 
 priv fn is_unit_type_id(m: Source, tid: lina.syntax.TypeId) -> bool {
     match m.tree.type_expr(tid).kind {
-        .Name(n) => lina.check.parse_unit_expr_in_table(m.units, n).is_some()
+        .Name(_) => unit_type(m, tid).is_some()
         .UnitQuotient { .. } | .UnitProduct { .. } | .UnitPow { .. } => true
         _ => false
     }
@@ -577,6 +578,7 @@ priv fn block_expr(m: Source, id: lina.syntax.BlockId) -> str fails { Unsupporte
         let k = m.tree.expr(tail).kind
         if !(k is .For { is_collect: false, .. }) && !no_else(m, tail) && !(k is .Loop(_)) { return expr(m, tail)? }
     }
+    let returned = m.exits.returned_blocks.contains(id.raw)
     let code = body(m, id, true)?
     // An await in a nested closure belongs to that closure, not this block.
     for e in m.tree.exprs {
@@ -585,9 +587,12 @@ priv fn block_expr(m: Source, id: lina.syntax.BlockId) -> str fails { Unsupporte
             if outer.span.start < block.span.start || outer.span.start > e.span.start || outer.span.end < e.span.end { continue }
             if outer.kind is .Lambda { .. } || outer.kind is .TypedLambda { .. } { break true }
         } else { false }
-        if !nested { return "(await (async () => $code)())" }
+        if !nested {
+            let _ = value_fn(m, block.span, returned, "")?
+            return "(await (async () => $code)())"
+        }
     }
-    "(() => $code)()"
+    value_fn(m, block.span, returned, code)?
 }
 
 // In a condition, feature checks ask for JS truthiness even for browser
@@ -638,7 +643,11 @@ priv fn arrow(m: Source, params: str, inner: lina.syntax.ExprId, is_async: bool,
     let modifier = if is_async { "async " } else { "" }
     let code = if m.tree.expr(inner).kind is .Block(b) {
         body(m, b, !statement_tail(m, b) && ret != ": void", "", prologue)?
-    } else if prologue.is_empty() { expr(m, inner)? } else { "{ ${prologue}return ${expr(m, inner)?}; }" }
+    } else {
+        let first = prologue.clone()
+        first.push(hoisted(m, inner)?)
+        if first.is_empty() { expr(m, inner)? } else { "{ ${first}return ${expr(m, inner)?}; }" }
+    }
     let result = if is_async && !ret.is_empty() && !ret.starts_with(": Promise<") { ": Promise<${ret[2..ret.len()]}>" } else { ret.clone() }
     "($modifier($params)$result => $code)"
 }
@@ -663,6 +672,13 @@ priv fn list_operand(m: Source, lhs: lina.syntax.ExprId, rhs: lina.syntax.ExprId
     "...($right)"
 }
 
+/// The line that gives the handler of a `catch` its error.
+priv fn catch_binding(m: Source, binder: Option<str>, handler: lina.syntax.ExprId) -> str {
+    let n = binder ?? return ""
+    let bound = if handles_object(m, handler, n) { caught_object(m, handler, n, "err") } else { caught_js(m, "err") }
+    "const ${ident(n)} = $bound;"
+}
+
 priv fn variant_literal(m: Source, id: lina.syntax.ExprId) -> bool {
     match m.tree.expr(id).kind {
         .Call { callee, .. } => variant_literal(m, callee)
@@ -673,6 +689,17 @@ priv fn variant_literal(m: Source, id: lina.syntax.ExprId) -> bool {
         }
         _ => false
     }
+}
+
+/// The index `index` of `base[index]`. One written with `←` or `↑` counts from the end, so the
+/// base is written a second time for its length.
+priv fn index_expr(m: Source, base: lina.syntax.ExprId, index: lina.syntax.ExprId) -> str fails { Unsupported } {
+    let at = expr(m, index)?
+    if !(m.tree.expr(index).kind is .PostfixGlyph { op: "←" | "↑", .. }) { return at }
+    if !lina.check.reads_again(m.tree, base) {
+        fail Unsupported { at: m.tree.expr(index).span.start, reason: "a position counted from the end of a value that is not a plain name or field (bind the list with `let` first)" }
+    }
+    "${expr(m, base)?}.length - 1 - $at"
 }
 
 priv fn expr(m: Source, id: lina.syntax.ExprId, record: bool = false) -> str fails { Unsupported } {
@@ -689,6 +716,7 @@ priv fn bare_expr(m: Source, id: lina.syntax.ExprId, record: bool) -> str fails 
     let e = m.tree.expr(id)
     let at = e.span.start
     if m.decimal_literals.lookup((at, e.span.end)) is .Some(raw) { return std.json.encode(raw) }
+    if hoists(m, id) { return hoist_name(m, id) }
     if extern_expr(m, id)? is .Some(code) { return code }
     match e.kind {
         .Atom(name) => atom_js(name, [])
@@ -704,7 +732,7 @@ priv fn bare_expr(m: Source, id: lina.syntax.ExprId, record: bool) -> str fails 
             else { "${js_path(owner.clone())}.${ident(name)}" }
         }
         .NamedOp { op: "⋅", lhs, rhs } => ts_dot(m, id, lhs, rhs)?
-        .Match { scrutinee, arms, .. } => match_expr(m, scrutinee, arms)?
+        .Match { scrutinee, arms, .. } => value_fn(m, e.span, m.exits.returned.contains(id.raw), match_expr(m, scrutinee, arms)?)?
         .Call { callee, args } if args.len() == 1 && stream_constructor(m, callee) => {
             "__linaStream(${expr(m, args[0].value)?})"
         }
@@ -740,18 +768,12 @@ priv fn bare_expr(m: Source, id: lina.syntax.ExprId, record: bool) -> str fails 
         .Float(n) => "$n"
         .Bool(b) => "$b"
         .Null => "null"
-        .Absolve { body: inner, handler } => "(() => { ${absolve(m, inner, handler, true)?} })()"
-        .Raise(x) => "(() => { throw ${exception(m, x)?}; })()"
+        .Absolve { body: inner, handler } => value_fn(m, e.span, m.exits.returned.contains(id.raw), "{ ${absolve(m, inner, handler, true)?} }")?
+        .Raise(x) => value_fn(m, e.span, false, "{ throw ${exception(m, x)?}; }")?
         .Catch { selective: true, .. } => fail Unsupported { at, reason: "selective `catch { Pattern => expr }` (a JS error keeps only its text)" }
         .Catch { body: inner, binder, handler, is_try: false, selective: false } => {
-            // The handler runs in a JS function of its own, so its `return` would give a value to
-            // the `catch` and not leave the function.
-            if exits_function(m, handler) { fail Unsupported { at, reason: "`return` out of a `catch` handler" } }
-            let binding = if binder is .Some(n) {
-                let bound = if handles_object(m, handler, n) { caught_object(m, handler, n, "err") } else { caught_js(m, "err") }
-                "const ${ident(n)} = $bound;"
-            } else { "" }
-            "(() => { try { return ${expr(m, inner)?}; } catch (err) { if (err instanceof Error && Symbol.for('lina.fault') in err) throw err; $binding return ${expr(m, handler)?}; } })()"
+            let binding = catch_binding(m, binder, handler)
+            value_fn(m, e.span, m.exits.returned.contains(id.raw), "{ try { return ${expr(m, inner)?}; } catch (err) { if (err instanceof Error && Symbol.for('lina.fault') in err) throw err; $binding return ${expr(m, handler)?}; } }")?
         }
         .Await(x) => "(await ${expr(m, x)?})"
         // A JS map can contain null as its value. Its lookup sentinel is
@@ -786,22 +808,22 @@ priv fn bare_expr(m: Source, id: lina.syntax.ExprId, record: bool) -> str fails 
         }
         .Index { base, index } => {
             let kind = shape(m, base)
-            if column(kind) && column(shape(m, index)) { return "__linaGather(${expr(m, base)?},${expr(m, index)?})" }
+            if column(kind) && column(shape(m, index)) { return "__linaGather(${expr(m, base)?},${index_expr(m, base, index)?})" }
             if column(kind) {
-                return "((xs,i) => { if (i < 0 || i >= xs.length) throw Object.assign(new RangeError('index out of bounds'), { [Symbol.for('lina.fault')]: true }); return xs[i]; })(${expr(m, base)?},${expr(m, index)?})"
+                return "((xs,i) => { if (i < 0 || i >= xs.length) throw Object.assign(new RangeError('index out of bounds'), { [Symbol.for('lina.fault')]: true }); return xs[i]; })(${expr(m, base)?},${index_expr(m, base, index)?})"
             }
             if kind == "dict" {
                 if m.tree.expr(index).kind is .Str(key) && (key == "constructor" || key == "__proto__" || key == "prototype") {
                     fail Unsupported { at, reason: "dict key `$key`" }
                 }
-                return "((${expr(m, base)?})[${expr(m, index)?}] ?? null)"
+                return "((${expr(m, base)?})[${index_expr(m, base, index)?}] ?? null)"
             }
             if kind == "map" {
-                return "(${expr(m, base)?}.get(${expr(m, index)?}) ?? null)"
+                return "(${expr(m, base)?}.get(${index_expr(m, base, index)?}) ?? null)"
             }
-            "${expr(m, base)?}[${expr(m, index)?}]"
+            "${expr(m, base)?}[${index_expr(m, base, index)?}]"
         }
-        .OptionalIndex { base, index } => "${expr(m, base)?}?.[${expr(m, index)?}]"
+        .OptionalIndex { base, index } => "${expr(m, base)?}?.[${index_expr(m, base, index)?}]"
         .Try(x) => expr(m, x)?
         .Is { value, ty } => {
             let v = expr(m, value)?
