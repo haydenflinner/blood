@@ -273,7 +273,7 @@ allocation order and remaps handles, frame marks and the world boundary.
 Shared row writes also schedule a sweep after copying 1,048,576 cells.
 This accounts for large dictionaries even when the row count stays low.
 Retaining a snapshot between every append can still take quadratic space.
-The limits of 256 active calls, 1,048,576 registers,
+The limits of 512 active calls, 1,048,576 registers,
 1,048,576 rows and the instruction budget do not bound total allocation or
 frontend work. Use trusted inputs.
 
