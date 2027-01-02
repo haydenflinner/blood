@@ -294,7 +294,7 @@ try {
     expect(merge < 500, `a merge of 5000 lines takes ${merge} ms`);
 
     // 8. The text kits and the division of decimals.
-    const kits = { csv: 'csv', html: 'html', url: 'url', xml: 'xml', cron: 'cron', sse: 'sse', fuzzy: 'fuzzy', inflate: 'archive', image: 'image', decimal_div: '', generic_set: '' };
+    const kits = { csv: 'csv', html: 'html', url: 'url', xml: 'xml', cron: 'cron', sse: 'sse', fuzzy: 'fuzzy', tensor_geometry: 'tensor_geometry', inflate: 'archive', image: 'image', decimal_div: '', generic_set: '' };
     for (const [name, kit] of Object.entries(kits)) {
         const source = join(here, '..', 'examples', name + '_laws.lina');
         execFileSync(tsgen, [source, join(out, name + '_laws.mjs')], { stdio: 'inherit' });
