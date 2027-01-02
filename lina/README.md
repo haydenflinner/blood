@@ -340,7 +340,7 @@ The comment covers its own line, or the next line of code when it stands alone.
 
 ## How fast is the result
 
-`blood run lina.tools.bench.main` builds the seven programs in `lina/bench/` and a hand-written Blood twin of each in release mode and prints time, ratio, allocations and binary size. Five of the seven are within 1.3x of the twin; the table names the two that are not and why.
+`blood run lina.tools.bench.main` builds the eight programs in `lina/bench/` that have a hand-written Blood twin, and the twin of each, in release mode and prints time, ratio, allocations and binary size. Six of the eight are within 1.3x of the twin; the table names the two that are not and why. `tensor_rank` is the newest: the rank of a matrix at three primes by `std::tensor_geometry`, at 1.17x.
 
 ## Programs with a window
 
