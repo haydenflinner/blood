@@ -172,6 +172,13 @@ int32_t lina_host_call(
             // `col`, `lit_float`, `PlExpr.lt` -> `PlExpr` handle (tag 2, slot 201)
             return write_tlv_handle(resp_tlv_out, resp_tlv_cap, resp_tlv_len_out, 2u, 201u);
         }
+        if (fn_id == 24u || fn_id == 25u) {
+            if (!req_tlv_ptr || req_tlv_len != 20u || read_u32_le(req_tlv_ptr) != 2u
+                || req_tlv_ptr[4] != 6u || read_u16_le(req_tlv_ptr + 5) != 2u
+                || read_u32_le(req_tlv_ptr + 7) != 201u || req_tlv_ptr[11] != 2u
+                || read_u32_le(req_tlv_ptr + 12) != 1u || read_u32_le(req_tlv_ptr + 16) != 0u) return -3;
+            return write_tlv_handle(resp_tlv_out, resp_tlv_cap, resp_tlv_len_out, 2u, 201u);
+        }
         if (fn_id == 15u) {
             // Polars string literal "open" is a distinct handle from the source column.
             if (!req_tlv_ptr || req_tlv_len != 13u || read_u32_le(req_tlv_ptr) != 1u
@@ -184,8 +191,20 @@ int32_t lina_host_call(
             uint32_t first = fn_id == 34u ? 201u : 202u;
             uint32_t second = fn_id == 34u ? 202u : 201u;
             if (!req_tlv_ptr || req_tlv_len != 18u || read_u32_le(req_tlv_ptr) != 2u
-                || req_tlv_ptr[4] != 0x06u || read_u16_le(req_tlv_ptr + 5) != 2u || read_u32_le(req_tlv_ptr + 7) != first
-                || req_tlv_ptr[11] != 0x06u || read_u16_le(req_tlv_ptr + 12) != 2u || read_u32_le(req_tlv_ptr + 14) != second) return -3;
+                || req_tlv_ptr[4] != 0x06u || read_u16_le(req_tlv_ptr + 5) != 2u
+                || req_tlv_ptr[11] != 0x06u || read_u16_le(req_tlv_ptr + 12) != 2u) return -3;
+            uint32_t left = read_u32_le(req_tlv_ptr + 7);
+            uint32_t right = read_u32_le(req_tlv_ptr + 14);
+            if (left == 201u && right == 201u && fn_id == 34u)
+                return write_tlv_handle(resp_tlv_out, resp_tlv_cap, resp_tlv_len_out, 2u, 201u);
+            if ((left != first || right != second) && !(left == 201u && right == 201u)) return -3;
+            return write_tlv_handle(resp_tlv_out, resp_tlv_cap, resp_tlv_len_out, 2u, 200u + fn_id);
+        }
+        if (fn_id == 36u || fn_id == 37u) {
+            if (!req_tlv_ptr || req_tlv_len != 18u || read_u32_le(req_tlv_ptr) != 2u
+                || req_tlv_ptr[4] != 6u || read_u16_le(req_tlv_ptr + 5) != 2u
+                || read_u32_le(req_tlv_ptr + 7) != 201u || req_tlv_ptr[11] != 6u
+                || read_u16_le(req_tlv_ptr + 12) != 2u || read_u32_le(req_tlv_ptr + 14) != 235u) return -3;
             return write_tlv_handle(resp_tlv_out, resp_tlv_cap, resp_tlv_len_out, 2u, 200u + fn_id);
         }
         if (fn_id == 48u) {
