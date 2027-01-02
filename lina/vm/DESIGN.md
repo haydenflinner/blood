@@ -166,6 +166,11 @@ It also holds the `lina.rt` function of each method of `str`, `int` and
 `float` in the runtime catalog. A method with no step of its own
 (`"日本".display_width()`) lowers to a call of that function, the same
 function a native build calls.
+The functions of `lina.ui` that draw a view offscreen, behind `ui::frame_ok`,
+`ui::contrast_ok` and `ui::render_png`, are pure too. The builder stages
+`lina/ui` and `pkg/ui` for them without the window code (`window.blood`,
+`app.blood`) and without the native desktop sources, so no VM links a window
+system and the Wasm module gets no import. `ui::run` needs a native build.
 The native half holds the bindings that reach the system, and only the
 native CLI has it. The embeddable library and the Wasm module hold no
 capability, so a host that wants a terminal, files or a network there
