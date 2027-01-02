@@ -121,6 +121,10 @@ start from it, so a program that finishes in one place finishes in the
 others. `run --budget OPS` sets another positive count for the CLI,
 `lina_vm_set_budget` for a session, and each one-shot export takes its
 budget from the caller. Capture, row and frame limits still apply.
+An embedder that sets a session budget supplies an absolute remaining count,
+replacing the default. To use the same limit as the CLI, leave the initial
+session budget in place or pass `lina_standard_budget()` when starting a
+new bounded entry.
 
 Native `check` and `run` use `lina.load` to resolve quoted imports and
 standard kits. Check mode lowers reachable functions without invoking them.
@@ -317,6 +321,13 @@ uses the same convention and emits JSON Lines. `budget` is an unsigned 64-bit
 instruction count; a run that reaches it reports "instruction budget
 exhausted". Pass `lina_standard_budget()` unless the host has a reason to
 choose another count. `lina_run_with_seed` takes its budget after the seed.
+
+`lina_vm_call` returns typed TLV. An enum result arrives as a `Variant` with
+its discriminant and payload. A struct arrives as a `Struct` with a
+program-local type ID and fields in declaration order. Presentation and any
+schema for interpreting those fields belong to the embedder. An outbound
+guest call to a `@host` function with a `HostAny` parameter is a separate
+path that can carry records by field name.
 
 ### Resident state
 
