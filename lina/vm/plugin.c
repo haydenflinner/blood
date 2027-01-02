@@ -207,6 +207,19 @@ int32_t lina_host_call(
                 || read_u16_le(req_tlv_ptr + 12) != 2u || read_u32_le(req_tlv_ptr + 14) != 235u) return -3;
             return write_tlv_handle(resp_tlv_out, resp_tlv_cap, resp_tlv_len_out, 2u, 200u + fn_id);
         }
+        if (fn_id >= 81u && fn_id <= 85u) {
+            // Verify the checked expression handle chain and the datetime unit's scalar wire type.
+            uint32_t expected = fn_id == 83u ? 281u : fn_id == 84u ? 282u : fn_id == 85u ? 283u : 201u;
+            uint32_t argc = fn_id == 82u ? 2u : 1u;
+            uint32_t bytes = fn_id == 82u ? 18u : 11u;
+            if (!req_tlv_ptr || req_tlv_len != bytes || read_u32_le(req_tlv_ptr) != argc
+                || req_tlv_ptr[4] != 6u || read_u16_le(req_tlv_ptr + 5) != 2u
+                || read_u32_le(req_tlv_ptr + 7) != expected) return -3;
+            if (fn_id == 82u && (req_tlv_ptr[11] != 4u || read_u32_le(req_tlv_ptr + 12) != 2u
+                || memcmp(req_tlv_ptr + 16, "ms", 2u) != 0)) return -3;
+            uint32_t slot = fn_id >= 84u ? 201u : 200u + fn_id;
+            return write_tlv_handle(resp_tlv_out, resp_tlv_cap, resp_tlv_len_out, 2u, slot);
+        }
         if (fn_id == 48u) {
             // `DataFrame.filter(self, pred)` -> verify two Handle args (tag 1 slot 101, tag 2 slot 201)
             if (!req_tlv_ptr || req_tlv_len < 4u + 7u + 7u) return -3;
