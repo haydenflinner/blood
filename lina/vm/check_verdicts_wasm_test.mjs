@@ -41,7 +41,7 @@ for (const [why, grow] of [
     assert.equal(evaluate.report("check [1, 2].len() == 2").ok, true);
 }
 const held = evaluate.exports.memory.buffer.byteLength;
-assert.ok(held < 1.5 * 2 ** 30, `the instance holds ${held} bytes`);
+assert.ok(held < 2 * 2 ** 30, `the instance holds ${held} bytes`);
 
 // Each law of a pact is one check, and a broken one says for which values.
 const [laws] = verdicts(`pact Flip { fn flipped(self) -> Self; check back |x| x.flipped().flipped() == x; check still |x| x.flipped() == x }

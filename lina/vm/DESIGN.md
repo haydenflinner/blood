@@ -315,7 +315,7 @@ threshold the VM traces rows reachable from registers, compacts them in
 allocation order and remaps handles, frame marks and the world boundary.
 Shared row writes also schedule a sweep after copying 1,048,576 cells.
 This accounts for large dictionaries even when the row count stays low.
-Live values may hold 4,194,304 cells and 67,108,864 bytes of text. A check that
+Live values may hold 12,582,912 cells and 67,108,864 bytes of text. A check that
 passes a limit fails with "memory budget exhausted", well before the memory of a
 Wasm instance ends. The VM drops the rows that the check made, and the next check
 runs. A top-level line that passes a limit stops the run. The instance can run
