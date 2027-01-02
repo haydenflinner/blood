@@ -93,6 +93,33 @@ fn total() -> int { later.len() }
 let later = [1]
 later.add(2)
 check first == 1`],
+    // The value of each `b` rests on a value that code no call names changes before its line.
+    ["`b` is read before its line has run", `pact Bump { fn bump(inout self); fn twice(inout self) { self.bump(); self.bump(); } }
+struct C { n: int }
+impl Bump for C { fn bump(inout self) { self.n = self.n + 1; } }
+let c = C { n = 0 }
+fn early() -> int { b }
+early()
+c.twice()
+let b = c.n`],
+    ["`b` is read before its line has run", `let log: [str] = []
+struct V { n: int }
+impl Add for V { type Out = V; fn add(self, o: V) -> V { log.push("add"); V { n = self.n + o.n } } }
+fn early() -> int { b.n }
+early()
+let b = V { n = 1 } + V { n = 2 }`],
+    ["`b` is read before its line has run", `let n = 0
+struct V { k: int }
+impl Show for V { fn show(self) -> str { n = n + 1; f"V{n}" } }
+fn early() -> str { b }
+early()
+let b = f"{V { k = 2 }}"`],
+    ["`b` is read before its line has run", `let n = 0
+struct V { k: int }
+impl Eq for V { fn eq(self, o: V) -> bool { n = n + 1; self.k == o.k } }
+fn early() -> bool { b }
+early()
+let b = V { k = 2 } == V { k = 2 }`],
 ];
 for (const [why, source] of stops) {
     const result = evaluate.report(source);

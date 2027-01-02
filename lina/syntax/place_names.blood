@@ -1,0 +1,127 @@
+namespace lina.syntax
+
+// `let p = &s[i]` names a place: `p` reads it, `p = v` writes it and `p.remove()` takes it out.
+// A place is not a value in Lina′, so the parser writes the place out wherever the name stands.
+// Each index is worked out once, at the `let`, into a name that no program can write.
+
+/// Writes out each place that a `let` of a block names. `stmts` is the whole block, whose last
+/// node is the last of `m`.
+priv fn name_places(mut m: Module, mut stmts: Vec<StmtId>) fails { Error } {
+    let out: Vec<StmtId> = []
+    let found = false
+    for s in stmts {
+        if m.stmt(s).kind is .Let { name, value, unwrap: false, otherwise: .None, .. } && m.expr(value).kind is .Unary { op: .Borrow, operand } {
+            found = true
+            let named = name.clone()
+            pin_indexes(mut m, operand, mut out)
+            write_out_place(mut m, named, operand, value)?
+        } else { out.push(s) }
+    }
+    if found { stmts = out }
+}
+
+/// Moves each index of `place` that is not a plain number into a `let` of its own in `out`.
+priv fn pin_indexes(mut m: Module, place: ExprId, mut out: Vec<StmtId>) {
+    match m.expr(place).kind {
+        .Field { base, .. } | .Unwrap(base) => pin_indexes(mut m, base, mut out)
+        .Index { base, index } => {
+            pin_indexes(mut m, base, mut out)
+            let each: Vec<ExprId> = if m.expr(index).kind is .Tuple(parts) { parts.clone() } else { [index] }
+            for id in each {
+                let kind = m.expr(id).kind.clone()
+                let at = m.expr(id).span
+                if kind is .Int(_) || kind is .Str(_) || kind is .PostfixGlyph { .. } { continue }
+                let name = "__lina_at_${id.raw}"
+                let value = m.add_expr(move kind, at)
+                out.push(m.add_stmt(.Let { name: name.clone(), ty: .None, value, unwrap: false, otherwise: .None }, at))
+                m.exprs[id.raw].kind = .Name(name)
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Replaces `name` with a copy of `place` in all code of the block after the expression `value`.
+priv fn write_out_place(mut m: Module, name: str, place: ExprId, value: ExprId) fails { Error } {
+    let .Some(root) = place_root(m, place) else {
+        fail Error { at: m.expr(value).span, message: "`&` names a place: a variable, or a field or an item of one" }
+    }
+    let from = m.expr(value).span.end
+    for st in m.stmts {
+        if st.span.start < from { continue }
+        let binds = match st.kind {
+            .Let { name: other, .. } => other == name
+            .For { binders, .. } | .ForCollect { binders, .. } => binders.contains(name)
+            _ => false
+        }
+        if binds { fail Error { at: st.span, message: "`$name` names a place here already: give this one another name" } }
+        if st.kind is .Assign { target, op: .None, .. } && m.expr(target).kind is .Name(n) && n == root && root != name && place != target {
+            fail Error { at: st.span, message: "`$root` gets a new value here while `$name` names a part of the old one: write `$name` out, or assign to the parts" }
+        }
+    }
+    for i in (value.raw.to_u64() + 1)..m.exprs.len() {
+        if m.exprs[i].kind is .Name(n) && n == name {
+            let at = m.exprs[i].span
+            m.exprs[i].kind = copy_place(mut m, place, at)
+        }
+    }
+}
+
+priv fn place_root(m: Module, place: ExprId) -> Option<str> {
+    match m.expr(place).kind {
+        .Name(n) => .Some(n.clone())
+        .Field { base, .. } | .Index { base, .. } | .Unwrap(base) => place_root(m, base)
+        _ => .None
+    }
+}
+
+/// A copy of `place`, whose parts all stand at `at`. Two reads never share a node.
+priv fn copy_place(mut m: Module, place: ExprId, at: Span) -> ExprKind {
+    match m.expr(place).kind.clone() {
+        .Field { base, name } => .Field { base: copy_part(mut m, base, at), name }
+        .Index { base, index } => {
+            let owner = copy_part(mut m, base, at)
+            .Index { base: owner, index: copy_part(mut m, index, at) }
+        }
+        .Unwrap(base) => .Unwrap(copy_part(mut m, base, at))
+        .Tuple(parts) => {
+            let out: Vec<ExprId> = []
+            for part in parts { out.push(copy_part(mut m, part, at)) }
+            .Tuple(out)
+        }
+        .PostfixGlyph { op, operand } => .PostfixGlyph { op, operand: copy_part(mut m, operand, at) }
+        kind => kind
+    }
+}
+
+priv fn copy_part(mut m: Module, part: ExprId, at: Span) -> ExprId {
+    let kind = copy_place(mut m, part, at)
+    m.add_expr(move kind, at)
+}
+
+/// Writes the value of each `let` before the `yield` of an `inout` arm where the place uses it:
+/// `inout { let n = self.node_at(i); yield self.nodes[n].v }` lends one place. A name that the
+/// place does not use exactly once stays, and the checker refuses the arm.
+priv fn inline_arm_lets(mut m: Module, arm: BlockId) {
+    let stmts = m.block(arm).stmts.clone()
+    if stmts.len() < 2 || m.block(arm).tail is .Some(_) { return }
+    if !(m.stmt(stmts[stmts.len() - 1]).kind is .Yield(_)) { return }
+    let kept: Vec<StmtId> = []
+    for s in stmts {
+        let .Let { name, value, unwrap: false, otherwise: .None, .. } = m.stmt(s).kind else {
+            kept.push(s)
+            continue
+        }
+        let uses: Vec<u64> = []
+        for i in (value.raw.to_u64() + 1)..m.exprs.len() {
+            if m.exprs[i].kind is .Name(n) && n == name { uses.push(i) }
+        }
+        if uses.len() != 1 {
+            kept.push(s)
+            continue
+        }
+        let kind = m.expr(value).kind.clone()
+        m.exprs[uses[0]].kind = kind
+    }
+    m.blocks[arm.raw].stmts = kept
+}

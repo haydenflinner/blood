@@ -74,9 +74,14 @@ Rules worth knowing:
 - `subscript steps(n: int) -> int { .. yield i .. }` is a function that returns the list of what it yields, so its body must end. In an `impl`, `subscript live() -> T` is read as `s.live`, and `subscript nth(i: int) -> T` as `s.nth[i]`. These only read. With arms it can also write and remove: `subscript ball(id: int) -> Ball { inout { yield self.balls[id]; } remove { .. } }` takes `w.ball[3].x = 1`, `bump(&w.ball[3])` and `w.ball[3].remove()`. A subscript can take several indexes, `g[r, c]` and `g.cell[r, c]`. One with no end, such as `subscript fibs() { while true { .. yield a } }`, is not supported.
 - `xs[0←]` (or `xs[0↑]`) counts from the end of a list, text or span, so it is the last item, and `xs[i→]` is `xs[i]`. It can be read, written and lent. `xs[i].remove()` takes one item out of a list and returns it, unless the item has a method `remove`.
 - A closure called by its name reads the locals around it as they are at the call. A closure kept as a value (stored, returned, or put in a list) holds its own copy of them, so `lina check` refuses a later change to one of them.
-- `px` is a pixel with no space of its own. It meets `spx` (screen) and `wpx` (world) in arithmetic and in a typed slot, and the result is in the space that the other side names. `spx` and `wpx` never meet.
+- `px` is a pixel with no space of its own. It meets `spx` (screen) and `wpx` (world) in arithmetic and in a typed slot, and the result is in the space that the other side names. Next to `→` or `↓` it takes that direction too; next to `←` or `↑`, write the direction. `spx` and `wpx` never meet.
 - `impl Ord for T` decides `<`, `sorted()` and `sorted_by(..)`. The VM refuses `min`, `max` and orders of a tuple or record that holds such a type.
 - `impl Arbitrary for T` brings in the pact from `std::arb` with `int::gen(size)` and `float::gen(size)`.
+- `let p = &s.balls[i]` in a function names a place: `p.x = 1` changes the ball, and `i` is read once, at the `let`. A plain `let` copies.
+- `xs.shuffle()` puts a list in a random order with the draws of `int::random`, so `with Random = Random::seeded(7) { .. }` repeats it.
+- `check assoc |a, b, c| (a + b) + c == a + (b + c)` in a pact is a law. Each type that implements the pact gets one check for each law, named `law Add for V: assoc, ..`, which tries the values of its `Arbitrary`, its `samples()`, or values made from its fields. A law that fails shows the values that break it.
+- `check a, b` is two checks.
+- `std::debug` tells where a call stands: `debug::caller_line(1)!` in a function is the line of the call to it, and `debug::srcfile(0)!` is the text of the file.
 - `lina test` goes on after a check that does not hold, and shows what the program printed.
 
 Unit types and glued literal suffixes can group factors, as in `m^3/(kg*s^2)`
@@ -90,6 +95,7 @@ a decimal slot takes its value and scale from the literal, so `let price: dec = 
 keeps two fractional digits. For example, `check price + 2.20 == 3.30` compares the
 exact values. A quotient is rounded half to even to 28 significant digits, or to as many as
 the longer operand has, so `a * b / b == a` holds for numbers of any length.
+In an f-string a decimal with a unit shows both: with `let price: dec<usd/lb> = 1.10usd/lb`, the text `f"{price}"` is `1.10 usd/lb`.
 
 ## Compiler tables
 

@@ -10,7 +10,9 @@ for (const [name, count] of [["float_equality", 8], ["pact_values", 7], ["free_s
     ["csv_laws", 40], ["html_laws", 54], ["url_laws", 91], ["xml_laws", 73],
     ["cron_laws", 49], ["sse_laws", 34], ["fuzzy_laws", 35], ["inflate_laws", 22], ["image_laws", 24], ["decimal_div_laws", 11], ["explore_channels", 22], ["generic_set_laws", 9],
     ["nested_match_names", 19], ["late_constants", 7], ["dict_bare_keys", 7], ["arrow_index", 14], ["named_subscripts", 23],
-    ["late_values", 7], ["gather_index", 10], ["lent_record_alias", 17], ["pixel_spaces", 21]]) {
+    ["late_values", 7], ["gather_index", 10], ["lent_record_alias", 17], ["pixel_spaces", 24],
+    ["place_names", 6], ["subscript_beside_field", 6], ["for_fields_key_text", 1], ["call_site", 6], ["list_shuffle", 4], ["opp_ends", 7],
+    ["pact_method_changes", 1], ["pact_law_names", 10], ["decimal_quantities", 11]]) {
     const result = evaluate.report(readFileSync(new URL(`../examples/${name}.lina`, import.meta.url), "utf8"));
     assert.equal(result.ok, true, `${name}: ${JSON.stringify(result)}`);
     assert.equal(result.checks_passed, count, name);

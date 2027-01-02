@@ -1,0 +1,457 @@
+namespace lina.load
+
+// The values that the laws of a pact try, and the smallest of them that breaks a law. Each impl
+// of the root file that has laws to keep gets these functions, written as Lina and added to that
+// file before the files merge, so names resolve as they do at the impl:
+//
+//     fn __law_list_Card() -> [Card] { .. }               // only when nobody wrote the list
+//     fn __law_run_7_0_Flip_0(law: (Card, Card) -> bool) -> str { .. }
+//
+// The second one tries the law on every choice of samples and answers "", or names the values
+// that break it. A drawn list comes from one fixed seed, so a check that fails names the same
+// values in each run.
+
+priv const INT_SAMPLES: str = "[0, 1, -2, 7]"
+priv const FLOAT_SAMPLES: str = "[0.0, 1.0, -2.5, 0.5, 3.0]"
+priv const STR_SAMPLES: str = "[\"\", \"a\", \"hello\"]"
+
+/// The `size` that a drawn sample is made at: numbers lie within it, and strings and lists are no longer.
+priv const DRAW_SIZE: u64 = 12
+
+/// The steps after which shrinking stops, for a `shrink` that goes round in circles.
+priv const SHRINK_STEPS: u64 = 4096
+
+/// How many samples to draw for a law of `params` values. Every choice of them is tried, so a
+/// law of three values gets fewer.
+priv fn draw_count(params: u64) -> u64 {
+    if params < 3 { 24 } else if params == 3 { 8 } else { 4 }
+}
+
+/// A type without parameters whose values can be made from its fields.
+priv enum Shape {
+    Record(Vec<(str, lina.syntax.TypeId)>)
+    Choice(Vec<(str, Vec<(Option<str>, lina.syntax.TypeId)>)>)
+}
+
+/// What the program itself says about its types, without the files of the standard library.
+priv struct SampleTypes {
+    /// The file that declares each type. A field's type is a node of that file's module.
+    priv modules: Vec<lina.syntax.Module> = []
+    priv home: Map<str, u64> = Map.new()
+    priv shapes: Map<str, Shape> = Map.new()
+    /// Every declared type, generic ones too, and every declared pact.
+    priv declared: Set<str> = Set.new()
+    priv pacts: Set<str> = Set.new()
+    /// Types with `fn samples()`, and with `impl Arbitrary`.
+    priv listed: Set<str> = Set.new()
+    priv drawn: Set<str> = Set.new()
+    /// Whether the pact `Arbitrary` of this program has `shrink`.
+    priv shrinks: bool = true
+}
+
+priv fn field_types(m: lina.syntax.Module, fields: [lina.syntax.FieldDef]) -> Vec<(str, lina.syntax.TypeId)> {
+    let out: Vec<(str, lina.syntax.TypeId)> = []
+    for f in fields { out.push((f.name.clone(), f.ty)) }
+    out
+}
+
+priv fn variant_types(m: lina.syntax.Module, v: lina.syntax.VariantDef) -> Vec<(Option<str>, lina.syntax.TypeId)> {
+    let out: Vec<(Option<str>, lina.syntax.TypeId)> = []
+    for id in v.payload { out.push((.None, id)) }
+    for f in v.named_fields { out.push((.Some(f.name.clone()), f.ty)) }
+    out
+}
+
+/// Adds what `m` declares. The first file that declares a name keeps it.
+priv fn collect_types(mut t: SampleTypes, m: lina.syntax.Module) {
+    let here = t.modules.len()
+    for item in m.items {
+        match item {
+            .Struct(s) => {
+                if !t.declared.insert(s.name.clone()) || !s.type_params.is_empty() { continue }
+                t.home.insert(s.name.clone(), here)
+                t.shapes.insert(s.name.clone(), .Record(field_types(m, s.fields)))
+            }
+            .Enum(e) => {
+                if !t.declared.insert(e.name.clone()) || !e.type_params.is_empty() { continue }
+                let variants: Vec<(str, Vec<(Option<str>, lina.syntax.TypeId)>)> = []
+                for v in e.variants { variants.push((v.name.clone(), variant_types(m, v))) }
+                t.home.insert(e.name.clone(), here)
+                t.shapes.insert(e.name.clone(), .Choice(variants))
+            }
+            .Fn(f) => {
+                if f.name == "samples" && f.owner is .Some(owner) && f.pact.is_none() && f.params.is_empty() { let _ = t.listed.insert(owner.clone()) }
+            }
+            .PactImpl(def) => {
+                if last_segment(def.pact) == "Arbitrary" && def.type_params.is_empty() { let _ = t.drawn.insert(def.target.clone()) }
+            }
+            .Pact(p) => {
+                let _ = t.pacts.insert(p.name.clone())
+                if p.name == "Arbitrary" {
+                    t.shrinks = p.members.any { member => member is .Fn(f) && f.name == "shrink" }
+                }
+            }
+            _ => {}
+        }
+    }
+    t.modules.push(m.clone())
+}
+
+/// The samples to write out for `target`: those of a plain type, or the variants of an enum
+/// that holds no data.
+priv fn fixed_samples(t: SampleTypes, target: str) -> Option<str> {
+    match target {
+        "int" => return .Some(INT_SAMPLES)
+        "float" => return .Some(FLOAT_SAMPLES)
+        "bool" => return .Some("[false, true]")
+        "str" => return .Some(STR_SAMPLES)
+        _ => {}
+    }
+    let .Some(.Choice(variants)) = t.shapes.get_view(target) else { return .None }
+    if variants.is_empty() || variants.any({ v => !v.1.is_empty() }) { return .None }
+    let names: Vec<str> = []
+    for v in variants { names.push("$target::${v.0}") }
+    .Some("[${std.text.join(names, ", ")}]")
+}
+
+priv fn is_plain(name: str) -> bool {
+    name == "int" || name == "float" || name == "bool" || name == "str"
+}
+
+/// Writes the functions that draw and shrink values, each one time.
+priv struct SampleWriter {
+    priv types: SampleTypes
+    /// Whether a run names the values that break a law, and draws values for a type without a list.
+    priv shows_values: bool
+    priv text: str = ""
+    priv done: Set<str> = Set.new()
+    /// Counts names, so nested ones do not hide each other.
+    priv names: u64 = 0
+}
+
+/// Whether values of `ty` can be made. `open` holds the types being looked into, and `carried`
+/// says that a `?` or a list stands around `ty`, where a type may hold itself.
+priv fn can_draw(t: SampleTypes, home: u64, ty: lina.syntax.TypeId, mut open: Vec<str>, carried: bool) -> bool {
+    match t.modules[home].type_expr(ty).kind.clone() {
+        .Name(name) => can_draw_named(t, name, mut open, carried)
+        .Nullable(inner) | .List(inner) => can_draw(t, home, inner, mut open, true)
+        .Tuple(parts) => {
+            for part in parts { if !can_draw(t, home, part, mut open, carried) { return false } }
+            !parts.is_empty()
+        }
+        _ => false
+    }
+}
+
+priv fn can_draw_named(t: SampleTypes, name: str, mut open: Vec<str>, carried: bool) -> bool {
+    if is_plain(name) || t.drawn.contains(name) { return true }
+    let .Some(shape) = t.shapes.get_view(name) else { return false }
+    if open.contains(name) { return carried || shape is .Choice(_) }
+    let home = t.home.get_cloned(name) ?? 0
+    open.push(name.clone())
+    let ok = match shape {
+        .Record(fields) => {
+            let all = true
+            for f in fields {
+                // A field of a tuple struct has a number for a name, and no literal names it.
+                all = all && !std.text.is_ascii_digit(f.0.byte(0)) && can_draw(t, home, f.1, mut open, false)
+            }
+            all
+        }
+        .Choice(variants) => {
+            let all = variants.any { v => is_ground(t, home, v.1) }
+            for v in variants {
+                for part in v.1 { all = all && can_draw(t, home, part.1, mut open, false) }
+            }
+            all
+        }
+    }
+    open.truncate(open.len() - 1)
+    ok
+}
+
+/// Whether a variant needs no value of another type that this file draws, so drawing can end in it.
+priv fn is_ground(t: SampleTypes, home: u64, parts: [(Option<str>, lina.syntax.TypeId)]) -> bool {
+    parts.all { part => is_ground_type(t, home, part.1) }
+}
+
+priv fn is_ground_type(t: SampleTypes, home: u64, ty: lina.syntax.TypeId) -> bool {
+    match t.modules[home].type_expr(ty).kind {
+        .Name(name) => is_plain(name) || t.drawn.contains(name)
+        .Nullable(_) | .List(_) => true
+        .Tuple(parts) => parts.all { part => is_ground_type(t, home, part) }
+        _ => false
+    }
+}
+
+priv fn SampleWriter.fresh(mut w: SampleWriter) -> u64 {
+    w.names += 1
+    w.names
+}
+
+/// An expression that draws a value of `ty` at the size `size`.
+priv fn SampleWriter.draw(mut w: SampleWriter, home: u64, ty: lina.syntax.TypeId, size: str) -> str {
+    match w.types.modules[home].type_expr(ty).kind.clone() {
+        .Name(name) => w.draw_named(name, size)
+        .Nullable(inner) => {
+            let value = w.draw(home, inner, "($size - 1)")
+            "if $size <= 0 || int::random(3) == 0 { null } else { $value }"
+        }
+        .List(inner) => {
+            let shown = w.types.modules[home].show_type(inner)
+            let value = w.draw(home, inner, "($size - 1)")
+            let n = w.fresh()
+            "{ let __v$n: [$shown] = []; for __i$n in 0..int::random($size.max(0) + 1) { __v$n.push($value) } __v$n }"
+        }
+        .Tuple(parts) => {
+            let values: Vec<str> = []
+            for part in parts { values.push(w.draw(home, part, size)) }
+            "(${std.text.join(values, ", ")})"
+        }
+        _ => "null"
+    }
+}
+
+priv fn SampleWriter.draw_named(mut w: SampleWriter, name: str, size: str) -> str {
+    match name {
+        "int" => "(int::random(2 * $size + 1) - $size)"
+        "float" => "(float::random(2.0 * $size.to_float() + 1.0) - $size.to_float())"
+        "bool" => "(int::random(2) == 1)"
+        "str" => {
+            let n = w.fresh()
+            "{ let __s$n = \"\"; for __i$n in 0..int::random($size + 1) { let __j$n = int::random(24); __s$n = __s$n + \"abcd efgh ijkl mnop 0123\"[__j$n..__j$n + 1] } __s$n }"
+        }
+        _ => {
+            if w.types.drawn.contains(name) { return "$name::gen($size)" }
+            w.write_draw(name)
+            // Each step into another type makes the size smaller, so a type that holds itself ends.
+            "__law_draw_$name($size - 1)"
+        }
+    }
+}
+
+/// `E::V`, `E::V(..)` or `E::V { .. }` with the given values.
+priv fn variant_text(owner: str, name: str, parts: [(Option<str>, lina.syntax.TypeId)], values: [str]) -> str {
+    if parts.is_empty() { return "$owner::$name" }
+    let out: Vec<str> = []
+    for i in 0..parts.len() {
+        out.push(if parts[i].0 is .Some(field) { "$field: ${values[i]}" } else { values[i].clone() })
+    }
+    let inside = std.text.join(out, ", ")
+    if parts[0].0.is_some() { "$owner::$name { $inside }" } else { "$owner::$name($inside)" }
+}
+
+priv fn SampleWriter.write_draw(mut w: SampleWriter, name: str) {
+    if !w.done.insert("draw $name") { return }
+    let home = w.types.home.get_cloned(name) ?? return
+    let shape = w.types.shapes.get_cloned(name) ?? return
+    let body = match shape {
+        .Record(fields) => {
+            let inits: Vec<str> = []
+            for f in fields { inits.push("${f.0}: ${w.draw(home, f.1, "__size")}") }
+            "$name { ${std.text.join(inits, ", ")} }"
+        }
+        .Choice(variants) => {
+            let arms: Vec<str> = []
+            let ground: Vec<str> = []
+            for i in 0..variants.len() {
+                let (variant, parts) = variants[i]
+                let values: Vec<str> = []
+                for part in parts { values.push(w.draw(home, part.1, "__size")) }
+                if is_ground(w.types, home, parts) { ground.push("$i") }
+                let pick = if i + 1 == variants.len() { "_" } else { "$i" }
+                arms.push("$pick => ${variant_text(name, variant, parts, values)}")
+            }
+            "let __ends = [${std.text.join(ground, ", ")}]; let __pick = if size <= 0 { __ends[int::random(${ground.len()})] } else { int::random(${variants.len()}) }; match __pick { ${std.text.join(arms, ", ")} }"
+        }
+    }
+    w.text.push("fn __law_draw_$name(size: int) -> $name { let __size = size.max(0); $body }\n")
+}
+
+/// An expression for the list of simpler values than `subject`, or `.None` when `ty` has none.
+priv fn SampleWriter.shrink(mut w: SampleWriter, home: u64, ty: lina.syntax.TypeId, subject: str) -> Option<str> {
+    match w.types.modules[home].type_expr(ty).kind.clone() {
+        .Name(name) => w.shrink_named(name, subject)
+        .Nullable(_) | .List(_) | .Tuple(_) => .Some("${w.write_shape(home, ty)}($subject)")
+        _ => .None
+    }
+}
+
+priv fn SampleWriter.shrink_named(mut w: SampleWriter, name: str, subject: str) -> Option<str> {
+    if is_plain(name) {
+        w.write_plain_shrink(name)
+        return .Some("__law_shrink_$name($subject)")
+    }
+    if w.types.drawn.contains(name) { return if w.types.shrinks { .Some("$subject.shrink()") } else { .None } }
+    if !w.types.shapes.contains(name) { return .None }
+    w.write_shrink(name)
+    .Some("__law_shrink_$name($subject)")
+}
+
+priv fn SampleWriter.write_plain_shrink(mut w: SampleWriter, name: str) {
+    if !w.done.insert("shrink $name") { return }
+    w.text.push(match name {
+        "int" => "fn __law_shrink_int(v: int) -> [int] { let out: [int] = []; if v != 0 { out.push(0) } let half = v div 2; while half != 0 { out.push(v - half); half = half div 2 } out }\n"
+        "float" => "fn __law_shrink_float(v: float) -> [float] { let out: [float] = []; if v != 0.0 { out.push(0.0) } let half = v / 2.0; while half != 0.0 && half != v && out.len() < 20 { out.push(v - half); half = half / 2.0 } out }\n"
+        "bool" => "fn __law_shrink_bool(v: bool) -> [bool] { if v { [false] } else { [] } }\n"
+        _ => "fn __law_shrink_str(v: str) -> [str] { let out: [str] = []; if v != \"\" { out.push(\"\") } let n = v.len() div 2; while n > 0 { out.push(v.chars()[0..n.min(v.chars().len())].join(\"\")); n = n div 2 } out }\n"
+    })
+}
+
+/// The values of `parts` with the one at `at` replaced by `__c`.
+priv fn with_one(values: [str], at: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..values.len() { out.push(if i == at { "__c" } else { values[i].clone() }) }
+    out
+}
+
+priv fn SampleWriter.write_shrink(mut w: SampleWriter, name: str) {
+    if !w.done.insert("shrink $name") { return }
+    let home = w.types.home.get_cloned(name) ?? return
+    let shape = w.types.shapes.get_cloned(name) ?? return
+    let body = ""
+    match shape {
+        .Record(fields) => {
+            for f in fields {
+                let .Some(list) = w.shrink(home, f.1, "v.${f.0}") else { continue }
+                body.push("for __c in $list { out.push($name { ${f.0}: __c, ..v }) } ")
+            }
+        }
+        .Choice(variants) => {
+            let arms: Vec<str> = []
+            for v in variants {
+                let (variant, parts) = v
+                if parts.is_empty() {
+                    body.push("if v != $name::$variant { out.push($name::$variant) } ")
+                    continue
+                }
+                let binds: Vec<str> = []
+                for i in 0..parts.len() { binds.push("__p$i") }
+                let loops = ""
+                for i in 0..parts.len() {
+                    let .Some(list) = w.shrink(home, parts[i].1, binds[i]) else { continue }
+                    loops.push("for __c in $list { out.push(${variant_text(name, variant, parts, with_one(binds, i))}) } ")
+                }
+                if !loops.is_empty() { arms.push("${variant_text(name, variant, parts, binds)} => { $loops }") }
+            }
+            if !arms.is_empty() {
+                let rest = if arms.len() < variants.len() { ", _ => {}" } else { "" }
+                body.push("match v { ${std.text.join(arms, ", ")}$rest } ")
+            }
+        }
+    }
+    w.text.push("fn __law_shrink_$name(v: $name) -> [$name] { let out: [$name] = []; ${body}out }\n")
+}
+
+/// Writes the function that shrinks a `T?`, a list or a tuple, and gives its name.
+priv fn SampleWriter.write_shape(mut w: SampleWriter, home: u64, ty: lina.syntax.TypeId) -> str {
+    let shown = w.types.modules[home].show_type(ty)
+    let index = 0u64
+    for key in w.done.items_view() {
+        if key.starts_with("shape ") {
+            if key.ends_with(" $shown") { return "__law_shape_${key[6..key.find_from(" ", 6) ?? key.len()]}" }
+            index += 1
+        }
+    }
+    let _ = w.done.insert("shape $index $shown")
+    let body = match w.types.modules[home].type_expr(ty).kind.clone() {
+        .Nullable(inner) => {
+            let rest = if w.shrink(home, inner, "__x") is .Some(list) {
+                "for __c in $list { let __w: $shown = __c; out.push(__w) } "
+            } else { "" }
+            "if let __x? = v { out.push(null); $rest} "
+        }
+        .List(inner) => {
+            let rest = if w.shrink(home, inner, "v[__i]") is .Some(list) {
+                "for __i in 0..v.len() { for __c in $list { out.push(v[0..__i] + [__c] + v[__i + 1..v.len()]) } } "
+            } else { "" }
+            "if v.len() > 0 { out.push([]) } for __i in 0..v.len() { out.push(v[0..__i] + v[__i + 1..v.len()]) } $rest"
+        }
+        .Tuple(parts) => {
+            let values: Vec<str> = []
+            for i in 0..parts.len() { values.push("v.$i") }
+            let loops = ""
+            for i in 0..parts.len() {
+                let .Some(list) = w.shrink(home, parts[i], values[i]) else { continue }
+                loops.push("for __c in $list { out.push((${std.text.join(with_one(values, i), ", ")})) } ")
+            }
+            loops
+        }
+        _ => ""
+    }
+    w.text.push("fn __law_shape_$index(v: $shown) -> [$shown] { let out: [$shown] = []; ${body}out }\n")
+    "__law_shape_$index"
+}
+
+/// A string literal of Lina with the text `s`.
+priv fn quoted(s: str) -> str {
+    let out = "\""
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push("\\\\")
+            '"' => out.push("\\\"")
+            '\n' => out.push("\\n")
+            _ => std.text.push_char(mut out, ch)
+        }
+    }
+    out.push("\"")
+    out
+}
+
+/// Writes the function `name`, which tries `law` on the samples of `target`. False when there
+/// are no samples and none can be made.
+priv fn write_run(mut w: SampleWriter, name: str, target: str, law: lina.syntax.PactLaw) -> bool {
+    let open: Vec<str> = []
+    let drawable = w.shows_values && can_draw_named(w.types, target, mut open, false)
+    let samples = if fixed_samples(w.types, target) is .Some(list) { list } else if w.types.listed.contains(target) {
+        "$target::samples()"
+    } else if drawable {
+        if w.done.insert("list $target") {
+            let one = if w.types.drawn.contains(target) { "$target::gen($DRAW_SIZE)" } else {
+                w.write_draw(target)
+                "__law_draw_$target($DRAW_SIZE)"
+            }
+            w.text.push("fn __law_list_$target(n: int) -> [$target] { let out: [$target] = []; for __i in 0..n { out.push($one) } out }\n")
+        }
+        "with Random = Random::seeded(1592614637) { __law_list_$target(${draw_count(law.params.len())}) }"
+    } else { return false }
+    let shrinker: Option<str> = if drawable { w.shrink_named(target, "__w") } else { .None }
+    let types: Vec<str> = []
+    let holes: Vec<str> = []
+    let loops = ""
+    let ends = ""
+    for p in law.params {
+        types.push(target.clone())
+        holes.push("$p = {$p}")
+        loops.push("for $p in __all { ")
+        ends.push("} ")
+    }
+    let shrinking = ""
+    if shrinker is .Some(list) {
+        // Each value in turn gives way to the first simpler one that still breaks the law.
+        let steps = ""
+        for i in 0..law.params.len() {
+            let p = law.params[i]
+            let args = law.params.clone()
+            args[i] = "__c"
+            steps.push("let __w = $p; for __c in $list { if __c != __w && !law(${std.text.join(args, ", ")}) { $p = __c; __again = true; break } } ")
+        }
+        shrinking = "let __again = true; let __left = $SHRINK_STEPS; while __again && __left > 0 { __again = false; __left -= 1; $steps} "
+    }
+    let rebound = ""
+    for p in law.params { rebound.push("let $p = $p; ") }
+    let says = quoted("the law `|${std.text.join(law.params, ", ")}| ${law.body_text}` fails for ")
+    let values = if w.shows_values { "f\"${std.text.join(holes, ", ")}\"" } else { "\"some values\"" }
+    w.text.push("fn $name(law: (${std.text.join(types, ", ")}) -> bool) -> str { let __all = $samples; ${loops}if !law(${std.text.join(law.params, ", ")}) { $rebound${shrinking}return $says + $values } $ends\"\" }\n")
+    true
+}
+
+/// Adds the functions in `text` to `m`, as if `text` started at `at` in the source.
+priv fn add_written(mut m: lina.syntax.Module, text: str, at: u32) fails { lina.syntax.Error } {
+    let made = lina.syntax.parse(text)?
+    let ctx = MergeCtx { span_base: at, ..append_ctx(m.marks(), lina.syntax.NodeMarks {}) }
+    copy_nodes(mut m, made, ctx, lina.syntax.NodeMarks {}, made.marks(), Set.new())
+    for item in made.items {
+        if item is .Fn(f) { m.items.push(.Fn(remap_fn(ctx, f, false))) }
+    }
+}
