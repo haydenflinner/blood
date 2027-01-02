@@ -108,7 +108,10 @@ LINA_BIN="$exe" tools/lina run --json host/web/memex/journalrules.lina
 printf 'check 1 == 1\n' | "$exe" run --json -
 ```
 
-`run` preserves program stdout and routes `sys::eprint` to stderr.
+`run` preserves program stdout and routes `sys::eprint` to stderr. The Wasm
+VM does the same, also through `std::sys`: the text comes back in the
+result's `stderr`. A `std::sys` function that needs a system, such as
+`std::sys::pid`, is refused there when the program is compiled.
 The bare file mode also prints a check count. JSON mode emits a line
 for each print or check and a final result. Printed scalar values carry
 JSON types. Other values keep their display text. VM diagnostic codes,
