@@ -6,40 +6,67 @@ priv fn emit_subscript_place(
     c: lina.check.Checked,
     sub: lina.check.SubscriptInfo,
     place_id: lina.syntax.ExprId,
+    base: lina.syntax.ExprId,
     base_text: str,
-    idx_text: str,
+    idx: [(lina.syntax.ExprId, str)],
     depth: u64,
 ) -> str {
     match m.expr(place_id).kind {
         .Name(n) => {
-            if n == "self" {
-                base_text
-            } else if sub.params.len() > 0 && n == sub.params[0].name {
-                idx_text
-            } else {
-                ident(n)
-            }
+            if n == "self" { return base_text.clone() }
+            for i in 0..idx.len() { if n == sub.params[i].name { return idx[i].1.clone() } }
+            ident(n)
         }
-        .Field { base, name } => {
-            let b = emit_subscript_place(mut o, m, c, sub, base, base_text, idx_text, depth)
-            "$b.${field_ident(c.expr_ty[base.raw], name)}"
+        .Field { base: inner, name } => {
+            let b = emit_subscript_place(mut o, m, c, sub, inner, base, base_text, idx, depth)
+            "$b.${field_ident(c.expr_ty[inner.raw], name)}"
         }
-        .Index { base, index } => {
-            let b = emit_subscript_place(mut o, m, c, sub, base, base_text, idx_text, depth)
-            let i = emit_subscript_place(mut o, m, c, sub, index, base_text, idx_text, depth)
+        .Index { base: items, index } if c.expr_subscripts.lookup(place_id.raw) is .None && !(c.unwrap_refined(c.expr_ty[items.raw]) is .Dict(_, _)) => {
+            let b = emit_subscript_place(mut o, m, c, sub, items, base, base_text, idx, depth)
+            let i = emit_subscript_place(mut o, m, c, sub, index, base, base_text, idx, depth)
+            if c.edge_index.lookup(index.raw) is .Some(_) { return "$b[lina.rt.from_end($b.len(), $i)]" }
             "$b[$i.to_u64()]"
         }
-        _ => expr(mut o, m, c, place_id, false, depth)
+        _ => {
+            // `self` and the parameters stand for the caller's expressions inside a computed index.
+            let saved = o.var_overrides.clone()
+            let within = m.expr(place_id).span
+            for i in 0..m.exprs.len() {
+                let e = m.exprs[i]
+                let .Name(n) = e.kind else { continue }
+                if e.span.start < within.start || e.span.end > within.end { continue }
+                let id = i.to_u32()
+                if n == "self" {
+                    o.var_overrides.insert(id, VarOverride { name: base_text.clone(), ty: c.expr_ty[base.raw].clone() })
+                }
+                for p in 0..idx.len() {
+                    if n == sub.params[p].name { o.var_overrides.insert(id, VarOverride { name: idx[p].1.clone(), ty: c.expr_ty[idx[p].0.raw].clone() }) }
+                }
+            }
+            let text = expr(mut o, m, c, place_id, false, depth)
+            o.var_overrides = saved
+            "($text)"
+        }
     }
+}
+
+/// The index expressions of a use of `sub` with their Blood text, one for each parameter.
+priv fn subscript_arg_texts(mut o: Out, m: lina.syntax.Module, c: lina.check.Checked, sub: lina.check.SubscriptInfo, index: lina.syntax.ExprId, depth: u64) -> Vec<(lina.syntax.ExprId, str)> {
+    let texts: Vec<(lina.syntax.ExprId, str)> = []
+    for arg in lina.check.subscript_args(m, sub, index) ?? [] { texts.push((arg, expr(mut o, m, c, arg, false, depth))) }
+    texts
 }
 
 priv fn subscript_prefix(c: lina.check.Checked, sub: lina.check.SubscriptInfo, base_ty: lina.check.Ty) -> str {
     if base_ty is .GenericStruct { idx, args } {
-        if c.mono_struct_name(idx, args) is .Some(mname) {
-            return "__sub_${ident(mname)}"
-        }
+        if c.mono_struct_name(idx, args) is .Some(mname) { return subscript_fn_prefix(sub, mname) }
     }
-    "__sub_${ident(c.structs[sub.owner].name)}"
+    subscript_fn_prefix(sub, c.structs[sub.owner].name)
+}
+
+/// What the names of the Blood functions of `sub` on struct `owner` begin with.
+priv fn subscript_fn_prefix(sub: lina.check.SubscriptInfo, owner: str) -> str {
+    if sub.name is .Some(n) { "__sub_${ident(owner)}__$n" } else { "__sub_${ident(owner)}" }
 }
 
 priv fn emit_one_subscript_fns(
@@ -81,7 +108,7 @@ priv fn emit_one_subscript_fns(
         param_decls.push("${ident(p.name)}: ${ty_text(c, pty)}")
     }
     let p_str = std.text.join(param_decls, ", ")
-    let prefix = "__sub_${ident(sname)}"
+    let prefix = subscript_fn_prefix(sub, sname)
     let val_conv = if ret_ty is .Param { .. } { "move " } else { "" }
     if sub.get_body is .Some(bid) {
         let block_id = lina.syntax.BlockId { raw: bid }
@@ -155,17 +182,18 @@ priv fn subscript_read_text(
     let sub = c.subscripts[sub_idx.to_u64()]
     let prefix = subscript_prefix(c, sub, c.expr_ty[base.raw])
     let b = expr(mut o, m, c, base, false, depth)
-    let i = expr(mut o, m, c, index, false, depth)
+    let idx = subscript_arg_texts(mut o, m, c, sub, index, depth)
+    let i = std.text.join(idx.map({ x => x.1.clone() }), ", ")
     // A read that is changed in place (`inc(&row[1])`, `g[0].b = 5`) is the yielded place.
     let in_place = c.subscript_places.lookup(id.raw) is .Some(_)
     if sub.get_body is .Some(_) && !(in_place && sub.inout_yield is .Some(_)) {
         return "${prefix}_get($b, $i)"
     }
     if sub.inout_yield is .Some(pid) {
-        let place = emit_subscript_place(mut o, m, c, sub, lina.syntax.ExprId { raw: pid }, b, i, depth)
+        let place = emit_subscript_place(mut o, m, c, sub, lina.syntax.ExprId { raw: pid }, base, b, idx, depth)
         return kept_out(mut o, c, id, place, owned)
     }
-    "$b[$i.to_u64()]"
+    "()"
 }
 
 priv fn subscript_assign_text(
@@ -183,14 +211,16 @@ priv fn subscript_assign_text(
     let prefix = subscript_prefix(c, sub, c.expr_ty[base.raw])
     let v = expr(mut o, m, c, value, true, depth)
     let b = expr(mut o, m, c, base, false, depth)
-    let i = expr(mut o, m, c, index, false, depth)
+    let idx = subscript_arg_texts(mut o, m, c, sub, index, depth)
+    let i = std.text.join(idx.map({ x => x.1.clone() }), ", ")
     if op is .Some(bin) {
         if sub.inout_yield is .Some(pid) {
-            let place = emit_subscript_place(mut o, m, c, sub, lina.syntax.ExprId { raw: pid }, b, i, depth)
-            if bin == .Add && sub.ret is .Str {
+            let place = emit_subscript_place(mut o, m, c, sub, lina.syntax.ExprId { raw: pid }, base, b, idx, depth)
+            let item = if c.expr_ty[base.raw] is .GenericStruct { args, .. } { lina.check.subst_ty(sub.ret, args) } else { sub.ret.clone() }
+            if bin == .Add && item is .Str {
                 return "$place.push($v)"
             }
-            if bin == .Add && sub.ret is .List(_) {
+            if bin == .Add && item is .List(_) {
                 return "lina.rt.list_extend(mut $place, $v)"
             }
             return "$place ${bin_text(bin)}= $v"
@@ -203,10 +233,10 @@ priv fn subscript_assign_text(
         return "${prefix}_set(mut $b, $i, $v)"
     }
     if sub.inout_yield is .Some(pid) {
-        let place = emit_subscript_place(mut o, m, c, sub, lina.syntax.ExprId { raw: pid }, b, i, depth)
+        let place = emit_subscript_place(mut o, m, c, sub, lina.syntax.ExprId { raw: pid }, base, b, idx, depth)
         return "$place = $v"
     }
-    "$b[$i.to_u64()] = $v"
+    "()"
 }
 
 priv fn subscript_remove_text(
@@ -221,7 +251,7 @@ priv fn subscript_remove_text(
     if m.expr(recv).kind is .Index { base, index } {
         let prefix = subscript_prefix(c, sub, c.expr_ty[base.raw])
         let b = expr(mut o, m, c, base, false, depth)
-        let i = expr(mut o, m, c, index, false, depth)
+        let i = std.text.join(subscript_arg_texts(mut o, m, c, sub, index, depth).map({ x => x.1.clone() }), ", ")
         return "${prefix}_remove(mut $b, $i)"
     }
     "()"

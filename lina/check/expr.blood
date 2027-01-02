@@ -184,6 +184,32 @@ priv fn resolve_binary_method(
     .Ok(best)
 }
 
+/// Marks `recv` as changed by its method `name`, which works on a place only.
+priv fn change_receiver(mut c: Checker, m: lina.syntax.Module, at: lina.syntax.Span, recv: lina.syntax.ExprId, name: str) {
+    mark_changed_in_place(mut c, m, recv)
+    if is_place(c, m, recv) { return }
+    if root_is_mutable_global(c, m, recv) {
+        c.out.has_top_mutation = true
+    } else if root_is_const(c, m, recv) {
+        report(mut c, at, "cannot change a constant with `$name`")
+    } else {
+        report(mut c, at, "`$name` changes its receiver, so the receiver must be a variable or a field of one")
+    }
+}
+
+/// True when `slot` is item `i` of a list (`xs[i]`, of type `item`), which `xs[i].remove()` takes
+/// out of it. An item whose own type has a `remove` method keeps that one.
+priv fn is_list_slot(c: Checker, m: lina.syntax.Module, slot: lina.syntax.ExprId, item: Ty) -> bool {
+    let .Index { base, index } = m.expr(slot).kind else { return false }
+    if !(c.out.unwrap_refined(c.out.expr_ty[base.raw]) is .List(_)) || m.expr(index).kind is .Range { .. } { return false }
+    if c.out.unwrap_refined(c.out.expr_ty[index.raw]) is .List(_) { return false }
+    match item {
+        .Struct(s) | .GenericStruct { idx: s, .. } => find_inherent_fn(c, "remove", .Some(s)) is .None
+        .Enum(e) => find_inherent_enum_fn(c, "remove", e) is .None
+        _ => true
+    }
+}
+
 priv fn check_method_on_ty(
     mut c: Checker,
     m: lina.syntax.Module,
@@ -458,17 +484,8 @@ priv fn check_method_on_ty(
             // A change made through a dictionary entry known to be present leaves the key
             // present, so that one narrowing outlives the change to its dictionary.
             let kept_entry = narrowed_entry_place(c, m, recv)
-            mark_changed_in_place(mut c, m, recv)
+            change_receiver(mut c, m, at, recv, name)
             if kept_entry is .Some(p) { c.narrow_places.push(p) }
-            if !is_place(c, m, recv) {
-                if root_is_mutable_global(c, m, recv) {
-                    c.out.has_top_mutation = true
-                } else if root_is_const(c, m, recv) {
-                    report(mut c, at, "cannot change a constant with `$name`")
-                } else {
-                    report(mut c, at, "`$name` changes its receiver, so the receiver must be a variable or a field of one")
-                }
-            }
         }
         return mem.ret.under(rbase)
     }
@@ -771,6 +788,7 @@ priv fn infer_kind(mut c: Checker, m: lina.syntax.Module, id: lina.syntax.ExprId
             if is_optional_chain(m, base) && b is .Nullable(inner) {
                 return check_optional_chain_field(mut c, at, id, inner, name)
             }
+            if named_subscript(mut c, id, b, name) { return b }
             if b is .Tuple(elems) {
                 if tuple_slot(name, elems.len()) is .Some(idx) { return elems[idx].clone() }
                 let shown = c.out.show_ty(b)
@@ -851,7 +869,10 @@ priv fn infer_kind(mut c: Checker, m: lina.syntax.Module, id: lina.syntax.ExprId
                     return vty
                 }
             }
+            let prev_base = c.indexed_base
+            c.indexed_base = .Some(base.raw)
             let b = infer(mut c, m, base, .None)
+            c.indexed_base = prev_base
             if is_optional_chain(m, base) && b is .Nullable(inner) && !(m.expr(index).kind is .Range { .. }) {
                 return check_optional_chain_index(mut c, m, at, id, inner, index)
             }
@@ -885,23 +906,10 @@ priv fn infer_kind(mut c: Checker, m: lina.syntax.Module, id: lina.syntax.ExprId
                 .GenericStruct { idx: s, args } => .Some((s, args.clone()))
                 _ => .None
             }
-            if sub_owner is .Some((s, targs)) && c.out.struct_subscript.lookup(s) is .Some(sub_idx) {
-                let sub = c.out.subscripts[sub_idx.to_u64()]
-                let prev_a = c.in_assign_target
-                c.in_assign_target = false
-                if sub.params.len() != 1 {
-                    let _ = infer(mut c, m, index, .None)
-                    report(mut c, at, "this subscript takes ${sub.params.len()} parameter(s), found 1")
-                } else {
-                    let pty = if targs.len() > 0 { subst_ty(sub.params[0].ty, targs) } else { sub.params[0].ty.clone() }
-                    expect(mut c, m, index, pty)
-                }
-                c.in_assign_target = prev_a
-                c.out.expr_subscripts.insert(id.raw, sub_idx)
-                if !c.in_assign_target && sub.get_body is .None && sub.inout_body is .None {
-                    report(mut c, at, "this subscript has no `get` or `inout` arm for reading")
-                }
-                return if targs.len() > 0 { subst_ty(sub.ret, targs) } else { sub.ret.clone() }
+            if sub_owner is .Some((s, targs)) {
+                let named = c.out.subscript_names.lookup(base.raw)
+                let found = if named is .Some(_) { named } else { c.out.struct_subscript.lookup(s) }
+                if found is .Some(sub_idx) { return check_subscript_use(mut c, m, id, index, sub_idx, targs) }
             }
             if c.out.row_column_args(b) is .Some((table, value)) {
                 let prev_a = c.in_assign_target
@@ -919,8 +927,9 @@ priv fn infer_kind(mut c: Checker, m: lina.syntax.Module, id: lina.syntax.ExprId
             if b is .List(inner) {
                 let prev_a = c.in_assign_target
                 c.in_assign_target = false
-                let idx_ty = infer(mut c, m, index, .None)
+                let raw_ty = infer(mut c, m, index, .None)
                 c.in_assign_target = prev_a
+                let idx_ty = index_position(mut c, m, base, index, raw_ty)
                 if idx_ty is .List(elem_ty) && c.out.unwrap_refined(elem_ty) is .Int {
                     if c.in_assign_target {
                         report(mut c, at, "gather indexing `xs[ids]` cannot be assigned into yet")
@@ -938,7 +947,14 @@ priv fn infer_kind(mut c: Checker, m: lina.syntax.Module, id: lina.syntax.ExprId
             }
             let prev_a = c.in_assign_target
             c.in_assign_target = false
-            expect(mut c, m, index, .Int)
+            if m.expr(index).kind is .PostfixGlyph { .. } || m.expr(index).kind is .Name(_) {
+                let raw_ty = infer(mut c, m, index, .Some(.Int))
+                c.in_assign_target = prev_a
+                if !(index_position(mut c, m, base, index, raw_ty) is .Int) {
+                    c.in_assign_target = false
+                    expect(mut c, m, index, .Int)
+                }
+            } else { expect(mut c, m, index, .Int) }
             c.in_assign_target = prev_a
             if b is .Span(inner) { return inner.clone() }
             if b is .Simd(shape) { return shape.elem() }
@@ -997,6 +1013,13 @@ priv fn infer_kind(mut c: Checker, m: lina.syntax.Module, id: lina.syntax.ExprId
                     }
                     c.out.subscript_removes.insert(id.raw, sub_idx)
                     return .Unit
+                }
+                if args.is_empty() && is_list_slot(c, m, recv, r) {
+                    let .Index { base, .. } = m.expr(recv).kind else { return .Error }
+                    c.out.target[id.raw] = .Member
+                    c.out.slot_removes.insert(id.raw, true)
+                    change_receiver(mut c, m, at, base, name)
+                    return r
                 }
                 if is_optional_chain(m, recv) && r is .Nullable(inner) {
                     return check_optional_chain_method(mut c, m, at, id, recv, inner, name, args, hint)

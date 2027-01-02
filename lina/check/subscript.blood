@@ -1,8 +1,11 @@
 namespace lina.check
 
-/// Checked metadata for an anonymous member `subscript(p: T, ...) -> U { ... }` declaration.
+/// Checked metadata for a member `subscript(p: T, ...) -> U { ... }` or
+/// `subscript name(p: T, ...) -> U { ... }` declaration.
 pub struct SubscriptInfo {
     pub owner: u32
+    /// The name it is read by (`x.name[i]`), or none for `x[i]`.
+    pub name: Option<str> = .None
     pub params: Vec<ParamInfo> = []
     pub ret: Ty
     /// Local slot reserved for the implicit `self` receiver while checking arms.
@@ -25,8 +28,16 @@ priv fn register_subscripts(mut c: Checker, m: lina.syntax.Module) {
             continue
         }
         if sdef.name is .Some(n) {
-            report(mut c, sdef.span, "named member `subscript $n` only reads here, by at most one index, and a body that yields must end: write `fn $n` and return the value or a list")
-            continue
+            // The loader made a method of each one whose bare body ends, so a bare body left here
+            // loops for ever, or gives a pact its member.
+            if sdef.arms.len() == 1 && m.block(sdef.arms[0].body).span == sdef.arms[0].span {
+                report(mut c, sdef.span, "named member `subscript $n` yields without an end: give its loop a `break`, or write `fn $n` and return the value or a list")
+                continue
+            }
+            if sdef.arms.len() == 1 && sdef.arms[0].kind == "get" && m.block(sdef.arms[0].body).stmts.any({ s => m.stmt(s).kind is .Yield(_) }) {
+                report(mut c, sdef.span, "the `get` arm of `subscript $n` gives its value as the last expression: write `get { value }`, or `inout { yield place; }` to lend a place")
+                continue
+            }
         }
         let .Some(oname) = sdef.owner else { continue }
         let .Some(owner) = find_struct(c, oname) else {
@@ -34,10 +45,21 @@ priv fn register_subscripts(mut c: Checker, m: lina.syntax.Module) {
             continue
         }
         if sdef.params.len() == 0 {
-            report(mut c, sdef.span, "an anonymous member subscript must take at least one parameter")
+            report(mut c, sdef.span, "a member subscript with `get`, `set`, `inout` or `remove` arms must take at least one parameter")
             continue
         }
-        if c.out.struct_subscript.lookup(owner) is .Some(_) {
+        if sdef.name is .Some(n) {
+            // `x.n[i]` is the subscript and any other `x.n` the field, so the field must have no
+            // index of its own.
+            if c.out.structs[owner].fields.any({ f => f.name == n && has_index(c.out.unwrap_refined(f.ty)) }) {
+                report(mut c, sdef.span, "`$oname` has a field `$n` that takes an index itself, so `x.$n[i]` could mean either: give the subscript another name")
+                continue
+            }
+            if c.out.named_subscripts.lookup((owner, n.clone())) is .Some(_) {
+                report(mut c, sdef.span, "`$oname` already declares `subscript $n`")
+                continue
+            }
+        } else if c.out.struct_subscript.lookup(owner) is .Some(_) {
             report(mut c, sdef.span, "`$oname` already declares an anonymous subscript")
             continue
         }
@@ -103,6 +125,7 @@ priv fn register_subscripts(mut c: Checker, m: lina.syntax.Module) {
         let idx = c.out.subscripts.len().to_u32()
         c.out.subscripts.push(SubscriptInfo {
             owner
+            name: sdef.name.clone()
             params
             ret
             get_body
@@ -111,8 +134,95 @@ priv fn register_subscripts(mut c: Checker, m: lina.syntax.Module) {
             remove_body
             span: sdef.span
         })
-        c.out.struct_subscript.insert(owner, idx)
+        if sdef.name is .Some(n) { c.out.named_subscripts.insert((owner, n.clone()), idx) } else { c.out.struct_subscript.insert(owner, idx) }
     }
+}
+
+/// The index expressions of `x[index]` through `sub`, one for each parameter: `g[r, c]` gives a
+/// subscript of two parameters its row and its column. None when the counts differ.
+pub fn subscript_args(m: lina.syntax.Module, sub: SubscriptInfo, index: lina.syntax.ExprId) -> Option<Vec<lina.syntax.ExprId>> {
+    if sub.params.len() == 1 { return .Some([index]) }
+    if m.expr(index).kind is .Tuple(each) && each.len() == sub.params.len() { return .Some(each.clone()) }
+    .None
+}
+
+/// Checks the indexes of a read or write through subscript `sub_idx` and gives its element type.
+priv fn check_subscript_use(mut c: Checker, m: lina.syntax.Module, id: lina.syntax.ExprId, index: lina.syntax.ExprId, sub_idx: u32, targs: [Ty]) -> Ty {
+    let at = m.expr(id).span
+    let sub = c.out.subscripts[sub_idx]
+    let prev_a = c.in_assign_target
+    c.in_assign_target = false
+    if subscript_args(m, sub, index) is .Some(args) {
+        let tys: Vec<Ty> = []
+        for i in 0..args.len() {
+            expect(mut c, m, args[i], if targs.len() > 0 { subst_ty(sub.params[i].ty, targs) } else { sub.params[i].ty.clone() })
+            tys.push(c.out.expr_ty[args[i].raw].clone())
+        }
+        if args.len() > 1 { c.out.expr_ty[index.raw] = .Tuple(tys) }
+    } else {
+        let _ = infer(mut c, m, index, .None)
+        let found = if m.expr(index).kind is .Tuple(each) { each.len() } else { 1 }
+        report(mut c, at, "this subscript takes ${sub.params.len()} parameter(s), found $found")
+    }
+    c.in_assign_target = prev_a
+    c.out.expr_subscripts.insert(id.raw, sub_idx)
+    if !c.in_assign_target && sub.get_body is .None && sub.inout_body is .None {
+        report(mut c, at, "this subscript has no `get` or `inout` arm for reading")
+    }
+    if targs.len() > 0 { subst_ty(sub.ret, targs) } else { sub.ret.clone() }
+}
+
+/// For the `x.name` of `x.name[i]`: the subscript `name` of `x`, whose type is `recv`. It goes
+/// before a field of that name, which cannot take an index itself.
+priv fn named_subscript(mut c: Checker, id: lina.syntax.ExprId, recv: Ty, name: str) -> bool {
+    if c.indexed_base != .Some(id.raw) { return false }
+    let owner: u32 = match recv {
+        .Struct(s) | .GenericStruct { idx: s, .. } => s
+        _ => return false
+    }
+    let .Some(sub) = c.out.named_subscripts.lookup((owner, name.clone())) else { return false }
+    c.out.subscript_names.insert(id.raw, sub)
+    true
+}
+
+/// The index `index` of `base[index]`: a position counted from an edge (`0←`, `r↓`,
+/// `lina.index.arrow`) reads as its `int`, and one counted from the end is noted for the back
+/// ends. Any other type is given back as it is.
+priv fn index_position(mut c: Checker, m: lina.syntax.Module, base: lina.syntax.ExprId, index: lina.syntax.ExprId, move got: Ty) -> Ty {
+    let .IntQuantity(dim) = c.out.unwrap_refined(got) else { return got }
+    if !dim.bare().is_none() || dim.at { return got }
+    let across = dim.axes[0]
+    let down = dim.axes[1]
+    for k in 2..MAX_AXES { if dim.axes[k] != 0 { return got } }
+    let one_end = (down == 0 && (across == 2 || across == -2)) || (across == 0 && (down == 2 || down == -2))
+    if !one_end { return got }
+    if across < 0 || down < 0 {
+        // The list is read twice: for its length, and for the item.
+        if (c.in_assign_target || is_place(c, m, base)) && !reads_again(m, base) {
+            report(mut c, m.expr(index).span, "a position counted from the end needs the list's length, and this list is picked by a call: bind that index with `let` first")
+        }
+        c.out.edge_index.insert(index.raw, true)
+    }
+    .Int
+}
+
+/// True for a name, or a field or item reached from one by plain indexes: reading it twice gives
+/// the same value and runs nothing twice.
+pub fn reads_again(m: lina.syntax.Module, id: lina.syntax.ExprId) -> bool {
+    match m.expr(id).kind {
+        .Name(_) | .Path { .. } | .Int(_) | .Str(_) => true
+        .Field { base, .. } | .PostfixGlyph { operand: base, .. } | .Unwrap(base) => reads_again(m, base)
+        .Index { base, index } => reads_again(m, base) && reads_again(m, index)
+        .Binary { lhs, rhs, .. } => reads_again(m, lhs) && reads_again(m, rhs)
+        .Tuple(each) => each.all({ e => reads_again(m, e) })
+        .MethodCall { recv, name: "len", args } => args.is_empty() && reads_again(m, recv)
+        _ => false
+    }
+}
+
+/// True for the built-in types that `x[i]` reads.
+priv fn has_index(t: Ty) -> bool {
+    t is .List(_) || t is .Dict(_, _) || t is .Str || t is .Span(_) || t is .Simd(_)
 }
 
 priv fn check_all_subscripts(mut c: Checker, m: lina.syntax.Module) {
