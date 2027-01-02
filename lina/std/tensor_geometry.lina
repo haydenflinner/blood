@@ -1,0 +1,976 @@
+// `std::tensor_geometry`: tensors whose legs sit at points, what it costs to share an index
+// across a distance, and what a tensor with whole-number entries is worth at each prime.
+//
+//   site, extent            a leg sits at a `Site` of the plane; `extent(I)` is half the
+//                           perimeter of the convex hull of I: the distance of two points,
+//                           0 for one point, `max - min` on a line
+//   wire, price             an index of `dim` values shared by the legs at some sites costs
+//                           `extent(sites) * log2(dim)`; a product of wires costs the sum
+//   Tensor                  sparse, whole-number entries: one object that is read over the
+//                           rationals and modulo every prime
+//   flat_rank, rank_floor   the rank of a flattening: at most the tensor rank, and the same
+//                           number for every way of computing the tensor (a spectral point)
+//   savings, height         how many ranks a matrix loses modulo p, and the bound that the
+//                           losses at all primes together cannot pass
+//   cut_price               the average over all lines of the bits that must cross the line
+//   Net, line_order,        operands joined by shared indices: the cheapest order on a line
+//   contraction             and the cheapest order of pairwise contraction, both exact
+//
+// Every number here is either exact (whole numbers, ranks) or a float that a check compares
+// with a closed form. Ranks are worked out modulo primes below 2^26, so they are exact in
+// every back end; `invariant_factors` and `product` work in whole numbers, which are 64 bits
+// in a native build and on the VM (more stops with an overflow) and exact to 2^53 in `tsgen`.
+// Functions, not methods, so the kit is the same in a native build, the VM and `tsgen`.
+
+// ── Sites and the extent of a set of sites ───────────────────────────
+
+/// A point of the plane. A leg of a tensor sits at a site.
+pub struct Site { x: float, y: float }
+
+/// The site `(x, y)`.
+pub fn site(x: float, y: float) -> Site { Site { x: x, y: y } }
+
+/// The site at `x` on the line `y = 0`: an address, a slot, a position in a file.
+pub fn on_line(x: float) -> Site { Site { x: x, y: 0.0 } }
+
+/// The distance of two sites.
+pub fn dist(a: Site, b: Site) -> float {
+    let dx = a.x - b.x
+    let dy = a.y - b.y
+    (dx * dx + dy * dy).sqrt()
+}
+
+fn cross(o: Site, a: Site, b: Site) -> float {
+    (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x)
+}
+
+/// The corners of the convex hull of `sites`, counter-clockwise, each once.
+pub fn hull(sites: [Site]) -> [Site] {
+    // Sorted as plain pairs, so every back end orders them the same way.
+    let pairs: [(float, float)] = []
+    for p in sites { pairs.push((p.x, p.y)) }
+    let uniq: [Site] = []
+    for q in pairs.sorted() {
+        let p = Site { x: q.0, y: q.1 }
+        if uniq.len() == 0 || uniq[uniq.len() - 1] != p { uniq.push(p) }
+    }
+    if uniq.len() < 3 { return uniq }
+    let lower: [Site] = []
+    for p in uniq {
+        while lower.len() >= 2 && cross(lower[lower.len() - 2], lower[lower.len() - 1], p) <= 0.0 {
+            let _ = lower.pop()
+        }
+        lower.push(p)
+    }
+    let upper: [Site] = []
+    let i = uniq.len()
+    while i > 0 {
+        i -= 1
+        let p = uniq[i]
+        while upper.len() >= 2 && cross(upper[upper.len() - 2], upper[upper.len() - 1], p) <= 0.0 {
+            let _ = upper.pop()
+        }
+        upper.push(p)
+    }
+    let out: [Site] = []
+    for k in 0..lower.len() - 1 { out.push(lower[k]) }
+    for k in 0..upper.len() - 1 { out.push(upper[k]) }
+    out
+}
+
+/// Half the perimeter of the convex hull of `sites`: the price of sharing one bit among
+/// them. It is the distance of two sites, 0 for one site, and `max - min` on a line.
+pub fn extent(sites: [Site]) -> float {
+    let h = hull(sites)
+    if h.len() < 2 { return 0.0 }
+    if h.len() == 2 { return dist(h[0], h[1]) }
+    let sum = 0.0
+    for i in 0..h.len() {
+        sum += dist(h[i], h[(i + 1) mod h.len()])
+    }
+    sum / 2.0
+}
+
+/// `extent` worked out the other way: the mean over `steps` directions of the width of
+/// `sites` in that direction, scaled so that two sites give their distance. The two agree
+/// because the lines that cut a convex shape measure its perimeter (Cauchy and Crofton).
+pub fn extent_by_widths(sites: [Site], steps: int) -> float {
+    if sites.len() < 2 || steps <= 0 { return 0.0 }
+    let pi = 3.141592653589793
+    let sum = 0.0
+    for k in 0..steps {
+        let angle = (k.to_float() + 0.5) * pi / steps.to_float()
+        let ux = angle.cos()
+        let uy = angle.sin()
+        let low = sites[0].x * ux + sites[0].y * uy
+        let high = low
+        for p in sites {
+            let v = p.x * ux + p.y * uy
+            if v < low { low = v }
+            if v > high { high = v }
+        }
+        sum += high - low
+    }
+    sum * pi / (2.0 * steps.to_float())
+}
+
+/// The length of the shortest tree on `sites` that uses only the sites as corners.
+pub fn tree_length(sites: [Site]) -> float {
+    let n = sites.len()
+    if n < 2 { return 0.0 }
+    let near: [float] = []
+    let used: [bool] = []
+    for i in 0..n {
+        near.push(dist(sites[0], sites[i]))
+        used.push(i == 0)
+    }
+    let total = 0.0
+    for _ in 1..n {
+        let best = -1
+        for i in 0..n {
+            if !used[i] && (best < 0 || near[i] < near[best]) { best = i }
+        }
+        used[best] = true
+        total += near[best]
+        for i in 0..n {
+            if !used[i] {
+                let d = dist(sites[best], sites[i])
+                if d < near[i] { near[i] = d }
+            }
+        }
+    }
+    total
+}
+
+// ── Wires: shared indices and their price ────────────────────────────
+
+/// An index of `dim` values shared by the legs at `sites`.
+pub struct Wire { sites: [Site], dim: int }
+
+/// The wire of `dim` values on `sites`.
+pub fn wire(sites: [Site], dim: int) -> Wire { Wire { sites: sites, dim: dim } }
+
+/// `log2(dim)`: the bits that one value of an index of `dim` values carries.
+pub fn bits(dim: int) -> float {
+    if dim <= 1 { return 0.0 }
+    dim.to_float().ln() / (2.0).ln()
+}
+
+/// The price of a product of wires: for each, `extent(sites) * bits(dim)`.
+pub fn price(wires: [Wire]) -> float {
+    let sum = 0.0
+    for w in wires { sum += extent(w.sites) * bits(w.dim) }
+    sum
+}
+
+fn near(a: float, b: float) -> bool { (a - b).abs() < 1e-9 }
+
+check extent([site(0.0, 0.0)]) == 0.0
+check extent([site(0.0, 0.0), site(3.0, 4.0)]) == 5.0
+check extent([on_line(2.0), on_line(7.0), on_line(3.5)]) == 5.0
+check near(extent([site(0.0, 0.0), site(1.0, 0.0), site(0.5, (0.75).sqrt())]), 1.5)
+check hull([site(0.0, 0.0), site(2.0, 0.0), site(1.0, 0.5), site(2.0, 2.0), site(0.0, 2.0)]).len() == 4
+check bits(8) == 3.0
+
+// ── Tensors with whole-number entries ────────────────────────────────
+
+/// A tensor with one size for each leg and whole-number entries; entries not stored are 0.
+pub struct Tensor { dims: [int], cells: {int: int} }
+
+/// The tensor of the given leg sizes with every entry 0.
+pub fn zeros(dims: [int]) -> Tensor { Tensor { dims: dims, cells: {:} } }
+
+@scans
+fn flat_index(dims: [int], at: [int]) -> int {
+    let ix = 0
+    for i in 0..dims.len() { ix = ix * dims[i] + at[i] }
+    ix
+}
+
+@scans
+fn unflat(dims: [int], flat: int) -> [int] {
+    let out: [int] = []
+    for _ in 0..dims.len() { out.push(0) }
+    let rest = flat
+    let i = dims.len()
+    while i > 0 {
+        i -= 1
+        out[i] = rest mod dims[i]
+        rest = rest ~/ dims[i]
+    }
+    out
+}
+
+/// Sets the entry at `at` (one position for each leg) to `v`.
+pub fn put(inout t: Tensor, at: [int], v: int) {
+    let ix = flat_index(t.dims, at)
+    if v == 0 {
+        if t.cells.get(ix) != null { let _ = t.cells.remove(ix) }
+    } else {
+        let _ = t.cells.insert(ix, v)
+    }
+}
+
+/// The tensor of the given leg sizes with the listed entries; entries named twice add up.
+pub fn tensor(dims: [int], cells: [([int], int)]) -> Tensor {
+    let t = zeros(dims)
+    for c in cells { put(&t, c.0, entry(t, c.0) + c.1) }
+    t
+}
+
+/// The entry at `at`.
+pub fn entry(t: Tensor, at: [int]) -> int { t.cells.get(flat_index(t.dims, at)) ?? 0 }
+
+/// The number of entries that are not 0.
+pub fn weight(t: Tensor) -> int { t.cells.len() }
+
+/// `dim` ones on the diagonal of the legs listed in `on`, with size 1 on the other legs:
+/// the tensor of one index of `dim` values shared by those legs.
+pub fn shared(legs: int, on: [int], dim: int) -> Tensor {
+    let dims: [int] = []
+    for i in 0..legs { dims.push(if on.contains(i) { dim } else { 1 }) }
+    let t = zeros(dims)
+    for v in 0..dim {
+        let at: [int] = []
+        for i in 0..legs { at.push(if on.contains(i) { v } else { 0 }) }
+        put(&t, at, 1)
+    }
+    t
+}
+
+/// The unit tensor of size `r` on `legs` legs: `r` independent scalar multiplications.
+pub fn unit(r: int, legs: int) -> Tensor {
+    let on: [int] = []
+    for i in 0..legs { on.push(i) }
+    shared(legs, on, r)
+}
+
+/// The tensor of multiplying two `n` by `n` matrices. Leg 0 is the entry `(i, j)` of the
+/// first, leg 1 the entry `(j, k)` of the second, leg 2 the entry `(k, i)` of the result.
+pub fn matmul(n: int) -> Tensor {
+    let t = zeros([n * n, n * n, n * n])
+    for i in 0..n {
+        for j in 0..n {
+            for k in 0..n { put(&t, [i * n + j, j * n + k, k * n + i], 1) }
+        }
+    }
+    t
+}
+
+/// The W tensor `e0 e0 e1 + e0 e1 e0 + e1 e0 e0`: rank 3, and every flattening has rank 2.
+pub fn w_tensor() -> Tensor {
+    let t = zeros([2, 2, 2])
+    put(&t, [0, 0, 1], 1)
+    put(&t, [0, 1, 0], 1)
+    put(&t, [1, 0, 0], 1)
+    t
+}
+
+/// The product of `a` and `b`, leg by leg: leg `i` of the result pairs leg `i` of each.
+pub fn product(a: Tensor, b: Tensor) -> Tensor {
+    let dims: [int] = []
+    for i in 0..a.dims.len() { dims.push(a.dims[i] * b.dims[i]) }
+    let out = zeros(dims)
+    for pa in a.cells.pairs() {
+        let ia = unflat(a.dims, pa.0)
+        for pb in b.cells.pairs() {
+            let ib = unflat(b.dims, pb.0)
+            let at: [int] = []
+            for i in 0..dims.len() { at.push(ia[i] * b.dims[i] + ib[i]) }
+            put(&out, at, pa.1 * pb.1)
+        }
+    }
+    out
+}
+
+/// The direct sum of `a` and `b`: `a` in the first positions of each leg, `b` after them.
+pub fn direct_sum(a: Tensor, b: Tensor) -> Tensor {
+    let dims: [int] = []
+    for i in 0..a.dims.len() { dims.push(a.dims[i] + b.dims[i]) }
+    let out = zeros(dims)
+    for pa in a.cells.pairs() { put(&out, unflat(a.dims, pa.0), pa.1) }
+    for pb in b.cells.pairs() {
+        let ib = unflat(b.dims, pb.0)
+        let at: [int] = []
+        for i in 0..dims.len() { at.push(a.dims[i] + ib[i]) }
+        put(&out, at, pb.1)
+    }
+    out
+}
+
+/// `m` applied to leg `leg`: a restriction of `t`. `m` has one row for each new position
+/// and one column for each old one.
+@scans
+pub fn apply(t: Tensor, leg: int, m: [[int]]) -> Tensor {
+    let dims = t.dims
+    dims[leg] = m.len()
+    let sums: {int: int} = {:}
+    for p in t.cells.pairs() {
+        let at = unflat(t.dims, p.0)
+        let old = at[leg]
+        for r in 0..m.len() {
+            let f = m[r][old]
+            if f != 0 {
+                at[leg] = r
+                let ix = flat_index(dims, at)
+                sums[ix] = (sums.get(ix) ?? 0) + f * p.1
+            }
+        }
+    }
+    let out = zeros(dims)
+    for p in sums.pairs() {
+        if p.1 != 0 { let _ = out.cells.insert(p.0, p.1) }
+    }
+    out
+}
+
+/// `t` as a matrix: the legs in `left` together number the rows, the other legs the columns.
+pub fn flatten(t: Tensor, left: [int]) -> [[int]] {
+    let rows = 1
+    let cols = 1
+    for i in 0..t.dims.len() {
+        if left.contains(i) { rows *= t.dims[i] } else { cols *= t.dims[i] }
+    }
+    let m: [[int]] = []
+    for _ in 0..rows {
+        let row: [int] = []
+        for _ in 0..cols { row.push(0) }
+        m.push(row)
+    }
+    for p in t.cells.pairs() {
+        let at = unflat(t.dims, p.0)
+        let r = 0
+        let c = 0
+        for i in 0..t.dims.len() {
+            if left.contains(i) { r = r * t.dims[i] + at[i] } else { c = c * t.dims[i] + at[i] }
+        }
+        m[r][c] = p.1
+    }
+    m
+}
+
+// ── Ranks over the rationals and modulo a prime ──────────────────────
+
+/// A modulus is below this, so the product of two residues is exact in every back end.
+const MODULUS_LIMIT: int = 67108864
+
+/// Where whole-number entries are read: over the rationals, or modulo a prime `p`.
+pub enum Field {
+    Rationals,
+    Mod { p: int },
+}
+
+/// The field of whole numbers modulo the prime `p`, which is below 2^26.
+pub fn modulo(p: int) -> Field where p >= 2 && p < MODULUS_LIMIT { Field::Mod { p: p } }
+fn is_prime(n: int) -> bool {
+    if n < 2 { return false }
+    let d = 2
+    while d * d <= n {
+        if n mod d == 0 { return false }
+        d += 1
+    }
+    true
+}
+
+/// `log2` of the product of the `count` longest rows of `m`.
+@scans
+fn longest_rows(m: [[int]], count: int) -> float {
+    let norms: [float] = []
+    for row in m {
+        let s = 0.0
+        for v in row { s += v.to_float() * v.to_float() }
+        if s > 0.0 { norms.push(s.ln() / (2.0 * (2.0).ln())) }
+    }
+    let sorted = norms.sorted()
+    let sum = 0.0
+    for i in 0..count.min(sorted.len()) { sum += sorted[sorted.len() - 1 - i] }
+    sum
+}
+
+@scans
+fn rank_rational(m: [[int]]) -> int {
+    let rows = m.len()
+    if rows == 0 { return 0 }
+    let most = rows.min(m[0].len())
+    // A prime loses rank only when it divides the last invariant factor, and that factor
+    // is at most 2^height. So of primes whose product passes 2^height, one keeps the rank.
+    let need = longest_rows(m, most) + 1.0
+    let best = 0
+    let got = 0.0
+    let p = MODULUS_LIMIT - 1
+    while got <= need && best < most {
+        while !is_prime(p) { p -= 1 }
+        let r = rank_mod_power(m, p, 1)
+        if r > best { best = r }
+        got += bits(p)
+        p -= 1
+    }
+    best
+}
+
+fn residue(v: int, n: int) -> int {
+    let r = v mod n
+    if r < 0 { r + n } else { r }
+}
+
+fn inverse_mod(v: int, n: int) -> int {
+    // Extended Euclid on (v, n); `v` is a unit modulo `n`.
+    let r0 = n
+    let r1 = residue(v, n)
+    let t0 = 0
+    let t1 = 1
+    while r1 != 0 {
+        let q = r0 ~/ r1
+        let r2 = r0 - q * r1
+        r0 = r1
+        r1 = r2
+        let t2 = t0 - q * t1
+        t0 = t1
+        t1 = t2
+    }
+    residue(t0, n)
+}
+
+fn valuation(v: int, p: int) -> int {
+    let n = 0
+    let rest = v
+    while rest != 0 && rest mod p == 0 {
+        rest = rest ~/ p
+        n += 1
+    }
+    n
+}
+
+/// The number of elementary divisors of `m` that `p^k` does not divide: the rank of `m`
+/// modulo `p` when `k` is 1, never more than the rank over the rationals, and equal to it
+/// once `k` is large. `p` is a prime, and `p^k` is below 2^26 so that every product is
+/// exact in each back end.
+@scans
+pub fn rank_mod_power(m: [[int]], p: int, k: int) -> int where p >= 2 && k >= 1 && p.pow(k) < MODULUS_LIMIT {
+    let n = p.pow(k)
+    let rows = m.len()
+    if rows == 0 { return 0 }
+    let cols = m[0].len()
+    let a: [[int]] = []
+    for i in 0..rows {
+        let row: [int] = []
+        for j in 0..cols { row.push(residue(m[i][j], n)) }
+        a.push(row)
+    }
+    let r = 0
+    while r < rows && r < cols {
+        // The entry of least valuation among the rest is the next elementary divisor.
+        let bi = -1
+        let bj = -1
+        let bv = k
+        for i in r..rows {
+            for j in r..cols {
+                if a[i][j] != 0 {
+                    let v = valuation(a[i][j], p)
+                    if v < bv { bv = v; bi = i; bj = j }
+                }
+            }
+        }
+        if bi < 0 { break }
+        if bi != r {
+            let tmp = a[bi]
+            a[bi] = a[r]
+            a[r] = tmp
+        }
+        if bj != r {
+            for i in 0..rows {
+                let tmp = a[i][bj]
+                a[i][bj] = a[i][r]
+                a[i][r] = tmp
+            }
+        }
+        let scale = p.pow(bv)
+        let inv = inverse_mod(a[r][r] ~/ scale, n)
+        for i in r + 1..rows {
+            if a[i][r] != 0 {
+                let f = residue((a[i][r] ~/ scale) * inv, n)
+                for j in r..cols { a[i][j] = residue(a[i][j] - f * a[r][j], n) }
+            }
+        }
+        for j in r + 1..cols { a[r][j] = 0 }
+        r += 1
+    }
+    r
+}
+
+/// The rank of the matrix `m` over `field`. Over the rationals it is read modulo enough
+/// large primes that one of them must keep it (see `height`), so no number grows.
+@scans
+pub fn rank(m: [[int]], field: Field) -> int {
+    match field {
+        Field::Rationals => rank_rational(m),
+        Field::Mod { p } => rank_mod_power(m, p, 1),
+    }
+}
+
+fn gcd(a: int, b: int) -> int {
+    let x = a.abs()
+    let y = b.abs()
+    while y != 0 {
+        let t = x mod y
+        x = y
+        y = t
+    }
+    x
+}
+
+/// The invariant factors of `m`: positive `d1, d2, ..` with each dividing the next, as many
+/// as the rank over the rationals. Modulo a prime `p` the rank is the number of them that `p`
+/// does not divide. The work is in whole numbers and stops with an overflow, never a wrong
+/// answer, when one passes 64 bits: it is for matrices of a few rows with small entries.
+pub fn invariant_factors(m: [[int]]) -> [int] {
+    let a = m
+    let rows = a.len()
+    let out: [int] = []
+    if rows == 0 { return out }
+    let cols = a[0].len()
+    let t = 0
+    while t < rows && t < cols {
+        // The smallest entry that is left goes to the corner; it clears its row and its
+        // column, and whatever remainder that leaves is smaller and takes its place.
+        let bi = -1
+        let bj = -1
+        for i in t..rows {
+            for j in t..cols {
+                if a[i][j] != 0 && (bi < 0 || a[i][j].abs() < a[bi][bj].abs()) { bi = i; bj = j }
+            }
+        }
+        if bi < 0 { break }
+        if bi != t {
+            let tmp = a[bi]
+            a[bi] = a[t]
+            a[t] = tmp
+        }
+        if bj != t {
+            for i in 0..rows {
+                let tmp = a[i][bj]
+                a[i][bj] = a[i][t]
+                a[i][t] = tmp
+            }
+        }
+        let corner = a[t][t]
+        let clean = true
+        for i in t + 1..rows {
+            let q = a[i][t] ~/ corner
+            if q != 0 {
+                for j in t..cols { a[i][j] = a[i][j] - q * a[t][j] }
+            }
+            if a[i][t] != 0 { clean = false }
+        }
+        for j in t + 1..cols {
+            let q = a[t][j] ~/ corner
+            if q != 0 {
+                for i in t..rows { a[i][j] = a[i][j] - q * a[i][t] }
+            }
+            if a[t][j] != 0 { clean = false }
+        }
+        if !clean { continue }
+        // The corner must divide everything that is left; a row it does not divide is
+        // added to its own, which leaves a smaller remainder on the next pass.
+        let odd = -1
+        for i in t + 1..rows {
+            for j in t + 1..cols {
+                if odd < 0 && a[i][j] mod corner != 0 { odd = i }
+            }
+        }
+        if odd >= 0 {
+            for c in t..cols { a[t][c] = a[t][c] + a[odd][c] }
+            continue
+        }
+        out.push(corner.abs())
+        t += 1
+    }
+    out
+}
+
+/// The primes modulo which `m` loses rank, in rising order: the primes that divide its last
+/// invariant factor.
+pub fn bad_primes(m: [[int]]) -> [int] {
+    let out: [int] = []
+    let factors = invariant_factors(m)
+    if factors.len() == 0 { return out }
+    let rest = factors[factors.len() - 1]
+    let p = 2
+    while p * p <= rest {
+        if rest mod p == 0 {
+            out.push(p)
+            while rest mod p == 0 { rest = rest ~/ p }
+        }
+        p += 1
+    }
+    if rest > 1 { out.push(rest) }
+    out
+}
+
+/// The ranks that `m` loses when it is read modulo the prime `p`.
+@scans
+pub fn savings(m: [[int]], p: int) -> int { rank_rational(m) - rank_mod_power(m, p, 1) }
+
+/// The sum over all primes `p` of `savings(m, p) * log2(p)`: what reading `m` modulo primes
+/// can save in all. It is never more than `height(m)`.
+pub fn saved_bits(m: [[int]]) -> float {
+    let factors = invariant_factors(m)
+    let sum = 0.0
+    for p in bad_primes(m) {
+        // The rank modulo `p` is the number of invariant factors that `p` does not divide.
+        let lost = 0
+        for d in factors {
+            if d mod p == 0 { lost += 1 }
+        }
+        sum += lost.to_float() * bits(p)
+    }
+    sum
+}
+
+/// `log2` of the product of the `r` longest rows of `m`, `r` being its rank over the
+/// rationals: by Hadamard's inequality no minor of order `r` is larger, so this bounds
+/// `saved_bits(m)`, and `m` keeps its rank modulo every prime above `2^height`.
+pub fn height(m: [[int]]) -> float { longest_rows(m, rank_rational(m)) }
+
+// ── Flattening ranks: bounds that every way of computing a tensor obeys ──
+
+/// The rank over `field` of `t` flattened with the legs in `left` as rows. It is at most the
+/// tensor rank, multiplies under `product`, adds under `direct_sum`, cannot grow under
+/// `apply`, and is `r` on `unit(r, ..)`: a point of the asymptotic spectrum.
+pub fn flat_rank(t: Tensor, left: [int], field: Field) -> int { rank(flatten(t, left), field) }
+
+fn legs_of(mask: int, legs: int) -> [int] {
+    let out: [int] = []
+    for i in 0..legs {
+        if (mask >> i) & 1 == 1 { out.push(i) }
+    }
+    out
+}
+
+/// The largest flattening rank of `t` over `field`: the tensor rank, the border rank and
+/// the asymptotic rank are each at least this.
+pub fn rank_floor(t: Tensor, field: Field) -> int {
+    let legs = t.dims.len()
+    let best = 0
+    // Masks that leave out the last leg name each way to cut the legs in two once.
+    for mask in 1..(1 << (legs - 1)) {
+        let r = flat_rank(t, legs_of(mask, legs), field)
+        if r > best { best = r }
+    }
+    best
+}
+
+/// The smallest flattening rank of `t` over `field`: the subrank and the asymptotic
+/// subrank (how many independent multiplications `t` can give) are each at most this.
+pub fn subrank_ceiling(t: Tensor, field: Field) -> int {
+    let legs = t.dims.len()
+    let best = -1
+    for mask in 1..(1 << (legs - 1)) {
+        let r = flat_rank(t, legs_of(mask, legs), field)
+        if best < 0 || r < best { best = r }
+    }
+    if best < 0 { 0 } else { best }
+}
+
+/// A lower bound on the rank of a tensor that one rank of one matrix proves again: the
+/// flattening with the legs in `left` as rows has rank `rank` over `field`. A witness
+/// modulo a prime also bounds the rank over the rationals.
+pub struct Witness { left: [int], field: Field, rank: int }
+
+/// The best witness for `t` among every cut of its legs and every field in `fields`.
+pub fn witness(t: Tensor, fields: [Field]) -> Witness {
+    let legs = t.dims.len()
+    let best = Witness { left: [], field: Field::Rationals, rank: 0 }
+    for f in fields {
+        for mask in 1..(1 << (legs - 1)) {
+            let left = legs_of(mask, legs)
+            let r = flat_rank(t, left, f)
+            if r > best.rank { best = Witness { left: left, field: f, rank: r } }
+        }
+    }
+    best
+}
+
+/// True when `w` holds for `t`: the one flattening it names has at least the rank it claims.
+pub fn confirms(t: Tensor, w: Witness) -> bool {
+    if w.rank <= 0 { return true }
+    if w.left.len() == 0 || w.left.len() >= t.dims.len() { return false }
+    flat_rank(t, w.left, w.field) >= w.rank
+}
+
+check entry(matmul(2), [1, 2, 0]) == 1 && weight(matmul(2)) == 8
+check rank([[1, 2], [2, 4]], Field::Rationals) == 1
+check rank([[1, 0], [0, 6]], modulo(3)) == 1
+check rank_mod_power([[1, 0], [0, 6]], 3, 2) == 2
+check invariant_factors([[2, 4, 4], [-6, 6, 12], [10, -4, -16]]) == [2, 6, 12]
+check bad_primes([[1, 0], [0, 12]]) == [2, 3]
+check rank_floor(matmul(2), Field::Rationals) == 4
+check witness(matmul(2), [modulo(2)]).rank == 4 && confirms(matmul(2), witness(matmul(2), [modulo(2)]))
+check !confirms(w_tensor(), Witness { left: [0], field: Field::Rationals, rank: 3 })
+check entry(tensor([2, 2], [([0, 1], 2), ([0, 1], 3)]), [0, 1]) == 5
+check rank_floor(w_tensor(), Field::Rationals) == 2 && subrank_ceiling(unit(3, 3), modulo(2)) == 3
+
+// ── Tensors on sites: the bits that cross a line ─────────────────────
+
+/// A tensor with a site for each leg.
+pub struct Placed { tensor: Tensor, sites: [Site] }
+
+/// `t` with leg `i` at `sites[i]`.
+pub fn place(t: Tensor, sites: [Site]) -> Placed { Placed { tensor: t, sites: sites } }
+
+/// The rank over `field` of `p` flattened along the line `a*x + b*y = c`: the legs with
+/// `a*x + b*y < c` against the others. Whatever computes the tensor with its legs at these
+/// sites holds at least `log2` of this many bits in common across the line.
+pub fn cut_rank(p: Placed, a: float, b: float, c: float, field: Field) -> int {
+    let left: [int] = []
+    for i in 0..p.sites.len() {
+        if a * p.sites[i].x + b * p.sites[i].y < c { left.push(i) }
+    }
+    if left.len() == 0 || left.len() == p.sites.len() { return 1 }
+    flat_rank(p.tensor, left, field)
+}
+
+/// The average over every line of the plane of `log2(cut_rank)`, lines being counted so
+/// that those which cut a segment measure its length. For a product of wires it is their
+/// `price`. Worked out exactly: between two directions in which some pair of sites is seen
+/// in line, the order of the legs is fixed and each gap is a sine.
+pub fn cut_price(p: Placed, field: Field) -> float {
+    let n = p.sites.len()
+    let pi = 3.141592653589793
+    let turns: [float] = []
+    for i in 0..n {
+        for j in i + 1..n {
+            let dx = p.sites[j].x - p.sites[i].x
+            let dy = p.sites[j].y - p.sites[i].y
+            if dx != 0.0 || dy != 0.0 {
+                // The direction at right angles to the pair, folded into [0, pi).
+                let t = dy.atan2(dx) + pi / 2.0
+                while t < 0.0 { t += pi }
+                while t >= pi { t -= pi }
+                turns.push(t)
+            }
+        }
+    }
+    if turns.len() == 0 { return 0.0 }
+    let marks = turns.sorted()
+    marks.push(marks[0] + pi)
+    let known: {int: float} = {:}
+    let total = 0.0
+    for k in 0..marks.len() - 1 {
+        let from = marks[k]
+        let to = marks[k + 1]
+        if to - from < 1e-12 { continue }
+        let mid = (from + to) / 2.0
+        let ux = mid.cos()
+        let uy = mid.sin()
+        let along: [(float, int)] = []
+        for i in 0..n { along.push((p.sites[i].x * ux + p.sites[i].y * uy, i)) }
+        let seen: [int] = []
+        for q in along.sorted() { seen.push(q.1) }
+        let mask = 0
+        for s in 0..n - 1 {
+            mask = mask | (1 << seen[s])
+            let dx = p.sites[seen[s + 1]].x - p.sites[seen[s]].x
+            let dy = p.sites[seen[s + 1]].y - p.sites[seen[s]].y
+            let gap = dx * (to.sin() - from.sin()) - dy * (to.cos() - from.cos())
+            if gap > 0.0 {
+                let b = known.get(mask) ?? -1.0
+                if b < 0.0 {
+                    b = bits(flat_rank(p.tensor, legs_of(mask, n), field))
+                    known[mask] = b
+                }
+                total += gap * b
+            }
+        }
+    }
+    total / 2.0
+}
+
+// ── Nets: operands joined by shared indices ──────────────────────────
+
+/// An index of `dim` values shared by the operands in `nodes`. An `open` index is also an
+/// index of the result.
+pub struct Link { nodes: [int], dim: int, open: bool }
+
+/// `nodes` operands (tensors, tables, fields of a record) and the indices they share.
+pub struct Net { nodes: int, links: [Link] }
+
+/// A net of `nodes` operands with no links yet.
+pub fn net(nodes: int) -> Net { Net { nodes: nodes, links: [] } }
+
+/// Adds an index of `dim` values that `nodes` share and that is summed away.
+pub fn link(inout n: Net, nodes: [int], dim: int) {
+    n.links.push(Link { nodes: nodes, dim: dim, open: false })
+}
+
+/// Adds an index of `dim` values on `nodes` that stays in the result.
+pub fn open_link(inout n: Net, nodes: [int], dim: int) {
+    n.links.push(Link { nodes: nodes, dim: dim, open: true })
+}
+
+/// The price of `n` with operand `i` at `sites[i]`: each link as a wire on its operands.
+pub fn layout_price(n: Net, sites: [Site]) -> float {
+    let sum = 0.0
+    for l in n.links {
+        let at: [Site] = []
+        for i in l.nodes { at.push(sites[i]) }
+        sum += extent(at) * bits(l.dim)
+    }
+    sum
+}
+
+fn link_mask(l: Link) -> int {
+    let m = 0
+    for i in l.nodes { m = m | (1 << i) }
+    m
+}
+
+/// The bits of the links of `n` that have operands both in `side` and outside it.
+pub fn cut_bits(n: Net, side: [int]) -> float {
+    let s = 0
+    for i in side { s = s | (1 << i) }
+    let sum = 0.0
+    for l in n.links {
+        let m = link_mask(l)
+        if m & s != 0 && m & s != m { sum += bits(l.dim) }
+    }
+    sum
+}
+
+/// An order of the operands on the slots 0, 1, 2, .. of a line, and its price.
+pub struct LineOrder { order: [int], price: float }
+
+/// The order of the operands of `n` on a line that has the least price, found exactly: the
+/// price of an order is the sum, over each gap between slots, of the bits that cross it.
+/// The work doubles with each operand; 20 is practical.
+pub fn line_order(n: Net) -> LineOrder {
+    let count = n.nodes
+    let full = (1 << count) - 1
+    let masks: [int] = []
+    let weights: [float] = []
+    for l in n.links {
+        masks.push(link_mask(l))
+        weights.push(bits(l.dim))
+    }
+    // best[s]: the least price of the gaps inside and after a prefix that holds the set `s`.
+    let best: [float] = [0.0]
+    let last: [int] = [-1]
+    for s in 1..full + 1 {
+        let cut = 0.0
+        if s != full {
+            for k in 0..masks.len() {
+                if masks[k] & s != 0 && masks[k] & s != masks[k] { cut += weights[k] }
+            }
+        }
+        let low = -1.0
+        let pick = -1
+        for v in 0..count {
+            if (s >> v) & 1 == 1 {
+                let before = best[s & ~(1 << v)]
+                if pick < 0 || before < low { low = before; pick = v }
+            }
+        }
+        best.push(low + cut)
+        last.push(pick)
+    }
+    let rev: [int] = []
+    let s = full
+    while s != 0 {
+        rev.push(last[s])
+        s = s & ~(1 << last[s])
+    }
+    let order: [int] = []
+    let i = rev.len()
+    while i > 0 {
+        i -= 1
+        order.push(rev[i])
+    }
+    LineOrder { order: order, price: best[full] }
+}
+
+/// A way to contract a net two operands at a time. `tree` names it, as in `((0 1) 2)`;
+/// `cost` is the number of multiplications; `peak` is the largest number of entries that
+/// any one step holds.
+pub struct Contraction { tree: str, cost: float, peak: float }
+
+@scans
+fn kept_size(masks: [int], dims: [float], open: [bool], s: int) -> float {
+    // The entries of the operand that stands for the set `s` after its inner sums.
+    let size = 1.0
+    for k in 0..masks.len() {
+        if masks[k] & s != 0 && (open[k] || masks[k] & s != masks[k]) { size *= dims[k] }
+    }
+    size
+}
+
+/// The cheapest way to contract `n` two operands at a time, found exactly. The work triples
+/// with each operand; 12 is practical.
+pub fn contraction(n: Net) -> Contraction {
+    let count = n.nodes
+    let full = (1 << count) - 1
+    let masks: [int] = []
+    let dims: [float] = []
+    let open: [bool] = []
+    for l in n.links {
+        masks.push(link_mask(l))
+        dims.push(l.dim.to_float())
+        open.push(l.open)
+    }
+    let cost: [float] = [0.0]
+    let peak: [float] = [0.0]
+    let tree: [str] = [""]
+    for s in 1..full + 1 {
+        if s & (s - 1) == 0 {
+            let v = 0
+            while (s >> v) & 1 == 0 { v += 1 }
+            cost.push(0.0)
+            peak.push(kept_size(masks, dims, open, s))
+            tree.push(f"{v}")
+            continue
+        }
+        let low_bit = s & (-s)
+        let best_cost = -1.0
+        let best_peak = 0.0
+        let best_a = 0
+        // Every way to split `s` in two; `a` keeps the lowest operand so each is seen once.
+        let a = (s - 1) & s
+        while a != 0 {
+            if a & low_bit != 0 {
+                let b = s & ~a
+                // One multiplication for each value of each index that either side still has.
+                let step = 1.0
+                for k in 0..masks.len() {
+                    let in_a = masks[k] & a != 0 && (open[k] || masks[k] & a != masks[k])
+                    let in_b = masks[k] & b != 0 && (open[k] || masks[k] & b != masks[k])
+                    if in_a || in_b { step *= dims[k] }
+                }
+                let c = cost[a] + cost[b] + step
+                if best_cost < 0.0 || c < best_cost {
+                    best_cost = c
+                    best_a = a
+                    best_peak = step.max(peak[a]).max(peak[b])
+                }
+            }
+            a = (a - 1) & s
+        }
+        cost.push(best_cost)
+        peak.push(best_peak)
+        tree.push(f"({tree[best_a]} {tree[s & ~best_a]})")
+    }
+    Contraction { tree: tree[full], cost: cost[full], peak: peak[full] }
+}
+
+fn chain_net() -> Net {
+    // A (10 by 100) times B (100 by 5) times C (5 by 50).
+    let n = net(3)
+    open_link(&n, [0], 10)
+    link(&n, [0, 1], 100)
+    link(&n, [1, 2], 5)
+    open_link(&n, [2], 50)
+    n
+}
+
+check near(cut_price(place(unit(2, 3), [site(0.0, 0.0), site(1.0, 0.0), site(0.5, (0.75).sqrt())]), Field::Rationals), 1.5)
+check cut_rank(place(unit(4, 2), [on_line(0.0), on_line(2.0)]), 1.0, 0.0, 1.0, modulo(5)) == 4
+check contraction(chain_net()).tree == "((0 1) 2)" && contraction(chain_net()).cost == 7500.0
+check line_order(chain_net()).price == bits(100) + bits(5)
