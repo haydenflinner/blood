@@ -31,6 +31,8 @@ pub struct LostChange {
     /// The start of the plain loop's span when the binding is its item, where `lina migrate`
     /// writes `inout`.
     pub loop_at: Option<u32> = .None
+    /// True when a part of the value is written (`p.n = 3`, `p.xs.push(1)`), not the whole name.
+    pub of_member: bool = false
 }
 
 /// True when `name` is a built-in member that mutates its receiver in place.
@@ -208,6 +210,8 @@ priv struct FnFacts {
     /// Loop span start -> [local_id]: the items a plain `for` binds afresh each time round, so a
     /// read in the next round never observes this round's change to them.
     for_items: Map<u32, Vec<u32>> = Map.new()
+    /// Also follow names whose type has an error.
+    follow_unknown: bool = false
 }
 
 priv fn set_add(mut s: Vec<u32>, id: u32) {
@@ -306,6 +310,8 @@ priv struct LostCtx {
     returned_whole: Vec<u32> = []
     /// Local IDs changed other than through an `inout` call, in walk order (`for_inout_direct`).
     direct_changes: Vec<u32> = []
+    /// What `lina check --report-copy-writes` asks of the walk; empty for the plain check.
+    watch: CopyWatch = CopyWatch {}
 }
 
 priv fn has_seen_span(seen: [u32], start: u32) -> bool {
@@ -412,6 +418,7 @@ priv fn check_mutation(
         method_name: method_name.clone()
         message
         loop_copy: info.loop_copy
+        of_member: is_member_write
     })
 }
 
@@ -753,6 +760,7 @@ priv fn obs_loop_for(
     guard: Option<lina.syntax.ExprId>,
     obs_after: [u32],
     record: bool,
+    iter_expr: lina.syntax.ExprId,
     items: [u32] = [],
 ) -> Vec<u32> {
     let saved_head = std.mem.take(mut ctx.loop_head)
@@ -772,6 +780,7 @@ priv fn obs_loop_for(
         if guard is .Some(g) {
             before = obs_expr(mut ctx, m, g, move before, false)
         }
+        watch_at(mut ctx, iter_expr, mut before, false)
         for it in items { set_remove(mut before, it) }
         if set_subset(before, head) { break }
         set_union(mut head, before)
@@ -789,6 +798,7 @@ priv fn obs_loop_for(
         if guard is .Some(g) {
             b = obs_expr(mut ctx, m, g, move b, true)
         }
+        watch_at(mut ctx, iter_expr, mut b, true)
         for it in items { set_remove(mut b, it) }
         b
     } else {
@@ -873,6 +883,7 @@ priv fn obs_expr(
     record: bool,
 ) -> Vec<u32> {
     let e = m.expr(id)
+    watch_at(mut ctx, id, mut obs, record)
     match e.kind {
         .Name(_) => {
             if ctx.facts.expr_local.lookup(id.raw) is .Some(lid) { set_add(mut obs, lid) }
@@ -1122,7 +1133,8 @@ priv fn obs_expr(
             cur
         }
         .Return(v) => {
-            if v is .Some(inner) { obs_expr(mut ctx, m, inner, [], record) } else { [] }
+            let left = set_clone(ctx.watch.at_exit)
+            if v is .Some(inner) { obs_expr(mut ctx, m, inner, move left, record) } else { left }
         }
         .Break(v) => {
             let after = set_clone(ctx.loop_exit)
@@ -1137,9 +1149,9 @@ priv fn obs_expr(
             let before = ctx.found.len()
             let items = ctx.facts.for_items.lookup(e.span.start) ?? []
             let l_body = if be.kind is .Block(b) {
-                obs_loop_for(mut ctx, m, .Some(b), .None, guard, obs, record, items)
+                obs_loop_for(mut ctx, m, .Some(b), .None, guard, obs, record, iter, items)
             } else {
-                obs_loop_for(mut ctx, m, .None, .Some(body), guard, obs, record, items)
+                obs_loop_for(mut ctx, m, .None, .Some(body), guard, obs, record, iter, items)
             }
             name_loop_copy_losses(mut ctx, m, before, binders, iter, e.span.start)
             obs_expr(mut ctx, m, iter, move l_body, record)
@@ -1182,6 +1194,7 @@ priv fn obs_stmt(
         }
         .Assign { target, op, value } => {
             let te = m.expr(target)
+            watch_at(mut ctx, target, mut obs, record)
             let root = place_root_expr(m, target)
             if record && !ctx.facts.js_writes.contains(target.raw) {
                 if ctx.facts.expr_local.lookup(root.raw) is .Some(lid) {
@@ -1203,9 +1216,10 @@ priv fn obs_stmt(
             if st.kind is .Expr(_) { mark_discarded(mut ctx, m, e) }
             obs_expr(mut ctx, m, e, move obs, record)
         }
-        .Raise(e) => obs_expr(mut ctx, m, e, [], record)
+        .Raise(e) => obs_expr(mut ctx, m, e, set_clone(ctx.watch.at_exit), record)
         .Return(v) => {
-            if v is .Some(e) { obs_expr(mut ctx, m, e, [], record) } else { [] }
+            let left = set_clone(ctx.watch.at_exit)
+            if v is .Some(e) { obs_expr(mut ctx, m, e, move left, record) } else { left }
         }
         .Break(v) => {
             let after = set_clone(ctx.loop_exit)
@@ -1219,7 +1233,7 @@ priv fn obs_stmt(
             let before = ctx.found.len()
             let items = ctx.facts.for_items.lookup(st.span.start) ?? []
             let mark = ctx.direct_changes.len()
-            let l_body = obs_loop_for(mut ctx, m, .Some(body), .None, guard, obs, record, items)
+            let l_body = obs_loop_for(mut ctx, m, .Some(body), .None, guard, obs, record, iter, items)
             // `for x in &xs` changes `xs` in place: a member write of the list's root,
             // made by an inout call when the body changes `x` only through inout calls.
             if inout && record {
@@ -1233,7 +1247,7 @@ priv fn obs_stmt(
             obs_expr(mut ctx, m, iter, move l_body, record)
         }
         .ForCollect { iter, body, guard, .. } => {
-            let l_body = obs_loop_for(mut ctx, m, .None, .Some(body), guard, obs, record)
+            let l_body = obs_loop_for(mut ctx, m, .None, .Some(body), guard, obs, record, iter)
             obs_expr(mut ctx, m, iter, move l_body, record)
         }
         _ => obs
@@ -1353,8 +1367,9 @@ priv fn ensure_checked_local(
     }
     let ty_text = if is_p { c.show_ty(loc.ty) } else { "" }
     let is_list = c.unwrap_refined(loc.ty) is .List(_)
-    let is_container = is_container_ty(c, loc.ty)
-    let skip = slot < facts.floor || loc.name == "_" || is_macro_local_name(loc.name) || checked_skip_ty(loc.ty)
+    let unknown = facts.follow_unknown && (loc.ty is .Error || loc.ty is .Nullable(.Error))
+    let is_container = unknown || is_container_ty(c, loc.ty)
+    let skip = slot < facts.floor || loc.name == "_" || is_macro_local_name(loc.name) || !unknown && checked_skip_ty(loc.ty)
     facts.locals.push(BindingInfo {
         name: loc.name.clone()
         is_param: is_p
@@ -1499,6 +1514,9 @@ priv fn build_facts_checked_expr(
                     if member_of(rbase, name) is .Some(mem) && mem.recv == .Mut {
                         facts.mut_calls.insert(id.raw, (name.clone(), false))
                     }
+                }
+                .None => {
+                    if facts.follow_unknown && may_change_receiver(m, id) { facts.mut_calls.insert(id.raw, (name.clone(), false)) }
                 }
                 .Hof => {
                     if name == "sort_by" {
@@ -1666,13 +1684,14 @@ priv fn analyze_closure_lost(
     floor: u32,
     owner_fn_idx: u32,
     returns_value: bool,
+    follow_unknown: bool,
     mut all_found: Vec<LostChange>,
 ) {
     if body_raw.to_u64() >= m.exprs.len() { return }
     let body_id = lina.syntax.ExprId { raw: body_raw }
     let param_slot_map: Map<u32, u32> = Map.new()
     let slot_to_local: Map<u32, u32> = Map.new()
-    let facts = FnFacts { fn_idx: owner_fn_idx, fn_name: "this closure", floor }
+    let facts = FnFacts { fn_idx: owner_fn_idx, fn_name: "this closure", floor, follow_unknown }
     for pi in 0..params.len() {
         param_slot_map.insert(params[pi], pi.to_u32())
     }
@@ -1692,8 +1711,9 @@ priv fn analyze_closure_lost(
     for lc in move ctx.found { all_found.push(move lc) }
 }
 
-/// Finds every lost change in a type-checked module.
-pub fn find_lost_changes_checked(m: lina.syntax.Module, c: Checked) -> Vec<LostChange> {
+/// Finds every lost change in a type-checked module. `follow_unknown` also follows names whose
+/// type has an error, for a program that has other mistakes.
+pub fn find_lost_changes_checked(m: lina.syntax.Module, c: Checked, follow_unknown: bool = false) -> Vec<LostChange> {
     let all_found: Vec<LostChange> = []
     let param_slot_map: Map<u32, u32> = Map.new()
     let slot_to_local: Map<u32, u32> = Map.new()
@@ -1705,7 +1725,7 @@ pub fn find_lost_changes_checked(m: lina.syntax.Module, c: Checked) -> Vec<LostC
             if def.has_body {
                 param_slot_map.clear()
                 slot_to_local.clear()
-                let facts = FnFacts { fn_idx: fn_idx.to_u32(), fn_name: def.name.clone() }
+                let facts = FnFacts { fn_idx: fn_idx.to_u32(), fn_name: def.name.clone(), follow_unknown }
                 for pi in 0..finfo.params.len() {
                     let pslot = finfo.params[pi].slot
                     param_slot_map.insert(pslot, pi.to_u32())
@@ -1734,11 +1754,11 @@ pub fn find_lost_changes_checked(m: lina.syntax.Module, c: Checked) -> Vec<LostC
             .Some(oi) => oi
             .None => 4294967295u32
         }
-        analyze_closure_lost(m, c, cl.body, cl.params, cl.floor, owner_idx, returns_value, mut all_found)
+        analyze_closure_lost(m, c, cl.body, cl.params, cl.floor, owner_idx, returns_value, follow_unknown, mut all_found)
     }
     for icl in c.inline_closures {
         let returns_value = !(icl.ret is .Unit || icl.ret is .Never || icl.ret is .Error)
-        analyze_closure_lost(m, c, icl.body, icl.params, icl.floor, 4294967295u32, returns_value, mut all_found)
+        analyze_closure_lost(m, c, icl.body, icl.params, icl.floor, 4294967295u32, returns_value, follow_unknown, mut all_found)
     }
     lost_changes_top_for(m, c, mut all_found)
     all_found
@@ -1754,20 +1774,52 @@ priv fn fn_has_prior_diag(diags: [Diag], span: lina.syntax.Span) -> bool {
 }
 
 /// Runs lost-change checking inside `check()` and appends diagnostics to `c.out.diags`.
-/// Skips functions that already have a diagnostic in their span to avoid cascading noise.
-priv fn check_lost_changes(mut c: Checker, m: lina.syntax.Module) {
-    let found = find_lost_changes_checked(m, c.out)
+/// Skips functions that already have a diagnostic in their span to avoid cascading noise; with
+/// `audit`, a write to a part of a copy that is lost there is a `copy_write` warning instead.
+priv fn check_lost_changes(mut c: Checker, m: lina.syntax.Module, audit: bool) {
+    let found = find_lost_changes_checked(m, c.out, audit)
     let fn_spans: Vec<lina.syntax.Span> = []
     for item in m.items {
         if item is .Fn(def) { fn_spans.push(def.span) }
     }
+    let unresolved = if audit { unresolved_names(m, c.out) } else { Map.new() }
     for lc in found {
         let idx = lc.fn_idx.to_u64()
         if idx < fn_spans.len() && fn_has_prior_diag(c.out.diags, fn_spans[idx]) {
+            // A name the checker gave up on may be the read that keeps this change.
+            let unsure = has_name_in(unresolved, lc.name, fn_spans[idx]) || has_name_in_text(m, lc.name, fn_spans[idx])
+            if audit && lc.of_member && !unsure { warn_lint(mut c, lc.at, "copy_write", lc.message.clone()) }
             continue
         }
         c.out.diags.push(Diag { at: lc.at, message: lc.message.clone() })
     }
+}
+
+/// Where each name that resolved to nothing is written, by its text.
+priv fn unresolved_names(m: lina.syntax.Module, c: Checked) -> Map<str, Vec<u32>> {
+    let out: Map<str, Vec<u32>> = Map.new()
+    for i in 0..m.exprs.len() {
+        if m.exprs[i].kind is .Name(n) && c.target[i] is .None {
+            let at = out.remove(n) ?? []
+            at.push(m.exprs[i].span.start)
+            out.insert(n.clone(), move at)
+        }
+    }
+    out
+}
+
+/// True when a plain string in `span` has `name` in it after a `{`: a template the checker did
+/// not know, such as `html"<b>{name}</b>"` with no `html` in scope.
+priv fn has_name_in_text(m: lina.syntax.Module, name: str, span: lina.syntax.Span) -> bool {
+    for e in m.exprs {
+        if e.kind is .Str(s) && span.start <= e.span.start && e.span.end <= span.end && s.contains("{") && s.contains(name) { return true }
+    }
+    false
+}
+
+priv fn has_name_in(names: Map<str, Vec<u32>>, name: str, span: lina.syntax.Span) -> bool {
+    let .Some(at) = names.lookup(name) else { return false }
+    at.any { p => span.start <= p && p < span.end }
 }
 
 // ---------------------------------------------------------------------------

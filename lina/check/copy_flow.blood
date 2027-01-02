@@ -1,0 +1,861 @@
+namespace lina.check
+
+// `lina check --report-copy-writes`: writes that stay in a copy while the program goes on to read
+// the value it was copied from. Each question ("is `ps[..].n` read after this?") is one watch id.
+// The backward walk of `lost.blood` carries the live ids beside its local ids, so loops, `return`
+// and branches are followed as they run, and not as they are laid out in the text.
+
+/// The first watch id. Local ids of `FnFacts` count up from 0 and never reach it.
+priv const FIRST_WATCH: u32 = 0x80000000u32
+
+/// Makes `then` live when `need` is live (if there is one), `spare` is not, and nothing keeps the
+/// result of `dropped`.
+@derive(Copy)
+priv struct WatchRule {
+    priv need: Option<u32>
+    priv spare: Option<u32>
+    priv dropped: Option<u32>
+    priv then: u32
+}
+
+/// What the walk does at one expression (`ExprId.raw`), in this order: apply `rules`, report
+/// each live id of `reports`, forget `kills`, and make `reads` live.
+@derive(std.Default)
+priv struct CopyWatch {
+    priv on: bool = false
+    priv rules: Map<u32, Vec<WatchRule>> = Map.new()
+    /// Live watch id -> index into the audit's findings.
+    priv reports: Map<u32, Vec<(u32, u32)>> = Map.new()
+    priv kills: Map<u32, Vec<u32>> = Map.new()
+    priv reads: Map<u32, Vec<u32>> = Map.new()
+    /// The ids that are live when the walked body ends or returns.
+    priv at_exit: Vec<u32> = []
+    priv hits: Vec<u32> = []
+}
+
+priv fn watch_at(mut ctx: LostCtx, at: lina.syntax.ExprId, mut obs: Vec<u32>, record: bool) {
+    if !ctx.watch.on { return }
+    if ctx.watch.rules.lookup(at.raw) is .Some(rules) {
+        for r in rules {
+            if r.need is .Some(n) && !set_has(obs, n) || r.spare is .Some(s) && set_has(obs, s) { continue }
+            if r.dropped is .Some(d) && !set_has(ctx.discarded, d) { continue }
+            set_add(mut obs, r.then)
+        }
+    }
+    let hits: Vec<u32> = []
+    if ctx.watch.reports.lookup(at.raw) is .Some(reports) {
+        for r in reports {
+            if record && set_has(obs, r.0) { hits.push(r.1) }
+        }
+    }
+    for h in hits { set_add(mut ctx.watch.hits, h) }
+    if ctx.watch.kills.lookup(at.raw) is .Some(ids) {
+        for id in ids { set_remove(mut obs, id) }
+    }
+    if ctx.watch.reads.lookup(at.raw) is .Some(ids) { set_union(mut obs, ids) }
+}
+
+/// A place a value was copied from, and how the program wrote it.
+priv struct CopySource {
+    priv root: Binding
+    priv steps: Vec<PlaceStep> = []
+    priv text: str
+}
+
+/// A name bound to a copy, from `bound_at` (the expression whose value it takes) on.
+priv struct CopyBind {
+    priv copy: Binding
+    priv name: str
+    priv bound_at: lina.syntax.ExprId
+    priv sources: Vec<CopySource>
+    /// `let b = a.c[i]`: a name for the whole of one place.
+    priv of_place: bool = false
+    /// An item of a loop or a value a pattern took out, and not a `let`.
+    priv of_item: bool = false
+}
+
+@derive(Copy, Eq)
+priv enum UseKind {
+    Read
+    /// `b = ..`
+    Rebind
+    /// `b.n = ..` or `b.xs.push(..)`, at this expression of the walk.
+    Change(u32)
+    /// `step(&b)`: changes it, and reads it too.
+    Lend(u32)
+}
+
+priv struct CopyUse {
+    priv name: lina.syntax.ExprId
+    priv place: lina.syntax.ExprId
+    priv steps: Vec<PlaceStep>
+    priv kind: UseKind
+    /// `=` with no operator, for a place that a write replaces.
+    priv replaces: bool = false
+    priv at: lina.syntax.Span
+    /// The call the whole place is an argument of.
+    priv arg_of: Option<u32> = .None
+    /// `xs.len()` and `xs.is_empty()` do not look at the elements.
+    priv counts: bool = false
+    /// A method of the program or the language is called on it.
+    priv called: bool = false
+}
+
+priv struct CopyFinding {
+    priv at: lina.syntax.Span
+    priv message: str
+}
+
+/// A live-source question, kept to work out which are live at the end of a body.
+priv struct CopyNeed {
+    priv id: u32
+    /// The source is the caller's: an `inout` parameter, or a part of one passed by value
+    /// (`is_lost_part`).
+    priv inout_root: bool
+    priv in_slot: bool
+    priv read_at: Vec<u32>
+    priv sites: Vec<u32>
+}
+
+priv struct CopyAudit {
+    priv watch: CopyWatch = CopyWatch { on: true }
+    priv next: u32 = FIRST_WATCH
+    priv uses: Vec<Vec<CopyUse>> = []
+    priv uses_of: Map<Binding, u64> = Map.new()
+    /// Where each name takes its value, which ends what was known about the value before.
+    priv bound_at: Map<Binding, u32> = Map.new()
+    priv lambdas: Vec<u32> = []
+    priv needs: Vec<CopyNeed> = []
+    priv need_of: Map<str, u64> = Map.new()
+    priv findings: Vec<CopyFinding> = []
+}
+
+priv fn put<T: Clone>(mut map: Map<u32, Vec<T>>, key: u32, move value: T) {
+    let all = map.remove(key) ?? []
+    all.push(move value)
+    map.insert(key, move all)
+}
+
+priv fn CopyAudit.fresh(mut a: CopyAudit) -> u32 {
+    a.next += 1
+    a.next
+}
+
+priv fn CopyAudit.read(mut a: CopyAudit, m: lina.syntax.Module, name: lina.syntax.ExprId, id: u32) {
+    put(mut a.watch.reads, name.raw, id)
+    let at = m.expr(name).span
+    for l in a.lambdas.clone() {
+        let s = m.exprs[l].span
+        if s.start <= at.start && at.end <= s.end { put(mut a.watch.reads, l, id) }
+    }
+}
+
+/// Reports `finding` when `then` is live at `at`.
+priv fn CopyAudit.report(mut a: CopyAudit, at: u32, then: u32, move finding: CopyFinding) {
+    put(mut a.watch.reports, at, (then, a.findings.len().to_u32()))
+    a.findings.push(move finding)
+}
+
+priv fn CopyAudit.uses(a: CopyAudit, b: Binding) -> Vec<CopyUse> {
+    if a.uses_of.lookup(b) is .Some(i) { a.uses[i].clone() } else { [] }
+}
+
+priv fn index_step(m: lina.syntax.Module, c: Checked, index: lina.syntax.ExprId) -> PlaceStep {
+    if const_index_value(c, m, index) is .Some(n) { .ConstIndex(n) } else { .DynIndex }
+}
+
+priv fn place_steps(m: lina.syntax.Module, c: Checked, place: lina.syntax.ExprId) -> Vec<PlaceStep> {
+    let steps: Vec<PlaceStep> = []
+    for s in copy_steps(m, place) {
+        match m.expr(s).kind {
+            .Field { name, .. } => steps.push(.Field(name.clone()))
+            .Index { index, .. } => steps.push(index_step(m, c, index))
+            _ => {}
+        }
+    }
+    steps
+}
+
+priv fn steps_join(a: [PlaceStep], b: [PlaceStep]) -> Vec<PlaceStep> {
+    let out: Vec<PlaceStep> = []
+    for s in a { out.push(s.clone()) }
+    for s in b { out.push(s.clone()) }
+    out
+}
+
+priv fn inside(src: [CopySource], step: PlaceStep, text: str) -> Vec<CopySource> {
+    let out: Vec<CopySource> = []
+    for s in src {
+        out.push(CopySource { root: s.root, steps: steps_join(s.steps, [step.clone()]), text: "${s.text}$text" })
+    }
+    out
+}
+
+/// The places whose value `id` hands out as a copy: `g.xs[i]`, `xs.first()!`, `a ?? b`, and each
+/// branch of an `if` or `match`.
+priv fn copy_sources(m: lina.syntax.Module, c: Checked, id: lina.syntax.ExprId) -> Vec<CopySource> {
+    match m.expr(id).kind {
+        .Name(n) => {
+            if binding_of(c, id) is .Some(root) { [CopySource { root, text: n.clone() }] } else { [] }
+        }
+        .Field { base, name } | .OptionalField { base, name } => inside(copy_sources(m, c, base), .Field(name.clone()), ".$name")
+        .Index { base, index } | .OptionalIndex { base, index } => {
+            let at = match m.expr(index).kind {
+                .Name(n) => n.clone()
+                .Int(n) => "$n"
+                _ => ".."
+            }
+            inside(copy_sources(m, c, base), index_step(m, c, index), "[$at]")
+        }
+        .Unwrap(e) | .Try(e) => copy_sources(m, c, e)
+        .MethodCall { recv, name, .. } => {
+            let hands_out = name is ("first" | "last" | "get" | "find" | "at")
+            if !hands_out || c.target[id.raw] is .Fn(_) { return [] }
+            inside(copy_sources(m, c, recv), .DynIndex, ".$name()")
+        }
+        .Binary { op: .Coalesce, lhs, rhs } => {
+            let all = copy_sources(m, c, lhs)
+            all.append_move(copy_sources(m, c, rhs))
+            all
+        }
+        .Block(b) => block_sources(m, c, b)
+        .If { then, otherwise, .. } | .IfLet { then, otherwise, .. } => {
+            let all = block_sources(m, c, then)
+            if otherwise is .Some(o) { all.append_move(copy_sources(m, c, o)) }
+            all
+        }
+        .Match { arms, .. } => {
+            let all: Vec<CopySource> = []
+            for arm in arms { all.append_move(copy_sources(m, c, arm.body)) }
+            all
+        }
+        _ => []
+    }
+}
+
+priv fn block_sources(m: lina.syntax.Module, c: Checked, b: lina.syntax.BlockId) -> Vec<CopySource> {
+    if m.block(b).tail is .Some(t) { copy_sources(m, c, t) } else { [] }
+}
+
+/// What the last of `binders` copies each time round `for binders in iter`.
+priv fn item_sources(m: lina.syntax.Module, c: Checked, iter: lina.syntax.ExprId) -> Vec<CopySource> {
+    match m.expr(iter).kind {
+        .MethodCall { recv, name, .. } => {
+            if name is ("enumerate" | "reversed" | "rev" | "filter" | "values") { item_sources(m, c, recv) } else { [] }
+        }
+        .ListLit(items) => {
+            let all: Vec<CopySource> = []
+            for i in items { all.append_move(copy_sources(m, c, i)) }
+            all
+        }
+        _ => inside(copy_sources(m, c, iter), .DynIndex, "[..]")
+    }
+}
+
+/// True for a value that a name copies. A type with an error counts, so that one mistake in a
+/// program does not hide what happens to the values near it.
+priv fn is_copied_ty(c: Checked, ty: Ty) -> bool {
+    if ty is .Error || ty is .Nullable(.Error) { return true }
+    is_container_ty(c, ty) && !is_js_object(c, ty)
+}
+
+priv fn binding_ty(c: Checked, b: Binding) -> Ty {
+    match b {
+        .Slot(s) => c.locals[s].ty.clone()
+        .Top(g) => c.globals[g].ty.clone()
+    }
+}
+
+/// For a call the checker refused: whether its name says that it changes its receiver. `remove()`
+/// with no argument does so only for an item (`xs[i].remove()`).
+priv fn may_change_receiver(m: lina.syntax.Module, call: lina.syntax.ExprId) -> bool {
+    match m.expr(call).kind {
+        .MethodCall { recv, name, args } | .GenericMethodCall { recv, name, args, .. } => {
+            is_mutating_member_name(name) && (name != "remove" || !args.is_empty() || m.expr(recv).kind is .Index { .. })
+        }
+        _ => false
+    }
+}
+
+/// Every use of every name, with what it does to the value.
+priv fn index_copy_uses(mut a: CopyAudit, m: lina.syntax.Module, c: Checked) {
+    let up = place_parents(m)
+    let assigned: Map<u32, u32> = Map.new()
+    let lent_loops: Set<u32> = Set.new()
+    for sid in 0..m.stmts.len() {
+        match m.stmts[sid].kind {
+            .Assign { target, .. } => { assigned.insert(target.raw, sid.to_u32()) }
+            .For { iter, inout: true, .. } => { let _ = lent_loops.insert(iter.raw) }
+            _ => {}
+        }
+    }
+    let call_of: Map<u32, u32> = Map.new()
+    for i in 0..m.exprs.len() {
+        match m.exprs[i].kind {
+            .Call { args, .. } | .GenericCall { args, .. } | .MethodCall { args, .. } | .GenericMethodCall { args, .. } => {
+                for arg in args { call_of.insert(arg.value.raw, i.to_u32()) }
+            }
+            .Lambda { .. } | .TypedLambda { .. } => a.lambdas.push(i.to_u32())
+            _ => {}
+        }
+    }
+    for i in 0..m.exprs.len() {
+        if !(m.exprs[i].kind is .Name(_)) { continue }
+        let name = lina.syntax.ExprId { raw: i.to_u32() }
+        let .Some(b) = binding_of(c, name) else { continue }
+        let site = use_at(m, up, name.raw)
+        let whole = m.expr(site.place).kind is .Name(_)
+        let u = CopyUse { name, place: site.place, steps: place_steps(m, c, site.place), kind: .Read, at: m.expr(site.place).span, arg_of: call_of.lookup(site.place.raw) }
+        if assigned.lookup(site.place.raw) is .Some(sid) {
+            let plain = m.stmts[sid].kind is .Assign { op: .None, .. }
+            u.replaces = plain
+            u.at = m.stmts[sid].span
+            if whole && plain {
+                u.kind = .Rebind
+            } else if !in_js_object(c, m, site.place) {
+                u.kind = .Change(site.place.raw)
+            }
+        } else if lent_loops.contains(site.place.raw) {
+            u.kind = .Lend(site.place.raw)
+        } else if site.around is .Some(p) {
+            match m.expr(p).kind {
+                .MethodCall { name: method, .. } | .GenericMethodCall { name: method, .. } => {
+                    u.called = true
+                    u.counts = method is ("len" | "is_empty")
+                    // A call with an error has no target, and its name is all there is to go by.
+                    let unknown = c.target[p.raw] is .None && may_change_receiver(m, p)
+                    if unknown || copy_member_change(m, c, site, assigned, true) is .Some(_) {
+                        u.kind = if c.target[p.raw] is .Fn(_) || method is ("pop" | "remove" | "remove_at") { .Lend(p.raw) } else { .Change(p.raw) }
+                        u.at = m.expr(p).span
+                    }
+                }
+                .Unary { .. } => {
+                    if call_of.lookup(p.raw) is .Some(call) {
+                        u.kind = .Lend(call)
+                        u.at = m.expr(lina.syntax.ExprId { raw: call }).span
+                    }
+                }
+                _ => {}
+            }
+        }
+        let slot = match a.uses_of.lookup(b) {
+            .Some(at) => at
+            .None => {
+                a.uses_of.insert(b, a.uses.len())
+                a.uses.push([])
+                a.uses.len() - 1
+            }
+        }
+        a.uses[slot].push(move u)
+    }
+}
+
+/// Every name that is bound to a copy of a place.
+priv fn find_copies(mut a: CopyAudit, m: lina.syntax.Module, c: Checked, tops: Map<u32, u32>) -> Vec<CopyBind> {
+    let out: Vec<CopyBind> = []
+    let bound: Set<Binding> = Set.new()
+    for sid in 0..m.stmts.len() {
+        let at = m.stmts[sid].span
+        match m.stmts[sid].kind {
+            .Let { name, value, .. } => {
+                let .Some(copy) = let_binding(c, tops, sid.to_u32()) else { continue }
+                a.bound_at.insert(copy, value.raw)
+                let _ = bound.insert(copy)
+                let vk = m.expr(value).kind
+                let of_place = vk is .Name(_) || vk is .Field { .. } || vk is .Index { .. }
+                out.push(CopyBind { copy, name: name.clone(), bound_at: value, sources: copy_sources(m, c, value), of_place })
+            }
+            .LetPat { value, .. } => {
+                if c.let_pat_slots.lookup(sid.to_u32()) is .Some(slots) {
+                    for s in slots { bind_copy(mut a, mut out, c, .Slot(s), value, inside(copy_sources(m, c, value), .DynIndex, "")) }
+                }
+            }
+            .For { iter, inout: false, .. } | .ForCollect { iter, .. } => bind_items(mut a, mut out, m, c, at.start, iter)
+            _ => {}
+        }
+    }
+    for i in 0..m.exprs.len() {
+        if m.exprs[i].kind is .For { iter, .. } { bind_items(mut a, mut out, m, c, m.exprs[i].span.start, iter) }
+    }
+    for o in out { let _ = bound.insert(o.copy) }
+    // A pattern has no slot of its own in `Checked`: the name's first use in the arm gives it.
+    let named: Map<str, Vec<u32>> = Map.new()
+    for i in 0..m.exprs.len() {
+        if m.exprs[i].kind is .Name(n) && c.target[i] is .Local(_) {
+            let all = named.remove(n) ?? []
+            all.push(i.to_u32())
+            named.insert(n.clone(), move all)
+        }
+    }
+    let pats: Vec<(lina.syntax.Pat, lina.syntax.ExprId, lina.syntax.Span)> = []
+    for s in m.stmts {
+        if s.kind is .WhileLet { pat, value, body } { pats.push((pat.clone(), value, m.block(body).span)) }
+    }
+    for e in m.exprs {
+        match e.kind {
+            .WhileLet { pat, value, body } => pats.push((pat.clone(), value, m.block(body).span))
+            .IfLet { pat, value, then, .. } => pats.push((pat.clone(), value, m.block(then).span))
+            .Match { scrutinee, arms, .. } => {
+                for arm in arms { pats.push((arm.pat.clone(), scrutinee, m.expr(arm.body).span)) }
+            }
+            _ => {}
+        }
+    }
+    for p in pats {
+        let names: Vec<str> = []
+        lina.syntax.pat_names(p.0, mut names)
+        let whole = p.0 is .Bind { .. } || p.0 is .Optional { .. } || p.0 is .TypedBind { .. }
+        for n in names {
+            let .Some(sites) = named.lookup(n) else { continue }
+            for raw in sites {
+                let at = m.exprs[raw].span
+                if at.start < p.2.start || at.end > p.2.end { continue }
+                let .Local(slot) = c.target[raw] else { continue }
+                if bound.contains(.Slot(slot)) { continue }
+                let _ = bound.insert(.Slot(slot))
+                let sources = copy_sources(m, c, p.1)
+                bind_copy(mut a, mut out, c, .Slot(slot), p.1, if whole { sources } else { inside(sources, .DynIndex, "") })
+            }
+        }
+    }
+    out
+}
+
+priv fn bind_copy(mut a: CopyAudit, mut out: Vec<CopyBind>, c: Checked, copy: Binding, at: lina.syntax.ExprId, move sources: Vec<CopySource>) {
+    a.bound_at.insert(copy, at.raw)
+    let name = match copy {
+        .Slot(s) => c.locals[s].name.clone()
+        .Top(g) => c.globals[g].name.clone()
+    }
+    out.push(CopyBind { copy, name, bound_at: at, sources, of_item: true })
+}
+
+priv fn bind_items(mut a: CopyAudit, mut out: Vec<CopyBind>, m: lina.syntax.Module, c: Checked, loop_at: u32, iter: lina.syntax.ExprId) {
+    let .Some(slots) = c.loop_binders.lookup(loop_at) else { return }
+    for k in 0..slots.len() {
+        let sources = if k + 1 == slots.len() { item_sources(m, c, iter) } else { [] }
+        bind_copy(mut a, mut out, c, .Slot(slots[k]), iter, move sources)
+    }
+}
+
+/// The watch id that is live where `src`, or what lies at `change` inside it, is read later. A
+/// read inside `not_in` is the copy being made.
+priv fn CopyAudit.need(mut a: CopyAudit, m: lina.syntax.Module, c: Checked, src: CopySource, change: [PlaceStep], not_in: Option<lina.syntax.Span>, site: u32) -> u32 {
+    let path = steps_join(src.steps, change)
+    let key = match src.root {
+        .Slot(s) => "s$s"
+        .Top(g) => "g$g"
+    }
+    for s in path {
+        key.push(match s {
+            .Field(f) => ".$f"
+            .ConstIndex(n) => "[$n]"
+            .DynIndex => "[]"
+        })
+    }
+    if not_in is .Some(n) { key.push("@${n.start}") }
+    key.push("/${src.steps.len()}")
+    if a.need_of.lookup(key) is .Some(i) {
+        a.needs[i].sites.push(site)
+        return a.needs[i].id
+    }
+    let id = a.fresh()
+    let read_at: Vec<u32> = []
+    for u in a.uses(src.root) {
+        if u.replaces && u.steps.len() <= src.steps.len() && steps_same(u.steps, src.steps) { put(mut a.watch.kills, u.place.raw, id) }
+        if u.kind is .Rebind || u.kind is .Change(_) || !steps_overlap(u.steps, path, false) { continue }
+        if u.counts && u.steps.len() < path.len() { continue }
+        let at = m.expr(u.name).span
+        if not_in is .Some(n) && n.start <= at.start && at.end <= n.end { continue }
+        read_at.push(at.start)
+        a.read(m, u.name, id)
+    }
+    if a.bound_at.lookup(src.root) is .Some(at) { put(mut a.watch.kills, at, id) }
+    let inout_root = src.root is .Slot(s) && (c.locals[s].inout || c.locals[s].param && is_lost_part(src.steps, change))
+    a.need_of.insert(key, a.needs.len())
+    a.needs.push(CopyNeed { id, inout_root, read_at, in_slot: src.root is .Slot(_), sites: [site] })
+    id
+}
+
+/// Whether a change at `change` in a copy of `part` of a by-value parameter was meant for the
+/// parameter: an item (`w.takes[i]`) or a field of the copy is changed. A list copied out whole
+/// (`let dims = t.dims`, `let left = input`) is there to be worked on.
+priv fn is_lost_part(part: [PlaceStep], change: [PlaceStep]) -> bool {
+    !part.is_empty() && (!(part[part.len() - 1] is .Field(_)) || !change.is_empty())
+}
+
+/// True when a write to `a` surely covers `b`: the same fields and the same literal indexes.
+priv fn steps_same(a: [PlaceStep], b: [PlaceStep]) -> bool {
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+/// The id that is live where the whole of `b` is still to be used: returned, stored or passed on.
+/// With `only_kept`, asking a question about it (`is_whole(b)`) does not count.
+priv fn CopyAudit.whole_use(mut a: CopyAudit, m: lina.syntax.Module, c: Checked, b: Binding, only_kept: bool) -> u32 {
+    let id = a.fresh()
+    for u in a.uses(b) {
+        if !(u.kind is .Read) || !u.steps.is_empty() || u.called { continue }
+        if only_kept && u.arg_of is .Some(call) && c.target[call] is .Fn(f) && c.fns[f].ret is .Bool { continue }
+        a.read(m, u.name, id)
+    }
+    a.forget(b, id)
+    id
+}
+
+/// Ends `id` wherever `b` takes another value.
+priv fn CopyAudit.forget(mut a: CopyAudit, b: Binding, id: u32) {
+    for u in a.uses(b) {
+        if u.kind is .Rebind { put(mut a.watch.kills, u.place.raw, id) }
+    }
+    if a.bound_at.lookup(b) is .Some(at) { put(mut a.watch.kills, at, id) }
+}
+
+/// True when the call that is lent the copy is lent its source too, and can store it back.
+priv fn CopyAudit.lent_together(a: CopyAudit, source: Binding, kind: UseKind) -> bool {
+    if !(kind is .Lend(_)) { return false }
+    a.uses(source).any { u => u.kind == kind }
+}
+
+priv fn change_site(u: CopyUse) -> Option<u32> {
+    match u.kind {
+        .Change(s) | .Lend(s) => .Some(s)
+        _ => .None
+    }
+}
+
+/// A copy is changed, and the value it came from is read later.
+priv fn watch_copies(mut a: CopyAudit, m: lina.syntax.Module, c: Checked, copies: [CopyBind]) {
+    for b in copies {
+        if is_macro_local_name(b.name) || b.sources.is_empty() || !is_copied_ty(c, binding_ty(c, b.copy)) { continue }
+        let uses = a.uses(b.copy)
+        let spare: Option<u32> = .None
+        for u in uses {
+            let .Some(site) = change_site(u) else { continue }
+            if spare is .None { spare = .Some(a.whole_use(m, c, b.copy, b.of_item)) }
+            for src in b.sources {
+                if src.root == b.copy || a.lent_together(src.root, u.kind) { continue }
+                let need = a.need(m, c, src, u.steps, .Some(m.expr(b.bound_at).span), site)
+                let then = a.fresh()
+                put(mut a.watch.rules, site, WatchRule { need: .Some(need), spare, dropped: .None, then })
+                a.forget(b.copy, then)
+                let by_value = src.root is .Slot(s) && c.locals[s].param && !c.locals[s].inout && !src.steps.is_empty()
+                let effect = if by_value { "neither `${src.text}` nor the caller sees it" } else { "`${src.text}` is read later" }
+                a.report(b.bound_at.raw, then, CopyFinding { at: u.at, message: "`${b.name}` is a copy of `${src.text}`: this write changes the copy, and $effect" })
+            }
+        }
+        if b.of_place { watch_changed_source(mut a, m, c, b) }
+    }
+}
+
+/// `let b = a` and then `a.n = 6`: `b.n` still has the value from before.
+priv fn watch_changed_source(mut a: CopyAudit, m: lina.syntax.Module, c: Checked, b: CopyBind) {
+    let src = b.sources[0]
+    if src.root == b.copy || !is_container_ty(c, binding_ty(c, b.copy)) { return }
+    for u in a.uses(src.root) {
+        let .Change(site) = u.kind else { continue }
+        // `xs[i]` and `xs[j]` may be one item, but that is no reason to warn.
+        if !lies_in(m, u.place, src.text, u.replaces) { continue }
+        let inner: Vec<PlaceStep> = []
+        for i in src.steps.len()..u.steps.len() { inner.push(u.steps[i].clone()) }
+        let need = a.need(m, c, CopySource { root: b.copy, text: b.name.clone() }, inner, .None, site)
+        let then = a.fresh()
+        put(mut a.watch.rules, site, WatchRule { need: .Some(need), spare: .None, dropped: .None, then })
+        a.report(site, then, CopyFinding { at: u.at, message: "`${b.name}` is a copy of `${src.text}` from before this write, and it is read later: write `let ${b.name} = ${src.text}.copy()` if it is there to keep the old value" })
+        put(mut a.watch.kills, site, then)
+    }
+}
+
+/// True when `place` is written as `outer` or as a part of it; with `inner`, only as a part.
+priv fn lies_in(m: lina.syntax.Module, place: lina.syntax.ExprId, outer: str, inner: bool) -> bool {
+    let at = place
+    if !inner && place_text(m, at) == outer { return !outer.contains("..") }
+    loop {
+        match m.expr(at).kind {
+            .Field { base, .. } | .Index { base, .. } => at = base
+            _ => return false
+        }
+        if place_text(m, at) == outer { return !outer.contains("..") }
+    }
+}
+
+/// `ps.push(p)` and then `p.n = 8`: the item in `ps` still has the value from before.
+priv fn watch_stored(mut a: CopyAudit, m: lina.syntax.Module, c: Checked, tops: Map<u32, u32>) {
+    let held = find_stores(m, c, tops)
+    for h in held {
+        let .Some(b) = binding_of(c, h.value) else { continue }
+        if h.into.root == b || !is_copied_ty(c, binding_ty(c, b)) { continue }
+        let .Name(name) = m.expr(h.value).kind else { continue }
+        if is_macro_local_name(name) { continue }
+        let spare: Option<u32> = .None
+        for u in a.uses(b) {
+            let .Some(site) = change_site(u) else { continue }
+            if spare is .None { spare = .Some(a.whole_use(m, c, b, false)) }
+            let need = a.need(m, c, h.into, u.steps, .None, site)
+            let then = a.fresh()
+            put(mut a.watch.rules, site, WatchRule { need: .Some(need), spare, dropped: .None, then })
+            a.report(h.value.raw, then, CopyFinding { at: u.at, message: "`$name` was copied into `${h.into.text}` before this write: the write does not reach `${h.into.text}`, which is read later" })
+            a.forget(b, then)
+        }
+    }
+}
+
+/// A name whose value is stored whole, and the place that holds the copy.
+priv struct CopyStore {
+    priv value: lina.syntax.ExprId
+    priv into: CopySource
+}
+
+priv fn find_stores(m: lina.syntax.Module, c: Checked, tops: Map<u32, u32>) -> Vec<CopyStore> {
+    let out: Vec<CopyStore> = []
+    for i in 0..m.exprs.len() {
+        let .MethodCall { recv, name, args } = m.exprs[i].kind else { continue }
+        if !(name is ("push" | "add" | "insert" | "insert_at")) || !(c.target[i] is .Member) || args.is_empty() { continue }
+        let value = args[args.len() - 1].value
+        if !(m.expr(value).kind is .Name(_)) { continue }
+        let into = copy_sources(m, c, recv)
+        if into.len() != 1 { continue }
+        out.push(CopyStore { value, into: CopySource { root: into[0].root, steps: steps_join(into[0].steps, [.DynIndex]), text: into[0].text.clone() } })
+    }
+    for sid in 0..m.stmts.len() {
+        match m.stmts[sid].kind {
+            .Assign { target, op: .None, value } => {
+                if !(m.expr(value).kind is .Name(_)) || m.expr(target).kind is .Name(_) { continue }
+                for s in copy_sources(m, c, target) { out.push(CopyStore { value, into: s.clone() }) }
+            }
+            .Let { name, value, .. } => {
+                let .Some(root) = let_binding(c, tops, sid.to_u32()) else { continue }
+                match m.expr(value).kind {
+                    .StructLit { fields, .. } => {
+                        for f in fields {
+                            if m.expr(f.value).kind is .Name(_) {
+                                out.push(CopyStore { value: f.value, into: CopySource { root, steps: [.Field(f.name.clone())], text: "$name.${f.name}" } })
+                            }
+                        }
+                    }
+                    .ListLit(items) => {
+                        for v in items {
+                            if m.expr(v).kind is .Name(_) { out.push(CopyStore { value: v, into: CopySource { root, steps: [.DynIndex], text: name.clone() } }) }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// For each function, its by-value parameters that it changes and also returns whole.
+priv fn changed_returns(m: lina.syntax.Module, c: Checked) -> Vec<Vec<u32>> {
+    let out: Vec<Vec<u32>> = []
+    for item in m.items {
+        let .Fn(def) = item else { continue }
+        let idx = out.len()
+        out.push([])
+        if idx >= c.fns.len() || !def.has_body { continue }
+        let facts = FnFacts { fn_idx: idx.to_u32(), fn_name: "" }
+        let params: Map<u32, u32> = Map.new()
+        let locals: Map<u32, u32> = Map.new()
+        for pi in 0..c.fns[idx].params.len() { params.insert(c.fns[idx].params[pi].slot, pi.to_u32()) }
+        build_facts_checked_block(m, c, def.body, mut locals, params, mut facts)
+        let whole: Vec<u32> = []
+        scan_returns_block(m, facts, def.body, mut whole)
+        if def.ret is .Some(_) && m.block(def.body).tail is .Some(t) { collect_returned_whole_expr(m, facts, t, mut whole) }
+        for lid in whole {
+            let info = facts.locals[lid]
+            if !info.is_param || info.is_inout { continue }
+            let p = c.fns[idx].params[info.param_idx]
+            if c.locals[p.slot].mutated && is_copied_ty(c, p.ty) { out[idx].push(info.param_idx) }
+        }
+    }
+    out
+}
+
+/// The arguments of a call to a function of the program, with the parameter each one fills.
+priv fn filled_params(m: lina.syntax.Module, c: Checked, call: u32) -> Vec<(u32, lina.syntax.ExprId)> {
+    let out: Vec<(u32, lina.syntax.ExprId)> = []
+    let .Fn(f) = c.target[call] else { return out }
+    let first: u64 = 0
+    let args: Vec<lina.syntax.Arg> = match m.exprs[call].kind {
+        .Call { args, .. } | .GenericCall { args, .. } => args.clone()
+        .MethodCall { recv, args, .. } | .GenericMethodCall { recv, args, .. } => {
+            out.push((0, recv))
+            first = 1
+            args.clone()
+        }
+        _ => []
+    }
+    for i in 0..args.len() {
+        let at = first + i
+        if args[i].name is .Some(n) {
+            for p in 0..c.fns[f].params.len() {
+                if c.fns[f].params[p].name == n { at = p }
+            }
+        }
+        out.push((at.to_u32(), args[i].value))
+    }
+    out
+}
+
+/// `add_path(room, ..)` on its own line, where `add_path` changes its copy of `room` and returns it.
+priv fn watch_dropped(mut a: CopyAudit, m: lina.syntax.Module, c: Checked, returns: [Vec<u32>]) {
+    let wrapper: Map<u32, u32> = Map.new()
+    let ignored: Set<u32> = Set.new()
+    for s in m.stmts {
+        if s.kind is .Let { name: "_", value, .. } { let _ = ignored.insert(value.raw) }
+    }
+    for i in 0..m.exprs.len() {
+        match m.exprs[i].kind {
+            .Try(e) | .Unwrap(e) | .Catch { body: e, .. } | .Absolve { body: e, .. } | .Await(e) => { wrapper.insert(e.raw, i.to_u32()) }
+            _ => {}
+        }
+    }
+    for i in 0..m.exprs.len() {
+        let .Fn(f) = c.target[i] else { continue }
+        if f.to_u64() >= returns.len() || returns[f].is_empty() { continue }
+        for (p, value) in filled_params(m, c, i.to_u32()) {
+            if !set_has(returns[f], p) { continue }
+            let vk = m.expr(value).kind
+            if !(vk is .Name(_) || vk is .Field { .. } || vk is .Index { .. }) { continue }
+            let last = i.to_u32()
+            loop {
+                let .Some(w) = wrapper.lookup(last) else { break }
+                last = w
+            }
+            for src in copy_sources(m, c, value) {
+                // `let _ = f(x)` says that the result is not wanted, which is a fault only when `x` is.
+                let need: Option<u32> = if ignored.contains(last) { .Some(a.need(m, c, src, [], .None, i.to_u32())) } else { .None }
+                let then = a.fresh()
+                put(mut a.watch.rules, i.to_u32(), WatchRule { need, spare: .None, dropped: .Some(last), then })
+                let callee = c.fns[f].name
+                let param = c.fns[f].params[p].name
+                a.report(i.to_u32(), then, CopyFinding { at: m.exprs[i].span, message: "`$callee` changes its own copy of `${src.text}` and returns it, but nothing keeps the result: store it, or declare `inout $param` and pass `&${src.text}`" })
+                put(mut a.watch.kills, i.to_u32(), then)
+            }
+        }
+    }
+}
+
+/// A parameter is changed on a path that only passes it on to another function.
+priv fn watch_params(mut a: CopyAudit, m: lina.syntax.Module, c: Checked, returns: [Vec<u32>]) {
+    for f in 0..returns.len() {
+        for p in returns[f] {
+            let param = c.fns[f].params[p]
+            let b: Binding = .Slot(param.slot)
+            let passed = a.fresh()
+            let kept = a.fresh()
+            for u in a.uses(b) {
+                if !(u.kind is .Read) || !u.steps.is_empty() || u.called { continue }
+                let on = false
+                if u.arg_of is .Some(call) && c.target[call] is .Fn(g) {
+                    on = !is_copied_ty(c, c.fns[g].ret)
+                }
+                a.read(m, u.name, if on { passed } else { kept })
+            }
+            a.forget(b, passed)
+            a.forget(b, kept)
+            for u in a.uses(b) {
+                let .Some(site) = change_site(u) else { continue }
+                let then = a.fresh()
+                put(mut a.watch.rules, site, WatchRule { need: .Some(passed), spare: .Some(kept), dropped: .None, then })
+                a.report(site, then, CopyFinding { at: u.at, message: "`${param.name}` is changed here and then only passed on: the caller of `${c.fns[f].name}` keeps its own copy. Return `${param.name}`, or declare `inout ${param.name}`" })
+                put(mut a.watch.kills, site, then)
+            }
+        }
+    }
+}
+
+/// A body the walk runs over on its own.
+@derive(Copy)
+priv struct CopyBody {
+    priv span: lina.syntax.Span
+    priv block: Option<lina.syntax.BlockId> = .None
+    priv expr: Option<lina.syntax.ExprId> = .None
+    priv returns_value: bool
+}
+
+priv fn CopyBody.holds(b: CopyBody, at: u32) -> bool {
+    b.span.start <= at && at < b.span.end
+}
+
+/// Adds the `copy_write` warnings that need the order in which the program runs.
+priv fn audit_copy_flow(mut c: Checker, m: lina.syntax.Module, tops: Map<u32, u32>) {
+    let a = CopyAudit {}
+    index_copy_uses(mut a, m, c.out)
+    let copies = find_copies(mut a, m, c.out, tops)
+    watch_copies(mut a, m, c.out, copies)
+    watch_stored(mut a, m, c.out, tops)
+    let returns = changed_returns(m, c.out)
+    watch_dropped(mut a, m, c.out, returns)
+    watch_params(mut a, m, c.out, returns)
+    if a.findings.is_empty() { return }
+
+    let bodies: Vec<CopyBody> = []
+    for item in m.items {
+        if item is .Fn(def) && def.has_body { bodies.push(CopyBody { span: def.span, block: .Some(def.body), returns_value: def.ret is .Some(_) }) }
+    }
+    let fns = bodies.len()
+    for l in a.lambdas {
+        let body: Option<lina.syntax.ExprId> = match m.exprs[l].kind {
+            .Lambda { body, .. } | .TypedLambda { body, .. } => .Some(body)
+            _ => .None
+        }
+        bodies.push(CopyBody { span: m.exprs[l].span, expr: body, returns_value: true })
+    }
+    let ctx = LostCtx { facts: FnFacts { fn_idx: 0, fn_name: "" }, watch: std.mem.take(mut a.watch) }
+    for b in bodies {
+        ctx.watch.at_exit = []
+        let asked = a.findings.any { f => b.holds(f.at.start) }
+        if !asked { continue }
+        for n in a.needs {
+            let here = n.sites.any { s => b.holds(m.exprs[s].span.start) }
+            if !here { continue }
+            // Only a closure sees the names of another body.
+            let beyond = (!n.in_slot || b.expr is .Some(_)) && read_beyond(n.read_at, b)
+            if n.inout_root || beyond { ctx.watch.at_exit.push(n.id) }
+        }
+        if b.block is .Some(blk) {
+            if !b.returns_value { mark_discarded_tail(mut ctx, m, blk) }
+            let _ = obs_block(mut ctx, m, blk, set_clone(ctx.watch.at_exit), true)
+        }
+        if b.expr is .Some(e) { let _ = obs_expr(mut ctx, m, e, set_clone(ctx.watch.at_exit), true) }
+    }
+    // The top level runs as one body, and the functions it leaves behind can still be called.
+    ctx.watch.at_exit = []
+    for n in a.needs {
+        let called = n.read_at.any { r => in_any_fn(bodies, fns, r) }
+        if called { ctx.watch.at_exit.push(n.id) }
+    }
+    let obs = set_clone(ctx.watch.at_exit)
+    let i = m.items.len()
+    while i > 0 {
+        i -= 1
+        if m.items[i] is .Stmt(s) { obs = obs_stmt(mut ctx, m, s, move obs, true) }
+    }
+
+    let hits = std.mem.take(mut ctx.watch.hits)
+    hits.sort()
+    for h in hits {
+        let f = a.findings[h]
+        let told = false
+        for d in c.out.warnings {
+            if d.at.start == f.at.start && d.lint == .Some("copy_write") { told = true }
+        }
+        if !told { warn_lint(mut c, f.at, "copy_write", f.message.clone()) }
+    }
+}
+
+priv fn read_beyond(read_at: [u32], b: CopyBody) -> bool {
+    read_at.any { r => !b.holds(r) }
+}
+
+priv fn in_any_fn(bodies: [CopyBody], fns: u64, at: u32) -> bool {
+    for i in 0..fns {
+        if bodies[i].holds(at) { return true }
+    }
+    false
+}
