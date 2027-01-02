@@ -606,6 +606,11 @@ fn handle_value(tag: int, slot: int) -> Value {
 const NO_VALUE: int = -7
 const WORKING: int = -8
 
+// The most memory that the values of one run may hold, in cells of about 56 bytes, and in bytes
+// for one text. A run that holds more stops, long before the host would run out.
+const MAX_CELLS: int = 4194304
+const MAX_TEXT: int = 67108864
+
 fn missing(v: Value) -> bool {
     v.kind is Missing || v.kind is Error
 }
@@ -651,6 +656,21 @@ fn same(heap: [[Value]], a: Value, b: Value, ask: (int, [Value], [[Value]]) -> H
     if a.kind is Row && a.tag == -1 { return same_members(heap, a, b, ask) }
     for i in 0..heap[a.n].len() {
         if !same(heap, heap[a.n][i], heap[b.n][i], ask) { return false }
+    }
+    true
+}
+
+@blood("lina.rt.float_close")
+fn float_close(a: float, b: float) -> bool;
+
+// `same` for the law of a pact: two floats may differ by rounding, on their own and in the lists,
+// tuples and structs that hold them.
+fn close(heap: [[Value]], a: Value, b: Value, ask: (int, [Value], [[Value]]) -> HostOutcome) -> bool {
+    if a.kind is Real && b.kind is Real { return float_close(a.x, b.x) }
+    if !aggregate(a) || a.kind is Dictionary || (a.kind is Row && a.tag == -1) { return same(heap, a, b, ask) }
+    if a.kind != b.kind || a.tag != b.tag || heap[a.n].len() != heap[b.n].len() { return false }
+    for i in 0..heap[a.n].len() {
+        if !close(heap, heap[a.n][i], heap[b.n][i], ask) { return false }
     }
     true
 }
@@ -1294,6 +1314,7 @@ struct Execution {
     exit_code: int = 0
     used: int
     copied_cells: int
+    why: str = ""
 }
 
 // Only the fresh result rows cross the child boundary. Their handles
@@ -1342,11 +1363,26 @@ struct Machine {
     resume: int
     check_at: int
     world_rows: int
+    // The first row that the running check made.
+    check_rows: int = 0
+    // The registers of the top-level code. Those after them belong to function calls.
+    top_cells: int
     sweep_at: int
-    copied_cells: int
+    // The cells made since the last sweep, and the count that starts the next one. Each row counts
+    // once, and the rows below `counted_rows` are in it.
+    fresh_cells: int
+    sweep_cells: int
+    counted_rows: int
     total_copied_cells: int
     fault: int
+    // What a fault says, when its number does not say it.
+    why: str = ""
     fuel: int
+    // The instructions each top-level check gets, apart from those of the run. Zero: checks use `fuel`.
+    check_limit: int = 0
+    // What the run had left when the check that is running began, and what the finished checks used.
+    run_fuel: int = 0
+    check_ops: int = 0
     total_ops: int
     trace_enabled: bool
     path_enabled: bool
@@ -1384,8 +1420,11 @@ fn new_machine(cells: int, limit: int) -> Machine {
         resume: 0
         check_at: 0
         world_rows: -1
+        top_cells: cells
         sweep_at: 8192
-        copied_cells: 0
+        fresh_cells: 0
+        sweep_cells: 1048576
+        counted_rows: 0
         total_copied_cells: 0
         fault: 0
         fuel: limit
@@ -1469,16 +1508,16 @@ fn keep_copy(inout m: Machine, at: int) {
     for i in 0..size { share(&m.exclusive, m.heap[row][i]) }
     while m.exclusive.len() < row { m.exclusive.add(false) }
     m.exclusive.add(true)
-    m.copied_cells += size
     m.total_copied_cells += size
-    if m.copied_cells >= 1048576 { m.sweep_at = 0 }
     m.regs[at].n = row
 }
 
 // A long-lived caller can publish a new dictionary on each iteration. Trace
 // register handles between instructions, then slide reachable rows down in
 // allocation order. Prefix counts remap both handles and rewind boundaries.
-fn compact_rows(inout m: Machine) {
+// Returns the live cells. The next sweep comes after as many new ones, so each costs less than
+// what was made since the last, or sooner when the run nears its limit.
+fn compact_rows(inout m: Machine) -> int {
     m.regs.add(m.call_result)
     let size = m.heap.len()
     let live = array::new_filled(false, size)
@@ -1502,13 +1541,16 @@ fn compact_rows(inout m: Machine) {
     for i in 0..size { offsets[i+1] = offsets[i] + (if live[i] { 1 } else { 0 }) }
     let rows: [[Value]] = []
     while m.heap.len() > 0 { rows.add(m.heap.pop()!) }
+    let cells = 0
     for i in 0..size {
         let fields = rows.pop()!
         if !live[i] {
             m.clean = m.clean.min(i)
             continue
         }
+        cells += fields.len() + 1
         for j in 0..fields.len() {
+            if fields[j].kind is Text { cells += text_cells(fields[j].text) }
             if !aggregate(fields[j]) { continue }
             let to = offsets[fields[j].n]
             if to != fields[j].n {
@@ -1547,9 +1589,25 @@ fn compact_rows(inout m: Machine) {
         }
     }
     if m.world_rows >= 0 { m.world_rows = offsets[m.world_rows] }
+    m.check_rows = offsets[m.check_rows.min(size)]
     m.call_result = m.regs.pop() ?? value(Kind::Missing, 0)
     m.sweep_at = m.heap.len() + 8192 + m.heap.len() div 2
-    m.copied_cells = 0
+    m.fresh_cells = 0
+    m.sweep_cells = cells.min(MAX_CELLS - cells).max(1048576)
+    m.counted_rows = m.heap.len()
+    cells
+}
+
+// How many cells a text weighs. A short one lies in its own cell.
+fn text_cells(text: str) -> int { text.len() div 64 }
+
+// Counts the rows made since the last call.
+fn count_rows(inout m: Machine) {
+    while m.counted_rows < m.heap.len() {
+        m.fresh_cells += m.heap[m.counted_rows].len() + 1
+        m.counted_rows += 1
+    }
+    m.counted_rows = m.heap.len()
 }
 
 // Puts the machine back where it was before the session called a function. The registers of the call
@@ -1592,9 +1650,57 @@ fn sum_values(items: [Value], form: SumForm) -> Value? {
     value(Kind::Whole, total)
 }
 
-fn no_row<T>(host: T, output: (T, str, bool, Kind, bool) -> int, step: Code, v: Value, ran: int) -> StepResult {
-    let _ = output(host, f"internal error: `{step}` needs a row and got `{v.kind}`", true, Kind::Missing, false)
-    StepResult { state: -5, fault: -5, ops: ran }
+// Stops the run with a fault that has its own message.
+fn stop(inout m: Machine, why: str) {
+    m.fault = -5
+    m.why = why
+}
+
+fn needs_row(step: Code, v: Value) -> str { f"internal error: `{step}` needs a row and got `{v.kind}`" }
+
+// Starts a top-level check, which goes on at `resume` if it fails with a fault.
+fn enter_check(inout m: Machine, at: int, resume: int) {
+    m.resume = resume
+    m.check_at = at
+    m.check_rows = m.heap.len()
+    if m.check_limit > 0 {
+        m.run_fuel = m.fuel
+        m.fuel = m.check_limit
+    }
+}
+
+// Ends a top-level check and goes back to the instructions that the run has left.
+fn end_check(inout m: Machine) {
+    m.resume = 0
+    if m.check_limit > 0 {
+        m.check_ops += m.check_limit - m.fuel
+        m.fuel = m.run_fuel
+    }
+}
+
+// Gives up a top-level check after a fault, so the next check runs. A global whose initializer
+// was running goes back to having no value: the next check that reads it starts it again.
+// The rows that the check made go away. Only a check that shares the top-level values with the
+// lines after it leaves those that a global holds.
+fn leave_check(inout m: Machine, globals: int) {
+    m.pc = m.resume
+    m.depth = 0
+    m.base = 0
+    m.active_entry = -1
+    m.fault = 0
+    m.why = ""
+    end_check(&m)
+    for i in 0..globals {
+        if m.regs[i].kind is Missing && m.regs[i].tag == WORKING { m.regs[i].tag = NO_VALUE }
+    }
+    while m.regs.len() > m.top_cells { let _ = m.regs.pop() }
+    let isolated = m.world_rows >= 0
+    for i in (if isolated { 0 } else { globals })..m.regs.len() {
+        if aggregate(m.regs[i]) && m.regs[i].n >= m.check_rows { m.regs[i] = value(Kind::Missing, 0) }
+    }
+    if isolated { rewind_rows(&m, m.check_rows) }
+    // The next step sweeps, which counts again what is left.
+    m.sweep_at = 0
 }
 
 fn step_machine<T>(
@@ -1616,8 +1722,8 @@ fn step_machine<T>(
     checked: (T, Code, int, int) -> int?,
     face: (T, str) -> int,
     format: (T, Code, Value, str, [[Value]]) -> str,
-    verdict: (T, int, bool, str) -> int,
-    output: (T, str, bool, Kind, bool) -> int,
+    verdict: (T, int, bool, str, int) -> int,
+    output: (T, str, Kind, bool) -> int,
     probe_enabled: bool,
     on_probe: (T, int, int, int, [Value]) -> int,
 ) -> StepResult {
@@ -1629,21 +1735,16 @@ fn step_machine<T>(
     if m.trace_enabled {
         while m.hit_counts.len() < tape.len() { m.hit_counts.add(0) }
     }
-    while m.pc < tape.len() {
-        // A fault inside a top-level check skips to its world restore.
-        // Plugin and budget failures remain fatal to the entire run.
+    while m.pc < tape.len() || m.fault != 0 {
+        // A fault inside a top-level check fails that check and skips to its world restore. So does
+        // running out of instructions or memory there.
         if m.fault != 0 {
             if m.resume == 0 {
                 let code = m.fault
                 return StepResult { state: code, fault: code, ops: ran }
             }
-            let _ = verdict(host, m.check_at, false, "runtime fault")
-            m.pc = m.resume
-            m.depth = 0
-            m.base = 0
-            m.active_entry = -1
-            m.resume = 0
-            m.fault = 0
+            let _ = verdict(host, m.check_at, false, m.why, m.fault)
+            leave_check(&m, globals)
             continue
         }
         if ran > 0 {
@@ -1666,12 +1767,14 @@ fn step_machine<T>(
             }
         }
         if m.fuel == 0 {
+            if m.resume != 0 && m.check_limit > 0 { m.fault = -4; continue }
             return StepResult { state: -4, fault: -4, ops: ran }
         }
-        if m.heap.len() >= m.sweep_at {
-            compact_rows(&m)
-        }
-        if m.heap.len() > 1048576 {
+        if m.heap.len() != m.counted_rows { count_rows(&m) }
+        let cells = 0
+        if m.heap.len() >= m.sweep_at || m.fresh_cells >= m.sweep_cells { cells = compact_rows(&m) }
+        if cells > MAX_CELLS || m.heap.len() > 1048576 {
+            if m.resume != 0 { m.fault = -8; continue }
             return StepResult { state: -8, fault: -8, ops: ran }
         }
         m.fuel -= 1
@@ -1707,7 +1810,8 @@ fn step_machine<T>(
             DrawRandom => {
                 let limit_value = if s.real { 9007199254740992 } else { m.regs[a].n }
                 if limit_value <= 0 {
-                    return StepResult { state: -11, fault: -11, ops: ran }
+                    m.fault = -11
+                    continue
                 }
                 let seed = m.random_state
                 let (next, bits) = random_below(seed ?? (m.system_random_state ?? settings.random_seed), limit_value, seed != null)
@@ -1751,10 +1855,13 @@ fn step_machine<T>(
             Nan => { m.regs[d] = flag(m.regs[a].x.is_nan()) }
             Repeat => {
                 if m.regs[b].n < 0 { m.fault = -2; continue }
+                if m.regs[a].text.len().to_float() * m.regs[b].n.to_float() > MAX_TEXT.to_float() { m.fault = -8; continue }
                 m.regs[d] = string_value(m.regs[a].text.repeat(m.regs[b].n))
+                m.fresh_cells += text_cells(m.regs[d].text)
             }
             Filled => {
                 if m.regs[b].n < 0 { m.fault = -2; continue }
+                if m.regs[b].n > MAX_CELLS { m.fault = -8; continue }
                 m.regs[d] = pack(&m.heap, &m.exclusive, array::new_filled(m.regs[a], m.regs[b].n), Kind::Row, 0)
             }
             Ln | Exp | Sin | Cos | Tan => {
@@ -1801,8 +1908,13 @@ fn step_machine<T>(
                     }
                     share(&m.exclusive, pick)
                     m.regs[d] = pick
-                } else if x.kind is Text { m.regs[d] = string_value(x.text + y.text) }
+                } else if x.kind is Text {
+                    if x.text.len() + y.text.len() > MAX_TEXT { m.fault = -8; continue }
+                    m.regs[d] = string_value(x.text + y.text)
+                    m.fresh_cells += text_cells(m.regs[d].text)
+                }
                 else if x.kind is Row {
+                    if m.heap[x.n].len() + m.heap[y.n].len() > MAX_CELLS { m.fault = -8; continue }
                     let items = m.heap[x.n]
                     for item in m.heap[y.n] { items.add(item) }
                     m.regs[d] = pack(&m.heap, &m.exclusive, items, Kind::Row, 0)
@@ -1823,8 +1935,8 @@ fn step_machine<T>(
                 else if s.kind is Max { m.regs[d] = value(Kind::Whole, x.n.max(y.n)) }
                 else {
                     if s.kind is Pow && y.n < 0 {
-                        let _ = output(host, "a negative power is a float", true, Kind::Missing, false)
-                        return StepResult { state: -5, fault: -5, ops: ran }
+                        stop(&m, "a negative power is a float")
+                        continue
                     }
                     if (s.kind is Div || s.kind is Rem || s.kind is Wrap) && y.n == 0 {
                         m.fault = if s.kind is Rem { -10 } else { -1 }
@@ -1837,7 +1949,11 @@ fn step_machine<T>(
                     m.regs[d] = value(Kind::Whole, n)
                 }
             }
-            Equal => { m.regs[d] = flag(same(m.heap, m.regs[a], m.regs[b], host_call)) }
+            Equal => {
+                // A number on the step says that a pact law compares here.
+                m.regs[d] = flag(if s.number != 0.0 { close(m.heap, m.regs[a], m.regs[b], host_call) }
+                    else { same(m.heap, m.regs[a], m.regs[b], host_call) })
+            }
             Not => { m.regs[d] = flag(m.regs[a].n == 0) }
             Jump => {
                 m.pc = s.dst
@@ -1906,7 +2022,7 @@ fn step_machine<T>(
             }
             Get => {
                 let i = m.regs[b].n
-                if !has_row(m.heap, m.regs[a]) { return no_row(host, output, s.kind, m.regs[a], ran) }
+                if !has_row(m.heap, m.regs[a]) { stop(&m, needs_row(s.kind, m.regs[a])); continue }
                 let row = m.regs[a].n
                 let slot = packed_side(m, row)
                 m.regs[d] = if i < 0 { none } else if i < m.heap[row].len() { m.heap[row][i] }
@@ -1937,7 +2053,7 @@ fn step_machine<T>(
                     }
                     m.regs[d] = string_value(row.text[i])
                 } else {
-                    if !has_row(m.heap, row) { return no_row(host, output, s.kind, row, ran) }
+                    if !has_row(m.heap, row) { stop(&m, needs_row(s.kind, row)); continue }
                     if i < 0 || i >= m.heap[row.n].len() {
                         let slot = packed_side(m, row.n)
                         if i >= 0 && slot >= 0 && i < packed_len(m.sides[slot]) {
@@ -1953,8 +2069,8 @@ fn step_machine<T>(
             }
             Gather => {
                 // Row `b` holds positions, or references whose first field is one.
-                if !has_row(m.heap, m.regs[a]) { return no_row(host, output, s.kind, m.regs[a], ran) }
-                if !has_row(m.heap, m.regs[b]) { return no_row(host, output, s.kind, m.regs[b], ran) }
+                if !has_row(m.heap, m.regs[a]) { stop(&m, needs_row(s.kind, m.regs[a])); continue }
+                if !has_row(m.heap, m.regs[b]) { stop(&m, needs_row(s.kind, m.regs[b])); continue }
                 let values = m.heap[m.regs[a].n]
                 let items: [Value] = []
                 for at in m.heap[m.regs[b].n] {
@@ -1969,7 +2085,7 @@ fn step_machine<T>(
             }
             Lookup | Remove => {
                 let row = m.regs[a]
-                if !has_row(m.heap, row) { return no_row(host, output, s.kind, row, ran) }
+                if !has_row(m.heap, row) { stop(&m, needs_row(s.kind, row)); continue }
                 let private = private_row(m.exclusive, row)
                 if m.loose > 0 {
                     settle_register(&m, b)
@@ -1990,7 +2106,7 @@ fn step_machine<T>(
             }
             HasKey => {
                 let row = m.regs[a]
-                if !has_row(m.heap, row) { return no_row(host, output, s.kind, row, ran) }
+                if !has_row(m.heap, row) { stop(&m, needs_row(s.kind, row)); continue }
                 if s.count == 2 { m.regs[a] = none }
                 if m.loose > 0 { settle_register(&m, b) }
                 m.regs[d] = flag(seek_key(&m, row, m.regs[b], host_call) >= 0)
@@ -2020,7 +2136,7 @@ fn step_machine<T>(
             }
             Store | Append => {
                 let row = m.regs[d]
-                if !has_row(m.heap, row) { return no_row(host, output, s.kind, row, ran) }
+                if !has_row(m.heap, row) { stop(&m, needs_row(s.kind, row)); continue }
                 let item = m.regs[a]
                 let temporary = s.kind is Store && s.real && s.count == 2
                 let private = private_row(m.exclusive, row)
@@ -2048,6 +2164,7 @@ fn step_machine<T>(
                     if s.kind is Append {
                         if is_set(row) { index_key(&m, row, item, m.heap[row.n].len()) }
                         m.heap[row.n].add(item)
+                        m.fresh_cells += 1
                         continue
                     }
                     if row.kind is Dictionary {
@@ -2056,6 +2173,7 @@ fn step_machine<T>(
                             index_key(&m, row, m.regs[b], m.heap[row.n].len())
                             m.heap[row.n].add(m.regs[b])
                             m.heap[row.n].add(item)
+                            m.fresh_cells += 2
                         } else { m.heap[row.n][i+1] = item }
                         continue
                     }
@@ -2117,7 +2235,7 @@ fn step_machine<T>(
             }
             Length | Last => {
                 let v = m.regs[a]
-                if !(v.kind is Text) && !has_row(m.heap, v) { return no_row(host, output, s.kind, v, ran) }
+                if !(v.kind is Text) && !has_row(m.heap, v) { stop(&m, needs_row(s.kind, v)); continue }
                 if s.kind is Length && s.count == 2 { m.regs[a] = none }
                 let n = if v.kind is Text { v.text.len() } else { row_len(m, v) }
                 m.regs[d] = if s.kind is Length { value(Kind::Whole, n) } else if n == 0 { none } else { value(Kind::Whole, n-1) }
@@ -2187,7 +2305,7 @@ fn step_machine<T>(
             Membership | IndexMany => {
                 let size = m.heap[m.regs[a].n].len()
                 let probes = m.regs[b].n
-                if !charge(&m, size + m.heap[probes].len()) { return StepResult { state: -4, fault: -4, ops: ran } }
+                if !charge(&m, size + m.heap[probes].len()) { m.fault = -4; continue }
                 let at = first_places(m.heap, m.heap[m.regs[a].n])
                 let results: [Value] = []
                 for probe in m.heap[probes] {
@@ -2200,7 +2318,7 @@ fn step_machine<T>(
             }
             Unique | GroupKey => {
                 let row = m.regs[a].n
-                if !charge(&m, m.heap[row].len()) { return StepResult { state: -4, fault: -4, ops: ran } }
+                if !charge(&m, m.heap[row].len()) { m.fault = -4; continue }
                 let at: {str: int} = {:}
                 let count = 0
                 // The first of each group of items with a handle, and the numbers of those groups.
@@ -2254,11 +2372,13 @@ fn step_machine<T>(
                 let i = m.regs[a].n
                 if m.loose > 0 { settle_row(&m, row.n) }
                 if i < 0 || i > m.heap[row.n].len() {
-                    return StepResult { state: -2, fault: -2, ops: ran }
+                    m.fault = -2
+                    continue
                 }
                 if private_row(m.exclusive, row) {
                     share(&m.exclusive, m.regs[b])
                     m.heap[row.n].insert_at(i, m.regs[b])
+                    m.fresh_cells += 1
                 } else {
                     let fields = m.heap[row.n]
                     fields.insert_at(i, m.regs[b])
@@ -2290,7 +2410,7 @@ fn step_machine<T>(
                 if s.real {
                     // Each probe takes out the first item equal to it that is still there.
                     let probes = m.regs[b].n
-                    if !charge(&m, size + m.heap[probes].len()) { return StepResult { state: -4, fault: -4, ops: ran } }
+                    if !charge(&m, size + m.heap[probes].len()) { m.fault = -4; continue }
                     let taken: {str: int} = {:}
                     let asked: [Value] = []
                     for probe in m.heap[probes] {
@@ -2309,7 +2429,7 @@ fn step_machine<T>(
                         if left > 0 { taken[text!] = left - 1 } else { items.add(item) }
                     }
                 } else {
-                    if !charge(&m, size) { return StepResult { state: -4, fault: -4, ops: ran } }
+                    if !charge(&m, size) { m.fault = -4; continue }
                     let index = item_index(m.heap, m.heap[row], m.regs[b], host_call)
                     for i in 0..size { if i != index { items.add(m.heap[row][i]) } }
                 }
@@ -2320,7 +2440,8 @@ fn step_machine<T>(
                 let i = m.regs[b].n
                 if m.loose > 0 { settle_row(&m, row.n) }
                 if i < 0 || i >= m.heap[row.n].len() {
-                    return StepResult { state: -2, fault: -2, ops: ran }
+                    m.fault = -2
+                    continue
                 }
                 if private_row(m.exclusive, row) { m.regs[d] = m.heap[row.n].remove(i) } else {
                     let fields = m.heap[row.n]
@@ -2357,7 +2478,8 @@ fn step_machine<T>(
             Outline => { m.regs[d] = string_value(outline(m.heap, m.regs[a])) }
             Face => {
                 if face(host, outline(m.heap, m.regs[a])) != 0 {
-                    return StepResult { state: -3, fault: -3, ops: ran }
+                    m.fault = -3
+                    continue
                 }
             }
             Build => {
@@ -2418,17 +2540,17 @@ fn step_machine<T>(
                     if s.real {
                         m.regs[d] = out.root
                     } else {
-                        let _ = output(host, out.root.text, true, Kind::Missing, false)
-                        return StepResult { state: -5, fault: -5, ops: ran }
+                        stop(&m, out.root.text)
+                        continue
                     }
                 } else if out.code == 2 {
                     m.regs[d] = out.root
                     m.pending_yield_reg = d
                     return StepResult { state: 1, ops: ran, hit_line: line_of_pc(pc_lines, m.pc) }
                 } else {
-                    let _ = output(host, out.root.text, true, Kind::Missing, false)
-                    let fcode = if out.code < 0 { out.code } else { -3 }
-                    return StepResult { state: fcode, fault: fcode, ops: ran }
+                    m.why = out.root.text
+                    m.fault = if out.code < 0 { out.code } else { -3 }
+                    continue
                 }
             }
             Child => {
@@ -2505,7 +2627,8 @@ fn step_machine<T>(
                 }
                 let words = [s.b.to_u32()]
                 if run_columns(words, columns, &numbers) != 0i32 {
-                    return StepResult { state: -3, fault: -3, ops: ran }
+                    m.fault = -3
+                    continue
                 }
                 let items: [Value] = []
                 for i in 0..rows {
@@ -2517,9 +2640,7 @@ fn step_machine<T>(
                 let shown = if aggregate(m.regs[a]) && !(m.regs[a].kind is Error) {
                     format(host, Code::Show, m.regs[a], "", m.heap)
                 } else { display(m.heap, m.regs[a]) }
-                if output(host, shown, false, m.regs[a].kind, s.real) != 0 {
-                    return StepResult { state: -5, fault: -5, ops: ran }
-                }
+                let _ = output(host, shown, m.regs[a].kind, s.real)
             }
             Format | Spec => { m.regs[d] = string_value(format(host, s.kind, m.regs[a], strings[s.b], m.heap)) }
             Show => {
@@ -2549,8 +2670,8 @@ fn step_machine<T>(
                 }
                 if !s.real || tag == WORKING {
                     let why = if tag == WORKING { "` is read while its value is being worked out" } else { "` is read before its line has run" }
-                    let _ = output(host, "`" + strings[s.b] + why, true, Kind::Missing, false)
-                    return StepResult { state: -5, fault: -5, ops: ran }
+                    stop(&m, "`" + strings[s.b] + why)
+                    continue
                 }
                 m.regs[a].tag = WORKING
                 // The next steps run the initializer, whose rows outlive each call that is open now.
@@ -2559,8 +2680,8 @@ fn step_machine<T>(
             Recover => { m.regs[d] = string_value(m.regs[a].text) }
             Require => {
                 if m.regs[a].kind is Error || (!s.real && m.regs[a].kind is Missing) {
-                    let _ = output(host, if m.regs[a].kind is Error { m.regs[a].text } else { "unwrapped null" }, true, Kind::Missing, false)
-                    return StepResult { state: -5, fault: -5, ops: ran }
+                    stop(&m, if m.regs[a].kind is Error { m.regs[a].text } else { "unwrapped null" })
+                    continue
                 }
             }
             BeginCheck | BeginSequentialCheck => {
@@ -2570,12 +2691,11 @@ fn step_machine<T>(
                     if m.world_rows < 0 { m.world_rows = m.heap.len() }
                     rewind_rows(&m, m.world_rows)
                 }
-                m.resume = s.dst
-                m.check_at = s.a
+                enter_check(&m, s.a, s.dst)
             }
             Assert => {
                 if !settings.checks { continue }
-                if m.depth == 0 && s.dst == m.check_at { m.resume = 0 }
+                if m.resume != 0 && m.depth == 0 && s.dst == m.check_at { end_check(&m) }
                 let ok = m.regs[a].n != 0
                 let detail = ""
                 if !ok && s.real {
@@ -2587,12 +2707,13 @@ fn step_machine<T>(
                         detail = detail + " == " + display(m.heap, m.regs[address(s.count, m.base, globals)])
                     }
                 }
-                let _ = verdict(host, s.dst, ok, detail)
+                let _ = verdict(host, s.dst, ok, detail, 0)
                 if ok { m.passed += 1 }
             }
             Call => {
                 if m.depth >= 512 {
-                    return StepResult { state: -9, fault: -9, ops: ran }
+                    m.fault = -9
+                    continue
                 }
                 let callee = m.regs[b]
                 if m.trace_enabled {
@@ -2607,7 +2728,8 @@ fn step_machine<T>(
                 m.active_entry = callee.tag
                 m.base += s.number.to_int()
                 if globals + m.base + entry.cells > 1048576 {
-                    return StepResult { state: -9, fault: -9, ops: ran }
+                    m.fault = -9
+                    continue
                 }
                 while m.regs.len() < globals + m.base + entry.cells { m.regs.add(none) }
                 for i in 0..s.count {
@@ -2633,7 +2755,8 @@ fn step_machine<T>(
                     return StepResult { state: 3, ops: ran }
                 }
                 if m.depth == 0 {
-                    return StepResult { state: -9, fault: -9, ops: ran }
+                    m.fault = -9
+                    continue
                 }
                 m.depth -= 1
                 let frame = m.stack[m.depth]
@@ -2691,7 +2814,7 @@ fn step_machine<T>(
     StepResult { state: 0, ops: ran }
 }
 
-fn interpret<T>(host: T, limit: int, settings: Settings, tape: [Step], cells: int, globals: int, entries: [Entry], strings: [str],
+fn interpret<T>(host: T, limit: int, check_limit: int, settings: Settings, tape: [Step], cells: int, globals: int, entries: [Entry], strings: [str],
                 host_call: (int, [Value], [[Value]]) -> HostOutcome,
                 bound: (T, str, [Value], [[Value]]) -> Transfer,
                 json: (T, int, Value, [[Value]]) -> Transfer,
@@ -2699,15 +2822,16 @@ fn interpret<T>(host: T, limit: int, settings: Settings, tape: [Step], cells: in
                 checked: (T, Code, int, int) -> int?,
                 face: (T, str) -> int,
                 format: (T, Code, Value, str, [[Value]]) -> str,
-                verdict: (T, int, bool, str) -> int,
-                output: (T, str, bool, Kind, bool) -> int,
+                verdict: (T, int, bool, str, int) -> int,
+                output: (T, str, Kind, bool) -> int,
                 on_probe: (T, int, int, int, [Value]) -> int) -> Execution {
     let m = new_machine(cells, limit)
+    m.check_limit = check_limit
     let res = step_machine<T>(
         host, &m, 0, 0, [], [], settings, tape, globals, entries, strings,
         host_call,
         bound, json, child, checked, face, format, verdict, output, false, on_probe,
     )
     let status = if res.state < 0 { res.fault } else { m.passed }
-    Execution { status: status, exit_code: res.exit_code, used: limit - m.fuel, copied_cells: m.total_copied_cells }
+    Execution { status: status, exit_code: res.exit_code, used: limit - m.fuel + m.check_ops, copied_cells: m.total_copied_cells, why: m.why }
 }

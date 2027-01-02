@@ -426,10 +426,17 @@ priv fn restore_machine(mut m: Machine, image: Machine) -> u64 {
     m.check_at = image.check_at
     m.world_rows = image.world_rows
     m.sweep_at = image.sweep_at
-    m.copied_cells = image.copied_cells
+    m.fresh_cells = image.fresh_cells
+    m.sweep_cells = image.sweep_cells
+    m.counted_rows = image.counted_rows
     m.total_copied_cells = image.total_copied_cells
     m.fault = image.fault
     m.fuel = image.fuel
+    m.check_limit = image.check_limit
+    m.run_fuel = image.run_fuel
+    m.check_ops = image.check_ops
+    m.check_rows = image.check_rows
+    m.top_cells = image.top_cells
     m.total_ops = image.total_ops
     m.trace_enabled = image.trace_enabled
     m.path_enabled = image.path_enabled
@@ -547,12 +554,24 @@ priv fn fault_reason(code: i64, custom: str) -> str {
         -5 => if custom.is_empty() { "runtime error" } else { custom.clone() }
         -6 => "integer arithmetic overflowed"
         -7 => "shift amount out of range"
-        -8 => "value arena exhausted"
+        -8 => "memory budget exhausted"
         -9 => "call frame limit"
         -10 => "modulo by zero"
         -11 => "random requires len > 0"
         _ => if custom.is_empty() { "host fault ($code)" } else { custom.clone() }
     }
+}
+
+/// The message of a check that stopped with the fault `code`. One that used up its budget also says
+/// what most often causes that.
+priv fn check_fault(site: Site, code: i64, custom: str) -> str {
+    let reason = fault_reason(code, custom)
+    let why = match code {
+        -4 => "$reason: this check ran too long -- is there a loop that never ends?"
+        -8 => "$reason: this check made too many values -- is there a loop that never ends?"
+        _ => reason
+    }
+    if site.owner.is_empty() { why } else { "in ${site.owner}: $why" }
 }
 
 priv fn load_session_program(input: str) -> (Builder, lina.load.SourceMap, Vec<i64>) fails { Refusal } {
@@ -745,7 +764,6 @@ priv fn run_session_step(
     let checks = std.mem.take(mut s.checks)
     let failed = std.mem.take(mut s.failed)
     let truncated = s.truncated
-    let last_fault = std.mem.take(mut s.last_fault)
     let coverage = std.mem.replace(mut s.coverage, CoverageRun {})
     let reply = std.mem.take(mut s.reply)
     let probe_enabled = coverage.enabled
@@ -815,11 +833,13 @@ priv fn run_session_step(
         { _, op, v, spec, heap =>
             format_vm_op(s.program.json, op, v, spec, heap)
         },
-        { _, at, ok, detail =>
+        { _, at, ok, detail, fault =>
             if !ok { failed.push(at.to_u32()) }
             if s.program.sites.get_view(at.to_u32()) is .Some(site) {
                 let reason: Option<str> = .None
-                if !ok && site.reports {
+                if fault != 0 {
+                    reason = .Some(check_fault(site, fault, detail))
+                } else if !ok && site.reports {
                     reason = .Some(detail.clone())
                 } else if !ok {
                     let prefix = if site.owner.is_empty() { "" } else { "in ${site.owner}: " }
@@ -839,24 +859,19 @@ priv fn run_session_step(
             }
             0i64
         },
-        { _, msg_text, is_err, kind, to_stderr =>
-            if is_err {
-                last_fault = msg_text.clone()
-                1i64
-            } else {
-                let cap = opts.capture.to_u64()
-                let used = stdout.len() + stderr.len()
-                let left = if cap > used { cap - used } else { 0u64 }
-                if !truncated && msg_text.len() < left {
-                    if to_stderr { stderr.push("$msg_text\n") } else { stdout.push("$msg_text\n") }
-                    events.push(Event { text: msg_text.clone(), kind, stderr: to_stderr })
-                } else if !truncated {
-                    let prefix = msg_text[0..msg_text.floor_char_boundary(left)]
-                    if to_stderr { stderr.push(prefix) } else { stdout.push(prefix) }
-                    truncated = true
-                }
-                0i64
+        { _, msg_text, kind, to_stderr =>
+            let cap = opts.capture.to_u64()
+            let used = stdout.len() + stderr.len()
+            let left = if cap > used { cap - used } else { 0u64 }
+            if !truncated && msg_text.len() < left {
+                if to_stderr { stderr.push("$msg_text\n") } else { stdout.push("$msg_text\n") }
+                events.push(Event { text: msg_text.clone(), kind, stderr: to_stderr })
+            } else if !truncated {
+                let prefix = msg_text[0..msg_text.floor_char_boundary(left)]
+                if to_stderr { stderr.push(prefix) } else { stdout.push(prefix) }
+                truncated = true
             }
+            0i64
         },
         probe_enabled,
         { _, pc, base, depth, regs =>
@@ -871,7 +886,7 @@ priv fn run_session_step(
     s.checks = move checks
     s.failed = move failed
     s.truncated = truncated
-    s.last_fault = move last_fault
+    if !s.machine.why.is_empty() { s.last_fault = std.mem.take(mut s.machine.why) }
     s.coverage = move coverage
     s.reply = move reply
     if equality_error is .Some(reason) {
@@ -925,6 +940,7 @@ priv fn vm_compile_impl(src: [u8], runtime_tag: u32, mut diag_out: [u8]) -> u64 
         }
     }
     let machine = new_machine(program.cells, STANDARD_BUDGET)
+    machine.check_limit = STANDARD_BUDGET
     let coverage = blank_coverage(program.coverage.probes.len(), false)
     let session = VmSession {
         source: input
@@ -951,12 +967,16 @@ priv fn put_session(vm_id: u64, move boxed: SessionBox) -> bool {
     std.hot.try_box_put<SessionBox>(vm_id, move boxed).is_none()
 }
 
-/// Sets the remaining instruction budget on `vm_id`. Returns `0` on success, `-1` on bad handle.
+/// Sets the remaining instruction budget on `vm_id`. Each top-level check gets the same count for
+/// itself, so one that never ends fails alone. Returns `0` on success, `-1` on bad handle.
 @export("lina_vm_set_budget")
 pub fn vm_set_budget(vm_id: u64, ops: u64) -> i32 {
     let .Some(sbox) = std.hot.try_box_take<SessionBox>(vm_id) else { return -1 }
     if !sbox.slots.is_empty() {
-        sbox.slots[0].machine.fuel = budget_limit(ops)
+        let limit = budget_limit(ops)
+        sbox.slots[0].machine.fuel = limit
+        sbox.slots[0].machine.check_limit = limit
+        sbox.slots[0].machine.run_fuel = limit
     }
     if put_session(vm_id, move sbox) { 0 } else { -1 }
 }

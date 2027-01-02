@@ -124,6 +124,10 @@ start from it, so a program that finishes in one place finishes in the
 others. `run --budget OPS` sets another positive count for the CLI,
 `lina_vm_set_budget` for a session, and each one-shot export takes its
 budget from the caller. Capture, row and frame limits still apply.
+The top-level lines share one budget. Each top-level check has the same count
+for itself, so a check that never ends fails alone and a file can have many
+checks. A child evaluation gets no such shares: all of it charges the line or
+the check that started it.
 An embedder that sets a session budget supplies an absolute remaining count,
 replacing the default. To use the same limit as the CLI, leave the initial
 session budget in place or pass `lina_standard_budget()` when starting a
@@ -293,7 +297,8 @@ A function keeps the rows it makes only if it can write a global or has an
 pact methods, operators, subscripts and `Show`, which no call names.
 
 **Late values.** Native code works out a `const`, or a top-level `let` that
-nothing changes, at its first read. The VM does the same for each global that
+nothing changes, at its first read. A change through a pact method, an operator,
+`==` or `impl Show` counts as a change. The VM does the same for each global that
 code can read before its line (`late_values.blood`): a read of one runs the
 `Ready` step, which calls the initializer if the value is not there. Any other
 early read stops the run and names the global. There is no order to compute,
@@ -310,16 +315,22 @@ threshold the VM traces rows reachable from registers, compacts them in
 allocation order and remaps handles, frame marks and the world boundary.
 Shared row writes also schedule a sweep after copying 1,048,576 cells.
 This accounts for large dictionaries even when the row count stays low.
-Retaining a snapshot between every append can still take quadratic space.
+Live values may hold 4,194,304 cells and 67,108,864 bytes of text. A check that
+passes a limit fails with "memory budget exhausted", well before the memory of a
+Wasm instance ends. The VM drops the rows that the check made, and the next check
+runs. A top-level line that passes a limit stops the run. The instance can run
+the next program in both cases.
 The limits of 512 active calls, 1,048,576 registers,
-1,048,576 rows and the instruction budget do not bound total allocation or
-frontend work. Use trusted inputs.
+1,048,576 rows and the instruction budget do not bound frontend work. Use
+trusted inputs.
 
 Sequential programs run checks in source order and retain intervening
 writes. Isolated checks each start from the final world. Failed predicates
-are recorded without stopping execution. Index and checked arithmetic
-faults in a top-level check resume after that check. The CLI reports failed
-locations. Other runtime faults can still stop a run.
+are recorded without stopping execution. A runtime fault in a check, or a check
+that uses up its instructions or the memory, fails that check with the message of
+the fault, and the run goes on after it. Only a bug in the compiler or the VM
+still stops the run there. A fault in a top-level line outside a check stops the
+run. The CLI reports failed locations.
 
 The native runner accepts a directory of Lina spec files. Use the same
 directory with both commands to compare agreement with the spec.
