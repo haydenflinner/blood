@@ -4,6 +4,10 @@ namespace lina.syntax
 // `std::zset::then_*` call whose closures take the row. The parser has no types, so a bare
 // name reads the row by position: `DeltaRow` tracks which tuple slots hold which column, and
 // a name it does not track is a field of the struct row.
+//
+// `join` clauses that follow one another are one `std::zset::then_joined` of all their inputs,
+// which picks the order of the joins from the sizes of the tables as it runs. A lone `join`,
+// and a run where one key reads two of the joined rows, is `std::zset::then_join` by pairs.
 
 priv const DELTA_ROW: str = "row_"
 
@@ -101,6 +105,12 @@ priv struct DeltaExpr { priv id: ExprId, priv first: u64, priv stmts: u64 }
 /// Turns the bare names of `e` inside `within` into reads of `row`. Function names, names the
 /// expression binds itself, capitalized names and `$expr` splices stay as they are.
 priv fn delta_read(mut m: Module, e: DeltaExpr, within: Span, row: DeltaRow) fails { Error } {
+    let used: Vec<Vec<u32>> = []
+    delta_read_into(mut m, e, within, row, mut used)?
+}
+
+/// `delta_read` that adds to `used` the slots of `row` that each name reads.
+priv fn delta_read_into(mut m: Module, e: DeltaExpr, within: Span, row: DeltaRow, mut used: Vec<Vec<u32>>) fails { Error } {
     let last = m.exprs.len()
     let kept: Set<u32> = Set.new()
     let splices: Vec<(u64, ExprId)> = []
@@ -129,8 +139,10 @@ priv fn delta_read(mut m: Module, e: DeltaExpr, within: Span, row: DeltaRow) fai
             if column == name { break .Some(path.clone()) }
         } else { .None }
         if slots is .Some(path) {
+            used.push(path.clone())
             m.exprs[i].kind = m.expr(delta_slots(mut m, DELTA_ROW.clone(), path, at)).kind.clone()
         } else if row.open is .Some(path) {
+            used.push(path.clone())
             let base = delta_slots(mut m, DELTA_ROW.clone(), path, at)
             m.exprs[i].kind = .Field { base, name }
         } else {
@@ -189,6 +201,86 @@ priv fn delta_keys(mut m: Module, id: ExprId, mut left: Vec<ExprId>, mut right: 
         }
         _ => fail Error { at, message: "a join condition needs `left == right` pairs separated by `&&`" }
     }
+}
+
+/// One `join` clause. It waits for the clauses after it, because joins that follow one another
+/// are joined at once.
+priv struct DeltaJoin {
+    /// The view of the input that it joins.
+    priv from: ExprId
+    /// The key pairs: `left[i]` reads the row so far, `right[i]` the row of the input.
+    priv left: Vec<ExprId>
+    priv right: Vec<ExprId>
+    /// The leg of the run that `left[i]` reads: 0 is the row before the run, 1 the input of
+    /// its first join.
+    priv legs: Vec<u64>
+    /// A key reads two legs, so no one leg has this key.
+    priv mixed: bool
+    priv at: Span
+}
+
+/// The leg that a key reads when it read the slots `used` after `before` joins of a run, or
+/// None when it read two. The row before the run sits under `before` zeros; the input of join
+/// `j` sits under one zero fewer for each join after it. A key that reads no row is of leg 0.
+priv fn delta_leg(used: [Vec<u32>], before: u64) -> Option<u64> {
+    let found = false
+    let leg: u64 = 0
+    for path in used {
+        let zeros: u64 = 0
+        while zeros < before && zeros < path.len() && path[zeros] == 0 { zeros += 1 }
+        if found && leg != before - zeros { return .None }
+        found = true
+        leg = before - zeros
+    }
+    .Some(leg)
+}
+
+/// `view` joined with the run `joins`: at once when there are two or more and every key has
+/// one leg, otherwise by pairs. Both give the row `((row, first), second)`.
+priv fn delta_joined(mut m: Module, view: ExprId, joins: [DeltaJoin]) -> ExprId {
+    let at_once = joins.len() > 1
+    for j in joins { if j.mixed { at_once = false } }
+    let out = view
+    if !at_once {
+        for j in joins {
+            let left_key = delta_tuple(mut m, j.left, j.at)
+            let right_key = delta_tuple(mut m, j.right, j.at)
+            let ka = delta_closure(mut m, [DELTA_ROW], left_key, j.at)
+            let kb = delta_closure(mut m, [DELTA_ROW], right_key, j.at)
+            let sides: Vec<ExprId> = [delta_name(mut m, "left_", j.at), delta_name(mut m, "right_", j.at)]
+            let pair = delta_tuple(mut m, sides, j.at)
+            let both = delta_closure(mut m, ["left_", "right_"], pair, j.at)
+            out = delta_kit(mut m, "then_join", [out, j.from, ka, kb, both], j.at)
+        }
+        return out
+    }
+    out = delta_kit(mut m, "join_start", [out], joins[0].at)
+    let end = joins[0].at
+    for j in joins {
+        end = j.at
+        out = delta_kit(mut m, "join_more", [out, j.from], j.at)
+        // One link for each leg that the keys read: its keys together are the key of the link.
+        let done: Vec<u64> = []
+        for i in 0..j.legs.len() {
+            let leg = j.legs[i]
+            if done.contains(leg) { continue }
+            done.push(leg)
+            let left: Vec<ExprId> = []
+            let right: Vec<ExprId> = []
+            for k in i..j.legs.len() {
+                if j.legs[k] != leg { continue }
+                left.push(j.left[k])
+                right.push(j.right[k])
+            }
+            let left_key = delta_tuple(mut m, left, j.at)
+            let right_key = delta_tuple(mut m, right, j.at)
+            let ka = delta_closure(mut m, [DELTA_ROW], left_key, j.at)
+            let kb = delta_closure(mut m, [DELTA_ROW], right_key, j.at)
+            let which = query_expr(mut m, .Int(leg.to_i64()), j.at)
+            out = delta_kit(mut m, "join_on", [out, which, ka, kb], j.at)
+        }
+    }
+    delta_kit(mut m, "then_joined", [out], end)
 }
 
 /// One `name = aggregate(expr)` of an aggregate block.
